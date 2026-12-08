@@ -186,6 +186,10 @@ the format.
 - Pen pressure on macOS.
 - Moving or resizing the window with the pen on Wayland desktops where Daub
   draws its own title bar.
+- Waking up for the pen on Wayland and Windows. Pen events there do not wake
+  the interface by themselves, so Daub looks for them about eight times a
+  second while idle (and every frame once a pen is near), redrawing each time.
+  On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Selections, transforms, text and gradients.
 - Brushes you save and the tablet curve last for the session only; nothing is
   written to a settings file.
