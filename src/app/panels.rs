@@ -1,0 +1,1060 @@
+//! Menus, tool options, the toolbox and colour panel, brush presets and
+//! settings, layers, and the status bar.
+
+use super::{App, Cmd};
+use crate::blend::BlendMode;
+use crate::brush::presets::Preset;
+use crate::brush::preview::render_preview;
+use crate::brush::{Brush, EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, Rotation, SketchMode, Tip};
+use crate::color::Rgba;
+use crate::composite::flatten_rgba8;
+use crate::tools::Tool;
+use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Vec2, vec2};
+
+/// Size of a preset thumbnail in points.
+const THUMB: Vec2 = vec2(124.0, 44.0);
+const PAPER: Rgba = Rgba::rgb(0.93, 0.92, 0.9);
+const INK: Rgba = Rgba::rgb(0.12, 0.12, 0.14);
+
+fn percent(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Response {
+    ui.add(
+        Slider::new(value, 0.0..=1.0)
+            .text(label)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+            .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
+    )
+}
+
+/// A slider running from −100% to 100%.
+fn signed_percent(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Response {
+    ui.add(
+        Slider::new(value, -1.0..=1.0)
+            .text(label)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+            .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
+    )
+}
+
+fn size_slider(ui: &mut egui::Ui, value: &mut f32) -> egui::Response {
+    ui.add(Slider::new(value, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).logarithmic(true).text("Size").suffix(" px").max_decimals(1))
+}
+
+fn blend_combo(ui: &mut egui::Ui, salt: &str, mode: &mut BlendMode) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(salt).selected_text(mode.name()).width(108.0).height(420.0).show_ui(ui, |ui| {
+        for m in BlendMode::ALL {
+            changed |= ui.selectable_value(mode, m, m.name()).changed();
+        }
+    });
+    changed
+}
+
+/// A slider for the options bar, with its name in front.
+fn bar_percent(ui: &mut egui::Ui, label: &str, value: &mut f32) {
+    ui.label(label);
+    ui.add(
+        Slider::new(value, 0.0..=1.0)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+            .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
+    );
+}
+
+/// A saturation/brightness square over a hue strip. Returns true if the
+/// colour was changed.
+fn hsv_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3]) -> bool {
+    let mut changed = false;
+    let width = ui.available_width();
+    let rgb = |h: f32, s: f32, v: f32| {
+        let c = Rgba::from_hsv([h, s, v]).to_rgb8();
+        Color32::from_rgb(c[0], c[1], c[2])
+    };
+    let ring = |painter: &egui::Painter, at: egui::Pos2| {
+        painter.circle_stroke(at, 5.0, egui::Stroke::new(2.5, Color32::from_black_alpha(160)));
+        painter.circle_stroke(at, 5.0, egui::Stroke::new(1.2, Color32::WHITE));
+    };
+
+    // Saturation across, brightness up.
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, (width * 0.7).round()), Sense::click_and_drag());
+    if let Some(p) = resp.interact_pointer_pos() {
+        let s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let v = 1.0 - ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        changed |= s != hsv[1] || v != hsv[2];
+        (hsv[1], hsv[2]) = (s, v);
+    }
+    const N: u32 = 12;
+    let mut mesh = egui::Mesh::default();
+    for y in 0..=N {
+        for x in 0..=N {
+            let (s, v) = (x as f32 / N as f32, 1.0 - y as f32 / N as f32);
+            mesh.colored_vertex(egui::pos2(rect.left() + s * rect.width(), rect.top() + (1.0 - v) * rect.height()), rgb(hsv[0], s, v));
+            if x < N && y < N {
+                let i = y * (N + 1) + x;
+                mesh.add_triangle(i, i + 1, i + N + 1);
+                mesh.add_triangle(i + 1, i + N + 2, i + N + 1);
+            }
+        }
+    }
+    let painter = ui.painter_at(rect.expand(1.0));
+    painter.add(egui::Shape::mesh(mesh));
+    ring(&painter, egui::pos2(rect.left() + hsv[1] * rect.width(), rect.top() + (1.0 - hsv[2]) * rect.height()).clamp(rect.min, rect.max));
+
+    ui.add_space(4.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click_and_drag());
+    if let Some(p) = resp.interact_pointer_pos() {
+        // Stop just short of 1, which would wrap round to red's other end.
+        let h = ((p.x - rect.left()) / rect.width()).clamp(0.0, 0.9999);
+        changed |= h != hsv[0];
+        hsv[0] = h;
+    }
+    const H: u32 = 36;
+    let mut mesh = egui::Mesh::default();
+    for x in 0..=H {
+        let h = x as f32 / H as f32;
+        let px = rect.left() + h * rect.width();
+        let c = rgb(h, 1.0, 1.0);
+        mesh.colored_vertex(egui::pos2(px, rect.top()), c);
+        mesh.colored_vertex(egui::pos2(px, rect.bottom()), c);
+        if x < H {
+            let i = x * 2;
+            mesh.add_triangle(i, i + 2, i + 1);
+            mesh.add_triangle(i + 2, i + 3, i + 1);
+        }
+    }
+    let painter = ui.painter_at(rect.expand(1.0));
+    painter.add(egui::Shape::mesh(mesh));
+    let x = rect.left() + hsv[0] * rect.width();
+    let knob = Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(6.0, rect.height() + 2.0));
+    painter.rect_stroke(knob, 2.0, egui::Stroke::new(2.5, Color32::from_black_alpha(160)), egui::StrokeKind::Middle);
+    painter.rect_stroke(knob, 2.0, egui::Stroke::new(1.2, Color32::WHITE), egui::StrokeKind::Middle);
+    changed
+}
+
+fn color32(c: Rgba) -> Color32 {
+    let [r, g, b] = c.to_rgb8();
+    Color32::from_rgb(r, g, b)
+}
+
+fn item(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
+    let button = egui::Button::new(text).shortcut_text(shortcut);
+    let clicked = ui.add_enabled(enabled, button).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+/// The colours offered as ready-made swatches.
+fn palette() -> Vec<Rgba> {
+    let mut out: Vec<Rgba> = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].iter().map(|&v| Rgba::rgb(v, v, v)).collect();
+    for (s, v) in [(0.85, 0.95), (0.6, 0.7), (0.35, 1.0)] {
+        for i in 0..12 {
+            out.push(Rgba::from_hsv([i as f32 / 12.0, s, v]));
+        }
+    }
+    // Earths and skin tones.
+    for (r, g, b) in [(84, 52, 34), (133, 87, 53), (181, 128, 84), (222, 172, 128), (242, 208, 176), (252, 232, 214)] {
+        out.push(Rgba::from_u8(r, g, b));
+    }
+    out
+}
+
+impl App {
+    // -------------------------------------------------------------- menus
+
+    pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let has_doc = self.active_doc().is_some();
+        let (undo, redo) = match self.active_doc() {
+            Some(d) => (d.undo_label().map(str::to_owned), d.redo_label().map(str::to_owned)),
+            None => (None, None),
+        };
+        let layers = self.active_doc().map_or(0, |d| d.state.layers.len());
+        let active_layer = self.active_doc().map_or(0, |d| d.state.active);
+        let view_list: Vec<(u64, String, bool)> = self
+            .views
+            .iter()
+            .map(|v| {
+                let name = self.doc_index(v.doc).map_or(String::new(), |di| self.docs[di].doc.name.clone());
+                let several = self.views.iter().filter(|o| o.doc == v.doc).count() > 1;
+                let label = if several { format!("{name} : {}", v.ordinal) } else { name };
+                (v.id, label, self.active == Some(v.id))
+            })
+            .collect();
+        let maximized = self.active_view_index().is_some_and(|vi| self.views[vi].maximized);
+        let mut cmds = Vec::new();
+
+        egui::Panel::top("daub-menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if item(ui, true, "New…", "Ctrl+N") {
+                        cmds.push(Cmd::NewDialog);
+                    }
+                    if item(ui, true, "Open…", "Ctrl+O") {
+                        cmds.push(Cmd::Open);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Save", "Ctrl+S") {
+                        cmds.push(Cmd::Save);
+                    }
+                    if item(ui, has_doc, "Save As…", "Ctrl+Shift+S") {
+                        cmds.push(Cmd::SaveAs);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Close", "Ctrl+W") {
+                        cmds.push(Cmd::CloseActive);
+                    }
+                    if item(ui, has_doc, "Close All", "") {
+                        cmds.push(Cmd::CloseAll);
+                    }
+                    ui.separator();
+                    if item(ui, true, "Quit", "Ctrl+Q") {
+                        cmds.push(Cmd::Quit);
+                    }
+                });
+                ui.menu_button("Edit", |ui| {
+                    let label = undo.as_ref().map_or("Undo".to_owned(), |l| format!("Undo {l}"));
+                    if item(ui, undo.is_some(), &label, "Ctrl+Z") {
+                        cmds.push(Cmd::Undo);
+                    }
+                    let label = redo.as_ref().map_or("Redo".to_owned(), |l| format!("Redo {l}"));
+                    if item(ui, redo.is_some(), &label, "Ctrl+Shift+Z") {
+                        cmds.push(Cmd::Redo);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Clear Layer", "Del") {
+                        cmds.push(Cmd::LayerClear);
+                    }
+                    if item(ui, has_doc, "Fill Layer with Foreground", "Shift+Backspace") {
+                        cmds.push(Cmd::LayerFill);
+                    }
+                    ui.separator();
+                    if item(ui, true, "Swap Colours", "X") {
+                        cmds.push(Cmd::SwapColors);
+                    }
+                    if item(ui, true, "Black and White", "D") {
+                        cmds.push(Cmd::DefaultColors);
+                    }
+                    ui.separator();
+                    if item(ui, true, "Tablet Settings…", "") {
+                        self.dialogs.tablet = true;
+                    }
+                });
+                ui.menu_button("Image", |ui| {
+                    if item(ui, has_doc, "Canvas Size…", "") {
+                        cmds.push(Cmd::CanvasSizeDialog);
+                    }
+                    if item(ui, has_doc, "Trim to Content", "") {
+                        cmds.push(Cmd::Trim);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Flip Horizontally", "") {
+                        cmds.push(Cmd::FlipH);
+                    }
+                    if item(ui, has_doc, "Flip Vertically", "") {
+                        cmds.push(Cmd::FlipV);
+                    }
+                    if item(ui, has_doc, "Rotate 90° Clockwise", "") {
+                        cmds.push(Cmd::Rotate90(true));
+                    }
+                    if item(ui, has_doc, "Rotate 90° Anticlockwise", "") {
+                        cmds.push(Cmd::Rotate90(false));
+                    }
+                    ui.separator();
+                    if item(ui, layers > 1, "Flatten Image", "") {
+                        cmds.push(Cmd::Flatten);
+                    }
+                });
+                ui.menu_button("Layer", |ui| {
+                    if item(ui, has_doc, "New Layer", "Ctrl+Shift+N") {
+                        cmds.push(Cmd::LayerAdd);
+                    }
+                    if item(ui, has_doc, "Duplicate Layer", "Ctrl+J") {
+                        cmds.push(Cmd::LayerDuplicate);
+                    }
+                    if item(ui, layers > 1, "Delete Layer", "") {
+                        cmds.push(Cmd::LayerDelete);
+                    }
+                    ui.separator();
+                    if item(ui, active_layer > 0, "Merge Down", "Ctrl+E") {
+                        cmds.push(Cmd::LayerMergeDown);
+                    }
+                    if item(ui, active_layer + 1 < layers, "Move Up", "") {
+                        cmds.push(Cmd::LayerMove(1));
+                    }
+                    if item(ui, active_layer > 0, "Move Down", "") {
+                        cmds.push(Cmd::LayerMove(-1));
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    if item(ui, has_doc, "Zoom In", "+") {
+                        cmds.push(Cmd::ZoomIn);
+                    }
+                    if item(ui, has_doc, "Zoom Out", "−") {
+                        cmds.push(Cmd::ZoomOut);
+                    }
+                    if item(ui, has_doc, "Actual Pixels", "1") {
+                        cmds.push(Cmd::ZoomActual);
+                    }
+                    if item(ui, has_doc, "Fit in Window", "0") {
+                        cmds.push(Cmd::ZoomFit);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Rotate View Anticlockwise", "4") {
+                        cmds.push(Cmd::RotateView(-15f32.to_radians()));
+                    }
+                    if item(ui, has_doc, "Rotate View Clockwise", "6") {
+                        cmds.push(Cmd::RotateView(15f32.to_radians()));
+                    }
+                    if item(ui, has_doc, "Reset Rotation", "5") {
+                        cmds.push(Cmd::ResetRotation);
+                    }
+                    if item(ui, has_doc, "Mirror View", "M") {
+                        cmds.push(Cmd::MirrorView);
+                    }
+                    ui.separator();
+                    if ui.checkbox(&mut self.ui.pixel_grid, "Pixel Grid When Zoomed In").clicked() {
+                        ui.close();
+                    }
+                    if ui
+                        .add(egui::Button::new(if self.ui.show_panels { "Hide Panels" } else { "Show Panels" }).shortcut_text("Tab"))
+                        .clicked()
+                    {
+                        self.ui.show_panels = !self.ui.show_panels;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Window", |ui| {
+                    if item(ui, has_doc, "New View of This Image", "") {
+                        cmds.push(Cmd::NewView);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Tile", "") {
+                        cmds.push(Cmd::Tile);
+                    }
+                    if item(ui, has_doc, "Cascade", "") {
+                        cmds.push(Cmd::Cascade);
+                    }
+                    if item(ui, has_doc, if maximized { "Restore" } else { "Maximise" }, "") {
+                        cmds.push(Cmd::ToggleMaximize);
+                    }
+                    if !view_list.is_empty() {
+                        ui.separator();
+                    }
+                    for (id, label, active) in &view_list {
+                        if ui.radio(*active, label).clicked() {
+                            cmds.push(Cmd::Activate(*id));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    if item(ui, true, "Keyboard and Pen Shortcuts", "") {
+                        self.dialogs.shortcuts = true;
+                    }
+                    if item(ui, true, "About Daub", "") {
+                        self.dialogs.about = true;
+                    }
+                });
+            });
+        });
+        self.cmds.extend(cmds);
+    }
+
+    // ------------------------------------------------------- tool options
+
+    pub(super) fn tool_options(&mut self, ui: &mut egui::Ui) {
+        let tool = self.tools.tool;
+        egui::Panel::top("daub-tool-options").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                ui.spacing_mut().slider_width = 110.0;
+                ui.label(RichText::new(tool.name()).strong());
+                ui.separator();
+                if tool.uses_brush() {
+                    let brush = self.tools.active_brush_mut();
+                    ui.label(RichText::new(&brush.name).italics());
+                    ui.label("Size");
+                    ui.add(Slider::new(&mut brush.size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).logarithmic(true).suffix(" px").max_decimals(1));
+                    bar_percent(ui, "Opacity", &mut brush.opacity);
+                    if !brush.engine.is_direct() {
+                        bar_percent(ui, "Flow", &mut brush.flow);
+                    }
+                    if tool != Tool::Eraser && !brush.engine.is_direct() {
+                        ui.label("Mode");
+                        blend_combo(ui, "brush-blend-top", &mut brush.blend);
+                    }
+                    if tool.is_shape() {
+                        ui.separator();
+                        ui.checkbox(&mut self.tools.shape_from_center, "From centre");
+                    }
+                } else {
+                    match tool {
+                        Tool::Fill => {
+                            bar_percent(ui, "Tolerance", &mut self.tools.fill.tolerance);
+                            bar_percent(ui, "Opacity", &mut self.tools.fill.opacity);
+                            ui.checkbox(&mut self.tools.fill.contiguous, "Contiguous")
+                                .on_hover_text("Fill only the connected area, not every similar pixel in the image");
+                            ui.checkbox(&mut self.tools.fill.sample_merged, "All layers")
+                                .on_hover_text("Find the area's edges in the whole image rather than in the active layer alone");
+                        }
+                        Tool::Eyedropper => {
+                            ui.checkbox(&mut self.tools.pick_merged, "All layers")
+                                .on_hover_text("Pick the colour you see rather than what is on the active layer");
+                        }
+                        _ => {}
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(tool.hint()).weak()).truncate());
+                });
+            });
+        });
+    }
+
+    // ------------------------------------------------------------- status
+
+    pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let ppp = ui.ctx().pixels_per_point();
+        egui::Panel::bottom("daub-status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(20.0);
+                if let Some(vi) = self.active_view_index() {
+                    let v = &self.views[vi];
+                    if let Some(di) = self.doc_index(v.doc) {
+                        let d = &self.docs[di].doc;
+                        ui.label(format!("{} × {} px", d.width(), d.height()));
+                        ui.separator();
+                        ui.label(format!("{:.0}%", v.zoom * ppp * 100.0));
+                        ui.separator();
+                        let hover = self.views.iter().find_map(|o| if o.doc == v.doc { o.hover } else { None });
+                        match hover {
+                            Some(p) => ui.label(format!("{:.0}, {:.0}", p.x.floor(), p.y.floor())),
+                            None => ui.label("–"),
+                        };
+                        ui.separator();
+                        let layer = d.active_layer();
+                        ui.label(format!("{}{}", layer.name, if layer.alpha_lock { "  (alpha locked)" } else { "" }));
+                        ui.separator();
+                        ui.label(format!("{:.0} MB", d.memory_bytes() as f64 / (1024.0 * 1024.0)))
+                            .on_hover_text("Memory used by this image's layers");
+                    }
+                }
+                if let Some((text, _)) = &self.notice {
+                    ui.separator();
+                    ui.label(RichText::new(text).color(ui.visuals().warn_fg_color));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let pen = &self.tablet.pen;
+                    let text = match self.tablet.backend_name() {
+                        Some(name) if self.tablet.pen_in_use(self.now) => {
+                            let mut s = format!("{}  {}", if pen.eraser { "Eraser" } else { "Pen" }, name);
+                            if pen.has_pressure {
+                                s.push_str(&format!("  pressure {:.0}%", pen.raw_pressure * 100.0));
+                            }
+                            if pen.has_tilt {
+                                s.push_str(&format!("  tilt {:.0}°", pen.tilt.length().min(1.0).asin().to_degrees()));
+                            }
+                            s
+                        }
+                        Some(name) => format!("Tablet: {name}"),
+                        None => "Tablet: not available".to_owned(),
+                    };
+                    if ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_text("Tablet settings").clicked() {
+                        self.dialogs.tablet = true;
+                    }
+                });
+            });
+        });
+    }
+
+    // --------------------------------------------------------------- left
+
+    pub(super) fn left_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("daub-tools").resizable(false).exact_size(196.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.add_space(4.0);
+                egui::Grid::new("daub-toolbox").num_columns(2).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+                    for (i, tool) in Tool::ALL.into_iter().enumerate() {
+                        let button = egui::Button::new(tool.name()).selected(self.tools.tool == tool).min_size(vec2(88.0, 24.0));
+                        let tip = format!("{}  ({})\n{}", tool.name(), tool.key().name(), tool.hint());
+                        if ui.add(button).on_hover_text(tip).clicked() {
+                            self.tools.tool = tool;
+                        }
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                self.color_panel(ui);
+            });
+        });
+    }
+
+    fn color_panel(&mut self, ui: &mut egui::Ui) {
+        // Foreground over background, the way paint programs show them.
+        ui.horizontal(|ui| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(58.0, 50.0), Sense::click());
+            let fg = Rect::from_min_size(rect.min, vec2(36.0, 32.0));
+            let bg = Rect::from_min_size(rect.min + vec2(22.0, 18.0), vec2(36.0, 32.0));
+            let painter = ui.painter();
+            let outline = |selected: bool| {
+                if selected { egui::Stroke::new(2.0, Color32::WHITE) } else { egui::Stroke::new(1.0, Color32::from_gray(20)) }
+            };
+            painter.rect(bg, 3.0, color32(self.tools.bg), outline(self.ui.edit_bg), egui::StrokeKind::Inside);
+            painter.rect(fg, 3.0, color32(self.tools.fg), outline(!self.ui.edit_bg), egui::StrokeKind::Inside);
+            if resp.clicked()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                // The foreground chip is on top where they overlap.
+                self.ui.edit_bg = !fg.contains(p) && bg.contains(p);
+                self.ui.hex = if self.ui.edit_bg { self.tools.bg.hex() } else { self.tools.fg.hex() };
+            }
+            resp.on_hover_text("Foreground and background colours. Click one to edit it.");
+            ui.vertical(|ui| {
+                if ui.small_button("Swap").on_hover_text("Swap foreground and background  (X)").clicked() {
+                    self.cmds.push(Cmd::SwapColors);
+                }
+                if ui.small_button("Reset").on_hover_text("Black on white  (D)").clicked() {
+                    self.cmds.push(Cmd::DefaultColors);
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        let hsv = if self.ui.edit_bg { &mut self.ui.bg_hsv } else { &mut self.ui.fg_hsv };
+        if hsv_picker(ui, hsv) {
+            let c = Rgba::from_hsv(*hsv);
+            if self.ui.edit_bg {
+                self.tools.bg = c;
+            } else {
+                self.tools.fg = c;
+            }
+            self.ui.hex = c.hex();
+        }
+        ui.add_space(2.0);
+
+        ui.horizontal(|ui| {
+            ui.label("Hex");
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.ui.hex).desired_width(72.0).font(egui::TextStyle::Monospace));
+            if resp.lost_focus() {
+                match Rgba::parse_hex(&self.ui.hex) {
+                    Some(c) if self.ui.edit_bg => self.set_bg(c),
+                    Some(c) => self.set_fg(c),
+                    None => self.ui.hex = if self.ui.edit_bg { self.tools.bg.hex() } else { self.tools.fg.hex() },
+                }
+            }
+        });
+
+        let swatch = |ui: &mut egui::Ui, c: Rgba, size: f32| -> egui::Response {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+            ui.painter().rect_filled(rect, 2.0, color32(c));
+            if resp.hovered() {
+                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
+            }
+            resp
+        };
+        let mut chosen: Option<(Rgba, bool)> = None;
+        if !self.tools.recent.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Recent").weak().small());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+                for &c in &self.tools.recent {
+                    let r = swatch(ui, c, 20.0);
+                    if r.clicked() {
+                        chosen = Some((c, false));
+                    } else if r.secondary_clicked() {
+                        chosen = Some((c, true));
+                    }
+                }
+            });
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Palette").weak().small()).on_hover_text("Click for foreground, right-click for background");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(1.0);
+            for c in palette() {
+                let r = swatch(ui, c, 14.0);
+                if r.clicked() {
+                    chosen = Some((c, false));
+                } else if r.secondary_clicked() {
+                    chosen = Some((c, true));
+                }
+            }
+        });
+        match chosen {
+            Some((c, true)) => self.set_bg(c),
+            Some((c, false)) => self.set_fg(c),
+            None => {}
+        }
+    }
+
+    // -------------------------------------------------------------- right
+
+    pub(super) fn right_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::right("daub-right").resizable(false).exact_size(292.0).show(ui, |ui| {
+            // Layers take the lower part; brushes get the rest.
+            egui::Panel::bottom("daub-layers").resizable(true).default_size(300.0).min_size(150.0).show(ui, |ui| {
+                self.layers_panel(ui);
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.ui.show_settings, false, "Brushes");
+                ui.selectable_value(&mut self.ui.show_settings, true, "Brush settings");
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if self.ui.show_settings {
+                    self.brush_settings(ui);
+                } else {
+                    self.brush_presets(ui);
+                }
+            });
+        });
+    }
+
+    fn brush_presets(&mut self, ui: &mut egui::Ui) {
+        let current = self.tools.active_brush().name.clone();
+        let mut chosen: Option<Brush> = None;
+        let mut category = "";
+        let mut index = 0;
+        while index < self.ui.presets.len() {
+            let cat = self.ui.presets[index].category;
+            let end = self.ui.presets[index..].iter().position(|p| p.category != cat).map_or(self.ui.presets.len(), |n| index + n);
+            if cat != category {
+                category = cat;
+                ui.add_space(2.0);
+                ui.label(RichText::new(cat).strong());
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                for preset in &self.ui.presets[index..end] {
+                    let brush = &preset.brush;
+                    let (rect, resp) = ui.allocate_exact_size(THUMB, Sense::click());
+                    let painter = ui.painter_at(rect);
+                    match self.ui.thumbs.get(&brush.name) {
+                        Some(tex) => {
+                            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                            painter.image(tex.id(), rect, uv, Color32::WHITE);
+                        }
+                        None => {
+                            painter.rect_filled(rect, 0.0, color32(PAPER));
+                        }
+                    }
+                    // The name sits on a scrim so it reads over any stroke.
+                    let font = egui::FontId::proportional(11.0);
+                    let galley = painter.layout_no_wrap(brush.name.clone(), font, Color32::from_gray(20));
+                    let pad = vec2(3.0, 1.0);
+                    let label =
+                        Rect::from_min_size(rect.left_bottom() - vec2(0.0, galley.size().y + pad.y * 2.0), galley.size() + pad * 2.0);
+                    painter.rect_filled(label, 0.0, Color32::from_rgba_unmultiplied(238, 236, 230, 215));
+                    painter.galley(label.min + pad, galley, Color32::from_gray(20));
+                    let selected = brush.name == current;
+                    if selected {
+                        painter.rect_stroke(rect, 2.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
+                    }
+                    if resp
+                        .on_hover_text(format!("{}\n{} engine: {}", brush.name, brush.engine.name(), brush.engine.description()))
+                        .clicked()
+                    {
+                        chosen = Some(brush.clone());
+                    }
+                }
+            });
+            index = end;
+        }
+        if let Some(brush) = chosen {
+            self.select_brush(brush);
+        }
+    }
+
+    /// Load a preset into the slot it belongs to and pick the matching tool.
+    fn select_brush(&mut self, brush: Brush) {
+        if brush.erase {
+            self.tools.eraser = brush;
+            self.tools.tool = Tool::Eraser;
+        } else {
+            self.tools.brush = brush;
+            // Shape tools keep going with the new brush.
+            if !self.tools.tool.uses_brush() || self.tools.tool == Tool::Eraser {
+                self.tools.tool = Tool::Brush;
+            }
+        }
+    }
+
+    fn brush_settings(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let erasing = self.tools.tool == Tool::Eraser;
+        let ink = if erasing { INK } else { self.tools.fg };
+
+        // A live sample of the brush as it is set right now.
+        let brush = self.tools.active_brush().clone();
+        let stale = self.ui.preview.as_ref().is_none_or(|(b, c, _)| *b != brush || c.to_rgb8() != ink.to_rgb8());
+        if stale {
+            let (w, h) = (544, 150);
+            let doc = render_preview(&brush, w, h, ink, PAPER, false);
+            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &flatten_rgba8(doc.source()));
+            let tex = match self.ui.preview.take() {
+                Some((_, _, mut tex)) => {
+                    tex.set(image, egui::TextureOptions::LINEAR);
+                    tex
+                }
+                None => ctx.load_texture("daub-brush-preview", image, egui::TextureOptions::LINEAR),
+            };
+            self.ui.preview = Some((brush, ink, tex));
+        }
+        if let Some((_, _, tex)) = &self.ui.preview {
+            let width = ui.available_width().min(272.0);
+            ui.add(egui::Image::new((tex.id(), vec2(width, width * 150.0 / 544.0))));
+        }
+
+        ui.spacing_mut().slider_width = 100.0;
+        let mut save_preset = false;
+        let mut reset = false;
+        let brush = self.tools.active_brush_mut();
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut brush.name).desired_width(120.0));
+            save_preset = ui.button("Save").on_hover_text("Add these settings to the brush list as a new preset").clicked();
+            reset = ui.button("Reset").on_hover_text("Go back to the preset of this name").clicked();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Engine");
+            egui::ComboBox::from_id_salt("brush-engine").selected_text(brush.engine.name()).width(150.0).height(400.0).show_ui(ui, |ui| {
+                for kind in EngineKind::ALL {
+                    ui.selectable_value(&mut brush.engine, kind, kind.name()).on_hover_text(kind.description());
+                }
+            });
+        });
+        ui.label(RichText::new(brush.engine.description()).weak().small());
+        ui.add_space(4.0);
+
+        let engine = brush.engine;
+        let direct = engine.is_direct();
+        // Engines that stamp a tip shape.
+        let dabs = matches!(
+            engine,
+            EngineKind::Stamp | EngineKind::Airbrush | EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur | EngineKind::Clone
+        );
+        let section = |ui: &mut egui::Ui, title: &str, open: bool, body: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::CollapsingHeader::new(title).default_open(open).show(ui, |ui| body(ui));
+        };
+
+        section(ui, "Basics", true, &mut |ui| {
+            size_slider(ui, &mut brush.size);
+            percent(ui, &mut brush.opacity, "Opacity").on_hover_text("The most a single stroke can cover, however much it overlaps itself");
+            if !matches!(engine, EngineKind::Smudge | EngineKind::Blur) {
+                percent(ui, &mut brush.flow, "Flow").on_hover_text("Paint laid down by each dab; low values build up gradually");
+            }
+            percent(ui, &mut brush.smoothing, "Smoothing").on_hover_text("Steadies the line; higher values lag further behind the pen");
+            if !direct {
+                ui.horizontal(|ui| {
+                    blend_combo(ui, "brush-blend", &mut brush.blend);
+                    ui.label("Blend mode");
+                });
+                ui.checkbox(&mut brush.erase, "Erase").on_hover_text("Remove paint instead of adding it");
+            }
+        });
+
+        match engine {
+            EngineKind::Airbrush => section(ui, "Airbrush", true, &mut |ui| {
+                ui.add(Slider::new(&mut brush.rate, 1.0..=120.0).text("Rate").suffix("/s"))
+                    .on_hover_text("How fast paint builds while the pen rests");
+            }),
+            EngineKind::Bristle => section(ui, "Bristles", true, &mut |ui| {
+                ui.add(Slider::new(&mut brush.bristles, 4..=400).logarithmic(true).text("Hairs"));
+                ui.add(Slider::new(&mut brush.fibre_width, 0.5..=8.0).text("Hair width").suffix(" px"));
+            }),
+            EngineKind::Spray => section(ui, "Spray", true, &mut |ui| {
+                ui.add(Slider::new(&mut brush.density, 0.5..=100.0).logarithmic(true).text("Density"));
+                ui.add(Slider::new(&mut brush.particle_size, 0.005..=0.3).logarithmic(true).text("Drop size"));
+                ui.add(Slider::new(&mut brush.rate, 1.0..=120.0).text("Rate").suffix("/s"));
+            }),
+            EngineKind::Sketch => section(ui, "Sketch", true, &mut |ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("sketch-mode").selected_text(brush.sketch.name()).show_ui(ui, |ui| {
+                        for mode in SketchMode::ALL {
+                            ui.selectable_value(&mut brush.sketch, mode, mode.name());
+                        }
+                    });
+                    ui.label("Style");
+                });
+                ui.add(Slider::new(&mut brush.density, 1.0..=200.0).logarithmic(true).text("Density"));
+                ui.add(Slider::new(&mut brush.fibre_width, 0.5..=6.0).text("Line width").suffix(" px"));
+            }),
+            EngineKind::Smudge | EngineKind::Blur => section(ui, engine.name(), true, &mut |ui| {
+                percent(ui, &mut brush.strength, "Strength");
+            }),
+            EngineKind::Mixer => section(ui, "Wet paint", true, &mut |ui| {
+                percent(ui, &mut brush.wetness, "Wetness").on_hover_text("How much the brush drags the paint already on the canvas");
+                percent(ui, &mut brush.pickup, "Pick-up").on_hover_text("How fast the brush takes on the colours it passes over");
+                percent(ui, &mut brush.strength, "Strength");
+            }),
+            _ => {}
+        }
+
+        if dabs || matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle | EngineKind::Spray | EngineKind::Pixel) {
+            section(ui, "Tip", true, &mut |ui| {
+                if dabs || engine == EngineKind::Spray {
+                    percent(ui, &mut brush.hardness, "Hardness");
+                }
+                if !matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle) {
+                    ui.add(Slider::new(&mut brush.spacing, 0.01..=2.0).logarithmic(true).text("Spacing"))
+                        .on_hover_text("Distance between dabs, as a fraction of the brush size");
+                }
+                if engine != EngineKind::Pixel && engine != EngineKind::Spray {
+                    ui.add(Slider::new(&mut brush.angle, -180.0..=180.0).text("Angle").suffix("°"));
+                    ui.add(Slider::new(&mut brush.roundness, 0.03..=1.0).text("Roundness"));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("brush-rotation").selected_text(brush.rotation.name()).show_ui(ui, |ui| {
+                            for r in Rotation::ALL {
+                                ui.selectable_value(&mut brush.rotation, r, r.name());
+                            }
+                        });
+                        ui.label("Turns with");
+                    });
+                }
+                if matches!(engine, EngineKind::Stamp | EngineKind::Smudge) {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("brush-tip").selected_text(brush.tip.name()).show_ui(ui, |ui| {
+                            for tip in Tip::ALL {
+                                ui.selectable_value(&mut brush.tip, tip, tip.name());
+                            }
+                        });
+                        ui.label("Shape");
+                    });
+                }
+            });
+        }
+
+        section(ui, "Pen dynamics", true, &mut |ui| {
+            if engine != EngineKind::Pixel {
+                percent(ui, &mut brush.size_pressure, "Pressure → size");
+            }
+            percent(ui, &mut brush.flow_pressure, "Pressure → flow");
+            if !direct {
+                signed_percent(ui, &mut brush.size_speed, "Speed → size")
+                    .on_hover_text("Positive: fast strokes get thinner. Negative: slow strokes get thinner.");
+                signed_percent(ui, &mut brush.flow_speed, "Speed → flow");
+            }
+            if dabs {
+                percent(ui, &mut brush.tilt_stretch, "Tilt → stretch")
+                    .on_hover_text("Leaning the pen elongates the tip, like the side of a pencil");
+            }
+        });
+
+        if matches!(engine, EngineKind::Stamp | EngineKind::Bristle | EngineKind::Spray) {
+            section(ui, "Randomness", false, &mut |ui| {
+                if engine == EngineKind::Stamp {
+                    percent(ui, &mut brush.jitter_size, "Size");
+                    percent(ui, &mut brush.jitter_angle, "Angle");
+                    ui.add(Slider::new(&mut brush.scatter, 0.0..=2.0).text("Scatter"));
+                    percent(ui, &mut brush.jitter_flow, "Flow");
+                }
+                percent(ui, &mut brush.jitter_hue, "Hue");
+                percent(ui, &mut brush.jitter_sat, "Saturation");
+                percent(ui, &mut brush.jitter_val, "Brightness");
+            });
+        }
+        if engine == EngineKind::Stamp {
+            section(ui, "Paper texture", false, &mut |ui| {
+                percent(ui, &mut brush.grain, "Depth").on_hover_text("How strongly the paper's tooth shows through light strokes");
+                ui.add(Slider::new(&mut brush.grain_scale, 0.25..=8.0).logarithmic(true).text("Scale"));
+            });
+        }
+        brush.clamp_size();
+
+        if reset {
+            let name = self.tools.active_brush().name.clone();
+            match self.ui.presets.iter().find(|p| p.brush.name == name) {
+                Some(p) => *self.tools.active_brush_mut() = p.brush.clone(),
+                None => self.notify("No preset has this name."),
+            }
+        }
+        if save_preset {
+            let mut brush = self.tools.active_brush().clone();
+            brush.erase |= erasing;
+            if self.ui.presets.iter().any(|p| p.brush.name == brush.name) {
+                // Never silently replace a preset: give the copy its own name.
+                self.ui.custom_count += 1;
+                brush.name = format!("{} {}", brush.name, self.ui.custom_count + 1);
+                self.tools.active_brush_mut().name = brush.name.clone();
+            }
+            self.notify(format!("Added “{}” to the brush list", brush.name));
+            self.ui.presets.push(Preset { category: "My brushes", brush });
+        }
+    }
+
+    /// Render a couple of missing preset thumbnails per frame.
+    pub(super) fn make_thumbnails(&mut self, ctx: &egui::Context) {
+        let mut budget = 2;
+        for preset in &self.ui.presets {
+            let brush = &preset.brush;
+            if self.ui.thumbs.contains_key(&brush.name) {
+                continue;
+            }
+            if budget == 0 {
+                ctx.request_repaint();
+                break;
+            }
+            budget -= 1;
+            // Twice the point size, so it stays sharp on dense screens.
+            let (w, h) = ((THUMB.x * 2.0) as i32, (THUMB.y * 2.0) as i32);
+            let doc = render_preview(brush, w, h, INK, PAPER, true);
+            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &flatten_rgba8(doc.source()));
+            let tex = ctx.load_texture(format!("daub-thumb-{}", brush.name), image, egui::TextureOptions::LINEAR);
+            self.ui.thumbs.insert(brush.name.clone(), tex);
+        }
+    }
+
+    // ------------------------------------------------------------- layers
+
+    fn layers_panel(&mut self, ui: &mut egui::Ui) {
+        let busy = !self.drag.is_none();
+        let Some(di) = self.active_doc_index() else {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Layers").strong());
+            ui.label(RichText::new("No image open").weak());
+            return;
+        };
+        let mut cmds = Vec::new();
+        let doc = &mut self.docs[di].doc;
+        let key = doc.id.wrapping_mul(1000).wrapping_add(doc.state.active as u64);
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Layers").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    let n = doc.state.layers.len();
+                    let a = doc.state.active;
+                    if ui.add_enabled(a > 0, egui::Button::new("Merge")).on_hover_text("Merge into the layer below  (Ctrl+E)").clicked() {
+                        cmds.push(Cmd::LayerMergeDown);
+                    }
+                    if ui.add_enabled(a > 0, egui::Button::new("▼")).on_hover_text("Move down").clicked() {
+                        cmds.push(Cmd::LayerMove(-1));
+                    }
+                    if ui.add_enabled(a + 1 < n, egui::Button::new("▲")).on_hover_text("Move up").clicked() {
+                        cmds.push(Cmd::LayerMove(1));
+                    }
+                    if ui.add_enabled(n > 1, egui::Button::new("Del")).on_hover_text("Delete the layer").clicked() {
+                        cmds.push(Cmd::LayerDelete);
+                    }
+                    if ui.button("Dup").on_hover_text("Duplicate the layer  (Ctrl+J)").clicked() {
+                        cmds.push(Cmd::LayerDuplicate);
+                    }
+                    if ui.button("New").on_hover_text("New layer above this one  (Ctrl+Shift+N)").clicked() {
+                        cmds.push(Cmd::LayerAdd);
+                    }
+                });
+            });
+        });
+
+        // Properties of the active layer. Edits become undo steps; a
+        // slider being dragged collapses into one.
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.spacing_mut().slider_width = 120.0;
+            let layer = doc.active_layer();
+            let (mut blend, mut opacity, mut lock) = (layer.blend, layer.opacity, layer.alpha_lock);
+            ui.horizontal(|ui| {
+                if blend_combo(ui, "layer-blend", &mut blend) {
+                    doc.checkpoint("Layer blend mode");
+                    doc.active_layer_mut().blend = blend;
+                    doc.damage_all();
+                }
+                if ui.checkbox(&mut lock, "Lock alpha").on_hover_text("Paint only where the layer already has paint").clicked() {
+                    doc.checkpoint("Lock alpha");
+                    doc.active_layer_mut().alpha_lock = lock;
+                }
+            });
+            if percent(ui, &mut opacity, "Opacity").changed() {
+                doc.checkpoint_coalesced("Layer opacity", key);
+                doc.active_layer_mut().opacity = opacity;
+                doc.damage_all();
+            }
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // Top of the stack first, as it appears in the image.
+            for index in (0..doc.state.layers.len()).rev() {
+                let active = index == doc.state.active;
+                let (id, visible, lock, opacity, blend) = {
+                    let l = &doc.state.layers[index];
+                    (l.id, l.visible, l.alpha_lock, l.opacity, l.blend)
+                };
+                let fill = if active { ui.visuals().selection.bg_fill.gamma_multiply(0.55) } else { Color32::TRANSPARENT };
+                egui::Frame::NONE.fill(fill).corner_radius(3.0).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        let eye = egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(24.0, 20.0)).frame(false);
+                        if ui.add_enabled(!busy, eye).on_hover_text("Show or hide the layer").clicked() {
+                            doc.checkpoint("Layer visibility");
+                            doc.state.layers[index].visible = !visible;
+                            doc.damage_all();
+                        }
+                        let renaming = self.ui.rename.as_ref().is_some_and(|(rid, _, _)| *rid == id);
+                        if renaming {
+                            let (_, text, focus) = self.ui.rename.as_mut().unwrap();
+                            let resp = ui.add(egui::TextEdit::singleline(text).desired_width(150.0));
+                            if *focus {
+                                resp.request_focus();
+                                *focus = false;
+                            }
+                            if resp.lost_focus() {
+                                let (_, text, _) = self.ui.rename.take().unwrap();
+                                let text = text.trim();
+                                let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if !cancelled && !text.is_empty() && text != doc.state.layers[index].name {
+                                    doc.checkpoint("Rename layer");
+                                    doc.state.layers[index].name = text.to_owned();
+                                }
+                            }
+                        } else {
+                            let name = doc.state.layers[index].name.clone();
+                            let mut text = RichText::new(&name);
+                            if !visible {
+                                text = text.weak();
+                            }
+                            let resp = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click()));
+                            if resp.double_clicked() && !busy {
+                                self.ui.rename = Some((id, name, true));
+                            } else if resp.clicked() && !busy {
+                                doc.state.active = index;
+                            }
+                            resp.on_hover_text("Click to select, double-click to rename");
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut notes = Vec::new();
+                            if lock {
+                                notes.push("α-lock".to_owned());
+                            }
+                            if blend != BlendMode::Normal {
+                                notes.push(blend.name().to_owned());
+                            }
+                            if opacity < 0.995 {
+                                notes.push(format!("{:.0}%", opacity * 100.0));
+                            }
+                            if !notes.is_empty() {
+                                ui.label(RichText::new(notes.join(" · ")).weak().small());
+                            }
+                            // Clicking the empty part of the row selects it too.
+                            let rest = ui.available_size();
+                            if rest.x > 4.0 {
+                                let (_, resp) = ui.allocate_exact_size(rest, Sense::click());
+                                if resp.clicked() && !busy {
+                                    doc.state.active = index;
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+        });
+        self.cmds.extend(cmds);
+    }
+}

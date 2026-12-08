@@ -1,0 +1,66 @@
+[package]
+name = "daub"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A paint application with pressure-sensitive brush engines and in-process multi-document windows"
+license = "MIT OR Apache-2.0"
+
+[features]
+# A pen played back from a script (see src/tablet/sim.rs), for testing the
+# pen path where no tablet can be plugged in. Not for release builds.
+sim-pen = []
+
+[dependencies]
+# Both renderers are compiled in: wgpu is the default, `--renderer glow` is the escape hatch.
+eframe = { version = "0.38", features = ["glow"] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "bmp",
+    "gif",
+    "tga",
+    "tiff",
+    "webp",
+    "qoi",
+] }
+rayon = "1.10"
+rfd = "0.18"
+pollster = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+raw-window-handle = "0.6"
+
+# Wayland (tablet-unstable-v2) and Windows Ink pen input.
+[target.'cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm")))))'.dependencies]
+octotablet = "0.1"
+
+# XInput2 pen input for X11 sessions.
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))'.dependencies]
+x11rb = { version = "0.14", features = ["xinput"] }
+
+# The Wayland pen tests (src/tablet/wayland_tests.rs) stand up a small mock compositor.
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))'.dev-dependencies]
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server"] }
+
+# octotablet 0.1.0 with fixes to its Wayland back-end, the first of them for
+# compositors that offer version 2 of the tablet protocol; see
+# vendor/octotablet/VENDORED.md.
+[patch.crates-io]
+octotablet = { path = "vendor/octotablet" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

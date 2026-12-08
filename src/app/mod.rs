@@ -1,0 +1,999 @@
+//! The application: open documents, their views, the tools, and the frame loop.
+
+mod canvas;
+mod dialogs;
+mod panels;
+
+use crate::brush::presets::{self, Preset};
+use crate::color::Rgba;
+use crate::document::{DocId, Document};
+use crate::io;
+use crate::projection::{Projection, Quad};
+use crate::tablet::{BackendChoice, PenSample, Tablet};
+use crate::tools::{Tool, ToolState};
+use crate::view::{View, ViewId};
+use canvas::Drag;
+use eframe::egui::{self, Key, Modifiers, Rect, Vec2, pos2, vec2};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+/// Start-up settings from the command line.
+pub struct Options {
+    pub tablet: BackendChoice,
+    /// Ask for file names in a plain in-app box instead of the system dialog.
+    pub simple_dialogs: bool,
+    pub files: Vec<PathBuf>,
+}
+
+/// An open document and its display cache.
+pub struct DocEntry {
+    pub doc: Document,
+    pub proj: Projection,
+}
+
+impl DocEntry {
+    fn new(doc: Document) -> Self {
+        let proj = Projection::new(format!("doc{}", doc.id), doc.width(), doc.height());
+        Self { doc, proj }
+    }
+
+    /// Pass document changes on to the display cache. True if there were any.
+    pub fn sync(&mut self) -> bool {
+        let d = self.doc.take_damage();
+        if d.resized {
+            self.proj.resize(self.doc.width(), self.doc.height());
+            return true;
+        }
+        if d.rect.is_empty() {
+            return false;
+        }
+        self.proj.invalidate(d.rect);
+        true
+    }
+}
+
+/// Things the interface can ask for. Menus, buttons and shortcuts queue
+/// these; they run once per frame, after the interface has been drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cmd {
+    NewDialog,
+    Open,
+    OpenPaths(Vec<PathBuf>),
+    Save,
+    SaveAs,
+    CloseView(ViewId),
+    CloseActive,
+    CloseAll,
+    Quit,
+    Undo,
+    Redo,
+    NewView,
+    Tile,
+    Cascade,
+    ToggleMaximize,
+    Activate(ViewId),
+    ZoomIn,
+    ZoomOut,
+    ZoomActual,
+    ZoomFit,
+    RotateView(f32),
+    ResetRotation,
+    MirrorView,
+    LayerAdd,
+    LayerDuplicate,
+    LayerDelete,
+    LayerMergeDown,
+    LayerMove(i32),
+    LayerClear,
+    LayerFill,
+    Flatten,
+    FlipH,
+    FlipV,
+    Rotate90(bool),
+    Trim,
+    CanvasSizeDialog,
+    SwapColors,
+    DefaultColors,
+    CancelDrag,
+}
+
+enum FileResult {
+    Open(Vec<PathBuf>),
+    SaveAs(DocId, PathBuf),
+    Cancelled,
+}
+
+/// Documents waiting for a save / discard decision before they close.
+struct PendingClose {
+    queue: Vec<DocId>,
+    /// Quit the application once the queue is empty.
+    quit: bool,
+}
+
+/// Interface state that is not part of any document.
+struct UiState {
+    presets: Vec<Preset>,
+    thumbs: HashMap<String, egui::TextureHandle>,
+    /// The brush whose preview texture is current.
+    preview: Option<(crate::brush::Brush, Rgba, egui::TextureHandle)>,
+    /// The colours as the picker holds them: hue survives a trip through
+    /// grey or black, which RGB alone would forget.
+    fg_hsv: [f32; 3],
+    bg_hsv: [f32; 3],
+    /// The colour picker edits the background colour.
+    edit_bg: bool,
+    hex: String,
+    /// Layer being renamed: its id and the text so far.
+    rename: Option<(u64, String, bool)>,
+    show_settings: bool,
+    show_panels: bool,
+    pixel_grid: bool,
+    custom_count: u32,
+}
+
+pub struct App {
+    docs: Vec<DocEntry>,
+    views: Vec<View>,
+    active: Option<ViewId>,
+    next_id: u64,
+    untitled: u32,
+    tools: ToolState,
+    tablet: Tablet,
+    drag: Drag,
+    /// Pen samples not yet consumed by a stroke.
+    pen_backlog: Vec<PenSample>,
+    /// Where the last stroke ended, for Shift+click lines.
+    last_stroke_end: Option<(DocId, Vec2)>,
+    /// Ignore the pointer until every button is up (after a touch gesture).
+    suppress_pointer: bool,
+    /// Frame on which canvas input was last handled.
+    input_frame: u64,
+    /// A menu or drop-down was open last frame; it owns single-key presses.
+    popup_open: bool,
+    cmds: Vec<Cmd>,
+    frame: u64,
+    seed: u64,
+    checker: Option<egui::TextureHandle>,
+    quads: Vec<Quad>,
+    /// The area the document windows live in.
+    mdi_rect: Rect,
+    ui: UiState,
+    dialogs: dialogs::Dialogs,
+    pending_close: Option<PendingClose>,
+    allow_quit: bool,
+    file_tx: Sender<FileResult>,
+    file_rx: Receiver<FileResult>,
+    native_dialog_open: bool,
+    simple_dialogs: bool,
+    /// A transient message for the status bar and when it expires.
+    notice: Option<(String, f64)>,
+    now: f64,
+    last_title: String,
+}
+
+/// Update picker state for a new colour, keeping the old hue (and
+/// saturation) where the new colour does not define them.
+fn follow(hsv: &mut [f32; 3], c: Rgba) {
+    let [h, s, v] = c.to_hsv();
+    if v > 0.0 {
+        if s > 0.0 {
+            hsv[0] = h;
+        }
+        hsv[1] = s;
+    }
+    hsv[2] = v;
+}
+
+/// Where the built-in path box starts out: the folder Daub was run from.
+fn start_folder() -> PathBuf {
+    std::env::current_dir().unwrap_or_default()
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Self {
+        let tablet = Tablet::new(cc, options.tablet);
+        let (file_tx, file_rx) = channel();
+        let tools = ToolState::default();
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = vec2(6.0, 5.0);
+            style.interaction.tooltip_delay = 0.6;
+        });
+        let mut app = Self {
+            docs: Vec::new(),
+            views: Vec::new(),
+            active: None,
+            next_id: 1,
+            untitled: 0,
+            ui: UiState {
+                presets: presets::catalog(),
+                thumbs: HashMap::new(),
+                preview: None,
+                fg_hsv: tools.fg.to_hsv(),
+                bg_hsv: tools.bg.to_hsv(),
+                edit_bg: false,
+                hex: tools.fg.hex(),
+                rename: None,
+                show_settings: false,
+                show_panels: true,
+                pixel_grid: true,
+                custom_count: 0,
+            },
+            tools,
+            tablet,
+            drag: Drag::None,
+            pen_backlog: Vec::new(),
+            last_stroke_end: None,
+            suppress_pointer: false,
+            input_frame: 0,
+            popup_open: false,
+            cmds: Vec::new(),
+            frame: 0,
+            seed: 0x9E37_79B9_7F4A_7C15,
+            checker: None,
+            quads: Vec::new(),
+            mdi_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+            dialogs: dialogs::Dialogs::default(),
+            pending_close: None,
+            allow_quit: false,
+            file_tx,
+            file_rx,
+            native_dialog_open: false,
+            simple_dialogs: options.simple_dialogs,
+            notice: None,
+            now: 0.0,
+            last_title: String::new(),
+        };
+        if options.files.is_empty() {
+            app.new_document(1600, 1000, Some(Rgba::WHITE));
+        } else {
+            app.open_paths(&options.files);
+            if app.docs.is_empty() {
+                app.new_document(1600, 1000, Some(Rgba::WHITE));
+            }
+        }
+        app
+    }
+
+    // ----- lookups -------------------------------------------------------
+
+    fn fresh_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn next_seed(&mut self) -> u64 {
+        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.seed
+    }
+
+    fn doc_index(&self, id: DocId) -> Option<usize> {
+        self.docs.iter().position(|e| e.doc.id == id)
+    }
+
+    fn view_index(&self, id: ViewId) -> Option<usize> {
+        self.views.iter().position(|v| v.id == id)
+    }
+
+    fn active_view_index(&self) -> Option<usize> {
+        self.active.and_then(|id| self.view_index(id))
+    }
+
+    fn active_doc_index(&self) -> Option<usize> {
+        self.active_view_index().and_then(|vi| self.doc_index(self.views[vi].doc))
+    }
+
+    fn active_doc(&self) -> Option<&Document> {
+        self.active_doc_index().map(|i| &self.docs[i].doc)
+    }
+
+    fn active_doc_mut(&mut self) -> Option<&mut Document> {
+        self.active_doc_index().map(|i| &mut self.docs[i].doc)
+    }
+
+    fn notify(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), self.now + 5.0));
+    }
+
+    fn set_fg(&mut self, c: Rgba) {
+        self.tools.fg = c;
+        follow(&mut self.ui.fg_hsv, c);
+        if !self.ui.edit_bg {
+            self.ui.hex = c.hex();
+        }
+    }
+
+    fn set_bg(&mut self, c: Rgba) {
+        self.tools.bg = c;
+        follow(&mut self.ui.bg_hsv, c);
+        if self.ui.edit_bg {
+            self.ui.hex = c.hex();
+        }
+    }
+
+    // ----- documents and views -------------------------------------------
+
+    fn add_document(&mut self, mut doc: Document) -> DocId {
+        doc.id = self.fresh_id();
+        let id = doc.id;
+        self.docs.push(DocEntry::new(doc));
+        self.add_view(id);
+        id
+    }
+
+    fn new_document(&mut self, w: i32, h: i32, background: Option<Rgba>) -> DocId {
+        self.untitled += 1;
+        let doc = Document::new(0, format!("Untitled-{}", self.untitled), w, h, background);
+        self.add_document(doc)
+    }
+
+    fn add_view(&mut self, doc: DocId) -> Option<ViewId> {
+        let di = self.doc_index(doc)?;
+        let size = vec2(self.docs[di].doc.width() as f32, self.docs[di].doc.height() as f32);
+        let ordinal = self.views.iter().filter(|v| v.doc == doc).map(|v| v.ordinal).max().unwrap_or(0) + 1;
+        let id = self.fresh_id();
+        self.views.push(View::new(id, doc, size, ordinal));
+        self.active = Some(id);
+        Some(id)
+    }
+
+    fn open_paths(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            // A file that is already open gets its window raised instead.
+            if let Some(entry) = self.docs.iter().find(|e| e.doc.path.as_deref() == Some(path.as_path())) {
+                let doc = entry.doc.id;
+                if let Some(v) = self.views.iter().find(|v| v.doc == doc) {
+                    self.cmds.push(Cmd::Activate(v.id));
+                }
+                continue;
+            }
+            match io::load(path, 0) {
+                Ok(doc) => {
+                    self.add_document(doc);
+                }
+                Err(e) => {
+                    log::warn!("cannot open {}: {e}", path.display());
+                    self.dialogs.error = Some(format!("Could not open {}:\n{e}", path.display()));
+                }
+            }
+        }
+    }
+
+    /// Write a document to `path` and make that its file from now on.
+    fn save_doc_to(&mut self, doc: DocId, mut path: PathBuf) -> bool {
+        let Some(di) = self.doc_index(doc) else { return false };
+        if !io::is_supported(&path) {
+            // No (or an unknown) extension: choose by whether layers matter.
+            let layered = self.docs[di].doc.state.layers.len() > 1;
+            let mut name = path.file_name().unwrap_or_default().to_owned();
+            name.push(if layered { ".ora" } else { ".png" });
+            path.set_file_name(name);
+        }
+        match io::save(&self.docs[di].doc, &path) {
+            Ok(()) => {
+                let d = &mut self.docs[di].doc;
+                let layers = d.state.layers.len();
+                d.name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_owned();
+                d.path = Some(path.clone());
+                d.mark_saved();
+                if layers > 1 && !io::keeps_layers(&path) {
+                    self.notify(format!("Saved a flattened image to {}. Use .ora to keep the {layers} layers.", path.display()));
+                } else {
+                    self.notify(format!("Saved {}", path.display()));
+                }
+                true
+            }
+            Err(e) => {
+                log::warn!("cannot save {}: {e}", path.display());
+                self.dialogs.error = Some(format!("Could not save {}:\n{e}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// Save a document to its file, asking for one if it has none.
+    /// Returns true if it was saved right away.
+    fn save_doc(&mut self, ctx: &egui::Context, doc: DocId, force_ask: bool) -> bool {
+        let Some(di) = self.doc_index(doc) else { return false };
+        match self.docs[di].doc.path.clone() {
+            Some(path) if !force_ask => self.save_doc_to(doc, path),
+            _ => {
+                self.ask_save(ctx, doc);
+                false
+            }
+        }
+    }
+
+    fn ask_open(&mut self, ctx: &egui::Context) {
+        if self.simple_dialogs {
+            let mut text = start_folder().display().to_string();
+            if !text.ends_with(std::path::MAIN_SEPARATOR) {
+                text.push(std::path::MAIN_SEPARATOR);
+            }
+            self.dialogs.path = Some(dialogs::PathDialog { save_doc: None, text, focus: true });
+            return;
+        }
+        if self.native_dialog_open {
+            return;
+        }
+        self.native_dialog_open = true;
+        let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut all: Vec<&str> = io::FLAT_EXTENSIONS.to_vec();
+            all.push(io::LAYERED_EXTENSION);
+            let dialog = rfd::AsyncFileDialog::new().set_title("Open image").add_filter("Images", &all).add_filter("All files", &["*"]);
+            let result = match pollster::block_on(dialog.pick_files()) {
+                Some(files) => FileResult::Open(files.iter().map(|f| f.path().to_owned()).collect()),
+                None => FileResult::Cancelled,
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn ask_save(&mut self, ctx: &egui::Context, doc: DocId) {
+        let Some(di) = self.doc_index(doc) else { return };
+        let d = &self.docs[di].doc;
+        let layered = d.state.layers.len() > 1;
+        let suggested = match &d.path {
+            Some(p) => p.file_name().and_then(|n| n.to_str()).unwrap_or("image.png").to_owned(),
+            None => format!("{}.{}", d.name, if layered { "ora" } else { "png" }),
+        };
+        let folder = d.path.as_ref().and_then(|p| p.parent().map(|p| p.to_owned()));
+        if self.simple_dialogs {
+            let text = folder.unwrap_or_else(start_folder).join(&suggested).display().to_string();
+            self.dialogs.path = Some(dialogs::PathDialog { save_doc: Some(doc), text, focus: true });
+            return;
+        }
+        if self.native_dialog_open {
+            return;
+        }
+        self.native_dialog_open = true;
+        let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("Save image")
+                .set_file_name(suggested)
+                .add_filter("OpenRaster, keeps layers (*.ora)", &["ora"])
+                .add_filter("PNG (*.png)", &["png"])
+                .add_filter("JPEG (*.jpg)", &["jpg", "jpeg"])
+                .add_filter("WebP (*.webp)", &["webp"])
+                .add_filter("Other image formats", &["bmp", "tga", "tif", "tiff", "gif", "qoi"]);
+            if let Some(folder) = folder {
+                dialog = dialog.set_directory(folder);
+            }
+            let result = match pollster::block_on(dialog.save_file()) {
+                Some(file) => FileResult::SaveAs(doc, file.path().to_owned()),
+                None => FileResult::Cancelled,
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_file_results(&mut self) {
+        while let Ok(result) = self.file_rx.try_recv() {
+            self.native_dialog_open = false;
+            self.file_result(result);
+        }
+    }
+
+    fn file_result(&mut self, result: FileResult) {
+        match result {
+            FileResult::Open(paths) => self.open_paths(&paths),
+            FileResult::SaveAs(doc, path) => {
+                let saved = self.save_doc_to(doc, path);
+                // If this save was part of closing the document, carry on.
+                if saved && self.pending_close.as_ref().is_some_and(|p| p.queue.first() == Some(&doc)) {
+                    self.finish_pending_close(doc);
+                }
+            }
+            FileResult::Cancelled => {}
+        }
+    }
+
+    /// Remove a document and its views without asking.
+    fn remove_doc(&mut self, doc: DocId) {
+        if self.drag.doc() == Some(doc) || self.drag.view().is_some_and(|v| self.view_index(v).is_some_and(|i| self.views[i].doc == doc)) {
+            self.cancel_drag();
+        }
+        self.views.retain(|v| v.doc != doc);
+        self.docs.retain(|e| e.doc.id != doc);
+        if self.tools.clone_source.is_some_and(|(d, _)| d == doc) {
+            self.tools.clone_source = None;
+        }
+        if self.last_stroke_end.is_some_and(|(d, _)| d == doc) {
+            self.last_stroke_end = None;
+        }
+        if self.active.is_some_and(|a| self.view_index(a).is_none()) {
+            self.active = self.views.last().map(|v| v.id);
+        }
+    }
+
+    /// Close documents, asking about unsaved changes first.
+    fn request_close(&mut self, docs: Vec<DocId>, quit: bool) {
+        let mut queue = Vec::new();
+        for doc in docs {
+            match self.doc_index(doc) {
+                Some(di) if self.docs[di].doc.is_modified() => queue.push(doc),
+                Some(_) if !quit => self.remove_doc(doc),
+                _ => {}
+            }
+        }
+        if queue.is_empty() {
+            if quit {
+                self.allow_quit = true;
+            }
+        } else {
+            if let Some(v) = self.views.iter().find(|v| v.doc == queue[0]) {
+                self.cmds.push(Cmd::Activate(v.id));
+            }
+            self.pending_close = Some(PendingClose { queue, quit });
+        }
+    }
+
+    /// The document at the head of the close queue has been dealt with.
+    fn finish_pending_close(&mut self, doc: DocId) {
+        self.remove_doc(doc);
+        let Some(pending) = self.pending_close.as_mut() else { return };
+        pending.queue.retain(|d| *d != doc);
+        if let Some(next) = pending.queue.first().copied() {
+            if let Some(v) = self.views.iter().find(|v| v.doc == next) {
+                self.cmds.push(Cmd::Activate(v.id));
+            }
+        } else {
+            if pending.quit {
+                self.allow_quit = true;
+            }
+            self.pending_close = None;
+        }
+    }
+
+    // ----- window arrangement --------------------------------------------
+
+    fn tile_views(&mut self) {
+        let n = self.views.len();
+        if n == 0 {
+            return;
+        }
+        let cols = (n as f32).sqrt().ceil() as usize;
+        let rows = n.div_ceil(cols);
+        let area = self.mdi_rect;
+        let cell = vec2(area.width() / cols as f32, area.height() / rows as f32);
+        for (i, v) in self.views.iter_mut().enumerate() {
+            let (c, r) = (i % cols, i / cols);
+            // The last row shares the width among however many windows it has.
+            let in_row = if r == rows - 1 { n - r * cols } else { cols };
+            let w = area.width() / in_row as f32;
+            let min = area.min + vec2(c as f32 * w, r as f32 * cell.y);
+            v.maximized = false;
+            v.place = Some((Rect::from_min_size(min, vec2(w, cell.y)).shrink(2.0), 3));
+            v.auto_fit = true;
+        }
+    }
+
+    fn cascade_views(&mut self) {
+        let area = self.mdi_rect;
+        let size = (area.size() * 0.66).max(vec2(240.0, 200.0)).min(area.size());
+        let step = 30.0;
+        let room = ((area.size() - size) / step).max(Vec2::splat(1.0));
+        let wrap = room.x.min(room.y).floor().max(1.0) as usize + 1;
+        for (i, v) in self.views.iter_mut().enumerate() {
+            let offset = (i % wrap) as f32 * step;
+            v.maximized = false;
+            v.place = Some((Rect::from_min_size(area.min + Vec2::splat(offset + 4.0), size), 3));
+            v.auto_fit = true;
+        }
+    }
+
+    // ----- commands ------------------------------------------------------
+
+    fn run_commands(&mut self, ctx: &egui::Context) {
+        // Commands may queue further commands; those run next frame.
+        for cmd in std::mem::take(&mut self.cmds) {
+            self.run(ctx, cmd);
+        }
+    }
+
+    fn with_view(&mut self, f: impl FnOnce(&mut View, Rect, Vec2, f32), ctx: &egui::Context) {
+        let Some(vi) = self.active_view_index() else { return };
+        let Some(di) = self.doc_index(self.views[vi].doc) else { return };
+        let size = vec2(self.docs[di].doc.width() as f32, self.docs[di].doc.height() as f32);
+        let v = &mut self.views[vi];
+        let rect = v.canvas_rect;
+        if rect.is_positive() {
+            f(v, rect, size, ctx.pixels_per_point());
+        }
+    }
+
+    fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        // Editing commands wait until the stroke in progress is finished.
+        let busy = !self.drag.is_none();
+        let edits = !matches!(
+            cmd,
+            Cmd::ZoomIn
+                | Cmd::ZoomOut
+                | Cmd::ZoomActual
+                | Cmd::ZoomFit
+                | Cmd::RotateView(_)
+                | Cmd::ResetRotation
+                | Cmd::MirrorView
+                | Cmd::CancelDrag
+                | Cmd::SwapColors
+                | Cmd::DefaultColors
+                | Cmd::Activate(_)
+        );
+        if busy && edits {
+            return;
+        }
+        match cmd {
+            Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::default()),
+            Cmd::Open => self.ask_open(ctx),
+            Cmd::OpenPaths(paths) => self.open_paths(&paths),
+            Cmd::Save | Cmd::SaveAs => {
+                if let Some(doc) = self.active_doc().map(|d| d.id) {
+                    self.save_doc(ctx, doc, cmd == Cmd::SaveAs);
+                }
+            }
+            Cmd::CloseView(id) => {
+                let Some(vi) = self.view_index(id) else { return };
+                let doc = self.views[vi].doc;
+                if self.views.iter().filter(|v| v.doc == doc).count() > 1 {
+                    // Other windows still show the document: just drop this one.
+                    self.views.remove(vi);
+                    if self.active == Some(id) {
+                        self.active = self.views.iter().rev().find(|v| v.doc == doc).map(|v| v.id);
+                    }
+                } else {
+                    self.request_close(vec![doc], false);
+                }
+            }
+            Cmd::CloseActive => {
+                if let Some(id) = self.active {
+                    self.run(ctx, Cmd::CloseView(id));
+                }
+            }
+            Cmd::CloseAll => {
+                let docs = self.docs.iter().map(|e| e.doc.id).collect();
+                self.request_close(docs, false);
+            }
+            Cmd::Quit => {
+                let docs = self.docs.iter().map(|e| e.doc.id).collect();
+                self.request_close(docs, true);
+            }
+            Cmd::Undo => {
+                if let Some(doc) = self.active_doc_mut()
+                    && let Some(label) = doc.undo_label().map(str::to_owned)
+                {
+                    doc.undo();
+                    self.notify(format!("Undid {label}"));
+                }
+            }
+            Cmd::Redo => {
+                if let Some(doc) = self.active_doc_mut()
+                    && let Some(label) = doc.redo_label().map(str::to_owned)
+                {
+                    doc.redo();
+                    self.notify(format!("Redid {label}"));
+                }
+            }
+            Cmd::NewView => {
+                if let Some(doc) = self.active_doc().map(|d| d.id) {
+                    self.add_view(doc);
+                }
+            }
+            Cmd::Tile => self.tile_views(),
+            Cmd::Cascade => self.cascade_views(),
+            Cmd::ToggleMaximize => {
+                if let Some(vi) = self.active_view_index() {
+                    let v = &mut self.views[vi];
+                    if v.maximized {
+                        v.maximized = false;
+                        v.place = v.restore.take().map(|r| (r, 3));
+                    } else {
+                        v.restore = v.window_rect.is_positive().then_some(v.window_rect);
+                        v.maximized = true;
+                    }
+                }
+            }
+            Cmd::Activate(id) => {
+                if let Some(vi) = self.view_index(id) {
+                    self.active = Some(id);
+                    ctx.move_to_top(self.views[vi].layer_id());
+                }
+            }
+            Cmd::ZoomIn => self.with_view(|v, r, _, _| v.zoom_step(r, r.center(), true), ctx),
+            Cmd::ZoomOut => self.with_view(|v, r, _, _| v.zoom_step(r, r.center(), false), ctx),
+            Cmd::ZoomActual => self.with_view(|v, r, _, ppp| v.actual_size(r, ppp), ctx),
+            Cmd::ZoomFit => self.with_view(
+                |v, r, size, _| {
+                    v.fit_cap = f32::INFINITY;
+                    v.auto_fit = true;
+                    v.fit(r, size);
+                },
+                ctx,
+            ),
+            Cmd::RotateView(delta) => self.with_view(|v, r, _, _| v.rotate_about(r, r.center(), delta), ctx),
+            Cmd::ResetRotation => self.with_view(
+                |v, r, _, _| {
+                    let back = -v.rotation;
+                    v.rotate_about(r, r.center(), back);
+                    v.rotation = 0.0;
+                },
+                ctx,
+            ),
+            Cmd::MirrorView => self.with_view(|v, _, _, _| v.toggle_mirror(), ctx),
+            Cmd::LayerAdd => self.edit_doc(|d| d.add_layer()),
+            Cmd::LayerDuplicate => self.edit_doc(|d| d.duplicate_layer()),
+            Cmd::LayerDelete => self.edit_doc(|d| d.delete_layer()),
+            Cmd::LayerMergeDown => self.edit_doc(|d| d.merge_down()),
+            Cmd::LayerMove(delta) => self.edit_doc(|d| d.move_layer(delta)),
+            Cmd::LayerClear => self.edit_doc(|d| d.clear_layer()),
+            Cmd::LayerFill => {
+                let c = self.tools.fg;
+                self.edit_doc(|d| d.fill_layer(c));
+            }
+            Cmd::Flatten => self.edit_doc(|d| d.flatten()),
+            Cmd::FlipH => self.edit_doc(|d| d.flip_horizontal()),
+            Cmd::FlipV => self.edit_doc(|d| d.flip_vertical()),
+            Cmd::Rotate90(clockwise) => {
+                self.edit_doc(|d| d.rotate_quarter(clockwise));
+                self.refit_active_doc();
+            }
+            Cmd::Trim => {
+                let mut trimmed = false;
+                self.edit_doc(|d| trimmed = d.trim_to_content());
+                if trimmed {
+                    self.refit_active_doc();
+                } else {
+                    self.notify("Nothing to trim");
+                }
+            }
+            Cmd::CanvasSizeDialog => {
+                if let Some(d) = self.active_doc() {
+                    self.dialogs.canvas_size = Some(dialogs::CanvasSize::new(d.id, d.width(), d.height()));
+                }
+            }
+            Cmd::SwapColors => {
+                let (fg, bg) = (self.tools.bg, self.tools.fg);
+                self.set_fg(fg);
+                self.set_bg(bg);
+            }
+            Cmd::DefaultColors => {
+                self.set_fg(Rgba::BLACK);
+                self.set_bg(Rgba::WHITE);
+            }
+            Cmd::CancelDrag => self.cancel_drag(),
+        }
+    }
+
+    fn edit_doc(&mut self, f: impl FnOnce(&mut Document)) {
+        if let Some(doc) = self.active_doc_mut() {
+            f(doc);
+        }
+    }
+
+    /// After the canvas changed shape, re-centre every view of the document.
+    fn refit_active_doc(&mut self) {
+        let Some(di) = self.active_doc_index() else { return };
+        let id = self.docs[di].doc.id;
+        // Positions remembered in the old shape no longer mean anything.
+        if self.tools.clone_source.is_some_and(|(d, _)| d == id) {
+            self.tools.clone_source = None;
+        }
+        if self.last_stroke_end.is_some_and(|(d, _)| d == id) {
+            self.last_stroke_end = None;
+        }
+        for v in self.views.iter_mut().filter(|v| v.doc == id) {
+            v.auto_fit = true;
+        }
+    }
+
+    // ----- shortcuts -----------------------------------------------------
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Shortcuts that also make sense while typing in a text box.
+        let cmd = Modifiers::COMMAND;
+        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let mut out = Vec::new();
+        ctx.input_mut(|i| {
+            // More specific combinations first: consuming Ctrl+S would
+            // otherwise also swallow Ctrl+Shift+S.
+            for (mods, key, command) in [
+                (cmd_shift, Key::S, Cmd::SaveAs),
+                (cmd_shift, Key::Z, Cmd::Redo),
+                (cmd_shift, Key::N, Cmd::LayerAdd),
+                (cmd, Key::S, Cmd::Save),
+                (cmd, Key::O, Cmd::Open),
+                (cmd, Key::N, Cmd::NewDialog),
+                (cmd, Key::W, Cmd::CloseActive),
+                (cmd, Key::Q, Cmd::Quit),
+                (cmd, Key::Z, Cmd::Undo),
+                (cmd, Key::Y, Cmd::Redo),
+                (cmd, Key::E, Cmd::LayerMergeDown),
+                (cmd, Key::J, Cmd::LayerDuplicate),
+            ] {
+                if i.consume_key(mods, key) {
+                    out.push(command);
+                }
+            }
+        });
+        if !ctx.text_edit_focused() && !self.popup_open {
+            let none = Modifiers::NONE;
+            let mut tool = None;
+            let mut size_step = 0;
+            ctx.input_mut(|i| {
+                for t in Tool::ALL {
+                    if i.consume_key(none, t.key()) {
+                        tool = Some(t);
+                    }
+                }
+                for (key, command) in [
+                    (Key::X, Cmd::SwapColors),
+                    (Key::D, Cmd::DefaultColors),
+                    (Key::Plus, Cmd::ZoomIn),
+                    (Key::Equals, Cmd::ZoomIn),
+                    (Key::Minus, Cmd::ZoomOut),
+                    (Key::Num0, Cmd::ZoomFit),
+                    (Key::Num1, Cmd::ZoomActual),
+                    (Key::Num4, Cmd::RotateView(-15f32.to_radians())),
+                    (Key::Num5, Cmd::ResetRotation),
+                    (Key::Num6, Cmd::RotateView(15f32.to_radians())),
+                    (Key::M, Cmd::MirrorView),
+                    (Key::Delete, Cmd::LayerClear),
+                    (Key::Escape, Cmd::CancelDrag),
+                ] {
+                    if i.consume_key(none, key) {
+                        out.push(command);
+                    }
+                }
+                if i.consume_key(Modifiers::SHIFT, Key::Backspace) {
+                    out.push(Cmd::LayerFill);
+                }
+                size_step += i.count_and_consume_key(none, Key::CloseBracket) as i32;
+                size_step -= i.count_and_consume_key(none, Key::OpenBracket) as i32;
+                if i.consume_key(none, Key::Tab) {
+                    self.ui.show_panels = !self.ui.show_panels;
+                }
+            });
+            if let Some(t) = tool {
+                self.tools.tool = t;
+            }
+            if size_step != 0 {
+                let b = self.tools.active_brush_mut();
+                // Roughly 10% a press, but always at least a pixel.
+                for _ in 0..size_step.abs() {
+                    let step = (b.size * 0.1).max(1.0);
+                    b.size = (b.size + step * size_step.signum() as f32).round();
+                }
+                b.clamp_size();
+            }
+        }
+        self.cmds.extend(out);
+    }
+
+    // ----- frame ---------------------------------------------------------
+
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
+            // Hold the window open until unsaved work has been dealt with.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.pending_close.is_none() {
+                self.cmds.push(Cmd::Quit);
+            }
+        }
+    }
+
+    fn window_title(&self) -> String {
+        match self.active_doc() {
+            Some(d) => format!("{}{} – Daub", d.name, if d.is_modified() { "*" } else { "" }),
+            None => "Daub".to_owned(),
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Files dropped on the window open as documents.
+        if !raw_input.dropped_files.is_empty() {
+            let paths: Vec<PathBuf> =
+                raw_input.dropped_files.drain(..).map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect();
+            if !paths.is_empty() {
+                self.cmds.push(Cmd::OpenPaths(paths));
+            }
+        }
+        self.tablet.pump(ctx, raw_input);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // egui may lay a frame out twice; input belongs to the first pass only.
+        if ctx.current_pass_index() == 0 {
+            self.frame += 1;
+        }
+        self.tablet.keep_polling(&ctx);
+        self.now = ctx.input(|i| i.time);
+        if self.checker.is_none() {
+            self.checker = Some(crate::view::checker_texture(&ctx));
+        }
+        if self.notice.as_ref().is_some_and(|(_, until)| *until < self.now) {
+            self.notice = None;
+        }
+
+        // Pen samples wait here until a stroke takes them; stale ones go.
+        if self.tablet.pen_in_use(self.now) {
+            self.pen_backlog.extend(self.tablet.frame_samples.iter().copied());
+        }
+        let now = self.now;
+        self.pen_backlog.retain(|s| now - s.time < 0.3);
+
+        // Buttons and sliders must not keep keyboard focus: Space pans and
+        // single letters pick tools, and a focused button would react to them.
+        if let Some(id) = ctx.memory(|m| m.focused())
+            && !ctx.text_edit_focused()
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+
+        self.poll_file_results();
+        self.handle_close_request(&ctx);
+        // Dialogs own the keyboard while they are up.
+        if !self.dialogs.any_open() && self.pending_close.is_none() {
+            self.shortcuts(&ctx);
+        }
+
+        self.menu_bar(ui);
+        if self.ui.show_panels {
+            self.tool_options(ui);
+            self.status_bar(ui);
+            self.left_panel(ui);
+            self.right_panel(ui);
+        }
+        let area = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::from_gray(24)))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                if self.views.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(egui::RichText::new("Ctrl+N for a new image · Ctrl+O to open one · or drop files here").weak().size(16.0));
+                    });
+                }
+                rect
+            })
+            .inner;
+        self.mdi_rect = area;
+        self.show_views(&ctx, area);
+        self.show_dialogs(&ctx);
+        self.run_commands(&ctx);
+
+        // Anything changed outside a canvas (commands, panels) still has to
+        // reach the display caches; closed windows have to go.
+        let frame = self.frame;
+        for entry in &mut self.docs {
+            if entry.sync() {
+                ctx.request_repaint();
+            }
+            if frame.is_multiple_of(64) {
+                entry.proj.evict(frame);
+            }
+        }
+        self.make_thumbnails(&ctx);
+        self.popup_open = ctx.any_popup_open();
+        // Viewport commands cause a repaint, so only send real changes.
+        let title = self.window_title();
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+        if self.allow_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The pen back-end borrows the display connection: let go of it
+        // before the window is torn down.
+        self.tablet.shutdown();
+    }
+}

@@ -1,0 +1,153 @@
+//! Daub — a paint program for pens and tablets, built on egui.
+
+// No console window behind the app on Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod blend;
+mod brush;
+mod color;
+mod composite;
+mod document;
+mod fill;
+mod io;
+mod projection;
+mod tablet;
+mod tiles;
+mod tools;
+mod view;
+
+use eframe::egui;
+use std::path::PathBuf;
+
+const HELP: &str = "\
+Daub — a paint program for pens and tablets
+
+Usage: daub [OPTIONS] [FILES…]
+
+Options:
+      --renderer <wgpu|glow>  Graphics back-end (default: wgpu, falling back to glow)
+      --no-tablet             Do not read the pen directly; use it as a mouse
+      --simple-dialogs        Ask for file names in a plain box instead of the system dialog
+      --brush-sheet <PNG>     Render a sample of every brush preset to a file and exit
+  -h, --help                  Show this help
+  -V, --version               Show the version
+
+Files may be PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI or layered OpenRaster (.ora).";
+
+struct Cli {
+    renderer: Option<eframe::Renderer>,
+    tablet: tablet::BackendChoice,
+    simple_dialogs: bool,
+    brush_sheet: Option<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+fn parse_args() -> Result<Cli, String> {
+    let mut cli = Cli { renderer: None, tablet: tablet::BackendChoice::Auto, simple_dialogs: false, brush_sheet: None, files: Vec::new() };
+    let mut args = std::env::args_os().skip(1);
+    let mut only_files = false;
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if only_files || !text.starts_with('-') || text == "-" {
+            cli.files.push(PathBuf::from(arg));
+            continue;
+        }
+        match text.as_ref() {
+            "--" => only_files = true,
+            "-h" | "--help" => {
+                println!("{HELP}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("daub {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--no-tablet" => cli.tablet = tablet::BackendChoice::Off,
+            "--simple-dialogs" => cli.simple_dialogs = true,
+            "--renderer" => {
+                let value = args.next().ok_or("--renderer needs a value: wgpu or glow")?;
+                cli.renderer = Some(match value.to_string_lossy().as_ref() {
+                    "wgpu" => eframe::Renderer::Wgpu,
+                    "glow" | "gl" | "opengl" => eframe::Renderer::Glow,
+                    other => return Err(format!("unknown renderer “{other}”: use wgpu or glow")),
+                });
+            }
+            "--brush-sheet" => {
+                cli.brush_sheet = Some(PathBuf::from(args.next().ok_or("--brush-sheet needs a file name")?));
+            }
+            other => return Err(format!("unknown option “{other}”\n\n{HELP}")),
+        }
+    }
+    Ok(cli)
+}
+
+fn brush_sheet(path: &PathBuf) -> Result<(), String> {
+    let brushes = brush::presets::all();
+    let started = std::time::Instant::now();
+    let (pixels, w, h) = brush::preview::contact_sheet(&brushes, 420, 180, 4);
+    image::save_buffer(path, &pixels, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+    println!("{} brushes rendered in {:.2?} to {}", brushes.len(), started.elapsed(), path.display());
+    Ok(())
+}
+
+fn run(renderer: eframe::Renderer, cli: &Cli) -> eframe::Result {
+    let options = eframe::NativeOptions {
+        renderer,
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Daub")
+            .with_app_id("daub")
+            .with_inner_size([1400.0, 880.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    let app_options = app::Options { tablet: cli.tablet, simple_dialogs: cli.simple_dialogs, files: cli.files.clone() };
+    eframe::run_native("daub", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, app_options)))))
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,daub=info")).init();
+    let cli = match parse_args() {
+        Ok(cli) => cli,
+        Err(e) => {
+            eprintln!("daub: {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(path) = &cli.brush_sheet {
+        if let Err(e) = brush_sheet(path) {
+            eprintln!("daub: cannot write {}: {e}", path.display());
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let result = match cli.renderer {
+        Some(renderer) => run(renderer, &cli),
+        // wgpu covers Vulkan, Metal, DX12 and GL; if it cannot start at all
+        // (very old or unusual drivers), plain OpenGL is worth a try.
+        None => run(eframe::Renderer::Wgpu, &cli).or_else(|e| match e {
+            // The window system itself gave up; another renderer cannot help.
+            eframe::Error::WinitEventLoop(_) | eframe::Error::AppCreation(_) => Err(e),
+            _ => {
+                log::warn!("wgpu could not start ({e}); trying OpenGL");
+                run(eframe::Renderer::Glow, &cli)
+            }
+        }),
+    };
+    match result {
+        Ok(()) => {}
+        Err(eframe::Error::WinitEventLoop(e)) => {
+            eprintln!("daub: the connection to the display server failed: {e}");
+            if matches!(cli.tablet, tablet::BackendChoice::Auto) {
+                eprintln!("      If this happens with a tablet plugged in, `daub --no-tablet` starts without reading the pen directly.");
+            }
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("daub: could not start the graphics system: {e}");
+            std::process::exit(1);
+        }
+    }
+}

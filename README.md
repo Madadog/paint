@@ -1,0 +1,196 @@
+# Daub
+
+A paint program for pens and tablets, written in Rust with [egui](https://github.com/emilk/egui).
+
+![Daub with two images open in three views](docs/screenshot.png)
+
+- **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
+  straight from the tablet driver rather than through mouse emulation.
+- **Twelve brush engines** behind 35 ready-made brushes, every setting editable.
+- **Many images, many views** — each image opens in its own window inside the
+  main window, and an image can have several views at different zoom, rotation
+  and mirroring that all update live as you paint.
+- Layers with 18 blend modes, opacity and alpha lock; unlimited-feeling undo
+  (100 steps, copy-on-write so it stays cheap); 16-bit-per-channel pixels.
+- Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI and layered
+  OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint).
+
+## Building and running
+
+You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.97).
+
+```sh
+cargo run --release              # start with a blank image
+cargo run --release -- a.png b.ora   # open files
+cargo test                       # 110 tests
+```
+
+On Linux the build should not need any extra development packages: the X11,
+Wayland and graphics libraries are loaded at run time, so it uses whatever the
+system provides — X11 or Wayland, Vulkan or OpenGL.
+
+```
+daub [OPTIONS] [FILES…]
+  --renderer <wgpu|glow>   graphics back-end (default wgpu, falls back to glow)
+  --no-tablet              don't read the pen directly; treat it as a mouse
+  --simple-dialogs         ask for file names in a plain box, not the system dialog
+  --brush-sheet <PNG>      render a sample of every brush to a file and exit
+```
+
+If the window stays black or fails to open, try `--renderer glow`. If the
+system file dialog does not appear (it goes through the desktop portal on
+Linux), use `--simple-dialogs`.
+
+## Tablets
+
+| Platform | How the pen is read | Pressure | Tilt | Eraser end | Barrel buttons |
+|---|---|---|---|---|---|
+| Linux, X11 | XInput2, on a second connection to the X server | yes | yes | yes | pan / pick colour |
+| Linux, Wayland | `tablet-unstable-v2` via [octotablet](https://crates.io/crates/octotablet) | yes | yes | yes | pan / pick colour (configurable) |
+| Windows | Windows Ink via octotablet | yes | yes | yes | configurable |
+| macOS | not implemented — the pen works as a mouse, without pressure | – | – | – | – |
+| Any | touch screens that report force are used as pressure | yes | – | – | – |
+
+**Edit ▸ Tablet Settings…** shows which back-end is in use, the devices it
+found, a live pressure read-out, and a pressure curve (firmness, a dead zone at
+the light end, and where full pressure is reached) that applies to every brush.
+
+How each brush responds is set per brush under **Brush settings ▸ Pen
+dynamics**: pressure → size, pressure → flow, speed → size, speed → flow and
+tilt → tip stretch. Without a tablet, strokes are drawn at full pressure and
+the speed settings still apply.
+
+On Wayland a pen has its own cursor, separate from the mouse pointer's, and
+what compositors show for it varies; Daub hides it and draws a small ring at
+the pen's position instead (plus the brush outline over an image). Where Daub
+draws its own title bar (GNOME), the pen is ignored over it: move and resize
+the window with the mouse or the keyboard.
+
+> **What has and has not been tested.** No real tablet was available during
+> development, so nothing here has been tried on hardware. What stands in for
+> it:
+>
+> - *Wayland.* The back-end is tested against a mock compositor
+>   (`src/tablet/wayland_tests.rs`) that announces a tablet and sends pen
+>   input the way a real one does: position, pressure, tilt, the eraser end,
+>   barrel buttons, timing, and both versions of the tablet protocol. The whole
+>   program was then run under a headless compositor (sway) with a scripted pen
+>   fed through the same path, to see strokes, pressure, the eraser and the
+>   interface respond.
+> - *X11.* Everything but the pen was exercised under a virtual X server with a
+>   simulated mouse. The XInput2 back-end starts and listens there; its pen
+>   events have never been seen.
+> - *Windows and macOS* builds are only type-checked (`cargo check --target …`),
+>   never run.
+>
+> If the pen misbehaves, `--no-tablet` falls back to plain pointer input, and
+> `RUST_LOG=daub=debug` prints what the pen reports (arriving, leaving, tip and
+> button changes) to the terminal. On start-up Daub prints the back-end it chose
+> (and, on X11, the pen devices it found).
+
+## Brush engines
+
+| Engine | What it does | Presets |
+|---|---|---|
+| Stamp | Stamps a tip along the stroke — round, textured or shaped, with scatter, jitter and paper grain | Pencil, Soft graphite, Marker, Hard round, Soft round, Watercolour, Chalk, Charcoal, Rake, Sponge, Splatter, Leaves, Sparkles, Hard eraser, Soft eraser |
+| Airbrush | Sprays continuously: linger to build up | Airbrush |
+| Ink | Sharp, pressure-tapered lines with even opacity | Ink pen, Fine liner, Brush pen |
+| Calligraphy | A flat nib held at a fixed angle | Calligraphy |
+| Bristle | Separate hairs that leave streaks; press harder to engage more | Flat bristle, Round bristle, Dry brush |
+| Spray | Scatters particles inside the brush area | Spray paint, Speckle |
+| Sketch | Joins up with nearby earlier points for shading, webbing and fur | Sketchy, Shaded, Web, Fur |
+| Pixel | Aliased pixels for pixel art | Pixel |
+| Smudge | Smears the paint already on the layer | Smudge |
+| Mixer | Picks colour up from the canvas and blends it with the brush colour | Wet oil, Blender |
+| Blur | Softens what is under the brush | Blur |
+| Clone | Paints with pixels from elsewhere in the image (Ctrl-click sets the source) | Clone stamp |
+
+`docs/brush-sheet.png` shows a stroke of every preset. Edit any brush in the
+**Brush settings** tab — the preview at the top redraws as you change it — and
+**Save** adds it to the list for the session.
+
+## Working with windows
+
+- **File ▸ New / Open** put each image in its own window. **Window ▸ New View of
+  This Image** adds another window onto the same image.
+- **Window ▸ Tile / Cascade** arrange them; **Maximise** in a window's bottom
+  bar fills the work area. Drag title bars to move, edges to resize.
+- Each view has its own zoom, rotation and mirror (bottom bar of the window, or
+  the keys below). Rotating or mirroring a view never changes the image.
+- The tools, colours, brush and layer panel follow whichever window is in front.
+
+## Keys
+
+| | |
+|---|---|
+| `B` `E` | Brush, eraser |
+| `I` `G` | Colour picker, fill |
+| `L` `R` `O` | Line, rectangle, ellipse — drawn with the current brush; Shift constrains, and “From centre” is in the tool bar |
+| `V` `H` | Move layer, pan |
+| `[` `]` | Smaller, larger brush |
+| `X` `D` | Swap colours, black and white |
+| Alt+click | Pick a colour while painting |
+| Right-click | Pick a colour with any tool |
+| Shift+click | Straight line from the end of the last stroke |
+| Ctrl+click | Set the clone brush's source |
+| `Esc` | Abandon the stroke in progress |
+| Space+drag, middle-drag | Pan |
+| Wheel, Ctrl+Space+drag | Zoom |
+| Shift+Space+drag | Rotate the view |
+| Two fingers (touch) | Pan, zoom and rotate |
+| `+` `−` `1` `0` | Zoom in, out, actual pixels, fit |
+| `4` `5` `6` | Rotate the view left, reset, right |
+| `M` | Mirror the view |
+| `Tab` | Hide or show the panels |
+| Ctrl+`N` `O` `S` `W` `Q` | New, open, save, close, quit |
+| Ctrl+Shift+`S` | Save as |
+| Ctrl+`Z`, Ctrl+Shift+`Z` | Undo, redo |
+| Ctrl+Shift+`N`, Ctrl+`J`, Ctrl+`E` | New layer, duplicate layer, merge down |
+| `Del`, Shift+Backspace | Clear layer, fill layer |
+
+## Files
+
+Saving picks the format from the file name. Only `.ora` keeps layers; the
+other formats save the flattened picture (JPEG on a white background), and Daub
+says so when layers were dropped. Closing an image or quitting with unsaved
+changes asks first.
+
+## How the code is laid out
+
+```
+src/
+  main.rs          command line, window set-up
+  color.rs         colour maths, RNG, noise
+  tiles.rs         sparse copy-on-write tile layers (64×64, 16-bit premultiplied)
+  blend.rs         blend modes
+  composite.rs     layer stack → display pixels at any level of detail
+  document.rs      layers, undo history, damage tracking, image operations
+  brush/           brush model, tips, stroke path smoothing, the engines, presets
+  fill.rs          bucket fill
+  tools.rs         tools and shape construction
+  io.rs            flat image formats and OpenRaster
+  projection.rs    per-image GPU texture pyramid, refreshed only where pixels changed
+  view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting
+  tablet/          pen back-ends: x11.rs (XInput2), octo.rs (Wayland, Windows);
+                   wayland_tests.rs (the mock compositor), sim.rs (a scripted pen)
+  app/             the egui application: canvas windows, panels, dialogs
+vendor/octotablet/ the pen library for Wayland and Windows, with fixes (see VENDORED.md there)
+```
+
+To try the pen path without a tablet, build with `--features sim-pen` and set
+`DAUB_PEN_SCRIPT` to a script of pen movements; `src/tablet/sim.rs` describes
+the format.
+
+## Not there yet
+
+- Pen pressure on macOS.
+- Moving or resizing the window with the pen on Wayland desktops where Daub
+  draws its own title bar.
+- Selections, transforms, text and gradients.
+- Brushes you save and the tablet curve last for the session only; nothing is
+  written to a settings file.
+- Colour management: pixels are treated as sRGB throughout.
+
+## Licence
+
+MIT or Apache-2.0, at your option.

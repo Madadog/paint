@@ -1,0 +1,569 @@
+//! Dialogs: new image, canvas size, unsaved changes, tablet settings, help.
+
+use super::App;
+use crate::color::Rgba;
+use crate::document::DocId;
+use crate::tablet::PenButtonAction;
+use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, pos2, vec2};
+use std::path::PathBuf;
+
+const MAX_SIDE: i32 = 16384;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    White,
+    Transparent,
+    ToolColor,
+    Black,
+}
+
+pub struct NewImage {
+    width: i32,
+    height: i32,
+    background: Background,
+}
+
+impl Default for NewImage {
+    fn default() -> Self {
+        Self { width: 1920, height: 1080, background: Background::White }
+    }
+}
+
+pub struct CanvasSize {
+    doc: DocId,
+    width: i32,
+    height: i32,
+    old: (i32, i32),
+    /// Which part of the old image stays put: 0 = start, 1 = middle, 2 = end.
+    anchor: (i32, i32),
+}
+
+impl CanvasSize {
+    pub fn new(doc: DocId, w: i32, h: i32) -> Self {
+        Self { doc, width: w, height: h, old: (w, h), anchor: (1, 1) }
+    }
+}
+
+/// A plain text box for a file name, for systems without a file dialog.
+pub struct PathDialog {
+    /// The document to save, or `None` to open a file.
+    pub save_doc: Option<DocId>,
+    pub text: String,
+    pub focus: bool,
+}
+
+#[derive(Default)]
+pub struct Dialogs {
+    pub new_image: Option<NewImage>,
+    pub canvas_size: Option<CanvasSize>,
+    pub path: Option<PathDialog>,
+    pub error: Option<String>,
+    pub tablet: bool,
+    pub shortcuts: bool,
+    pub about: bool,
+}
+
+impl Dialogs {
+    /// True while a dialog that takes over the keyboard is up.
+    pub fn any_open(&self) -> bool {
+        self.new_image.is_some() || self.canvas_size.is_some() || self.path.is_some() || self.error.is_some()
+    }
+}
+
+fn size_fields(ui: &mut egui::Ui, width: &mut i32, height: &mut i32) {
+    egui::Grid::new("size-fields").num_columns(2).show(ui, |ui| {
+        ui.label("Width");
+        ui.add(egui::DragValue::new(width).range(1..=MAX_SIDE).suffix(" px").speed(4.0));
+        ui.end_row();
+        ui.label("Height");
+        ui.add(egui::DragValue::new(height).range(1..=MAX_SIDE).suffix(" px").speed(4.0));
+        ui.end_row();
+    });
+}
+
+/// OK / Cancel row. Returns `Some(true)` for OK, `Some(false)` for Cancel.
+fn confirm_row(ui: &mut egui::Ui, ok: &str) -> Option<bool> {
+    let mut out = None;
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button(ok).clicked() {
+            out = Some(true);
+        }
+        if ui.button("Cancel").clicked() {
+            out = Some(false);
+        }
+    });
+    // Enter confirms unless a text box is using it; Escape always cancels.
+    // The keys are swallowed so they cannot also answer a dialog this one opens.
+    let typing = ui.ctx().text_edit_focused();
+    let none = egui::Modifiers::NONE;
+    let (enter, escape) = ui.input_mut(|i| (!typing && i.consume_key(none, Key::Enter), i.consume_key(none, Key::Escape)));
+    if escape {
+        out = Some(false);
+    } else if enter {
+        out = Some(true);
+    }
+    out
+}
+
+impl App {
+    pub(super) fn show_dialogs(&mut self, ctx: &egui::Context) {
+        self.new_image_dialog(ctx);
+        self.canvas_size_dialog(ctx);
+        self.path_dialog(ctx);
+        self.unsaved_dialog(ctx);
+        self.error_dialog(ctx);
+        self.tablet_window(ctx);
+        self.shortcuts_window(ctx);
+        self.about_window(ctx);
+        self.paint_pen_cursor(ctx);
+    }
+
+    fn new_image_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.dialogs.new_image.take() else { return };
+        let mut result = None;
+        egui::Modal::new(egui::Id::unique("daub-new-image")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.heading("New Image");
+            ui.add_space(6.0);
+            size_fields(ui, &mut d.width, &mut d.height);
+            ui.horizontal_wrapped(|ui| {
+                for (label, w, h) in [
+                    ("1280×720", 1280, 720),
+                    ("1920×1080", 1920, 1080),
+                    ("3840×2160", 3840, 2160),
+                    ("1024²", 1024, 1024),
+                    ("2048²", 2048, 2048),
+                    ("4096²", 4096, 4096),
+                    ("A4 300 dpi", 2480, 3508),
+                ] {
+                    if ui.small_button(label).clicked() {
+                        (d.width, d.height) = (w, h);
+                    }
+                }
+                if ui.small_button("Swap").on_hover_text("Swap width and height").clicked() {
+                    std::mem::swap(&mut d.width, &mut d.height);
+                }
+            });
+            ui.add_space(6.0);
+            ui.label("Background");
+            ui.horizontal_wrapped(|ui| {
+                ui.radio_value(&mut d.background, Background::White, "White");
+                ui.radio_value(&mut d.background, Background::Transparent, "Transparent");
+                ui.radio_value(&mut d.background, Background::ToolColor, "Background colour");
+                ui.radio_value(&mut d.background, Background::Black, "Black");
+            });
+            result = confirm_row(ui, "Create");
+        });
+        match result {
+            Some(true) => {
+                let background = match d.background {
+                    Background::White => Some(Rgba::WHITE),
+                    Background::Transparent => None,
+                    Background::ToolColor => Some(self.tools.bg),
+                    Background::Black => Some(Rgba::BLACK),
+                };
+                self.new_document(d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE), background);
+            }
+            Some(false) => {}
+            None => self.dialogs.new_image = Some(d),
+        }
+    }
+
+    fn canvas_size_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.dialogs.canvas_size.take() else { return };
+        let mut result = None;
+        egui::Modal::new(egui::Id::unique("daub-canvas-size")).show(ctx, |ui| {
+            ui.set_width(280.0);
+            ui.heading("Canvas Size");
+            ui.label(RichText::new(format!("Currently {} × {} px. The image is not scaled.", d.old.0, d.old.1)).weak());
+            ui.add_space(6.0);
+            size_fields(ui, &mut d.width, &mut d.height);
+            ui.add_space(6.0);
+            ui.label("Keep the image at");
+            egui::Grid::new("anchor").spacing(vec2(2.0, 2.0)).show(ui, |ui| {
+                for y in 0..3 {
+                    for x in 0..3 {
+                        let selected = d.anchor == (x, y);
+                        let button = egui::Button::new(if selected { "●" } else { " " }).selected(selected).min_size(vec2(24.0, 24.0));
+                        if ui.add(button).clicked() {
+                            d.anchor = (x, y);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            result = confirm_row(ui, "Resize");
+        });
+        match result {
+            Some(true) => {
+                let (w, h) = (d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE));
+                // Split the change in size according to the anchor.
+                let dx = (w - d.old.0) * d.anchor.0 / 2;
+                let dy = (h - d.old.1) * d.anchor.1 / 2;
+                if let Some(di) = self.doc_index(d.doc)
+                    && (w, h) != d.old
+                {
+                    self.docs[di].doc.resize_canvas(w, h, dx, dy);
+                    let id = d.doc;
+                    self.tools.clone_source = self.tools.clone_source.filter(|(doc, _)| *doc != id);
+                    self.last_stroke_end = self.last_stroke_end.filter(|(doc, _)| *doc != id);
+                    for v in self.views.iter_mut().filter(|v| v.doc == id) {
+                        v.auto_fit = true;
+                    }
+                }
+            }
+            Some(false) => {}
+            None => self.dialogs.canvas_size = Some(d),
+        }
+    }
+
+    fn path_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.dialogs.path.take() else { return };
+        let mut result = None;
+        egui::Modal::new(egui::Id::unique("daub-path")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(if d.save_doc.is_some() { "Save Image As" } else { "Open Image" });
+            ui.label(RichText::new("File path").weak());
+            let mut edit = egui::TextEdit::singleline(&mut d.text).desired_width(f32::INFINITY).hint_text("/path/to/picture.png").show(ui);
+            let resp = edit.response.clone();
+            if d.focus {
+                // Start with the suggestion selected, so typing replaces it;
+                // when opening, carry on from the end of the folder instead.
+                let end = egui::text::CCursor::new(d.text.chars().count());
+                let start = if d.save_doc.is_some() { egui::text::CCursor::new(0) } else { end };
+                edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
+                edit.state.store(ui.ctx(), resp.id);
+                resp.request_focus();
+                d.focus = false;
+            }
+            if d.save_doc.is_some() {
+                ui.label(
+                    RichText::new("The extension picks the format. “.ora” keeps layers; others save a flattened image.").weak().small(),
+                );
+            }
+            // Swallow the Enter that confirms, or it would also dismiss
+            // whatever this leads to (an error message, say).
+            let enter = resp.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            result = confirm_row(ui, if d.save_doc.is_some() { "Save" } else { "Open" });
+            if enter {
+                result = Some(true);
+            }
+        });
+        match result {
+            Some(true) if !d.text.trim().is_empty() => {
+                let path = PathBuf::from(d.text.trim());
+                let message = match d.save_doc {
+                    Some(doc) => super::FileResult::SaveAs(doc, path),
+                    None => super::FileResult::Open(vec![path]),
+                };
+                self.file_result(message);
+            }
+            Some(_) => {}
+            None => self.dialogs.path = Some(d),
+        }
+    }
+
+    /// Ask what to do with unsaved work before a document closes.
+    fn unsaved_dialog(&mut self, ctx: &egui::Context) {
+        // One question at a time: wait while a file dialog is up.
+        if self.dialogs.path.is_some() || self.native_dialog_open {
+            return;
+        }
+        let Some(doc) = self.pending_close.as_ref().and_then(|p| p.queue.first().copied()) else { return };
+        let Some(di) = self.doc_index(doc) else {
+            self.finish_pending_close(doc);
+            return;
+        };
+        let name = self.docs[di].doc.name.clone();
+        let remaining = self.pending_close.as_ref().map_or(0, |p| p.queue.len());
+        #[derive(PartialEq)]
+        enum Choice {
+            Save,
+            Discard,
+            Cancel,
+        }
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("daub-unsaved")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("Unsaved Changes");
+            ui.label(format!("“{name}” has changes that have not been saved."));
+            if remaining > 1 {
+                let more = match remaining - 1 {
+                    1 => "One more image also has unsaved changes.".to_owned(),
+                    n => format!("{n} more images also have unsaved changes."),
+                };
+                ui.label(RichText::new(more).weak());
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(Choice::Save);
+                }
+                if ui.button("Discard Changes").clicked() {
+                    choice = Some(Choice::Discard);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(Choice::Cancel);
+                }
+            });
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                choice = Some(Choice::Cancel);
+            }
+        });
+        match choice {
+            Some(Choice::Save) => {
+                // With a file dialog the close resumes when the save lands.
+                if self.save_doc(ctx, doc, false) {
+                    self.finish_pending_close(doc);
+                }
+            }
+            Some(Choice::Discard) => self.finish_pending_close(doc),
+            Some(Choice::Cancel) => self.pending_close = None,
+            None => {}
+        }
+    }
+
+    fn error_dialog(&mut self, ctx: &egui::Context) {
+        let Some(message) = self.dialogs.error.clone() else { return };
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("daub-error")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Something Went Wrong");
+            ui.label(&message);
+            ui.add_space(8.0);
+            let none = egui::Modifiers::NONE;
+            close = ui.button("OK").clicked() || ui.input_mut(|i| i.consume_key(none, Key::Enter) || i.consume_key(none, Key::Escape));
+        });
+        if close {
+            self.dialogs.error = None;
+        }
+    }
+
+    fn tablet_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.dialogs.tablet;
+        if !open {
+            return;
+        }
+        let at = self.mdi_rect.center() - vec2(170.0, 210.0);
+        egui::Window::new("Tablet").open(&mut open).resizable(false).default_width(320.0).default_pos(at).show(ctx, |ui| {
+            let tablet = &mut self.tablet;
+            match tablet.backend_name() {
+                Some(name) => {
+                    ui.label(format!("Pen input: {name}"));
+                }
+                None => {
+                    ui.label(RichText::new("No pen back-end is running.").strong());
+                    if !tablet.status.is_empty() {
+                        ui.label(RichText::new(&tablet.status).weak());
+                    }
+                    ui.label("A pen still works as a mouse, without pressure.");
+                }
+            }
+            let devices = tablet.devices();
+            if !devices.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Devices").strong());
+                for d in devices {
+                    ui.label(RichText::new(d).monospace().small());
+                }
+            } else if tablet.backend_name().is_some() {
+                ui.label(RichText::new("No tablet detected yet. It will be picked up when plugged in.").weak());
+            }
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("Live").strong());
+            let pen = &tablet.pen;
+            let state = if !tablet.pen_in_use(self.now) {
+                "pen away".to_owned()
+            } else {
+                format!(
+                    "{}{}{}",
+                    if pen.eraser { "eraser end" } else { "tip" },
+                    if pen.down { ", touching" } else { ", hovering" },
+                    if pen.tool.is_empty() { String::new() } else { format!(" ({})", pen.tool) }
+                )
+            };
+            ui.label(state);
+            let curve = tablet.curve;
+            let shaped = curve.apply(pen.raw_pressure);
+            ui.add(egui::ProgressBar::new(pen.raw_pressure).text(format!("raw pressure {:.0}%", pen.raw_pressure * 100.0)));
+            ui.add(egui::ProgressBar::new(shaped).text(format!("after curve {:.0}%", shaped * 100.0)));
+            if pen.has_tilt {
+                ui.label(format!(
+                    "tilt {:.0}° towards ({:+.2}, {:+.2})",
+                    pen.tilt.length().min(1.0).asin().to_degrees(),
+                    pen.tilt.x,
+                    pen.tilt.y
+                ));
+            }
+
+            // Recent pressure, so a scribble shows the pen's range.
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0, Color32::from_gray(20));
+            let n = tablet.history.len();
+            if n > 1 {
+                let points: Vec<egui::Pos2> = tablet
+                    .history
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        pos2(rect.left() + rect.width() * i as f32 / (n - 1) as f32, rect.bottom() - 2.0 - (rect.height() - 4.0) * p)
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, ui.visuals().selection.bg_fill)));
+            }
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("Pressure curve").strong());
+            ui.horizontal(|ui| {
+                // The curve itself, with the pen's current reading on it.
+                let (rect, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 3.0, Color32::from_gray(20));
+                let at = |x: f32, y: f32| pos2(rect.left() + x * rect.width(), rect.bottom() - y * rect.height());
+                let line: Vec<egui::Pos2> = (0..=48).map(|i| i as f32 / 48.0).map(|x| at(x, curve.apply(x))).collect();
+                painter.add(egui::Shape::line(line, egui::Stroke::new(1.5, Color32::from_gray(210))));
+                if pen.down {
+                    painter.circle_filled(at(pen.raw_pressure, shaped), 3.5, ui.visuals().selection.bg_fill);
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().slider_width = 100.0;
+                    let c = &mut tablet.curve;
+                    ui.add(Slider::new(&mut c.gamma, 0.25..=4.0).logarithmic(true).text("Firmness"))
+                        .on_hover_text("Below 1: light touches count for more. Above 1: press harder for the same result.");
+                    ui.add(Slider::new(&mut c.min, 0.0..=0.5).text("Ignore below")).on_hover_text("Raw pressure treated as none");
+                    ui.add(Slider::new(&mut c.max, 0.5..=1.0).text("Full at")).on_hover_text("Raw pressure treated as full");
+                    if ui.small_button("Reset").clicked() {
+                        *c = Default::default();
+                    }
+                });
+            });
+
+            if tablet.drives_pointer() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Pen buttons").strong());
+                for (i, label) in ["Lower button", "Upper button"].into_iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("pen-button", i)).selected_text(tablet.buttons[i].name()).width(170.0).show_ui(
+                            ui,
+                            |ui| {
+                                for action in PenButtonAction::ALL {
+                                    ui.selectable_value(&mut tablet.buttons[i], action, action.name());
+                                }
+                            },
+                        );
+                        ui.label(label);
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{} pen events received", tablet.event_count)).weak().small());
+        });
+        self.dialogs.tablet = open;
+    }
+
+    fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.dialogs.shortcuts;
+        if !open {
+            return;
+        }
+        let at = self.mdi_rect.center() - vec2(220.0, 260.0);
+        egui::Window::new("Shortcuts").open(&mut open).resizable(false).default_width(420.0).default_pos(at).show(ctx, |ui| {
+            let rows: &[(&str, &[(&str, &str)])] = &[
+                (
+                    "Tools",
+                    &[
+                        ("B  E", "Brush, eraser"),
+                        ("I  G", "Colour picker, fill"),
+                        ("L  R  O", "Line, rectangle, ellipse"),
+                        ("V  H", "Move layer, pan"),
+                        ("[  ]", "Smaller, larger brush"),
+                        ("X  D", "Swap colours, black and white"),
+                    ],
+                ),
+                (
+                    "On the canvas",
+                    &[
+                        ("Alt+click", "Pick a colour while painting"),
+                        ("Right-click", "Pick a colour with any tool"),
+                        ("Shift+click", "Straight line from the last stroke"),
+                        ("Ctrl+click", "Set the clone brush's source"),
+                        ("Shift (shapes)", "Square, circle, or 15° line"),
+                        ("Esc", "Abandon the stroke in progress"),
+                    ],
+                ),
+                (
+                    "Moving around",
+                    &[
+                        ("Space+drag, middle-drag", "Pan"),
+                        ("Wheel, Ctrl+Space+drag", "Zoom"),
+                        ("Shift+Space+drag", "Rotate the view"),
+                        ("Two fingers", "Pan, zoom and rotate"),
+                        ("+  −  1  0", "Zoom in, out, actual pixels, fit"),
+                        ("4  5  6", "Rotate left, reset, rotate right"),
+                        ("M", "Mirror the view"),
+                        ("Tab", "Hide or show the panels"),
+                    ],
+                ),
+                (
+                    "Pen",
+                    &[
+                        ("Pressure, tilt", "Drive size, flow and tip shape per brush"),
+                        ("Eraser end", "Erases with the eraser's brush"),
+                        ("Barrel buttons", "Pan and pick colour"),
+                    ],
+                ),
+                (
+                    "Files and layers",
+                    &[
+                        ("Ctrl+N  O  S  W", "New, open, save, close"),
+                        ("Ctrl+Shift+S", "Save as"),
+                        ("Ctrl+Z, Ctrl+Shift+Z", "Undo, redo"),
+                        ("Ctrl+Shift+N", "New layer"),
+                        ("Ctrl+J, Ctrl+E", "Duplicate layer, merge down"),
+                        ("Del, Shift+Backspace", "Clear layer, fill layer"),
+                    ],
+                ),
+            ];
+            egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                for (title, items) in rows {
+                    ui.label(RichText::new(*title).strong());
+                    egui::Grid::new(*title).num_columns(2).spacing(vec2(16.0, 3.0)).min_col_width(170.0).show(ui, |ui| {
+                        for (keys, what) in *items {
+                            ui.label(RichText::new(*keys).monospace());
+                            ui.label(*what);
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        });
+        self.dialogs.shortcuts = open;
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.dialogs.about;
+        if !open {
+            return;
+        }
+        let at = self.mdi_rect.center() - vec2(180.0, 120.0);
+        egui::Window::new("About Daub").open(&mut open).resizable(false).collapsible(false).default_width(340.0).default_pos(at).show(
+            ctx,
+            |ui| {
+                ui.heading(format!("Daub {}", env!("CARGO_PKG_VERSION")));
+                ui.label("A paint program for pens and tablets.");
+                ui.add_space(6.0);
+                ui.label(
+                    "Twelve brush engines, layers with blend modes, 16-bit colour, and any number of images and views side by side. \
+                 Layered images are saved as OpenRaster (.ora), which Krita, GIMP and MyPaint can open.",
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Built with Rust and egui.").weak());
+            },
+        );
+        self.dialogs.about = open;
+    }
+}
