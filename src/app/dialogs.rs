@@ -3,6 +3,7 @@
 use super::App;
 use crate::color::Rgba;
 use crate::document::DocId;
+use crate::keymap::{self, Action};
 use crate::tablet::PenButtonAction;
 use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, pos2, vec2};
 use std::path::PathBuf;
@@ -52,6 +53,23 @@ pub struct PathDialog {
     pub focus: bool,
 }
 
+/// The shortcut editor's own state.
+#[derive(Default)]
+pub struct KeyEditor {
+    /// The action waiting for a key press, and which of its keys the press
+    /// replaces (`None` adds one).
+    pub capture: Option<(Action, Option<usize>)>,
+    /// What the last change did.
+    pub message: String,
+    filter: String,
+}
+
+enum KeyChange {
+    Remove(Action, usize),
+    Reset(Action),
+    ResetAll,
+}
+
 #[derive(Default)]
 pub struct Dialogs {
     pub new_image: Option<NewImage>,
@@ -60,6 +78,7 @@ pub struct Dialogs {
     pub error: Option<String>,
     pub tablet: bool,
     pub shortcuts: bool,
+    pub keys: KeyEditor,
     pub about: bool,
 }
 
@@ -464,87 +483,144 @@ impl App {
         self.dialogs.tablet = open;
     }
 
+    /// The shortcut editor: every bindable action with its keys, which can
+    /// be changed, added to and removed, followed by the fixed mouse and
+    /// pen gestures for reference.
     fn shortcuts_window(&mut self, ctx: &egui::Context) {
         let mut open = self.dialogs.shortcuts;
         if !open {
+            self.dialogs.keys.capture = None;
             return;
         }
-        let at = self.mdi_rect.center() - vec2(220.0, 260.0);
-        egui::Window::new("Shortcuts").open(&mut open).resizable(false).default_width(420.0).default_pos(at).show(ctx, |ui| {
-            let rows: &[(&str, &[(&str, &str)])] = &[
-                (
-                    "Tools",
-                    &[
-                        ("B  E", "Brush, eraser"),
-                        ("I  G", "Colour picker, fill"),
-                        ("L  R  O", "Line, rectangle, ellipse"),
-                        ("S  C  F  W", "Select box, oval, lasso, magic wand"),
-                        ("V  H", "Move the selection or layer, pan"),
-                        ("[  ]", "Smaller, larger brush"),
-                        ("X  D", "Swap colours, black and white"),
-                    ],
-                ),
-                (
-                    "On the canvas",
-                    &[
-                        ("Alt+click", "Pick a colour while painting"),
-                        ("Right-click", "Pick a colour with any tool"),
-                        ("Shift+click", "Straight line from the last stroke, shown while Shift is held"),
-                        ("Ctrl+click", "Set the clone brush's source"),
-                        ("Shift (shapes)", "Square, circle, or 15° line"),
-                        ("Esc", "Abandon the stroke in progress"),
-                    ],
-                ),
-                (
-                    "Selecting",
-                    &[
-                        ("Shift, Alt at the start", "Add to, take from the selection; both intersect"),
-                        ("Shift, Alt while dragging", "Square or circle, from the centre"),
-                        ("Ctrl+A, Ctrl+D", "Select all, deselect"),
-                        ("Ctrl+I", "Invert the selection"),
-                        ("Ctrl+X  C  V", "Cut, copy, paste as a new layer"),
-                    ],
-                ),
-                (
-                    "Moving around",
-                    &[
-                        ("Space+drag, middle-drag", "Pan"),
-                        ("Wheel, Ctrl+Space+drag", "Zoom"),
-                        ("Shift+Space+drag", "Rotate the view"),
-                        ("Two fingers", "Pan, zoom and rotate"),
-                        ("+  −  1  0", "Zoom in, out, actual pixels, fit"),
-                        ("4  5  6", "Rotate left, reset, rotate right"),
-                        ("M", "Mirror the view"),
-                        ("Tab", "Hide or show the panels"),
-                    ],
-                ),
-                (
-                    "Pen",
-                    &[
-                        ("Pressure, tilt", "Drive size, flow and tip shape per brush"),
-                        ("Eraser end", "Erases with the eraser's brush"),
-                        ("Barrel buttons", "Pan and pick colour"),
-                    ],
-                ),
-                (
-                    "Files and layers",
-                    &[
-                        ("Ctrl+N  O  S  W", "New, open, save, close"),
-                        ("Ctrl+Shift+S", "Save as"),
-                        ("Ctrl+Z, Ctrl+Shift+Z", "Undo, redo"),
-                        ("Ctrl+Shift+N", "New layer"),
-                        ("Ctrl+J, Ctrl+E", "Duplicate layer, merge down"),
-                        ("Del, Shift+Backspace", "Clear, fill the selection or layer"),
-                    ],
-                ),
-            ];
-            egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                for (title, items) in rows {
-                    ui.label(RichText::new(*title).strong());
-                    egui::Grid::new(*title).num_columns(2).spacing(vec2(16.0, 3.0)).min_col_width(170.0).show(ui, |ui| {
-                        for (keys, what) in *items {
-                            ui.label(RichText::new(*keys).monospace());
+        // A click anywhere ends a wait for a key (the click that starts one
+        // lands afterwards, on release).
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.dialogs.keys.capture = None;
+        }
+        const FIXED: &[(&str, &[(&str, &str)])] = &[
+            (
+                "On the canvas",
+                &[
+                    ("Alt+click", "Pick a colour while painting"),
+                    ("Right-click", "Pick a colour with any tool"),
+                    ("Shift+click", "Straight line from the last stroke, shown while Shift is held"),
+                    ("Ctrl+click", "Set the clone brush's source"),
+                    ("Shift (shapes)", "Square, circle, or 15° line"),
+                    ("Shift, Alt at the start of a selection", "Add to it, take from it; both intersect"),
+                    ("Shift, Alt while dragging a selection", "Square or circle, from the centre"),
+                ],
+            ),
+            (
+                "Moving around",
+                &[
+                    ("Space+drag, middle-drag", "Pan"),
+                    ("Wheel, Ctrl+Space+drag", "Zoom"),
+                    ("Shift+Space+drag", "Rotate the view"),
+                    ("Two fingers", "Pan, zoom and rotate"),
+                ],
+            ),
+            (
+                "Pen",
+                &[
+                    ("Pressure, tilt", "Drive size, flow and tip shape per brush"),
+                    ("Eraser end", "Erases with the eraser's brush"),
+                    ("Barrel buttons", "Pan and pick colour (Edit ▸ Tablet Settings)"),
+                ],
+            ),
+        ];
+        let at = self.mdi_rect.center() - vec2(270.0, 290.0);
+        let mut change: Option<KeyChange> = None;
+        let editor = &mut self.dialogs.keys;
+        let keymap = &self.keymap;
+        egui::Window::new("Keyboard Shortcuts").open(&mut open).resizable(false).default_width(540.0).default_pos(at).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Find");
+                ui.add(egui::TextEdit::singleline(&mut editor.filter).desired_width(180.0).hint_text("an action or a key"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!keymap.all_default(), egui::Button::new("Reset All"))
+                        .on_hover_text("Put every key back where it started")
+                        .clicked()
+                    {
+                        change = Some(KeyChange::ResetAll);
+                    }
+                });
+            });
+            let help = "Click a key and press the new one. Right-click a key to remove it; + adds another.";
+            let waiting = editor.capture.map(|(action, _)| format!("Press the key for “{}”…", action.name()));
+            let line = waiting.as_deref().unwrap_or(if editor.message.is_empty() { help } else { &editor.message });
+            ui.label(RichText::new(line).weak());
+            ui.separator();
+
+            let filter = editor.filter.trim().to_lowercase();
+            let wanted = |action: Action| {
+                filter.is_empty()
+                    || action.name().to_lowercase().contains(&filter)
+                    || action.group().to_lowercase().contains(&filter)
+                    || keymap.keys(action).iter().any(|k| k.label().to_lowercase().contains(&filter))
+            };
+            let all = Action::all();
+            egui::ScrollArea::vertical().max_height(520.0).min_scrolled_height(460.0).auto_shrink([false, true]).show(ui, |ui| {
+                for group in keymap::GROUPS {
+                    let actions: Vec<Action> = all.iter().copied().filter(|a| a.group() == group && wanted(*a)).collect();
+                    if actions.is_empty() {
+                        continue;
+                    }
+                    ui.label(RichText::new(group).strong());
+                    egui::Grid::new(("keys", group)).num_columns(2).spacing(vec2(16.0, 3.0)).min_col_width(230.0).show(ui, |ui| {
+                        for action in actions {
+                            ui.label(action.name());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (slot, key) in keymap.keys(action).into_iter().enumerate() {
+                                    let capturing = editor.capture == Some((action, Some(slot)));
+                                    let text = if capturing { "press a key…".to_owned() } else { key.label() };
+                                    if action.fixed() == Some(key) {
+                                        ui.add_enabled(false, egui::Button::new(RichText::new(text).monospace())).on_disabled_hover_text(
+                                            "The system's own clipboard key: it cannot be moved, but others can be added",
+                                        );
+                                        continue;
+                                    }
+                                    let button = ui.add(egui::Button::new(RichText::new(text).monospace()).selected(capturing));
+                                    if button.clicked() {
+                                        editor.capture = Some((action, Some(slot)));
+                                    }
+                                    button.context_menu(|ui| {
+                                        if ui.button("Remove this key").clicked() {
+                                            change = Some(KeyChange::Remove(action, slot));
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                                let adding = editor.capture == Some((action, None));
+                                let plus = if adding { "press a key…" } else { "+" };
+                                if ui.add(egui::Button::new(plus).selected(adding)).on_hover_text("Add a key").clicked() {
+                                    editor.capture = Some((action, None));
+                                }
+                                if !keymap.is_default(action) && ui.small_button("⟲").on_hover_text("Back to the default").clicked() {
+                                    change = Some(KeyChange::Reset(action));
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                for (title, items) in FIXED {
+                    let items: Vec<_> = items
+                        .iter()
+                        .filter(|(keys, what)| {
+                            filter.is_empty() || keys.to_lowercase().contains(&filter) || what.to_lowercase().contains(&filter)
+                        })
+                        .collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    ui.label(RichText::new(*title).strong()).on_hover_text("Mouse and pen gestures are fixed");
+                    egui::Grid::new(*title).num_columns(2).spacing(vec2(16.0, 3.0)).min_col_width(230.0).show(ui, |ui| {
+                        for (keys, what) in items {
                             ui.label(*what);
+                            ui.label(RichText::new(*keys).monospace());
                             ui.end_row();
                         }
                     });
@@ -552,6 +628,29 @@ impl App {
                 }
             });
         });
+        match change {
+            Some(KeyChange::Remove(action, slot)) => {
+                self.keymap.unbind(action, slot);
+                self.dialogs.keys.message = format!("{} lost a key.", action.name());
+            }
+            Some(KeyChange::Reset(action)) => {
+                let losers = self.keymap.reset(action);
+                let names: Vec<&str> = losers.iter().map(|a| a.name()).collect();
+                self.dialogs.keys.message = if names.is_empty() {
+                    format!("{} is back on its default.", action.name())
+                } else {
+                    format!("{} is back on its default, which was taken from {}.", action.name(), names.join(", "))
+                };
+            }
+            Some(KeyChange::ResetAll) => {
+                self.keymap.reset_all();
+                self.dialogs.keys.message = "Every key is back where it started.".to_owned();
+            }
+            None => {}
+        }
+        if change.is_some() {
+            self.dialogs.keys.capture = None;
+        }
         self.dialogs.shortcuts = open;
     }
 

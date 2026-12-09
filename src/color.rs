@@ -277,7 +277,7 @@ pub fn oklch_to_rgb([lightness, chroma, hue]: [f32; 3]) -> [f32; 3] {
 }
 
 /// A way of describing a colour with three or four numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Model {
     Rgb,
     Hsv,

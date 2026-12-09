@@ -5,7 +5,8 @@ use crate::composite::flatten_to_layer;
 use crate::document::Document;
 use crate::tiles::{IRect, TILE_SHIFT, TileData, TileLayer, tile_index};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct FillOptions {
     /// How different a pixel may be from the clicked one and still be
     /// filled, `0..=1`.

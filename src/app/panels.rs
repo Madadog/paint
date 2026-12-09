@@ -8,12 +8,15 @@ use crate::brush::preview::render_preview;
 use crate::brush::{Brush, EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, Rotation, SketchMode, Tip};
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
+use crate::keymap::Action;
 use crate::selection::SelectOp;
 use crate::tools::Tool;
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Vec2, vec2};
 
 /// Size of a preset thumbnail in points.
 const THUMB: Vec2 = vec2(124.0, 44.0);
+/// The heading saved brushes are listed under.
+pub(super) const MY_BRUSHES: &str = "My brushes";
 const PAPER: Rgba = Rgba::rgb(0.93, 0.92, 0.9);
 const INK: Rgba = Rgba::rgb(0.12, 0.12, 0.14);
 
@@ -113,162 +116,188 @@ impl App {
             .collect();
         let maximized = self.active_view_index().is_some_and(|vi| self.views[vi].maximized);
         let mut cmds = Vec::new();
+        let keys = self.keymap.labels();
+        let key = |a: Action| keys.get(&a).map_or("", String::as_str);
+        let recent = self.recent_files.clone();
+        let mut forget_recent = false;
 
         egui::Panel::top("daub-menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if item(ui, true, "New…", "Ctrl+N") {
+                    if item(ui, true, "New…", key(Action::New)) {
                         cmds.push(Cmd::NewDialog);
                     }
-                    if item(ui, true, "Open…", "Ctrl+O") {
+                    if item(ui, true, "Open…", key(Action::Open)) {
                         cmds.push(Cmd::Open);
                     }
+                    ui.menu_button("Open Recent", |ui| {
+                        if recent.is_empty() {
+                            ui.weak("Nothing opened or saved yet");
+                        }
+                        for path in &recent {
+                            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            if ui.button(name).on_hover_text(path.display().to_string()).clicked() {
+                                cmds.push(Cmd::OpenPaths(vec![path.clone()]));
+                                ui.close();
+                            }
+                        }
+                        if !recent.is_empty() {
+                            ui.separator();
+                            if ui.button("Forget These").clicked() {
+                                forget_recent = true;
+                                ui.close();
+                            }
+                        }
+                    });
                     ui.separator();
-                    if item(ui, has_doc, "Save", "Ctrl+S") {
+                    if item(ui, has_doc, "Save", key(Action::Save)) {
                         cmds.push(Cmd::Save);
                     }
-                    if item(ui, has_doc, "Save As…", "Ctrl+Shift+S") {
+                    if item(ui, has_doc, "Save As…", key(Action::SaveAs)) {
                         cmds.push(Cmd::SaveAs);
                     }
                     ui.separator();
-                    if item(ui, has_doc, "Close", "Ctrl+W") {
+                    if item(ui, has_doc, "Close", key(Action::Close)) {
                         cmds.push(Cmd::CloseActive);
                     }
-                    if item(ui, has_doc, "Close All", "") {
+                    if item(ui, has_doc, "Close All", key(Action::CloseAll)) {
                         cmds.push(Cmd::CloseAll);
                     }
                     ui.separator();
-                    if item(ui, true, "Quit", "Ctrl+Q") {
+                    if item(ui, true, "Quit", key(Action::Quit)) {
                         cmds.push(Cmd::Quit);
                     }
                 });
                 ui.menu_button("Edit", |ui| {
                     let label = undo.as_ref().map_or("Undo".to_owned(), |l| format!("Undo {l}"));
-                    if item(ui, undo.is_some(), &label, "Ctrl+Z") {
+                    if item(ui, undo.is_some(), &label, key(Action::Undo)) {
                         cmds.push(Cmd::Undo);
                     }
                     let label = redo.as_ref().map_or("Redo".to_owned(), |l| format!("Redo {l}"));
-                    if item(ui, redo.is_some(), &label, "Ctrl+Shift+Z") {
+                    if item(ui, redo.is_some(), &label, key(Action::Redo)) {
                         cmds.push(Cmd::Redo);
                     }
                     ui.separator();
-                    if item(ui, has_doc, "Cut", "Ctrl+X") {
+                    if item(ui, has_doc, "Cut", key(Action::Cut)) {
                         cmds.push(Cmd::Cut);
                     }
-                    if item(ui, has_doc, "Copy", "Ctrl+C") {
+                    if item(ui, has_doc, "Copy", key(Action::Copy)) {
                         cmds.push(Cmd::Copy);
                     }
-                    if item(ui, true, "Paste as New Layer", "Ctrl+V") {
+                    if item(ui, true, "Paste as New Layer", key(Action::Paste)) {
                         cmds.push(Cmd::Paste);
                     }
                     ui.separator();
-                    if item(ui, has_doc, if selected { "Clear Selection" } else { "Clear Layer" }, "Del") {
+                    if item(ui, has_doc, if selected { "Clear Selection" } else { "Clear Layer" }, key(Action::Clear)) {
                         cmds.push(Cmd::LayerClear);
                     }
                     let fill = if selected { "Fill Selection with Foreground" } else { "Fill Layer with Foreground" };
-                    if item(ui, has_doc, fill, "Shift+Backspace") {
+                    if item(ui, has_doc, fill, key(Action::Fill)) {
                         cmds.push(Cmd::LayerFill);
                     }
                     ui.separator();
-                    if item(ui, true, "Swap Colours", "X") {
+                    if item(ui, true, "Swap Colours", key(Action::SwapColors)) {
                         cmds.push(Cmd::SwapColors);
                     }
-                    if item(ui, true, "Black and White", "D") {
+                    if item(ui, true, "Black and White", key(Action::DefaultColors)) {
                         cmds.push(Cmd::DefaultColors);
                     }
                     ui.separator();
-                    if item(ui, true, "Tablet Settings…", "") {
+                    if item(ui, true, "Keyboard Shortcuts…", key(Action::Shortcuts)) {
+                        self.dialogs.shortcuts = true;
+                    }
+                    if item(ui, true, "Tablet Settings…", key(Action::TabletSettings)) {
                         self.dialogs.tablet = true;
                     }
                 });
                 ui.menu_button("Image", |ui| {
-                    if item(ui, has_doc, "Canvas Size…", "") {
+                    if item(ui, has_doc, "Canvas Size…", key(Action::CanvasSize)) {
                         cmds.push(Cmd::CanvasSizeDialog);
                     }
-                    if item(ui, selected, "Crop to Selection", "") {
+                    if item(ui, selected, "Crop to Selection", key(Action::Crop)) {
                         cmds.push(Cmd::Crop);
                     }
-                    if item(ui, has_doc, "Trim to Content", "") {
+                    if item(ui, has_doc, "Trim to Content", key(Action::Trim)) {
                         cmds.push(Cmd::Trim);
                     }
                     ui.separator();
-                    if item(ui, has_doc, "Flip Horizontally", "") {
+                    if item(ui, has_doc, "Flip Horizontally", key(Action::FlipH)) {
                         cmds.push(Cmd::FlipH);
                     }
-                    if item(ui, has_doc, "Flip Vertically", "") {
+                    if item(ui, has_doc, "Flip Vertically", key(Action::FlipV)) {
                         cmds.push(Cmd::FlipV);
                     }
-                    if item(ui, has_doc, "Rotate 90° Clockwise", "") {
+                    if item(ui, has_doc, "Rotate 90° Clockwise", key(Action::RotateCw)) {
                         cmds.push(Cmd::Rotate90(true));
                     }
-                    if item(ui, has_doc, "Rotate 90° Anticlockwise", "") {
+                    if item(ui, has_doc, "Rotate 90° Anticlockwise", key(Action::RotateCcw)) {
                         cmds.push(Cmd::Rotate90(false));
                     }
                     ui.separator();
-                    if item(ui, layers > 1, "Flatten Image", "") {
+                    if item(ui, layers > 1, "Flatten Image", key(Action::Flatten)) {
                         cmds.push(Cmd::Flatten);
                     }
                 });
                 ui.menu_button("Layer", |ui| {
-                    if item(ui, has_doc, "New Layer", "Ctrl+Shift+N") {
+                    if item(ui, has_doc, "New Layer", key(Action::LayerNew)) {
                         cmds.push(Cmd::LayerAdd);
                     }
-                    if item(ui, has_doc, "Duplicate Layer", "Ctrl+J") {
+                    if item(ui, has_doc, "Duplicate Layer", key(Action::LayerDuplicate)) {
                         cmds.push(Cmd::LayerDuplicate);
                     }
-                    if item(ui, layers > 1, "Delete Layer", "") {
+                    if item(ui, layers > 1, "Delete Layer", key(Action::LayerDelete)) {
                         cmds.push(Cmd::LayerDelete);
                     }
                     ui.separator();
-                    if item(ui, active_layer > 0, "Merge Down", "Ctrl+E") {
+                    if item(ui, active_layer > 0, "Merge Down", key(Action::LayerMergeDown)) {
                         cmds.push(Cmd::LayerMergeDown);
                     }
-                    if item(ui, active_layer + 1 < layers, "Move Up", "") {
+                    if item(ui, active_layer + 1 < layers, "Move Up", key(Action::LayerUp)) {
                         cmds.push(Cmd::LayerMove(1));
                     }
-                    if item(ui, active_layer > 0, "Move Down", "") {
+                    if item(ui, active_layer > 0, "Move Down", key(Action::LayerDown)) {
                         cmds.push(Cmd::LayerMove(-1));
                     }
                 });
                 ui.menu_button("Select", |ui| {
-                    if item(ui, has_doc, "All", "Ctrl+A") {
+                    if item(ui, has_doc, "All", key(Action::SelectAll)) {
                         cmds.push(Cmd::SelectAll);
                     }
-                    if item(ui, selected, "Deselect", "Ctrl+D") {
+                    if item(ui, selected, "Deselect", key(Action::Deselect)) {
                         cmds.push(Cmd::Deselect);
                     }
-                    if item(ui, has_doc, "Invert", "Ctrl+I") {
+                    if item(ui, has_doc, "Invert", key(Action::InvertSelection)) {
                         cmds.push(Cmd::InvertSelection);
                     }
                     ui.separator();
-                    if item(ui, has_doc, "Layer Contents", "") {
+                    if item(ui, has_doc, "Layer Contents", key(Action::SelectLayer)) {
                         cmds.push(Cmd::SelectLayer);
                     }
                 });
                 ui.menu_button("View", |ui| {
-                    if item(ui, has_doc, "Zoom In", "+") {
+                    if item(ui, has_doc, "Zoom In", key(Action::ZoomIn)) {
                         cmds.push(Cmd::ZoomIn);
                     }
-                    if item(ui, has_doc, "Zoom Out", "−") {
+                    if item(ui, has_doc, "Zoom Out", key(Action::ZoomOut)) {
                         cmds.push(Cmd::ZoomOut);
                     }
-                    if item(ui, has_doc, "Actual Pixels", "1") {
+                    if item(ui, has_doc, "Actual Pixels", key(Action::ZoomActual)) {
                         cmds.push(Cmd::ZoomActual);
                     }
-                    if item(ui, has_doc, "Fit in Window", "0") {
+                    if item(ui, has_doc, "Fit in Window", key(Action::ZoomFit)) {
                         cmds.push(Cmd::ZoomFit);
                     }
                     ui.separator();
-                    if item(ui, has_doc, "Rotate View Anticlockwise", "4") {
+                    if item(ui, has_doc, "Rotate View Anticlockwise", key(Action::RotateViewLeft)) {
                         cmds.push(Cmd::RotateView(-15f32.to_radians()));
                     }
-                    if item(ui, has_doc, "Rotate View Clockwise", "6") {
+                    if item(ui, has_doc, "Rotate View Clockwise", key(Action::RotateViewRight)) {
                         cmds.push(Cmd::RotateView(15f32.to_radians()));
                     }
-                    if item(ui, has_doc, "Reset Rotation", "5") {
+                    if item(ui, has_doc, "Reset Rotation", key(Action::ResetRotation)) {
                         cmds.push(Cmd::ResetRotation);
                     }
-                    if item(ui, has_doc, "Mirror View", "M") {
+                    if item(ui, has_doc, "Mirror View", key(Action::MirrorView)) {
                         cmds.push(Cmd::MirrorView);
                     }
                     ui.separator();
@@ -276,7 +305,10 @@ impl App {
                         ui.close();
                     }
                     if ui
-                        .add(egui::Button::new(if self.ui.show_panels { "Hide Panels" } else { "Show Panels" }).shortcut_text("Tab"))
+                        .add(
+                            egui::Button::new(if self.ui.show_panels { "Hide Panels" } else { "Show Panels" })
+                                .shortcut_text(key(Action::TogglePanels)),
+                        )
                         .clicked()
                     {
                         self.ui.show_panels = !self.ui.show_panels;
@@ -284,17 +316,17 @@ impl App {
                     }
                 });
                 ui.menu_button("Window", |ui| {
-                    if item(ui, has_doc, "New View of This Image", "") {
+                    if item(ui, has_doc, "New View of This Image", key(Action::NewView)) {
                         cmds.push(Cmd::NewView);
                     }
                     ui.separator();
-                    if item(ui, has_doc, "Tile", "") {
+                    if item(ui, has_doc, "Tile", key(Action::Tile)) {
                         cmds.push(Cmd::Tile);
                     }
-                    if item(ui, has_doc, "Cascade", "") {
+                    if item(ui, has_doc, "Cascade", key(Action::Cascade)) {
                         cmds.push(Cmd::Cascade);
                     }
-                    if item(ui, has_doc, if maximized { "Restore" } else { "Maximise" }, "") {
+                    if item(ui, has_doc, if maximized { "Restore" } else { "Maximise" }, key(Action::Maximize)) {
                         cmds.push(Cmd::ToggleMaximize);
                     }
                     if !view_list.is_empty() {
@@ -308,7 +340,7 @@ impl App {
                     }
                 });
                 ui.menu_button("Help", |ui| {
-                    if item(ui, true, "Keyboard and Pen Shortcuts", "") {
+                    if item(ui, true, "Keyboard Shortcuts…", key(Action::Shortcuts)) {
                         self.dialogs.shortcuts = true;
                     }
                     if item(ui, true, "About Daub", "") {
@@ -318,6 +350,9 @@ impl App {
             });
         });
         self.cmds.extend(cmds);
+        if forget_recent {
+            self.recent_files.clear();
+        }
     }
 
     // ------------------------------------------------------- tool options
@@ -456,13 +491,17 @@ impl App {
     // --------------------------------------------------------------- left
 
     pub(super) fn left_panel(&mut self, ui: &mut egui::Ui) {
+        let keys = self.keymap.labels();
         egui::Panel::left("daub-tools").resizable(false).exact_size(196.0).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.add_space(4.0);
                 egui::Grid::new("daub-toolbox").num_columns(2).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
                     for (i, tool) in Tool::ALL.into_iter().enumerate() {
                         let button = egui::Button::new(tool.name()).selected(self.tools.tool == tool).min_size(vec2(88.0, 24.0));
-                        let tip = format!("{}  ({})\n{}", tool.name(), tool.key().name(), tool.hint());
+                        let tip = match keys.get(&Action::Tool(tool)).filter(|k| !k.is_empty()) {
+                            Some(k) => format!("{}  ({k})\n{}", tool.name(), tool.hint()),
+                            None => format!("{}\n{}", tool.name(), tool.hint()),
+                        };
                         if ui.add(button).on_hover_text(tip).clicked() {
                             self.tools.tool = tool;
                         }
@@ -871,7 +910,7 @@ impl App {
                 self.tools.active_brush_mut().name = brush.name.clone();
             }
             self.notify(format!("Added “{}” to the brush list", brush.name));
-            self.ui.presets.push(Preset { category: "My brushes", brush });
+            self.ui.presets.push(Preset { category: MY_BRUSHES, brush });
         }
     }
 

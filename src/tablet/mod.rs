@@ -88,7 +88,8 @@ pub enum BackendChoice {
 }
 
 /// Maps raw pen pressure to the pressure brushes see.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PressureCurve {
     /// Raw pressure at or below this is zero (ignores a resting hand's weight).
     pub min: f32,
@@ -143,7 +144,7 @@ pub struct PenState {
 }
 
 /// What pen barrel buttons do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PenButtonAction {
     Pan,
     RightClick,

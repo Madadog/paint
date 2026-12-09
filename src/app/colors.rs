@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos
 use std::f32::consts::TAU;
 
 /// The area above the sliders in which a colour is picked by position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Selector {
     HsvSquare,
     HslSquare,

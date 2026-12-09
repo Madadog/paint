@@ -9,7 +9,7 @@ use crate::selection::{Mask, SelectOp, Selection};
 use crate::tiles::IRect;
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Tool {
     Brush,
     Eraser,
@@ -117,7 +117,8 @@ impl Tool {
 }
 
 /// How the selection tools work.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SelectOptions {
     /// What a new area does to the selection when no modifier key says.
     pub op: SelectOp,

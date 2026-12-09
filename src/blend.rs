@@ -2,8 +2,9 @@
 //! to premultiplied pixels.
 
 use crate::color::Pf;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum BlendMode {
     #[default]
     Normal,

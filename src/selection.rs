@@ -45,7 +45,7 @@ enum Slot {
 }
 
 /// How a newly drawn area combines with the selection already there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SelectOp {
     Replace,
     Add,

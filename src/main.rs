@@ -11,8 +11,10 @@ mod composite;
 mod document;
 mod fill;
 mod io;
+mod keymap;
 mod projection;
 mod selection;
+mod settings;
 mod tablet;
 mod tiles;
 mod tools;
@@ -30,6 +32,8 @@ Options:
       --renderer <wgpu|glow>  Graphics back-end (default: wgpu, falling back to glow)
       --no-tablet             Do not read the pen directly; use it as a mouse
       --simple-dialogs        Ask for file names in a plain box instead of the system dialog
+      --settings <FILE>       Keep settings in this file instead of the usual place
+      --no-settings           Start with the defaults and remember nothing
       --brush-sheet <PNG>     Render a sample of every brush preset to a file and exit
   -h, --help                  Show this help
   -V, --version               Show the version
@@ -40,12 +44,20 @@ struct Cli {
     renderer: Option<eframe::Renderer>,
     tablet: tablet::BackendChoice,
     simple_dialogs: bool,
+    settings: Option<PathBuf>,
     brush_sheet: Option<PathBuf>,
     files: Vec<PathBuf>,
 }
 
 fn parse_args() -> Result<Cli, String> {
-    let mut cli = Cli { renderer: None, tablet: tablet::BackendChoice::Auto, simple_dialogs: false, brush_sheet: None, files: Vec::new() };
+    let mut cli = Cli {
+        renderer: None,
+        tablet: tablet::BackendChoice::Auto,
+        simple_dialogs: false,
+        settings: settings::default_path(),
+        brush_sheet: None,
+        files: Vec::new(),
+    };
     let mut args = std::env::args_os().skip(1);
     let mut only_files = false;
     while let Some(arg) = args.next() {
@@ -66,6 +78,8 @@ fn parse_args() -> Result<Cli, String> {
             }
             "--no-tablet" => cli.tablet = tablet::BackendChoice::Off,
             "--simple-dialogs" => cli.simple_dialogs = true,
+            "--settings" => cli.settings = Some(PathBuf::from(args.next().ok_or("--settings needs a file name")?)),
+            "--no-settings" => cli.settings = None,
             "--renderer" => {
                 let value = args.next().ok_or("--renderer needs a value: wgpu or glow")?;
                 cli.renderer = Some(match value.to_string_lossy().as_ref() {
@@ -103,7 +117,8 @@ fn run(renderer: eframe::Renderer, cli: &Cli) -> eframe::Result {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    let app_options = app::Options { tablet: cli.tablet, simple_dialogs: cli.simple_dialogs, files: cli.files.clone() };
+    let app_options =
+        app::Options { tablet: cli.tablet, simple_dialogs: cli.simple_dialogs, settings: cli.settings.clone(), files: cli.files.clone() };
     eframe::run_native("daub", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, app_options)))))
 }
 

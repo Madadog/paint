@@ -18,6 +18,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   selection; move, cut, copy and paste (to and from other programs too).
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
+- **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
+  saved brushes, colours, tool options and the tablet curve are remembered.
 - Layers with 18 blend modes, opacity and alpha lock; unlimited-feeling undo
   (100 steps, copy-on-write so it stays cheap); 16-bit-per-channel pixels.
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI and layered
@@ -30,7 +32,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 138 tests
+cargo test                       # 146 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -42,6 +44,8 @@ daub [OPTIONS] [FILES…]
   --renderer <wgpu|glow>   graphics back-end (default wgpu, falls back to glow)
   --no-tablet              don't read the pen directly; treat it as a mouse
   --simple-dialogs         ask for file names in a plain box, not the system dialog
+  --settings <FILE>        keep settings in this file instead of the usual place
+  --no-settings            start with the defaults and remember nothing
   --brush-sheet <PNG>      render a sample of every brush to a file and exit
 ```
 
@@ -188,6 +192,14 @@ typed.
 
 ## Keys
 
+These are the keys things start out on. **Edit ▸ Keyboard Shortcuts…** lists
+every command and tool with its keys: click one and press the new key, use
+**+** to give a command a second key, right-click a key to remove it. A key
+that was in use moves to its new job, and the window says who lost it. Menus
+and tool tips always show the keys as they are now. Only Ctrl+X / C / V stay
+put (the system turns them into cut, copy and paste before Daub sees them),
+and mouse and pen gestures are fixed.
+
 | | |
 |---|---|
 | `B` `E` | Brush, eraser |
@@ -220,6 +232,23 @@ typed.
 | Ctrl+Shift+`N`, Ctrl+`J`, Ctrl+`E` | New layer, duplicate layer, merge down |
 | `Del`, Shift+Backspace | Clear, fill — the selection if there is one, otherwise the layer |
 
+## Settings
+
+Daub keeps one file, written a moment after something in it changes:
+
+| | |
+|---|---|
+| Linux | `$XDG_CONFIG_HOME/daub/settings.json`, usually `~/.config/daub/settings.json` |
+| Windows | `%APPDATA%\daub\settings.json` |
+| macOS | `~/Library/Application Support/daub/settings.json` |
+
+It holds the keyboard shortcuts you changed, the brush and eraser as you left
+them, brushes saved to **My brushes**, the colours and recent colours, which
+colour picker and sliders you use, the tool options, the tablet's pressure
+curve and button assignments, and the recently used files (**File ▸ Open
+Recent**). It is plain JSON and safe to edit or delete; a part Daub cannot
+make sense of is ignored rather than taking the rest with it.
+
 ## Files
 
 Saving picks the format from the file name. Only `.ora` keeps layers; the
@@ -241,6 +270,8 @@ src/
   brush/           brush model, tips, stroke path smoothing, the engines, presets
   fill.rs          bucket fill
   tools.rs         tools, shape construction, selection areas
+  keymap.rs        what keys can do, the default keys, the user's changes
+  settings.rs      the settings file
   io.rs            flat image formats and OpenRaster
   projection.rs    per-image GPU texture pyramid, refreshed only where pixels changed
   view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting
@@ -264,8 +295,7 @@ the format.
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Transforms (scale, rotate) of a selection or layer, text and gradients.
-- Brushes you save and the tablet curve last for the session only; nothing is
-  written to a settings file.
+- Window layout and the size of the main window are not remembered.
 - Colour management: pixels are treated as sRGB throughout.
 
 ## Licence

@@ -12,11 +12,12 @@ use crate::blend::BlendMode;
 use crate::color::{Rgba, Rng};
 use crate::tiles::{IRect, TileLayer};
 pub use path::{RawSample, StrokePoint};
+use serde::{Deserialize, Serialize};
 pub use stroke::{Stroke, StrokeParams, lay_paths};
 pub use tips::Tip;
 
 /// The algorithm a brush paints with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EngineKind {
     /// Classic dab stamping: round, square or textured tips, with jitter and grain.
     Stamp,
@@ -102,7 +103,7 @@ impl EngineKind {
 }
 
 /// What steers the tip's rotation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Rotation {
     Fixed,
     /// Follows the direction of travel.
@@ -123,7 +124,7 @@ impl Rotation {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SketchMode {
     Sketchy,
     Shaded,
@@ -145,7 +146,8 @@ impl SketchMode {
 }
 
 /// All the settings of a brush. Not every engine uses every field.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Brush {
     pub name: String,
     pub engine: EngineKind,

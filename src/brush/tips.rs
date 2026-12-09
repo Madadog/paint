@@ -2,6 +2,7 @@
 //! once at start-up from deterministic noise, so no image assets are needed.
 
 use crate::color::Rng;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 /// A greyscale brush tip with a mip chain for clean minification.
@@ -78,7 +79,7 @@ impl TipMask {
 }
 
 /// The tip shapes a stamp brush can use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Tip {
     Round,
     Square,

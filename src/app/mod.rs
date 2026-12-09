@@ -1,7 +1,7 @@
 //! The application: open documents, their views, the tools, and the frame loop.
 
 mod canvas;
-mod colors;
+pub mod colors;
 mod dialogs;
 mod panels;
 
@@ -9,12 +9,14 @@ use crate::brush::presets::{self, Preset};
 use crate::color::{ColorState, Rgba};
 use crate::document::{Clip, DocId, Document};
 use crate::io;
+use crate::keymap::{Action, Keymap, Shortcut};
 use crate::projection::{Projection, Quad};
+use crate::settings::{self, Settings};
 use crate::tablet::{BackendChoice, PenSample, Tablet};
-use crate::tools::{Tool, ToolState};
+use crate::tools::ToolState;
 use crate::view::{View, ViewId};
 use canvas::{Drag, Preview};
-use eframe::egui::{self, Key, Modifiers, Rect, Vec2, pos2, vec2};
+use eframe::egui::{self, Key, Rect, Vec2, pos2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -24,6 +26,8 @@ pub struct Options {
     pub tablet: BackendChoice,
     /// Ask for file names in a plain in-app box instead of the system dialog.
     pub simple_dialogs: bool,
+    /// The settings file, or `None` to neither read nor write one.
+    pub settings: Option<PathBuf>,
     pub files: Vec<PathBuf>,
 }
 
@@ -181,6 +185,13 @@ pub struct App {
     /// A menu or drop-down was open last frame; it owns single-key presses.
     popup_open: bool,
     cmds: Vec<Cmd>,
+    keymap: Keymap,
+    settings_path: Option<PathBuf>,
+    /// The settings as last written to the file.
+    saved: Settings,
+    saved_at: f64,
+    /// Most recent first.
+    recent_files: Vec<PathBuf>,
     frame: u64,
     seed: u64,
     checker: Option<egui::TextureHandle>,
@@ -270,6 +281,11 @@ impl App {
             input_frame: 0,
             popup_open: false,
             cmds: Vec::new(),
+            keymap: Keymap::default(),
+            settings_path: options.settings,
+            saved: Settings::default(),
+            saved_at: 0.0,
+            recent_files: Vec::new(),
             frame: 0,
             seed: 0x9E37_79B9_7F4A_7C15,
             checker: None,
@@ -287,6 +303,13 @@ impl App {
             now: 0.0,
             last_title: String::new(),
         };
+        if let Some(path) = app.settings_path.clone() {
+            let saved = Settings::load(&path);
+            app.apply_settings(&saved);
+            // What was read is not necessarily what would be written (a
+            // damaged part, a brush out of range): compare with the latter.
+            app.saved = app.settings();
+        }
         if options.files.is_empty() {
             app.new_document(1600, 1000, Some(Rgba::WHITE));
         } else {
@@ -355,6 +378,96 @@ impl App {
         }
     }
 
+    // ----- settings ------------------------------------------------------
+
+    /// Everything that is kept between sessions, as it stands now.
+    fn settings(&self) -> Settings {
+        Settings {
+            keys: self.keymap.to_settings(),
+            brush: Some(self.tools.brush.clone()),
+            eraser: Some(self.tools.eraser.clone()),
+            brushes: self.ui.presets.iter().filter(|p| p.category == panels::MY_BRUSHES).map(|p| p.brush.clone()).collect(),
+            colors: settings::Colors {
+                foreground: self.tools.fg.hex(),
+                background: self.tools.bg.hex(),
+                recent: self.tools.recent.iter().map(|c| c.hex()).collect(),
+                selector: self.ui.picker.selector,
+                sliders: self.ui.picker.model,
+            },
+            tools: settings::Tools {
+                fill: self.tools.fill,
+                select: self.tools.select,
+                pick_from_all_layers: self.tools.pick_merged,
+                shapes_from_centre: self.tools.shape_from_center,
+            },
+            tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
+            view: settings::ViewSettings { pixel_grid: self.ui.pixel_grid },
+            recent_files: self.recent_files.clone(),
+        }
+    }
+
+    fn apply_settings(&mut self, s: &Settings) {
+        self.keymap = Keymap::from_settings(&s.keys);
+        if let Some(b) = &s.brush {
+            self.tools.brush = b.clone();
+        }
+        if let Some(b) = &s.eraser {
+            self.tools.eraser = b.clone();
+        }
+        for brush in &s.brushes {
+            if !self.ui.presets.iter().any(|p| p.brush.name == brush.name) {
+                self.ui.presets.push(Preset { category: panels::MY_BRUSHES, brush: brush.clone() });
+            }
+        }
+        self.tools.recent = s.colors.recent.iter().filter_map(|c| Rgba::parse_hex(c)).take(16).collect();
+        if let Some(c) = Rgba::parse_hex(&s.colors.background) {
+            self.set_bg(c);
+        }
+        if let Some(c) = Rgba::parse_hex(&s.colors.foreground) {
+            self.set_fg(c);
+        }
+        self.ui.picker.selector = s.colors.selector;
+        self.ui.picker.model = s.colors.sliders;
+        self.tools.fill = s.tools.fill;
+        self.tools.select = s.tools.select;
+        self.tools.pick_merged = s.tools.pick_from_all_layers;
+        self.tools.shape_from_center = s.tools.shapes_from_centre;
+        self.tablet.curve = s.tablet.curve;
+        self.tablet.buttons = s.tablet.buttons;
+        self.ui.pixel_grid = s.view.pixel_grid;
+        self.recent_files = s.recent_files.clone();
+    }
+
+    /// Write the settings file if anything in it has changed: at most once
+    /// a second, and not while a slider is being dragged.
+    fn store_settings(&mut self, ctx: Option<&egui::Context>) {
+        let Some(path) = self.settings_path.clone() else { return };
+        let current = self.settings();
+        if current == self.saved {
+            return;
+        }
+        if let Some(ctx) = ctx {
+            let wait = self.saved_at + 1.0 - self.now;
+            if wait > 0.0 || ctx.input(|i| i.pointer.any_down()) {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.clamp(0.1, 1.0)));
+                return;
+            }
+        }
+        if let Err(e) = current.save(&path) {
+            log::warn!("cannot write settings to {}: {e}", path.display());
+        }
+        // Even after a failure: do not try again until something changes.
+        self.saved = current;
+        self.saved_at = self.now;
+    }
+
+    fn note_recent(&mut self, path: &std::path::Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        self.recent_files.retain(|p| *p != path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(settings::RECENT_FILES);
+    }
+
     // ----- documents and views -------------------------------------------
 
     fn add_document(&mut self, mut doc: Document) -> DocId {
@@ -394,6 +507,7 @@ impl App {
             match io::load(path, 0) {
                 Ok(doc) => {
                     self.add_document(doc);
+                    self.note_recent(path);
                 }
                 Err(e) => {
                     log::warn!("cannot open {}: {e}", path.display());
@@ -422,6 +536,7 @@ impl App {
                 d.name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_owned();
                 d.path = Some(path.clone());
                 d.mark_saved();
+                self.note_recent(&path);
                 if layers > 1 && !io::keeps_layers(&path) {
                     self.notify(format!("Saved a flattened image to {}. Use .ora to keep the {layers} layers.", path.display()));
                 } else {
@@ -921,45 +1036,31 @@ impl App {
     // ----- shortcuts -----------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        // Shortcuts that also make sense while typing in a text box.
-        let cmd = Modifiers::COMMAND;
-        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        if self.dialogs.keys.capture.is_some() {
+            self.capture_shortcut(ctx);
+            return;
+        }
+        // A text box keeps the keyboard, but for a few commands on command
+        // keys; an open menu keeps plain keys for finding its entries.
+        let typing = ctx.text_edit_focused();
+        let popup = self.popup_open;
+        let mut fired = Vec::new();
         let mut out = Vec::new();
         ctx.input_mut(|i| {
-            // More specific combinations first: consuming Ctrl+S would
-            // otherwise also swallow Ctrl+Shift+S.
-            for (mods, key, command) in [
-                (cmd_shift, Key::S, Cmd::SaveAs),
-                (cmd_shift, Key::Z, Cmd::Redo),
-                (cmd_shift, Key::N, Cmd::LayerAdd),
-                (cmd, Key::S, Cmd::Save),
-                (cmd, Key::O, Cmd::Open),
-                (cmd, Key::N, Cmd::NewDialog),
-                (cmd, Key::W, Cmd::CloseActive),
-                (cmd, Key::Q, Cmd::Quit),
-                (cmd, Key::Z, Cmd::Undo),
-                (cmd, Key::Y, Cmd::Redo),
-                (cmd, Key::E, Cmd::LayerMergeDown),
-                (cmd, Key::J, Cmd::LayerDuplicate),
-            ] {
-                if i.consume_key(mods, key) {
-                    out.push(command);
+            i.events.retain(|event| {
+                let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else { return true };
+                let pressed = Shortcut::pressed(*modifiers, *key);
+                let Some(action) = self.keymap.action_for(pressed) else { return true };
+                if (typing && !(action.while_typing() && !pressed.is_typing())) || (popup && pressed.is_typing()) {
+                    return true;
                 }
-            }
-        });
-        // In a text box these belong to the text.
-        if !ctx.text_edit_focused() {
-            ctx.input_mut(|i| {
-                for (mods, key, command) in [
-                    (cmd_shift, Key::A, Cmd::Deselect),
-                    (cmd, Key::A, Cmd::SelectAll),
-                    (cmd, Key::D, Cmd::Deselect),
-                    (cmd, Key::I, Cmd::InvertSelection),
-                ] {
-                    if i.consume_key(mods, key) {
-                        out.push(command);
-                    }
+                if !*repeat || action.repeats() {
+                    fired.push(action);
                 }
+                // The key is spent either way: it must not also reach a widget.
+                false
+            });
+            if !typing {
                 // Ctrl+C, X and V arrive as clipboard events.
                 for event in &i.events {
                     match event {
@@ -973,60 +1074,127 @@ impl App {
                         _ => {}
                     }
                 }
-            });
-        }
-        if !ctx.text_edit_focused() && !self.popup_open {
-            let none = Modifiers::NONE;
-            let mut tool = None;
-            let mut size_step = 0;
-            ctx.input_mut(|i| {
-                for t in Tool::ALL {
-                    if i.consume_key(none, t.key()) {
-                        tool = Some(t);
-                    }
-                }
-                for (key, command) in [
-                    (Key::X, Cmd::SwapColors),
-                    (Key::D, Cmd::DefaultColors),
-                    (Key::Plus, Cmd::ZoomIn),
-                    (Key::Equals, Cmd::ZoomIn),
-                    (Key::Minus, Cmd::ZoomOut),
-                    (Key::Num0, Cmd::ZoomFit),
-                    (Key::Num1, Cmd::ZoomActual),
-                    (Key::Num4, Cmd::RotateView(-15f32.to_radians())),
-                    (Key::Num5, Cmd::ResetRotation),
-                    (Key::Num6, Cmd::RotateView(15f32.to_radians())),
-                    (Key::M, Cmd::MirrorView),
-                    (Key::Delete, Cmd::LayerClear),
-                    (Key::Escape, Cmd::CancelDrag),
-                ] {
-                    if i.consume_key(none, key) {
-                        out.push(command);
-                    }
-                }
-                if i.consume_key(Modifiers::SHIFT, Key::Backspace) {
-                    out.push(Cmd::LayerFill);
-                }
-                size_step += i.count_and_consume_key(none, Key::CloseBracket) as i32;
-                size_step -= i.count_and_consume_key(none, Key::OpenBracket) as i32;
-                if i.consume_key(none, Key::Tab) {
-                    self.ui.show_panels = !self.ui.show_panels;
-                }
-            });
-            if let Some(t) = tool {
-                self.tools.tool = t;
             }
-            if size_step != 0 {
+        });
+        self.cmds.extend(out);
+        for action in fired {
+            self.act(action);
+        }
+    }
+
+    /// The shortcut editor is waiting for a key: the next one pressed is it.
+    fn capture_shortcut(&mut self, ctx: &egui::Context) {
+        let Some((action, slot)) = self.dialogs.keys.capture else { return };
+        let mut pressed = None;
+        ctx.input_mut(|i| {
+            i.events.retain(|event| match event {
+                egui::Event::Key { key, pressed: down, repeat, modifiers, .. } => {
+                    // Ctrl, Shift and Alt are keys too; wait for the one they are held with.
+                    if *down && !*repeat && pressed.is_none() && !Shortcut::is_modifier(*key) {
+                        pressed = Some(Shortcut::pressed(*modifiers, *key));
+                    }
+                    false
+                }
+                // Typed characters and clipboard requests belong to the capture too.
+                egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) | egui::Event::PasteImage(_) => false,
+                _ => true,
+            });
+        });
+        let Some(key) = pressed else { return };
+        self.dialogs.keys.capture = None;
+        if key == Shortcut::plain(Key::Escape) && self.keymap.owner(key) != Some(action) && slot.is_some() {
+            // Escape backs out of changing a key. (To put something on
+            // Escape itself, add it as a new key with +.)
+            self.dialogs.keys.message = String::new();
+            return;
+        }
+        self.dialogs.keys.message = match self.keymap.bind(action, slot, key) {
+            Ok(Some(loser)) => format!("{} is now {}. It was taken from {}.", key.label(), action.name(), loser.name()),
+            Ok(None) => format!("{} is now {}.", key.label(), action.name()),
+            Err(why) => format!("{} {why}.", key.label()),
+        };
+    }
+
+    /// Do what a key (or a menu entry) asks for.
+    fn act(&mut self, action: Action) {
+        let cmd = match action {
+            Action::New => Cmd::NewDialog,
+            Action::Open => Cmd::Open,
+            Action::Save => Cmd::Save,
+            Action::SaveAs => Cmd::SaveAs,
+            Action::Close => Cmd::CloseActive,
+            Action::CloseAll => Cmd::CloseAll,
+            Action::Quit => Cmd::Quit,
+            Action::Undo => Cmd::Undo,
+            Action::Redo => Cmd::Redo,
+            Action::Cut => Cmd::Cut,
+            Action::Copy => Cmd::Copy,
+            Action::Paste => Cmd::Paste,
+            Action::Clear => Cmd::LayerClear,
+            Action::Fill => Cmd::LayerFill,
+            Action::SwapColors => Cmd::SwapColors,
+            Action::DefaultColors => Cmd::DefaultColors,
+            Action::CanvasSize => Cmd::CanvasSizeDialog,
+            Action::Crop => Cmd::Crop,
+            Action::Trim => Cmd::Trim,
+            Action::FlipH => Cmd::FlipH,
+            Action::FlipV => Cmd::FlipV,
+            Action::RotateCw => Cmd::Rotate90(true),
+            Action::RotateCcw => Cmd::Rotate90(false),
+            Action::Flatten => Cmd::Flatten,
+            Action::LayerNew => Cmd::LayerAdd,
+            Action::LayerDuplicate => Cmd::LayerDuplicate,
+            Action::LayerDelete => Cmd::LayerDelete,
+            Action::LayerMergeDown => Cmd::LayerMergeDown,
+            Action::LayerUp => Cmd::LayerMove(1),
+            Action::LayerDown => Cmd::LayerMove(-1),
+            Action::SelectAll => Cmd::SelectAll,
+            Action::Deselect => Cmd::Deselect,
+            Action::InvertSelection => Cmd::InvertSelection,
+            Action::SelectLayer => Cmd::SelectLayer,
+            Action::ZoomIn => Cmd::ZoomIn,
+            Action::ZoomOut => Cmd::ZoomOut,
+            Action::ZoomActual => Cmd::ZoomActual,
+            Action::ZoomFit => Cmd::ZoomFit,
+            Action::RotateViewLeft => Cmd::RotateView(-15f32.to_radians()),
+            Action::RotateViewRight => Cmd::RotateView(15f32.to_radians()),
+            Action::ResetRotation => Cmd::ResetRotation,
+            Action::MirrorView => Cmd::MirrorView,
+            Action::NewView => Cmd::NewView,
+            Action::Tile => Cmd::Tile,
+            Action::Cascade => Cmd::Cascade,
+            Action::Maximize => Cmd::ToggleMaximize,
+            Action::Cancel => Cmd::CancelDrag,
+            Action::Tool(tool) => {
+                self.tools.tool = tool;
+                return;
+            }
+            Action::BrushSmaller | Action::BrushLarger => {
                 let b = self.tools.active_brush_mut();
                 // Roughly 10% a press, but always at least a pixel.
-                for _ in 0..size_step.abs() {
-                    let step = (b.size * 0.1).max(1.0);
-                    b.size = (b.size + step * size_step.signum() as f32).round();
-                }
+                let step = (b.size * 0.1).max(1.0);
+                b.size = (b.size + if action == Action::BrushLarger { step } else { -step }).round();
                 b.clamp_size();
+                return;
             }
-        }
-        self.cmds.extend(out);
+            Action::PixelGrid => {
+                self.ui.pixel_grid = !self.ui.pixel_grid;
+                return;
+            }
+            Action::TogglePanels => {
+                self.ui.show_panels = !self.ui.show_panels;
+                return;
+            }
+            Action::Shortcuts => {
+                self.dialogs.shortcuts = true;
+                return;
+            }
+            Action::TabletSettings => {
+                self.dialogs.tablet = true;
+                return;
+            }
+        };
+        self.cmds.push(cmd);
     }
 
     // ----- frame ---------------------------------------------------------
@@ -1136,6 +1304,7 @@ impl eframe::App for App {
             }
         }
         self.make_thumbnails(&ctx);
+        self.store_settings(Some(&ctx));
         self.popup_open = ctx.any_popup_open();
         // Viewport commands cause a repaint, so only send real changes.
         let title = self.window_title();
@@ -1152,5 +1321,6 @@ impl eframe::App for App {
         // The pen back-end borrows the display connection: let go of it
         // before the window is torn down.
         self.tablet.shutdown();
+        self.store_settings(None);
     }
 }
