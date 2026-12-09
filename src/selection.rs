@@ -426,12 +426,10 @@ impl Selection {
         Self::from_rect(w, h, IRect::from_size(w, h))
     }
 
-    #[cfg(test)]
     pub fn width(&self) -> i32 {
         self.w
     }
 
-    #[cfg(test)]
     pub fn height(&self) -> i32 {
         self.h
     }

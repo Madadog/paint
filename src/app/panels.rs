@@ -211,6 +211,9 @@ impl App {
                     }
                 });
                 ui.menu_button("Image", |ui| {
+                    if item(ui, has_doc, "Scale Image…", key(Action::ScaleImage)) {
+                        cmds.push(Cmd::ScaleImageDialog);
+                    }
                     if item(ui, has_doc, "Canvas Size…", key(Action::CanvasSize)) {
                         cmds.push(Cmd::CanvasSizeDialog);
                     }
@@ -419,6 +422,7 @@ impl App {
                             ui.checkbox(&mut self.tools.pick_merged, "All layers")
                                 .on_hover_text("Pick the colour you see rather than what is on the active layer");
                         }
+                        Tool::Transform => self.transform_options(ui),
                         _ => {}
                     }
                 }

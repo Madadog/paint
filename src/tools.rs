@@ -5,6 +5,7 @@ use crate::color::Rgba;
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document};
 use crate::fill::{FillOptions, fill_mask};
+use crate::resample::Filter;
 use crate::selection::{Mask, SelectOp, Selection};
 use crate::tiles::IRect;
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
@@ -19,6 +20,7 @@ pub enum Tool {
     Rectangle,
     Ellipse,
     Move,
+    Transform,
     SelectRect,
     SelectEllipse,
     Lasso,
@@ -27,7 +29,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 14] = [
         Tool::Brush,
         Tool::Eraser,
         Tool::Eyedropper,
@@ -36,6 +38,7 @@ impl Tool {
         Tool::Rectangle,
         Tool::Ellipse,
         Tool::Move,
+        Tool::Transform,
         Tool::SelectRect,
         Tool::SelectEllipse,
         Tool::Lasso,
@@ -53,6 +56,7 @@ impl Tool {
             Tool::Rectangle => "Rectangle",
             Tool::Ellipse => "Ellipse",
             Tool::Move => "Move",
+            Tool::Transform => "Transform",
             Tool::SelectRect => "Select box",
             Tool::SelectEllipse => "Select oval",
             Tool::Lasso => "Lasso",
@@ -71,6 +75,7 @@ impl Tool {
             Tool::Rectangle => Key::R,
             Tool::Ellipse => Key::O,
             Tool::Move => Key::V,
+            Tool::Transform => Key::T,
             Tool::SelectRect => Key::S,
             Tool::SelectEllipse => Key::C,
             Tool::Lasso => Key::F,
@@ -89,6 +94,9 @@ impl Tool {
             Tool::Rectangle => "Drag to draw a rectangle with the current brush. Shift makes it square.",
             Tool::Ellipse => "Drag to draw an ellipse with the current brush. Shift makes it a circle.",
             Tool::Move => "Drag to move the selected pixels, or the whole layer if nothing is selected.",
+            Tool::Transform => {
+                "Drag inside the frame to move, a handle to scale, outside to turn. Shift keeps the shape or snaps; Alt scales about the middle. Enter applies, Esc cancels."
+            }
             Tool::SelectRect => {
                 "Drag to select a rectangle. Start with Shift to add, Alt to subtract, both to intersect. A click deselects."
             }
@@ -113,6 +121,22 @@ impl Tool {
     /// Tools that change the selection rather than the image.
     pub fn is_select(self) -> bool {
         matches!(self, Tool::SelectRect | Tool::SelectEllipse | Tool::Lasso | Tool::Wand)
+    }
+}
+
+/// How the transform tool works.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TransformOptions {
+    /// Copy whole pixels instead of blending between them.
+    pub hard: bool,
+    /// Width and height typed in the option bar change together.
+    pub linked: bool,
+}
+
+impl Default for TransformOptions {
+    fn default() -> Self {
+        Self { hard: false, linked: true }
     }
 }
 
@@ -167,6 +191,9 @@ pub struct ToolState {
     pub select: SelectOptions,
     /// Shapes grow from the press point outwards.
     pub shape_from_center: bool,
+    pub transform: TransformOptions,
+    /// How Scale Image works out the new pixels.
+    pub scale_filter: Filter,
     /// Where the clone brush copies from: set with Ctrl+click.
     pub clone_source: Option<(DocId, Vec2)>,
     /// Recently used colours, newest first.
@@ -185,6 +212,8 @@ impl Default for ToolState {
             pick_merged: true,
             select: SelectOptions::default(),
             shape_from_center: false,
+            transform: TransformOptions::default(),
+            scale_filter: Filter::Cubic,
             clone_source: None,
             recent: Vec::new(),
         }

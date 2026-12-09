@@ -113,11 +113,32 @@ pub enum Drag {
     Stroke(Box<StrokeDrag>),
     Shape(Box<ShapeDrag>),
     Select(Box<SelectDrag>),
-    Pan { view: ViewId, button: PointerButton, last: Pos2 },
-    Rotate { view: ViewId, button: PointerButton, last: f32 },
-    Zoom { view: ViewId, button: PointerButton, anchor: Pos2, last: Pos2 },
-    Pick { view: ViewId, button: PointerButton },
+    Pan {
+        view: ViewId,
+        button: PointerButton,
+        last: Pos2,
+    },
+    Rotate {
+        view: ViewId,
+        button: PointerButton,
+        last: f32,
+    },
+    Zoom {
+        view: ViewId,
+        button: PointerButton,
+        anchor: Pos2,
+        last: Pos2,
+    },
+    Pick {
+        view: ViewId,
+        button: PointerButton,
+    },
     Move(Box<MoveDrag>),
+    /// A handle of the transform tool's frame; the tool's session knows which.
+    Transform {
+        view: ViewId,
+        button: PointerButton,
+    },
 }
 
 impl Drag {
@@ -132,7 +153,11 @@ impl Drag {
             Drag::Shape(s) => Some(s.view),
             Drag::Select(s) => Some(s.view),
             Drag::Move(m) => Some(m.view),
-            Drag::Pan { view, .. } | Drag::Rotate { view, .. } | Drag::Zoom { view, .. } | Drag::Pick { view, .. } => Some(*view),
+            Drag::Pan { view, .. }
+            | Drag::Rotate { view, .. }
+            | Drag::Zoom { view, .. }
+            | Drag::Pick { view, .. }
+            | Drag::Transform { view, .. } => Some(*view),
         }
     }
 
@@ -154,7 +179,11 @@ impl Drag {
             Drag::Shape(s) => Some(s.button),
             Drag::Select(s) => Some(s.button),
             Drag::Move(m) => Some(m.button),
-            Drag::Pan { button, .. } | Drag::Rotate { button, .. } | Drag::Zoom { button, .. } | Drag::Pick { button, .. } => Some(*button),
+            Drag::Pan { button, .. }
+            | Drag::Rotate { button, .. }
+            | Drag::Zoom { button, .. }
+            | Drag::Pick { button, .. }
+            | Drag::Transform { button, .. } => Some(*button),
         }
     }
 }
@@ -315,6 +344,9 @@ impl App {
             paint_canvas(&painter, rect, &self.views[vi], &entry.doc, &mut entry.proj, &style, self.frame, deadline, &mut self.quads);
         if !complete {
             ctx.request_repaint();
+        }
+        if self.tools.tool == Tool::Transform {
+            self.transform_frame(di);
         }
         self.canvas_overlays(&ctx, &painter, vi, di, rect, &resp);
 
@@ -628,6 +660,10 @@ impl App {
         // A previewed line is withdrawn before anything reads or changes the
         // image; the click that wants it draws it afresh, from the same seed.
         self.clear_hover();
+        // Pixels another tool left taken up are put down first.
+        if tool != Tool::Transform {
+            self.apply_transform();
+        }
 
         // Navigation works the same whatever the tool.
         if space || button == PointerButton::Middle || (tool == Tool::Pan && button == PointerButton::Primary) {
@@ -649,7 +685,10 @@ impl App {
             return;
         }
 
-        let paints = matches!(tool, Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Line | Tool::Rectangle | Tool::Ellipse | Tool::Move);
+        let paints = matches!(
+            tool,
+            Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Line | Tool::Rectangle | Tool::Ellipse | Tool::Move | Tool::Transform
+        );
         if paints && !self.docs[di].doc.active_layer().visible && !(tool == Tool::Brush && modifiers.alt) {
             self.notify("The active layer is hidden. Show it or pick another layer to work on.");
             return;
@@ -776,6 +815,11 @@ impl App {
                 });
                 self.drag = Drag::Move(Box::new(MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted }));
             }
+            Tool::Transform => {
+                if self.transform_press(vi, di, rect, pos) {
+                    self.drag = Drag::Transform { view, button };
+                }
+            }
             Tool::SelectRect | Tool::SelectEllipse | Tool::Lasso => {
                 self.drag = Drag::Select(Box::new(SelectDrag {
                     view,
@@ -858,6 +902,7 @@ impl App {
                 *last = pos;
             }
             Drag::Pick { .. } => self.pick(di, at),
+            Drag::Transform { .. } => self.transform_moved(at),
             Drag::Move(m) => {
                 let d = at - m.start;
                 let new = [d.x.round() as i32, d.y.round() as i32];
@@ -944,6 +989,7 @@ impl App {
                     d.state.selection = (!moved.is_empty()).then(|| Arc::new(moved));
                 }
             }
+            Drag::Transform { .. } => self.transform_release(di, modifiers),
             Drag::None | Drag::Pan { .. } | Drag::Rotate { .. } | Drag::Zoom { .. } | Drag::Pick { .. } => {}
         }
     }
@@ -980,6 +1026,7 @@ impl App {
                 s.alt_latched &= modifiers.alt;
                 return;
             }
+            Drag::Transform { .. } => return self.transform_drag(di, modifiers),
             _ => return,
         }
         let Drag::Stroke(s) = &mut self.drag else { return };
@@ -1019,6 +1066,7 @@ impl App {
                 }
             }
             Drag::Shape(s) => self.drop_preview(s.preview),
+            Drag::Transform { .. } => self.transform_drag_cancel(),
             Drag::Move(m) => {
                 if let Some(di) = self.doc_index(m.doc) {
                     let d = &mut self.docs[di].doc;
@@ -1058,8 +1106,12 @@ impl App {
         let tool = self.tools.tool;
 
         // The selection, as marching ants. While it is being moved they
-        // go along with the pixels.
-        if let Some(sel) = self.docs[di].doc.selection() {
+        // go along with the pixels; while it is being transformed, the
+        // tool's frame stands in for them.
+        let transforming = self.transforming(doc_id);
+        if let Some(sel) = self.docs[di].doc.selection()
+            && !transforming
+        {
             let offset = match &self.drag {
                 Drag::Move(m) if m.doc == doc_id && m.lifted.is_some() => vec2(m.offset[0] as f32, m.offset[1] as f32),
                 _ => Vec2::ZERO,
@@ -1109,6 +1161,14 @@ impl App {
             }
         }
 
+        // The transform tool's frame, in every window that shows the image.
+        let transform_icon = if transforming || tool == Tool::Transform {
+            let aimed = (hovered || owns) && tool == Tool::Transform;
+            self.transform_overlay(painter, &t, doc_id, pointer.filter(|_| aimed))
+        } else {
+            None
+        };
+
         if !(hovered || owns) {
             return;
         }
@@ -1148,6 +1208,8 @@ impl App {
             if tool.is_shape() || radius < 6.0 { CursorIcon::Crosshair } else { CursorIcon::None }
         } else if tool == Tool::Move || matches!(self.drag, Drag::Move(_)) {
             CursorIcon::Move
+        } else if let Some(icon) = transform_icon {
+            icon
         } else {
             CursorIcon::Crosshair
         };

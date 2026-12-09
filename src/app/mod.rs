@@ -4,6 +4,7 @@ mod canvas;
 pub mod colors;
 mod dialogs;
 mod panels;
+mod transform;
 
 use crate::brush::presets::{self, Preset};
 use crate::color::{ColorState, Rgba};
@@ -14,6 +15,7 @@ use crate::keymap::{Action, Keymap, Shortcut};
 use crate::projection::{Projection, Quad};
 use crate::settings::{self, Settings};
 use crate::tablet::{BackendChoice, PenSample, Tablet};
+use crate::tiles::IRect;
 use crate::tools::ToolState;
 use crate::view::{View, ViewId};
 use canvas::{Drag, Preview};
@@ -100,6 +102,7 @@ pub enum Cmd {
     Trim,
     Crop,
     CanvasSizeDialog,
+    ScaleImageDialog,
     ColorSpaceDialog,
     SelectAll,
     Deselect,
@@ -162,6 +165,11 @@ pub struct App {
     tools: ToolState,
     tablet: Tablet,
     drag: Drag,
+    /// Pixels the transform tool has taken up and not yet put down.
+    transform: Option<Box<transform::Session>>,
+    /// Where that tool's frame would start out in each image, and the
+    /// revision and layer that was worked out for.
+    transform_frames: HashMap<DocId, ((u64, u64), Option<IRect>)>,
     /// Pen samples not yet consumed by a stroke.
     pen_backlog: Vec<PenSample>,
     /// Where the last stroke ended, for Shift+click lines.
@@ -272,6 +280,8 @@ impl App {
             tools,
             tablet,
             drag: Drag::None,
+            transform: None,
+            transform_frames: HashMap::new(),
             pen_backlog: Vec::new(),
             last_stroke_end: None,
             hover: None,
@@ -401,8 +411,10 @@ impl App {
             tools: settings::Tools {
                 fill: self.tools.fill,
                 select: self.tools.select,
+                transform: self.tools.transform,
                 pick_from_all_layers: self.tools.pick_merged,
                 shapes_from_centre: self.tools.shape_from_center,
+                scale_filter: self.tools.scale_filter,
             },
             tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
             view: settings::ViewSettings { pixel_grid: self.ui.pixel_grid },
@@ -434,8 +446,10 @@ impl App {
         self.ui.picker.model = s.colors.sliders;
         self.tools.fill = s.tools.fill;
         self.tools.select = s.tools.select;
+        self.tools.transform = s.tools.transform;
         self.tools.pick_merged = s.tools.pick_from_all_layers;
         self.tools.shape_from_center = s.tools.shapes_from_centre;
+        self.tools.scale_filter = s.tools.scale_filter;
         self.tablet.curve = s.tablet.curve;
         self.tablet.buttons = s.tablet.buttons;
         self.ui.pixel_grid = s.view.pixel_grid;
@@ -829,6 +843,25 @@ impl App {
         if busy && edits {
             return;
         }
+        // Pixels the transform tool holds are settled before anything else
+        // changes the image: undoing gives the transform up, any other
+        // edit keeps it.
+        if self.transform_pending() {
+            match cmd {
+                Cmd::Undo => {
+                    self.cancel_transform();
+                    self.notify("Transform cancelled");
+                    return;
+                }
+                Cmd::CancelDrag if !busy => {
+                    self.cancel_transform();
+                    self.notify("Transform cancelled");
+                    return;
+                }
+                _ if edits => self.apply_transform(),
+                _ => {}
+            }
+        }
         match cmd {
             Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::default()),
             Cmd::Open => self.ask_open(ctx),
@@ -980,6 +1013,11 @@ impl App {
                     self.dialogs.canvas_size = Some(dialogs::CanvasSize::new(d.id, d.width(), d.height()));
                 }
             }
+            Cmd::ScaleImageDialog => {
+                if let Some(d) = self.active_doc() {
+                    self.dialogs.scale_image = Some(dialogs::ScaleImage::new(d.id, d.width(), d.height()));
+                }
+            }
             Cmd::ColorSpaceDialog => {
                 if let Some(d) = self.active_doc() {
                     self.dialogs.color_space = Some(dialogs::SpaceDialog::new(d.id, &d.state.space));
@@ -1088,6 +1126,14 @@ impl App {
             self.capture_shortcut(ctx);
             return;
         }
+        // Enter puts down what the transform tool holds.
+        if self.transform_pending()
+            && self.drag.is_none()
+            && !ctx.text_edit_focused()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
+        {
+            self.apply_transform();
+        }
         // A text box keeps the keyboard, but for a few commands on command
         // keys; an open menu keeps plain keys for finding its entries.
         let typing = ctx.text_edit_focused();
@@ -1183,6 +1229,7 @@ impl App {
             Action::SwapColors => Cmd::SwapColors,
             Action::DefaultColors => Cmd::DefaultColors,
             Action::CanvasSize => Cmd::CanvasSizeDialog,
+            Action::ScaleImage => Cmd::ScaleImageDialog,
             Action::ColorSpace => Cmd::ColorSpaceDialog,
             Action::Crop => Cmd::Crop,
             Action::Trim => Cmd::Trim,
@@ -1312,6 +1359,7 @@ impl eframe::App for App {
 
         self.poll_file_results();
         self.handle_close_request(&ctx);
+        self.transform_guard();
         // Dialogs own the keyboard while they are up.
         if !self.dialogs.any_open() && self.pending_close.is_none() {
             self.shortcuts(&ctx);
@@ -1337,6 +1385,8 @@ impl eframe::App for App {
             })
             .inner;
         self.mdi_rect = area;
+        // The panels may have changed the tool, the layer or the numbers.
+        self.transform_guard();
         self.show_views(&ctx, area);
         self.show_dialogs(&ctx);
         self.run_commands(&ctx);

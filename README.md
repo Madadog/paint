@@ -16,6 +16,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
   selection; move, cut, copy and paste (to and from other programs too).
+- **Transform and scale** — a frame with handles moves, scales, turns and
+  flips the selection or a whole layer, shown live; **Image ▸ Scale Image**
+  resamples everything with a choice of methods.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
 - **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
@@ -35,7 +38,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 156 tests
+cargo test                       # 168 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -160,8 +163,46 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
 - **Select ▸ All / Deselect / Invert / Layer Contents**, and **Image ▸ Crop to
   Selection**.
 - The selection is part of undo, and follows the image when it is flipped,
-  rotated, resized or cropped. Changing only the selection does not mark the
-  image as unsaved.
+  rotated, scaled, resized or cropped. Changing only the selection does not
+  mark the image as unsaved.
+
+## Transforming and scaling
+
+The **Transform** tool (`T`) puts a frame round what is selected on the active
+layer — or round everything on it, if nothing is selected.
+
+| Drag | Does |
+|---|---|
+| inside the frame | moves it; **Shift** keeps to one direction |
+| a corner | scales both ways; **Shift** keeps the shape |
+| the middle of an edge | scales one way |
+| outside the frame | turns it about its middle; **Shift** snaps to 15° |
+
+**Alt** scales about the middle instead of the far side, and pulling a handle
+through the far side flips. The tool bar has the same things as numbers, plus
+quarter turns and mirroring. The image shows the result as you go, in every
+window that has it open.
+
+**Enter** (or **Apply**) keeps the result and **Esc** (or **Cancel**) puts
+everything back; undo while the frame is up also puts it back. Anything else
+that changes the image — another tool, a menu command, saving — keeps the
+result first, so a transform is never left half done, and it is always one
+step to undo. The selection ends up where its pixels went.
+
+- Moves, quarter turns and mirroring copy pixels exactly; nothing is blurred.
+  The frame keeps to whole pixels while it is square to the image.
+- Anything else is resampled smoothly (bilinear, from pre-shrunk copies when
+  the result is smaller, so reductions do not shimmer). **Hard pixels**
+  copies the nearest pixel instead, for pixel art.
+- However many times the frame is dragged before Enter, the pixels are
+  resampled once, from the original.
+- Layers are the size of the canvas: what is moved off it is cut away when
+  the transform is applied. (Until then it is all still there.)
+
+**Image ▸ Scale Image…** stretches or shrinks the whole image — every layer
+and the selection — to a new size in pixels or per cent, by bicubic, Lanczos,
+linear or nearest-pixel resampling. **Image ▸ Canvas Size…** changes the size
+without scaling anything.
 
 ## Colours
 
@@ -209,7 +250,7 @@ and mouse and pen gestures are fixed.
 | `I` `G` | Colour picker, fill |
 | `L` `R` `O` | Line, rectangle, ellipse — drawn with the current brush and shown as you drag; Shift constrains, and “From centre” is in the tool bar |
 | `S` `C` `F` `W` | Select box, oval, lasso, magic wand |
-| `V` `H` | Move the selection (or the whole layer), pan |
+| `V` `T` `H` | Move the selection (or the whole layer), transform it, pan |
 | `[` `]` | Smaller, larger brush |
 | `X` `D` | Swap colours, black and white |
 | Alt+click | Pick a colour while painting |
@@ -220,6 +261,7 @@ and mouse and pen gestures are fixed.
 | Ctrl+`A`, Ctrl+`D`, Ctrl+`I` | Select all, deselect, invert the selection |
 | Ctrl+`X` `C` `V` | Cut, copy, paste as a new layer |
 | Ctrl+click | Set the clone brush's source |
+| `Enter`, `Esc` | Keep, or give up, what the transform tool has done |
 | `Esc` | Abandon the stroke in progress |
 | Space+drag, middle-drag | Pan |
 | Wheel, Ctrl+Space+drag | Zoom |
@@ -329,6 +371,7 @@ src/
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, stroke path smoothing, the engines, presets
   fill.rs          bucket fill
+  resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas
   keymap.rs        what keys can do, the default keys, the user's changes
   settings.rs      the settings file
@@ -337,7 +380,8 @@ src/
   view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting
   tablet/          pen back-ends: x11.rs (XInput2), octo.rs (Wayland, Windows);
                    wayland_tests.rs (the mock compositor), sim.rs (a scripted pen)
-  app/             the egui application: canvas windows, panels, colour pickers, dialogs
+  app/             the egui application: canvas windows, panels, colour pickers,
+                   dialogs, the transform tool
 vendor/octotablet/ the pen library for Wayland and Windows, with fixes (see VENDORED.md there)
 ```
 
@@ -354,7 +398,7 @@ the format.
   the interface by themselves, so Daub looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
-- Transforms (scale, rotate) of a selection or layer, text and gradients.
+- Perspective and free distortion; text; gradients.
 - Window layout and the size of the main window are not remembered.
 - Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
   display and the pickers are sRGB (see Colour spaces). No soft-proofing, and

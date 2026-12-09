@@ -14,6 +14,7 @@ mod fill;
 mod io;
 mod keymap;
 mod projection;
+mod resample;
 mod selection;
 mod settings;
 mod tablet;

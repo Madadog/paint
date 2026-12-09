@@ -1,0 +1,849 @@
+//! The transform tool: the selected pixels, or all of a layer, moved,
+//! scaled and turned by a frame with handles.
+//!
+//! The first press takes the pixels up out of their layer; from then
+//! until Enter or Esc a *session* holds them, and the layer shows them
+//! wherever the frame currently puts them. The session ends by itself,
+//! keeping what is there, when anything else is about to change the image.
+
+use super::App;
+use super::canvas::Drag;
+use crate::document::{DocId, Document};
+use crate::resample::{Dense, Placement, Pyramid};
+use crate::selection::{self, Selection};
+use crate::tiles::{IRect, TileLayer};
+use crate::tools::Tool;
+use crate::view::{ViewTransform, paint_outline, wrap_angle};
+use eframe::egui::{self, Color32, CursorIcon, Modifiers, Pos2, Rect, RichText, Vec2, vec2};
+use std::sync::Arc;
+
+/// How near a handle the pointer has to be, in screen points.
+const GRIP: f32 = 9.0;
+
+/// What a press on or around the frame takes hold of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Handle {
+    Move,
+    Rotate,
+    /// A corner, or the middle of an edge: which side on each of the
+    /// block's own axes (-1, 0 or 1).
+    Scale {
+        x: i8,
+        y: i8,
+    },
+}
+
+const CORNERS: [(i8, i8); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
+const EDGES: [(i8, i8); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+/// Where a handle is in the document.
+fn handle_point(p: &Placement, rect: IRect, x: i8, y: i8) -> Vec2 {
+    p.to_doc(p.pivot + vec2(x as f32 * rect.width() as f32, y as f32 * rect.height() as f32) * 0.5)
+}
+
+fn inside(quad: &[Pos2; 4], p: Pos2) -> bool {
+    let mut side = 0.0f32;
+    for i in 0..4 {
+        let (a, b) = (quad[i], quad[(i + 1) % 4]);
+        let cross = (b - a).x * (p - a).y - (b - a).y * (p - a).x;
+        if cross.abs() < 1e-6 {
+            continue;
+        }
+        if side == 0.0 {
+            side = cross.signum();
+        } else if cross.signum() != side {
+            return false;
+        }
+    }
+    true
+}
+
+/// Which edge handles a frame of this size on screen has room for.
+fn edge_shown(side: (i8, i8), across: f32, down: f32) -> bool {
+    (if side.0 == 0 { across } else { down }) >= GRIP * 4.0
+}
+
+/// What a press at `at` on the screen takes hold of.
+pub fn hit(p: &Placement, rect: IRect, t: &ViewTransform, at: Pos2) -> Handle {
+    let screen = |(x, y): (i8, i8)| t.doc_to_screen(handle_point(p, rect, x, y));
+    let quad = CORNERS.map(screen);
+    let (across, down) = ((quad[1] - quad[0]).length(), (quad[3] - quad[0]).length());
+    let within = inside(&quad, at);
+    // A frame too small to hold its handles is simply moved; zooming in
+    // brings them back.
+    if within && across.max(down) < GRIP * 2.5 {
+        return Handle::Move;
+    }
+    let near = |point: Pos2| (point - at).length() <= GRIP;
+    for side in CORNERS {
+        if near(screen(side)) {
+            return Handle::Scale { x: side.0, y: side.1 };
+        }
+    }
+    for side in EDGES {
+        if edge_shown(side, across, down) && near(screen(side)) {
+            return Handle::Scale { x: side.0, y: side.1 };
+        }
+    }
+    if within { Handle::Move } else { Handle::Rotate }
+}
+
+/// The placement that dragging `handle` from `from` to `to` (places in
+/// the document) makes of the one it started with.
+pub fn dragged(handle: Handle, start: &Placement, rect: IRect, from: Vec2, to: Vec2, modifiers: Modifiers) -> Placement {
+    let mut p = *start;
+    let (w, h) = (rect.width().max(1) as f32, rect.height().max(1) as f32);
+    match handle {
+        Handle::Move => {
+            let mut d = to - from;
+            if modifiers.shift {
+                // Straight along one axis.
+                if d.x.abs() >= d.y.abs() {
+                    d.y = 0.0;
+                } else {
+                    d.x = 0.0;
+                }
+            }
+            p.center = start.center + d;
+        }
+        Handle::Rotate => {
+            let (a, b) = (from - start.center, to - start.center);
+            if a.length() > 1e-3 && b.length() > 1e-3 {
+                p.angle = wrap_angle(start.angle + b.angle() - a.angle());
+                if modifiers.shift {
+                    let step = 15f32.to_radians();
+                    p.angle = (p.angle / step).round() * step;
+                }
+            }
+        }
+        Handle::Scale { x, y } => {
+            let (ex, ey) = start.axes();
+            let s0 = start.scale;
+            let wanted = handle_point(start, rect, x, y) + (to - from);
+            // The far side stays where it is; with Alt the middle does.
+            let (fixed, reach) = if modifiers.alt { (start.center, 0.5) } else { (handle_point(start, rect, -x, -y), 1.0) };
+            let d = wanted - fixed;
+            let mut s = s0;
+            if x != 0 {
+                s.x = d.dot(ex) / (x as f32 * w * reach);
+            }
+            if y != 0 {
+                s.y = d.dot(ey) / (y as f32 * h * reach);
+            }
+            if modifiers.shift {
+                // Keep the shape: both sides by whichever changed more.
+                let (fx, fy) = (s.x / s0.x, s.y / s0.y);
+                let f = if y == 0 || (x != 0 && fx.abs() >= fy.abs()) { fx } else { fy };
+                s = s0 * f;
+            }
+            // Never thinner than a pixel, and whole pixels when square to
+            // the grid.
+            let whole = start.quarter_turns().is_some();
+            let fit = |s: f32, side: f32| {
+                let size = (s.abs() * side).max(1.0);
+                let size = if whole { size.round() } else { size };
+                (size / side).copysign(if s == 0.0 { 1.0 } else { s })
+            };
+            if x != 0 || modifiers.shift {
+                s.x = fit(s.x, w);
+            }
+            if y != 0 || modifiers.shift {
+                s.y = fit(s.y, h);
+            }
+            p.scale = s;
+            if !modifiers.alt {
+                p.center = fixed + ex * (x as f32 * w * s.x * 0.5) + ey * (y as f32 * h * s.y * 0.5);
+            }
+        }
+    }
+    p.snapped(rect)
+}
+
+/// The cursor for a handle that pulls in direction `dir` on the screen.
+fn resize_icon(dir: Vec2) -> CursorIcon {
+    // Screen y runs downwards.
+    let a = dir.y.atan2(dir.x).to_degrees().rem_euclid(180.0);
+    if !(22.5..157.5).contains(&a) {
+        CursorIcon::ResizeHorizontal
+    } else if a < 67.5 {
+        CursorIcon::ResizeNwSe
+    } else if a < 112.5 {
+        CursorIcon::ResizeVertical
+    } else {
+        CursorIcon::ResizeNeSw
+    }
+}
+
+/// The pixels a transform would take up from a document, and the box
+/// round them.
+fn lift(doc: &Document) -> Option<(TileLayer, IRect)> {
+    let layer = &doc.active_layer().pixels;
+    let pixels = match doc.selection() {
+        Some(sel) => selection::extract(layer, sel),
+        None => layer.clone(),
+    };
+    let rect = pixels.content_bounds();
+    (!rect.is_empty()).then_some((pixels, rect))
+}
+
+/// A handle being dragged.
+struct Grab {
+    handle: Handle,
+    /// The placement when the handle was taken: what the drag works from,
+    /// and goes back to if it is given up.
+    start: Placement,
+    from: Vec2,
+    to: Vec2,
+    /// The press that took the handle also began the session.
+    fresh: bool,
+}
+
+/// Pixels taken up by the transform tool and not yet put down for good.
+pub struct Session {
+    pub doc: DocId,
+    /// The layer they came from, by its id.
+    layer: u64,
+    /// The document's revision as the session left it: anything else
+    /// changing the image shows as a different one.
+    revision: u64,
+    /// The layer as it was.
+    original: TileLayer,
+    /// What stays put: the layer without what was taken up.
+    rest: TileLayer,
+    pixels: Pyramid,
+    /// The selection that was taken up with them, if it was one.
+    mask: Option<Arc<Selection>>,
+    placement: Placement,
+    /// What the layer shows now: the placement, whether in hard pixels,
+    /// and the area it touched.
+    shown: Option<(Placement, bool, IRect)>,
+    grab: Option<Grab>,
+}
+
+impl Session {
+    /// Take up what is selected on a document's active layer, or all of
+    /// the layer. Nothing if there is nothing there to take.
+    fn begin(d: &mut Document) -> Option<Session> {
+        let (lifted, rect) = lift(d)?;
+        let mask = d.selection().cloned();
+        d.checkpoint(if mask.is_some() { "Transform selection" } else { "Transform layer" });
+        let original = d.active_layer().pixels.clone();
+        let rest = match &mask {
+            Some(sel) => {
+                let mut rest = original.clone();
+                selection::erase(&mut rest, sel);
+                rest
+            }
+            None => TileLayer::new(d.width(), d.height()),
+        };
+        Some(Session {
+            doc: d.id,
+            layer: d.active_layer().id,
+            revision: d.revision(),
+            original,
+            rest,
+            pixels: Pyramid::new(rect, Dense::from_layer(&lifted, rect)),
+            mask,
+            placement: Placement::identity(rect),
+            shown: None,
+            grab: None,
+        })
+    }
+
+    /// Put the pixels down for good where the placement has them.
+    fn apply(mut self, d: &mut Document, hard: bool) {
+        // Changed by other means since: what is there now stays as it is.
+        if !self.is_live(d) {
+            return;
+        }
+        if self.placement.is_identity() {
+            return self.cancel(d);
+        }
+        self.show(d, hard);
+        // The selection goes where its pixels went.
+        if let Some(mask) = &self.mask {
+            let b = mask.bounds();
+            let moved = Pyramid::new(b, Dense::from_selection(mask, b)).place_selection(&self.placement, d.width(), d.height(), hard);
+            d.state.selection = (!moved.is_empty()).then(|| Arc::new(moved));
+        }
+    }
+
+    /// Give everything back, as if the tool had never been used.
+    fn cancel(self, d: &mut Document) {
+        if self.is_live(d) {
+            self.put_back(d);
+            d.discard_checkpoint();
+        }
+    }
+
+    fn rect(&self) -> IRect {
+        self.pixels.rect()
+    }
+
+    /// Nothing but the session has changed the image since it began.
+    fn is_live(&self, doc: &Document) -> bool {
+        doc.revision() == self.revision && doc.state.layers.iter().any(|l| l.id == self.layer)
+    }
+
+    /// Bring the layer up to date with the placement.
+    fn show(&mut self, doc: &mut Document, hard: bool) {
+        if self.shown.is_some_and(|(p, h, _)| p == self.placement && h == hard) {
+            return;
+        }
+        let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.layer) else { return };
+        // Left where it was, the block is the layer as it was. (Lifting a
+        // soft-edged selection and laying it back would thin its edge.)
+        let (pixels, touched) = if self.placement.is_identity() {
+            (self.original.clone(), self.rect())
+        } else {
+            self.pixels.place(&self.placement, &self.rest, hard)
+        };
+        layer.pixels = pixels;
+        let mut area = touched;
+        area.add(self.rect());
+        if let Some((_, _, before)) = self.shown {
+            area.add(before);
+        }
+        self.shown = Some((self.placement, hard, touched));
+        doc.damage(area);
+    }
+
+    /// Give the layer back as it was.
+    fn put_back(&self, doc: &mut Document) {
+        let Some((_, _, touched)) = self.shown else { return };
+        let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.layer) else { return };
+        layer.pixels = self.original.clone();
+        let mut area = touched;
+        area.add(self.rect());
+        doc.damage(area);
+    }
+}
+
+impl App {
+    pub(super) fn transforming(&self, doc: DocId) -> bool {
+        self.transform.as_ref().is_some_and(|s| s.doc == doc)
+    }
+
+    /// The frame the tool would start from in a document: the box round
+    /// what is selected on the active layer, or round all that is on it.
+    pub(super) fn transform_frame(&mut self, di: usize) -> Option<IRect> {
+        let d = &self.docs[di].doc;
+        // While its pixels are taken up, the layer is not what to go by.
+        if self.transforming(d.id) {
+            return None;
+        }
+        let key = (d.revision(), d.active_layer().id);
+        if let Some((k, rect)) = self.transform_frames.get(&d.id)
+            && *k == key
+        {
+            return *rect;
+        }
+        let rect = lift(d).map(|(_, rect)| rect);
+        self.transform_frames.insert(d.id, (key, rect));
+        rect
+    }
+
+    /// Take up what is selected in a document. False if there is nothing
+    /// there to take.
+    fn begin_transform(&mut self, di: usize) -> bool {
+        // One thing at a time: what was being transformed elsewhere is kept.
+        self.apply_transform();
+        let d = &mut self.docs[di].doc;
+        if !d.active_layer().visible {
+            self.notify("The active layer is hidden. Show it or pick another layer to work on.");
+            return false;
+        }
+        let Some(session) = Session::begin(d) else {
+            let selected = d.selection().is_some();
+            self.notify(if selected {
+                "Nothing on this layer is selected, so there is nothing to transform."
+            } else {
+                "This layer is empty, so there is nothing to transform."
+            });
+            return false;
+        };
+        self.transform = Some(Box::new(session));
+        true
+    }
+
+    /// A press with the tool on a canvas. True if it took hold of something.
+    pub(super) fn transform_press(&mut self, vi: usize, di: usize, canvas: Rect, pos: Pos2) -> bool {
+        let fresh = !self.transforming(self.docs[di].doc.id);
+        if fresh && !self.begin_transform(di) {
+            return false;
+        }
+        let t = self.views[vi].transform(canvas);
+        let Some(s) = self.transform.as_mut() else { return false };
+        let at = t.screen_to_doc(pos);
+        s.grab = Some(Grab { handle: hit(&s.placement, s.rect(), &t, pos), start: s.placement, from: at, to: at, fresh });
+        true
+    }
+
+    /// The pointer moved, a handle in hand.
+    pub(super) fn transform_moved(&mut self, at: Vec2) {
+        if let Some(grab) = self.transform.as_mut().and_then(|s| s.grab.as_mut()) {
+            grab.to = at;
+        }
+    }
+
+    /// Once a frame while a handle is held: follow the pointer and the
+    /// keys that change what the drag means.
+    pub(super) fn transform_drag(&mut self, di: usize, modifiers: Modifiers) {
+        let hard = self.tools.transform.hard;
+        let Some(s) = self.transform.as_mut() else { return };
+        if let Some(g) = &s.grab {
+            s.placement = dragged(g.handle, &g.start, s.pixels.rect(), g.from, g.to, modifiers);
+        }
+        if s.doc == self.docs[di].doc.id {
+            s.show(&mut self.docs[di].doc, hard);
+        }
+    }
+
+    /// The handle was let go.
+    pub(super) fn transform_release(&mut self, di: usize, modifiers: Modifiers) {
+        self.transform_drag(di, modifiers);
+        let Some(s) = self.transform.as_mut() else { return };
+        let fresh = s.grab.take().is_some_and(|g| g.fresh);
+        // A click that moved nothing leaves nothing behind.
+        if fresh && s.placement.is_identity() {
+            self.cancel_transform();
+        }
+    }
+
+    /// The drag was given up: back to how things stood when it began.
+    pub(super) fn transform_drag_cancel(&mut self) {
+        let Some(s) = self.transform.as_mut() else { return };
+        let Some(grab) = s.grab.take() else { return };
+        s.placement = grab.start;
+        if grab.fresh {
+            self.cancel_transform();
+        }
+    }
+
+    /// Put back what the tool took up, as if it had never been used.
+    pub(super) fn cancel_transform(&mut self) {
+        let Some(s) = self.transform_end() else { return };
+        if let Some(di) = self.doc_index(s.doc) {
+            s.cancel(&mut self.docs[di].doc);
+        }
+    }
+
+    /// Take the session away, whatever is to become of its pixels.
+    fn transform_end(&mut self) -> Option<Box<Session>> {
+        let s = self.transform.take()?;
+        if matches!(self.drag, Drag::Transform { .. }) {
+            self.drag = Drag::None;
+        }
+        // Where the frame starts next time has to be worked out afresh.
+        self.transform_frames.remove(&s.doc);
+        Some(s)
+    }
+
+    /// Keep what the tool has made of its pixels.
+    pub(super) fn apply_transform(&mut self) {
+        let hard = self.tools.transform.hard;
+        let Some(s) = self.transform_end() else { return };
+        if let Some(di) = self.doc_index(s.doc) {
+            s.apply(&mut self.docs[di].doc, hard);
+        }
+    }
+
+    /// Twice a frame, before anything reads the image: a session belongs
+    /// to the tool, and to the image as the tool left it.
+    pub(super) fn transform_guard(&mut self) {
+        if self.tools.tool != Tool::Transform {
+            self.transform_frames.clear();
+        }
+        let hard = self.tools.transform.hard;
+        let Some(s) = self.transform.as_mut() else { return };
+        let doc = self.docs.iter_mut().map(|e| &mut e.doc).find(|d| d.id == s.doc);
+        match doc {
+            Some(d) if s.is_live(d) => {
+                if self.tools.tool == Tool::Transform || s.grab.is_some() {
+                    s.show(d, hard);
+                } else {
+                    self.apply_transform();
+                }
+            }
+            // The image changed under it, or is gone.
+            _ => {
+                self.transform_end();
+            }
+        }
+    }
+
+    /// True while pixels are taken up and Enter or Esc would settle them.
+    pub(super) fn transform_pending(&self) -> bool {
+        self.transform.is_some()
+    }
+
+    // --------------------------------------------------------- interface
+
+    /// The tool's part of the option bar.
+    pub(super) fn transform_options(&mut self, ui: &mut egui::Ui) {
+        let Some(di) = self.active_doc_index() else { return };
+        let active = self.transforming(self.docs[di].doc.id);
+        let rect = match self.transform.as_ref() {
+            Some(s) if active => Some(s.rect()),
+            _ => self.transform_frame(di),
+        };
+        let Some(rect) = rect else {
+            ui.label(RichText::new("Nothing here to transform: the layer, or what is selected of it, is empty.").weak());
+            return;
+        };
+        let before = match self.transform.as_ref() {
+            Some(s) if active => s.placement,
+            _ => Placement::identity(rect),
+        };
+        let mut p = before;
+        let (w, h) = (rect.width().max(1) as f32, rect.height().max(1) as f32);
+        let options = &mut self.tools.transform;
+        fn field<'a>(value: &'a mut f32, speed: f64, prefix: &str, suffix: &str) -> egui::DragValue<'a> {
+            egui::DragValue::new(value).speed(speed).max_decimals(1).prefix(prefix.to_owned()).suffix(suffix.to_owned())
+        }
+
+        ui.label("Move");
+        let mut by = p.center - p.pivot;
+        let moved = ui.add(field(&mut by.x, 1.0, "x ", " px")).changed() | ui.add(field(&mut by.y, 1.0, "y ", " px")).changed();
+        if moved {
+            p.center = p.pivot + by;
+        }
+        ui.separator();
+        ui.label("Size");
+        let mut percent = p.scale * 100.0;
+        let wide = ui.add(field(&mut percent.x, 0.5, "w ", " %")).on_hover_text("Negative sizes flip").changed();
+        let high = ui.add(field(&mut percent.y, 0.5, "h ", " %")).on_hover_text("Negative sizes flip").changed();
+        ui.checkbox(&mut options.linked, "Keep shape").on_hover_text("Width and height typed here change together");
+        if wide || high {
+            // At least a pixel, either way round.
+            let keep = |s: f32, side: f32| s.abs().clamp(1.0 / side, 100.0).copysign(if s == 0.0 { 1.0 } else { s });
+            let mut s = vec2(keep(percent.x / 100.0, w), keep(percent.y / 100.0, h));
+            if options.linked && wide {
+                s.y = keep(p.scale.y * (s.x / p.scale.x).abs(), h);
+            } else if options.linked {
+                s.x = keep(p.scale.x * (s.y / p.scale.y).abs(), w);
+            }
+            p.scale = s;
+        }
+        ui.separator();
+        ui.label("Angle");
+        let mut degrees = p.angle.to_degrees();
+        if ui.add(field(&mut degrees, 0.5, "", "°")).changed() {
+            p.angle = wrap_angle(degrees.to_radians());
+        }
+        let quarter = std::f32::consts::FRAC_PI_2;
+        if ui.button("⟲").on_hover_text("A quarter turn anticlockwise").clicked() {
+            p.angle = wrap_angle(p.angle - quarter);
+        }
+        if ui.button("⟳").on_hover_text("A quarter turn clockwise").clicked() {
+            p.angle = wrap_angle(p.angle + quarter);
+        }
+        // Mirrored as seen on the canvas, whichever way the block is turned.
+        if ui.button("Flip ↔").on_hover_text("Mirror left to right").clicked() {
+            p.angle = -p.angle;
+            p.scale.x = -p.scale.x;
+        }
+        if ui.button("Flip ↕").on_hover_text("Mirror top to bottom").clicked() {
+            p.angle = -p.angle;
+            p.scale.y = -p.scale.y;
+        }
+        ui.separator();
+        ui.checkbox(&mut options.hard, "Hard pixels")
+            .on_hover_text("Copy whole pixels instead of blending between them: for pixel art, and for edges that must stay crisp");
+        ui.separator();
+        let apply = ui.add_enabled(active, egui::Button::new("Apply")).on_hover_text("Keep the result  (Enter)").clicked();
+        let cancel = ui.add_enabled(active, egui::Button::new("Cancel")).on_hover_text("Put everything back  (Esc)").clicked();
+
+        if p != before {
+            if !active && !self.begin_transform(di) {
+                return;
+            }
+            if let Some(s) = self.transform.as_mut() {
+                s.placement = p.snapped(rect);
+            }
+        } else if apply {
+            self.apply_transform();
+        } else if cancel {
+            self.cancel_transform();
+        }
+    }
+
+    /// Draw the frame and its handles over a canvas showing `doc`. Given
+    /// where the pointer is, also say which cursor suits what is under it.
+    pub(super) fn transform_overlay(
+        &self,
+        painter: &egui::Painter,
+        t: &ViewTransform,
+        doc: DocId,
+        pointer: Option<Pos2>,
+    ) -> Option<CursorIcon> {
+        let (placement, rect, held) = match self.transform.as_deref() {
+            Some(s) if s.doc == doc => (s.placement, s.rect(), s.grab.as_ref().map(|g| g.handle)),
+            _ if self.tools.tool == Tool::Transform => {
+                let rect = self.transform_frames.get(&doc)?.1?;
+                (Placement::identity(rect), rect, None)
+            }
+            _ => return None,
+        };
+        let c = placement.corners(rect);
+        paint_outline(painter, t, &[c[0], c[1], c[2], c[3], c[0]]);
+        let screen = |(x, y): (i8, i8)| t.doc_to_screen(handle_point(&placement, rect, x, y));
+        let quad = CORNERS.map(screen);
+        let (across, down) = ((quad[1] - quad[0]).length(), (quad[3] - quad[0]).length());
+        let dark = egui::Stroke::new(1.0, Color32::from_black_alpha(220));
+        let roomy = across.max(down) >= GRIP * 2.5;
+        for side in CORNERS.into_iter().chain(EDGES.into_iter().filter(|s| edge_shown(*s, across, down))) {
+            if roomy {
+                painter.rect(Rect::from_center_size(screen(side), Vec2::splat(7.0)), 1.0, Color32::WHITE, dark, egui::StrokeKind::Outside);
+            }
+        }
+        // The point everything turns about.
+        let middle = t.doc_to_screen(placement.center);
+        for (width, color) in [(3.0, Color32::from_black_alpha(160)), (1.0, Color32::WHITE)] {
+            let stroke = egui::Stroke::new(width, color);
+            painter.line_segment([middle - vec2(5.0, 0.0), middle + vec2(5.0, 0.0)], stroke);
+            painter.line_segment([middle - vec2(0.0, 5.0), middle + vec2(0.0, 5.0)], stroke);
+        }
+
+        let pointer = pointer?;
+        Some(match held.unwrap_or_else(|| hit(&placement, rect, t, pointer)) {
+            Handle::Move => CursorIcon::Move,
+            Handle::Rotate => {
+                // There is no turning cursor to ask the system for.
+                let at = pointer + vec2(14.0, 16.0);
+                let font = egui::FontId::proportional(17.0);
+                painter.text(at + vec2(1.0, 1.0), egui::Align2::CENTER_CENTER, "⟳", font.clone(), Color32::from_black_alpha(200));
+                painter.text(at, egui::Align2::CENTER_CENTER, "⟳", font, Color32::WHITE);
+                CursorIcon::Crosshair
+            }
+            Handle::Scale { x, y } => resize_icon(screen((x, y)) - middle),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Rgba;
+    use crate::view::View;
+    use eframe::egui::pos2;
+
+    const NONE: Modifiers = Modifiers::NONE;
+    const SHIFT: Modifiers = Modifiers::SHIFT;
+    const ALT: Modifiers = Modifiers::ALT;
+
+    fn close(a: Vec2, b: Vec2) -> bool {
+        (a - b).length() < 1e-3
+    }
+
+    #[test]
+    fn presses_find_the_right_handle() {
+        // A view at 2× with the document's origin at (100, 100) on screen.
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let mut view = View::new(1, 1, vec2(300.0, 200.0), 1);
+        view.zoom = 2.0;
+        view.center = vec2(150.0, 100.0);
+        let t = view.transform(canvas);
+        assert_eq!(t.doc_to_screen(vec2(0.0, 0.0)), pos2(100.0, 100.0));
+        let rect = IRect::new(50, 50, 150, 100);
+        let p = Placement::identity(rect);
+        // On screen the frame runs from (200, 200) to (400, 300).
+        assert_eq!(hit(&p, rect, &t, pos2(300.0, 250.0)), Handle::Move);
+        assert_eq!(hit(&p, rect, &t, pos2(203.0, 197.0)), Handle::Scale { x: -1, y: -1 });
+        assert_eq!(hit(&p, rect, &t, pos2(398.0, 304.0)), Handle::Scale { x: 1, y: 1 });
+        assert_eq!(hit(&p, rect, &t, pos2(300.0, 202.0)), Handle::Scale { x: 0, y: -1 });
+        assert_eq!(hit(&p, rect, &t, pos2(396.0, 250.0)), Handle::Scale { x: 1, y: 0 });
+        assert_eq!(hit(&p, rect, &t, pos2(300.0, 330.0)), Handle::Rotate);
+        assert_eq!(hit(&p, rect, &t, pos2(150.0, 150.0)), Handle::Rotate);
+        // Turned a quarter, the handles go round with it.
+        let turned = Placement { angle: std::f32::consts::FRAC_PI_2, ..p };
+        assert_eq!(hit(&turned, rect, &t, pos2(300.0, 250.0)), Handle::Move);
+        // The block's top left is now at the frame's top right: (350, 150).
+        assert_eq!(hit(&turned, rect, &t, pos2(350.0, 150.0)), Handle::Scale { x: -1, y: -1 });
+        assert_eq!(hit(&turned, rect, &t, pos2(210.0, 250.0)), Handle::Rotate);
+        // Too small on screen for handles, it is all for moving.
+        view.zoom = 0.1;
+        let t = view.transform(canvas);
+        let middle = t.doc_to_screen(p.center);
+        assert_eq!(hit(&p, rect, &t, middle + vec2(3.0, 1.0)), Handle::Move);
+    }
+
+    #[test]
+    fn dragging_handles_moves_scales_and_turns() {
+        let rect = IRect::new(50, 50, 150, 100);
+        let p = Placement::identity(rect);
+        let corner = |p: &Placement, x, y| handle_point(p, rect, x, y);
+
+        // Moving follows the pointer on whole pixels; Shift keeps to one axis.
+        let moved = dragged(Handle::Move, &p, rect, vec2(60.0, 60.0), vec2(75.4, 51.2), NONE);
+        assert_eq!(moved.center - p.center, vec2(15.0, -9.0));
+        let moved = dragged(Handle::Move, &p, rect, vec2(60.0, 60.0), vec2(75.4, 51.2), SHIFT);
+        assert_eq!(moved.center - p.center, vec2(15.0, 0.0));
+
+        // The bottom right corner pulled out: the top left stays where it is.
+        let br = Handle::Scale { x: 1, y: 1 };
+        let big = dragged(br, &p, rect, vec2(150.0, 100.0), vec2(250.0, 125.0), NONE);
+        assert_eq!(big.scale, vec2(2.0, 1.5));
+        assert!(close(corner(&big, -1, -1), vec2(50.0, 50.0)) && close(corner(&big, 1, 1), vec2(250.0, 125.0)));
+        // With Shift the shape is kept, by whichever side changed more.
+        let big = dragged(br, &p, rect, vec2(150.0, 100.0), vec2(250.0, 125.0), SHIFT);
+        assert_eq!(big.scale, vec2(2.0, 2.0));
+        assert!(close(corner(&big, -1, -1), vec2(50.0, 50.0)) && close(corner(&big, 1, 1), vec2(250.0, 150.0)));
+        // With Alt the middle stays, and both sides move.
+        let big = dragged(br, &p, rect, vec2(150.0, 100.0), vec2(170.0, 110.0), ALT);
+        assert_eq!(big.scale, vec2(1.4, 1.4));
+        assert_eq!(big.center, p.center);
+        // An edge changes one side only.
+        let wide = dragged(Handle::Scale { x: -1, y: 0 }, &p, rect, vec2(50.0, 75.0), vec2(0.0, 90.0), NONE);
+        assert_eq!(wide.scale, vec2(1.5, 1.0));
+        assert!(close(corner(&wide, 1, 1), vec2(150.0, 100.0)) && close(corner(&wide, -1, -1), vec2(0.0, 50.0)));
+        // Pulled through the far side, the block flips.
+        let flipped = dragged(Handle::Scale { x: 1, y: 0 }, &p, rect, vec2(150.0, 75.0), vec2(0.0, 75.0), NONE);
+        assert_eq!(flipped.scale, vec2(-0.5, 1.0));
+        assert!(close(corner(&flipped, 1, 0), vec2(0.0, 75.0)) && close(corner(&flipped, -1, 0), vec2(50.0, 75.0)));
+        // It never gets thinner than a pixel.
+        let thin = dragged(Handle::Scale { x: 1, y: 0 }, &p, rect, vec2(150.0, 75.0), vec2(50.2, 75.0), NONE);
+        assert_eq!(thin.scale.x * 100.0, 1.0);
+        // Sizes come out in whole pixels while the block is square to the grid.
+        let odd = dragged(br, &p, rect, vec2(150.0, 100.0), vec2(183.3, 111.7), NONE);
+        assert_eq!((odd.scale.x * 100.0, odd.scale.y * 50.0), (133.0, 62.0));
+
+        // Turning goes by the angle the pointer sweeps round the middle.
+        let from = p.center + vec2(100.0, 0.0);
+        let turned = dragged(Handle::Rotate, &p, rect, from, p.center + vec2(0.0, 100.0), NONE);
+        assert_eq!(turned.quarter_turns(), Some(1));
+        assert_eq!(turned.center, p.center);
+        let turned = dragged(Handle::Rotate, &p, rect, from, p.center + vec2(100.0, 40.0), SHIFT);
+        assert!((turned.angle.to_degrees() - 15.0).abs() < 1e-3, "{}", turned.angle.to_degrees());
+        let turned = dragged(Handle::Rotate, &p, rect, from, p.center + vec2(100.0, 40.0), NONE);
+        assert!((turned.angle.to_degrees() - 21.801).abs() < 1e-2);
+
+        // A turned block scales along its own axes.
+        let quarter = Placement { angle: std::f32::consts::FRAC_PI_2, ..p };
+        // Its right-hand side now faces down the screen.
+        let at = corner(&quarter, 1, 0);
+        assert!(close(at, p.center + vec2(0.0, 50.0)));
+        let longer = dragged(Handle::Scale { x: 1, y: 0 }, &quarter, rect, at, at + vec2(0.0, 50.0), NONE);
+        assert_eq!(longer.scale, vec2(1.5, 1.0));
+        assert!(close(corner(&longer, -1, 0), corner(&quarter, -1, 0)));
+    }
+
+    #[test]
+    fn cursors_follow_the_handles() {
+        assert_eq!(resize_icon(vec2(1.0, 0.0)), CursorIcon::ResizeHorizontal);
+        assert_eq!(resize_icon(vec2(-1.0, 0.05)), CursorIcon::ResizeHorizontal);
+        assert_eq!(resize_icon(vec2(0.0, -1.0)), CursorIcon::ResizeVertical);
+        assert_eq!(resize_icon(vec2(1.0, 1.0)), CursorIcon::ResizeNwSe);
+        assert_eq!(resize_icon(vec2(-1.0, -1.0)), CursorIcon::ResizeNwSe);
+        assert_eq!(resize_icon(vec2(1.0, -1.0)), CursorIcon::ResizeNeSw);
+    }
+
+    #[test]
+    fn a_session_moves_pixels_and_ends_as_one_undo_step() {
+        let red = Rgba::rgb(1.0, 0.0, 0.0).to_px();
+        let blue = Rgba::rgb(0.0, 0.0, 1.0).to_px();
+        let clear = crate::color::PX_ZERO;
+        let mut d = Document::new(1, "x", 300, 200, None);
+        d.active_layer_mut().pixels.fill_rect(IRect::new(20, 20, 120, 60), red);
+        d.active_layer_mut().pixels.fill_rect(IRect::new(230, 140, 250, 160), blue);
+        d.set_selection(Some(Selection::from_rect(300, 200, IRect::new(70, 0, 300, 80))), "Select");
+        d.mark_saved();
+        d.take_damage();
+        let (depth, before) = (d.undo_depth(), d.active_layer().pixels.clone());
+
+        // Taken up, nothing looks different yet.
+        let mut s = Session::begin(&mut d).unwrap();
+        assert_eq!(s.rect(), IRect::new(70, 20, 120, 60));
+        assert_eq!((d.undo_depth(), d.undo_label()), (depth + 1, Some("Transform selection")));
+        s.show(&mut d, false);
+        assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
+
+        // Moved: the selected half goes, the rest of the layer stays.
+        s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(80.0, 30.0), vec2(180.0, 90.0), NONE);
+        s.show(&mut d, false);
+        let px = |d: &Document, x, y| d.active_layer().pixels.get(x, y);
+        assert_eq!((px(&d, 30, 30), px(&d, 100, 30), px(&d, 200, 90), px(&d, 240, 150)), (red, clear, red, blue));
+        assert!(d.take_damage().rect.contains(100, 30));
+        // Moved again, it is laid out afresh from what was taken up.
+        s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(-50.0, 0.0), NONE);
+        s.show(&mut d, false);
+        assert_eq!((px(&d, 200, 90), px(&d, 150, 90), px(&d, 100, 30)), (clear, red, clear));
+        // Over what the layer keeps, it lies on top.
+        s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(80.0, 40.0), NONE);
+        s.show(&mut d, false);
+        assert_eq!((px(&d, 240, 150), px(&d, 249, 159), px(&d, 205, 125), px(&d, 195, 125)), (red, red, red, clear));
+        let placement = s.placement;
+        s.apply(&mut d, false);
+        // The selection went with its pixels, clipped to the image as it was.
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(200, 100, 300, 180));
+        assert_eq!(placement.center - placement.pivot, vec2(130.0, 100.0));
+        assert_eq!(d.undo_depth(), depth + 1);
+        assert!(d.is_modified());
+        // One step back is the image as it was, selection and all.
+        assert!(d.undo());
+        assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(70, 0, 300, 80));
+        assert!(!d.is_modified());
+        assert_eq!(px(&d, 240, 150), blue);
+        assert!(d.redo());
+        assert_eq!(px(&d, 240, 150), red);
+
+        // Given up, a session leaves no trace, and what could be redone still can.
+        assert!(d.undo());
+        let mut s = Session::begin(&mut d).unwrap();
+        s.placement = dragged(Handle::Rotate, &s.placement, s.rect(), vec2(200.0, 40.0), vec2(95.0, 150.0), NONE);
+        s.show(&mut d, false);
+        assert!(!d.active_layer().pixels.diff_rect(&before).is_empty());
+        s.cancel(&mut d);
+        assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
+        assert_eq!((d.undo_depth(), d.redo_label(), d.is_modified()), (depth, Some("Transform selection"), false));
+        // So does one that ends where it began.
+        let mut s = Session::begin(&mut d).unwrap();
+        s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(40.0, 0.0), NONE);
+        s.show(&mut d, false);
+        s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(-40.0, 0.0), NONE);
+        s.apply(&mut d, false);
+        assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
+        assert_eq!((d.undo_depth(), d.redo_label()), (depth, Some("Transform selection")));
+
+        // If the image changes by other means meanwhile, the session lets go
+        // of it rather than undo someone else's work.
+        let mut s = Session::begin(&mut d).unwrap();
+        s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(40.0, 0.0), NONE);
+        s.show(&mut d, false);
+        d.clear_layer();
+        let cleared = d.active_layer().pixels.clone();
+        assert!(!s.is_live(&d));
+        let depth = d.undo_depth();
+        s.cancel(&mut d);
+        assert!(d.active_layer().pixels.diff_rect(&cleared).is_empty());
+        assert_eq!(d.undo_depth(), depth);
+
+        // With nothing selected the whole layer turns, and nothing stays behind.
+        let mut d = Document::new(1, "x", 300, 200, None);
+        d.active_layer_mut().pixels.fill_rect(IRect::new(100, 80, 200, 100), red);
+        let mut s = Session::begin(&mut d).unwrap();
+        assert_eq!(d.undo_label(), Some("Transform layer"));
+        s.placement = Placement { angle: std::f32::consts::FRAC_PI_2, ..s.placement }.snapped(s.rect());
+        s.apply(&mut d, false);
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(140, 40, 160, 140));
+        assert!(d.selection().is_none());
+        // An empty layer gives the tool nothing to hold.
+        d.clear_layer();
+        assert!(Session::begin(&mut d).is_none());
+    }
+
+    #[test]
+    fn what_is_taken_up_is_what_is_selected() {
+        let mut d = Document::new(1, "x", 200, 100, None);
+        assert!(lift(&d).is_none());
+        d.active_layer_mut().pixels.fill_rect(IRect::new(20, 30, 120, 70), Rgba::BLACK.to_px());
+        assert_eq!(lift(&d).unwrap().1, IRect::new(20, 30, 120, 70));
+        d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(100, 0, 200, 50))), "Select");
+        let (pixels, rect) = lift(&d).unwrap();
+        assert_eq!(rect, IRect::new(100, 30, 120, 50));
+        assert_eq!((pixels.get(110, 40), pixels.get(90, 40)), (Rgba::BLACK.to_px(), crate::color::PX_ZERO));
+        d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(150, 0, 200, 20))), "Select");
+        assert!(lift(&d).is_none());
+    }
+}

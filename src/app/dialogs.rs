@@ -1,11 +1,12 @@
-//! Dialogs: new image, canvas size, colour space, unsaved changes, tablet
-//! settings, help.
+//! Dialogs: new image, image and canvas size, colour space, unsaved
+//! changes, tablet settings, help.
 
 use super::App;
 use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
 use crate::document::DocId;
 use crate::keymap::{self, Action};
+use crate::resample::Filter;
 use crate::tablet::PenButtonAction;
 use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, pos2, vec2};
 use std::path::PathBuf;
@@ -95,6 +96,30 @@ impl CanvasSize {
     }
 }
 
+/// Scaling the whole image.
+pub struct ScaleImage {
+    doc: DocId,
+    width: i32,
+    height: i32,
+    old: (i32, i32),
+    /// Width and height change together.
+    linked: bool,
+}
+
+impl ScaleImage {
+    pub fn new(doc: DocId, w: i32, h: i32) -> Self {
+        Self { doc, width: w, height: h, old: (w, h), linked: true }
+    }
+
+    /// Both sides at `factor` times the old size, as near as the limits allow.
+    fn set_factor(&mut self, factor: f64) {
+        let (w, h) = (self.old.0 as f64, self.old.1 as f64);
+        let factor = factor.min(MAX_SIDE as f64 / w.max(h)).max(1.0 / w.min(h));
+        self.width = ((w * factor).round() as i32).clamp(1, MAX_SIDE);
+        self.height = ((h * factor).round() as i32).clamp(1, MAX_SIDE);
+    }
+}
+
 /// A plain text box for a file name, for systems without a file dialog.
 pub struct PathDialog {
     /// The document to save, or `None` to open a file.
@@ -124,6 +149,7 @@ enum KeyChange {
 pub struct Dialogs {
     pub new_image: Option<NewImage>,
     pub canvas_size: Option<CanvasSize>,
+    pub scale_image: Option<ScaleImage>,
     pub color_space: Option<SpaceDialog>,
     pub path: Option<PathDialog>,
     pub error: Option<String>,
@@ -136,7 +162,12 @@ pub struct Dialogs {
 impl Dialogs {
     /// True while a dialog that takes over the keyboard is up.
     pub fn any_open(&self) -> bool {
-        self.new_image.is_some() || self.canvas_size.is_some() || self.color_space.is_some() || self.path.is_some() || self.error.is_some()
+        self.new_image.is_some()
+            || self.canvas_size.is_some()
+            || self.scale_image.is_some()
+            || self.color_space.is_some()
+            || self.path.is_some()
+            || self.error.is_some()
     }
 }
 
@@ -180,6 +211,7 @@ impl App {
     pub(super) fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.new_image_dialog(ctx);
         self.canvas_size_dialog(ctx);
+        self.scale_image_dialog(ctx);
         self.color_space_dialog(ctx);
         self.path_dialog(ctx);
         self.unsaved_dialog(ctx);
@@ -298,6 +330,82 @@ impl App {
             }
             Some(false) => {}
             None => self.dialogs.canvas_size = Some(d),
+        }
+    }
+
+    fn scale_image_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.dialogs.scale_image.take() else { return };
+        let mut result = None;
+        let mut filter = self.tools.scale_filter;
+        egui::Modal::new(egui::Id::unique("daub-scale-image")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.heading("Scale Image");
+            ui.label(
+                RichText::new(format!("Currently {} × {} px. Everything in the image is stretched or shrunk to fit.", d.old.0, d.old.1))
+                    .weak(),
+            );
+            ui.add_space(6.0);
+            let (ow, oh) = (d.old.0 as f64, d.old.1 as f64);
+            egui::Grid::new("scale-fields").num_columns(2).show(ui, |ui| {
+                ui.label("Width");
+                let w = ui.add(egui::DragValue::new(&mut d.width).range(1..=MAX_SIDE).suffix(" px").speed(4.0));
+                ui.end_row();
+                ui.label("Height");
+                let h = ui.add(egui::DragValue::new(&mut d.height).range(1..=MAX_SIDE).suffix(" px").speed(4.0));
+                ui.end_row();
+                if d.linked && w.changed() {
+                    d.height = ((d.width as f64 * oh / ow).round() as i32).clamp(1, MAX_SIDE);
+                } else if d.linked && h.changed() {
+                    d.width = ((d.height as f64 * ow / oh).round() as i32).clamp(1, MAX_SIDE);
+                }
+                ui.label("Scale");
+                let mut percent = d.width as f64 / ow * 100.0;
+                let field = egui::DragValue::new(&mut percent).range(0.1..=10000.0).suffix(" %").speed(0.5).max_decimals(1);
+                if ui.add(field).on_hover_text("Both sides, as a share of the present size").changed() {
+                    d.set_factor(percent / 100.0);
+                }
+                ui.end_row();
+            });
+            if ui.checkbox(&mut d.linked, "Keep the proportions").changed() && d.linked {
+                d.height = ((d.width as f64 * oh / ow).round() as i32).clamp(1, MAX_SIDE);
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (label, factor) in [("25%", 0.25), ("50%", 0.5), ("100%", 1.0), ("200%", 2.0), ("400%", 4.0)] {
+                    if ui.small_button(label).clicked() {
+                        d.set_factor(factor);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Method");
+                egui::ComboBox::from_id_salt("daub-scale-method").selected_text(filter.name()).show_ui(ui, |ui| {
+                    for f in Filter::ALL {
+                        ui.selectable_value(&mut filter, f, f.name()).on_hover_text(f.description());
+                    }
+                });
+            });
+            ui.label(RichText::new(filter.description()).weak().small());
+            result = confirm_row(ui, "Scale");
+        });
+        self.tools.scale_filter = filter;
+        match result {
+            Some(true) => {
+                let (w, h) = (d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE));
+                if let Some(di) = self.doc_index(d.doc)
+                    && self.docs[di].doc.scale_image(w, h, filter)
+                {
+                    let id = d.doc;
+                    self.tools.clone_source = self.tools.clone_source.filter(|(doc, _)| *doc != id);
+                    self.last_stroke_end = self.last_stroke_end.filter(|(doc, _)| *doc != id);
+                    for v in self.views.iter_mut().filter(|v| v.doc == id) {
+                        v.auto_fit = true;
+                    }
+                    self.notify(format!("Scaled to {w} × {h} px"));
+                }
+            }
+            Some(false) => {}
+            None => self.dialogs.scale_image = Some(d),
         }
     }
 
@@ -651,6 +759,8 @@ impl App {
                     ("Shift (shapes)", "Square, circle, or 15° line"),
                     ("Shift, Alt at the start of a selection", "Add to it, take from it; both intersect"),
                     ("Shift, Alt while dragging a selection", "Square or circle, from the centre"),
+                    ("Shift, Alt with the transform tool", "Keep the shape or snap; scale about the middle"),
+                    ("Enter with the transform tool", "Keep the result (the Cancel key puts everything back)"),
                 ],
             ),
             (

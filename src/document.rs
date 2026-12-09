@@ -9,6 +9,7 @@ use crate::blend::{BlendMode, blend};
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
+use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, SelectOp, Selection};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
 use std::path::PathBuf;
@@ -118,11 +119,16 @@ pub struct Document {
     pub overlay: Option<StrokeOverlay>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
+    /// What could be redone before the latest step was taken, kept in
+    /// case that step is withdrawn.
+    withdrawn: Vec<UndoEntry>,
     pub undo_limit: usize,
     damage: IRect,
     resized: bool,
     change_counter: u64,
     saved_counter: u64,
+    /// Counts every step taken, undone, redone or withdrawn.
+    revision: u64,
     next_layer_id: u64,
     next_stroke: u64,
     coalesce: Option<(u64, Instant)>,
@@ -168,11 +174,13 @@ impl Document {
             overlay: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            withdrawn: Vec::new(),
             undo_limit: 100,
             damage: IRect::EMPTY,
             resized: true,
             change_counter: 0,
             saved_counter: 0,
+            revision: 0,
             next_layer_id: 1,
             next_stroke: 1,
             coalesce: None,
@@ -274,6 +282,7 @@ impl Document {
         {
             self.coalesce = Some((key, now));
             self.change_counter += 1;
+            self.revision += 1;
             return;
         }
         let state = self.state.clone();
@@ -285,6 +294,7 @@ impl Document {
     /// one that files do not record and the image was unchanged before it.
     fn count_change(&mut self, forward: bool, quiet: bool) {
         let clean = !self.is_modified();
+        self.revision += 1;
         self.change_counter = if forward { self.change_counter.wrapping_add(1) } else { self.change_counter.wrapping_sub(1) };
         if quiet && clean {
             self.saved_counter = self.change_counter;
@@ -297,15 +307,17 @@ impl Document {
             let extra = self.undo.len() - self.undo_limit.max(1);
             self.undo.drain(..extra);
         }
-        self.redo.clear();
+        self.withdrawn = std::mem::take(&mut self.redo);
         self.count_change(true, quiet);
     }
 
     /// Drop the most recent checkpoint without restoring it (the edit it
-    /// guarded turned out to change nothing).
+    /// guarded turned out to change nothing). What could be redone before
+    /// it was taken can be redone again.
     pub fn discard_checkpoint(&mut self) {
         if let Some(entry) = self.undo.pop() {
             self.count_change(false, entry.quiet);
+            self.redo = std::mem::take(&mut self.withdrawn);
         }
     }
 
@@ -325,6 +337,7 @@ impl Document {
     pub fn undo(&mut self) -> bool {
         self.cancel_stroke();
         let Some(entry) = self.undo.pop() else { return false };
+        self.withdrawn.clear();
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.damage_between(&previous);
         self.redo.push(UndoEntry { label: entry.label, state: previous, quiet: entry.quiet });
@@ -336,6 +349,7 @@ impl Document {
     pub fn redo(&mut self) -> bool {
         self.cancel_stroke();
         let Some(entry) = self.redo.pop() else { return false };
+        self.withdrawn.clear();
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.damage_between(&previous);
         self.undo.push(UndoEntry { label: entry.label, state: previous, quiet: entry.quiet });
@@ -365,6 +379,13 @@ impl Document {
             rect.add(a.pixels.diff_rect(&b.pixels));
         }
         self.damage(rect);
+    }
+
+    /// A number that is different after every step taken, undone, redone
+    /// or withdrawn, and never comes round again: for noticing that the
+    /// image changed behind one's back.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn is_modified(&self) -> bool {
@@ -757,6 +778,18 @@ impl Document {
         self.replace_pixels(h, w, |p| p.remapped(h, w, from), |s| s.remapped(h, w, from));
     }
 
+    /// Stretch or shrink the whole image, every layer and the selection
+    /// with it, to a new size.
+    pub fn scale_image(&mut self, w: i32, h: i32, filter: Filter) -> bool {
+        let (w, h) = (w.max(1), h.max(1));
+        if (w, h) == (self.state.width, self.state.height) {
+            return false;
+        }
+        self.checkpoint("Scale image");
+        self.replace_pixels(w, h, |p| resample::scale_layer(p, w, h, filter), |s| resample::scale_selection(s, w, h, filter));
+        true
+    }
+
     /// Crop the canvas to the bounding box of everything drawn.
     pub fn trim_to_content(&mut self) -> bool {
         let mut b = IRect::EMPTY;
@@ -872,6 +905,35 @@ mod tests {
         }
         assert_eq!(d.undo_depth(), 3);
         assert_eq!(d.undo_label(), Some("step 9"));
+    }
+
+    #[test]
+    fn a_withdrawn_step_gives_redo_back() {
+        let mut d = Document::new(1, "x", 64, 64, None);
+        d.checkpoint("one");
+        d.active_layer_mut().pixels.put(1, 1, red().to_px());
+        d.checkpoint("two");
+        d.active_layer_mut().pixels.put(2, 2, red().to_px());
+        assert!(d.undo());
+        assert_eq!(d.redo_label(), Some("two"));
+        // A step begun and given up (a click with the move tool, say).
+        let before = d.revision();
+        d.mark_saved();
+        d.checkpoint("nothing");
+        assert_eq!(d.redo_label(), None);
+        assert!(d.is_modified());
+        d.discard_checkpoint();
+        assert_eq!((d.redo_label(), d.undo_label(), d.is_modified()), (Some("two"), Some("one"), false));
+        // Even so, something happened.
+        assert_ne!(d.revision(), before);
+        assert!(d.redo());
+        assert_eq!(d.active_layer().pixels.get(2, 2), red().to_px());
+        // A step that stays takes redo away for good.
+        assert!(d.undo());
+        d.checkpoint("three");
+        d.checkpoint("four");
+        d.discard_checkpoint();
+        assert_eq!((d.redo_label(), d.undo_label()), (None, Some("three")));
     }
 
     #[test]
@@ -1147,5 +1209,31 @@ mod tests {
         while d.undo() {}
         assert_eq!((d.width(), d.height()), (100, 60));
         assert_eq!(d.active_layer().pixels.get(10, 20), red().to_px());
+    }
+
+    #[test]
+    fn scaling_the_image_takes_layers_and_selection_along() {
+        let mut d = Document::new(1, "x", 200, 100, Some(Rgba::WHITE));
+        d.active_layer_mut().pixels.fill_rect(IRect::new(40, 20, 100, 60), red().to_px());
+        d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(40, 20, 100, 60))), "Select");
+        d.take_damage();
+        let before = d.revision();
+        assert!(!d.scale_image(200, 100, Filter::Cubic));
+        assert_eq!(d.revision(), before);
+        assert!(d.scale_image(400, 300, Filter::Cubic));
+        assert_ne!(d.revision(), before);
+        assert_eq!((d.width(), d.height()), (400, 300));
+        assert!(d.take_damage().resized);
+        assert_eq!(d.undo_label(), Some("Scale image"));
+        assert_eq!(d.state.layers[0].pixels.get(399, 299), Rgba::WHITE.to_px());
+        assert_eq!(d.active_layer().pixels.get(140, 120), red().to_px());
+        assert_eq!(d.active_layer().pixels.get(40, 120), PX_ZERO);
+        let sel = d.selection().unwrap();
+        assert_eq!((sel.width(), sel.height()), (400, 300));
+        assert_eq!((sel.get(140, 120), sel.get(40, 120)), (255, 0));
+        assert!(d.undo());
+        assert_eq!((d.width(), d.height()), (200, 100));
+        assert_eq!(d.active_layer().pixels.get(70, 40), red().to_px());
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(40, 20, 100, 60));
     }
 }

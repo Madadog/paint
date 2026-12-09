@@ -10,8 +10,9 @@ use crate::app::colors::Selector;
 use crate::brush::Brush;
 use crate::color::Model;
 use crate::fill::FillOptions;
+use crate::resample::Filter;
 use crate::tablet::{PenButtonAction, PressureCurve};
-use crate::tools::SelectOptions;
+use crate::tools::{SelectOptions, TransformOptions};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -67,13 +68,23 @@ impl Default for Colors {
 pub struct Tools {
     pub fill: FillOptions,
     pub select: SelectOptions,
+    pub transform: TransformOptions,
     pub pick_from_all_layers: bool,
     pub shapes_from_centre: bool,
+    /// How Scale Image works out the new pixels.
+    pub scale_filter: Filter,
 }
 
 impl Default for Tools {
     fn default() -> Self {
-        Self { fill: FillOptions::default(), select: SelectOptions::default(), pick_from_all_layers: true, shapes_from_centre: false }
+        Self {
+            fill: FillOptions::default(),
+            select: SelectOptions::default(),
+            transform: TransformOptions::default(),
+            pick_from_all_layers: true,
+            shapes_from_centre: false,
+            scale_filter: Filter::Cubic,
+        }
     }
 }
 
