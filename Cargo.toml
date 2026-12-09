@@ -25,6 +25,8 @@ image = { version = "0.25", default-features = false, features = [
     "qoi",
 ] }
 rayon = "1.10"
+# Colour management: ICC profiles and conversions between colour spaces.
+moxcms = "0.8"
 rfd = "0.18"
 pollster = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }

@@ -18,6 +18,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   selection; move, cut, copy and paste (to and from other programs too).
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
+- **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
+  ProPhoto RGB, linear light, or whatever ICC profile its file came with; it
+  can be converted to another, and the profile goes back out with the file.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
 - Layers with 18 blend modes, opacity and alpha lock; unlimited-feeling undo
@@ -32,7 +35,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 146 tests
+cargo test                       # 156 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -249,6 +252,62 @@ curve and button assignments, and the recently used files (**File ▸ Open
 Recent**). It is plain JSON and safe to edit or delete; a part Daub cannot
 make sense of is ignored rather than taking the rest with it.
 
+## Colour spaces
+
+Every image is in one RGB colour space, which says what its numbers mean. It
+is shown in the status bar; clicking it there, or **Image ▸ Colour Space…**,
+changes it. **File ▸ New** offers the same choice for a new image.
+
+| Space | For |
+|---|---|
+| sRGB | The web, and most screens and files. The default |
+| Display P3 | Recent phones and laptops: more saturated reds and greens |
+| Adobe RGB (1998) | Photography and print work: more greens and cyans |
+| Rec. 2020 | Ultra-high-definition video |
+| ProPhoto RGB | Photographs that will be converted later; wider than any screen |
+| sRGB (linear light) | sRGB's colours with numbers proportional to light, so brushes, blending and blurring mix the way light does |
+
+Changing the space is one of two different things:
+
+- **Convert** keeps how the image looks and changes its numbers. Going to a
+  smaller space, colours it cannot hold become the nearest it can. Layers are
+  converted one at a time, so where layers with blend modes or partial
+  opacity overlap, the result can shift slightly; flatten first if that
+  matters.
+- **Assign** keeps the numbers and changes how the image looks. This is for
+  an image that came without a profile, or with the wrong one.
+
+Both are single undo steps. The dialog also reads any `.icc` / `.icm` file
+with an RGB profile that can be converted both to and from.
+
+Opening a file takes its embedded ICC profile as the image's space (a profile
+that amounts to sRGB or one of the others above is recognised as such, however
+it was written). Saving puts the profile back:
+
+| Saved as | An image that is not in sRGB goes out as |
+|---|---|
+| PNG, TIFF | 16 bits per channel with its profile |
+| JPEG, WebP | 8 bits with its profile; linear-light images are converted to sRGB instead, since 8 bits cannot hold them without banding |
+| OpenRaster | every layer at 16 bits with the profile; the merged preview inside is sRGB |
+| BMP, TGA, GIF, QOI | converted to sRGB, as these have no place for a profile |
+
+sRGB images are written exactly as before, 8 bits and no profile.
+
+What to know about it:
+
+- The screen is taken to be sRGB: images are converted to sRGB to be shown,
+  so on a wide-gamut monitor colours beyond sRGB are still shown clipped.
+  They are kept in the image and in the files.
+- The colour pickers are sRGB. A colour you pick is converted into the
+  image's space when it is painted, and the eyedropper brings colours back
+  the other way, so the same swatch looks the same in every image; colours
+  outside sRGB can be opened, kept and converted but not picked.
+- Copy and paste between images of different spaces converts the pixels;
+  other programs are handed sRGB.
+- Profiles that are not RGB (grey, CMYK) and device-only profiles are not
+  painted in: a device profile's pixels are converted to sRGB on opening, and
+  otherwise the file is read as sRGB, with a notice either way.
+
 ## Files
 
 Saving picks the format from the file name. Only `.ora` keeps layers; the
@@ -262,6 +321,7 @@ changes asks first.
 src/
   main.rs          command line, window set-up
   color.rs         pixel formats, colour models (HSV, HSL, OKLCH, CMYK), RNG
+  colorspace.rs    document colour spaces: ICC profiles and conversions (via moxcms)
   tiles.rs         sparse copy-on-write tile layers (64×64, 16-bit premultiplied)
   blend.rs         blend modes
   composite.rs     layer stack → display pixels at any level of detail
@@ -272,7 +332,7 @@ src/
   tools.rs         tools, shape construction, selection areas
   keymap.rs        what keys can do, the default keys, the user's changes
   settings.rs      the settings file
-  io.rs            flat image formats and OpenRaster
+  io.rs            flat image formats and OpenRaster, with their colour profiles
   projection.rs    per-image GPU texture pyramid, refreshed only where pixels changed
   view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting
   tablet/          pen back-ends: x11.rs (XInput2), octo.rs (Wayland, Windows);
@@ -296,7 +356,10 @@ the format.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Transforms (scale, rotate) of a selection or layer, text and gradients.
 - Window layout and the size of the main window are not remembered.
-- Colour management: pixels are treated as sRGB throughout.
+- Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
+  display and the pickers are sRGB (see Colour spaces). No soft-proofing, and
+  no grey or CMYK images.
+- Files are saved at 8 bits per channel unless the image is outside sRGB.
 
 ## Licence
 

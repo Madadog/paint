@@ -7,6 +7,7 @@
 
 use crate::blend::{BlendMode, blend};
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
+use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
 use crate::selection::{self, MaskTile, SelectOp, Selection};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
@@ -38,6 +39,8 @@ pub struct DocState {
     pub active: usize,
     /// Where edits may land; `None` means anywhere.
     pub selection: Option<Arc<Selection>>,
+    /// What the numbers in the pixels mean.
+    pub space: ColorSpace,
 }
 
 impl DocState {
@@ -46,11 +49,13 @@ impl DocState {
     }
 }
 
-/// Pixels lifted out of an image, and where their top-left corner was.
+/// Pixels lifted out of an image, where their top-left corner was, and
+/// the colour space they are in.
 #[derive(Clone)]
 pub struct Clip {
     pub pixels: TileLayer,
     pub origin: [i32; 2],
+    pub space: ColorSpace,
 }
 
 /// How the stroke buffer combines with its layer.
@@ -124,14 +129,21 @@ pub struct Document {
 }
 
 impl Document {
-    /// A new document with an optional filled background layer and an empty
-    /// paint layer on top.
+    /// A new sRGB document with an optional filled background layer and an
+    /// empty paint layer on top.
     pub fn new(id: DocId, name: impl Into<String>, width: i32, height: i32, background: Option<Rgba>) -> Self {
+        Self::new_in(id, name, width, height, background, ColorSpace::srgb())
+    }
+
+    /// Like [`Self::new`], in a colour space of choice. The background is
+    /// given as the colour pickers give colours, in sRGB.
+    pub fn new_in(id: DocId, name: impl Into<String>, width: i32, height: i32, background: Option<Rgba>, space: ColorSpace) -> Self {
         let (width, height) = (width.max(1), height.max(1));
         let mut doc = Self::empty(id, name, width, height);
+        doc.state.space = space;
         if let Some(bg) = background {
             let mut pixels = TileLayer::new(width, height);
-            pixels.fill(bg.to_px());
+            pixels.fill(doc.state.space.color_from_srgb(bg).to_px());
             doc.push_layer("Background", pixels);
         }
         doc.push_layer("Layer 1", TileLayer::new(width, height));
@@ -145,7 +157,14 @@ impl Document {
             id,
             name: name.into(),
             path: None,
-            state: DocState { width: width.max(1), height: height.max(1), layers: Vec::new(), active: 0, selection: None },
+            state: DocState {
+                width: width.max(1),
+                height: height.max(1),
+                layers: Vec::new(),
+                active: 0,
+                selection: None,
+                space: ColorSpace::srgb(),
+            },
             overlay: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -333,7 +352,7 @@ impl Document {
             self.damage = self.bounds();
             return;
         }
-        if new.layers.len() != old.layers.len() {
+        if new.layers.len() != old.layers.len() || new.space != old.space {
             self.damage_all();
             return;
         }
@@ -533,9 +552,11 @@ impl Document {
         }
     }
 
-    /// Fill the active layer, or just the selected part of it.
+    /// Fill the active layer, or just the selected part of it, with a
+    /// colour given in sRGB.
     pub fn fill_layer(&mut self, color: Rgba) {
         self.checkpoint(if self.state.selection.is_some() { "Fill selection" } else { "Fill layer" });
+        let color = self.state.space.color_from_srgb(color);
         let lock = self.active_layer().alpha_lock;
         if let Some(sel) = self.state.selection.clone() {
             let changed = selection::fill(&mut self.active_layer_mut().pixels, &sel, color, lock);
@@ -640,7 +661,7 @@ impl Document {
         if b.is_empty() {
             return None;
         }
-        Some(Clip { pixels: lifted.shifted(b.width(), b.height(), -b.x0, -b.y0), origin: [b.x0, b.y0] })
+        Some(Clip { pixels: lifted.shifted(b.width(), b.height(), -b.x0, -b.y0), origin: [b.x0, b.y0], space: self.state.space.clone() })
     }
 
     /// Like [`Self::copy`], and remove the pixels from the layer.
@@ -675,7 +696,11 @@ impl Document {
             .find(|name| self.state.layers.iter().all(|l| l.name != *name))
             .unwrap();
         let mut layer = self.fresh_layer(name);
-        layer.pixels = clip.pixels.shifted(w, h, x, y);
+        // Pixels from an image in another colour space keep their look.
+        layer.pixels = match clip.space.converter_to(&self.state.space) {
+            Some(convert) => convert.layer(&clip.pixels).shifted(w, h, x, y),
+            None => clip.pixels.shifted(w, h, x, y),
+        };
         let at = (self.state.active + 1).min(self.state.layers.len());
         self.state.layers.insert(at, layer);
         self.state.active = at;
@@ -752,6 +777,36 @@ impl Document {
             return false;
         }
         self.reframe("Crop to selection", b.width(), b.height(), -b.x0, -b.y0);
+        true
+    }
+
+    // ----- colour space -------------------------------------------------
+
+    /// Say the pixels are in another colour space than was thought. Their
+    /// numbers stay as they are, so the image changes its look.
+    pub fn assign_space(&mut self, space: ColorSpace) -> bool {
+        if space == self.state.space {
+            return false;
+        }
+        self.checkpoint(format!("Assign {}", space.name()));
+        self.state.space = space;
+        self.damage_all();
+        true
+    }
+
+    /// Move the image into another colour space, changing the numbers so
+    /// that it keeps its look as far as the new space can hold it. Each
+    /// layer is converted on its own, so layers that are blended other than
+    /// normally, or are partly transparent, can come out slightly different
+    /// where they overlap.
+    pub fn convert_space(&mut self, space: ColorSpace) -> bool {
+        let Some(convert) = self.state.space.converter_to(&space) else { return false };
+        self.checkpoint(format!("Convert to {}", space.name()));
+        for layer in &mut self.state.layers {
+            layer.pixels = convert.layer(&layer.pixels);
+        }
+        self.state.space = space;
+        self.damage_all();
         true
     }
 
@@ -969,6 +1024,61 @@ mod tests {
         d.active_layer_mut().pixels.fill_rect(IRect::new(5, 5, 50, 20), red().to_px());
         assert!(d.select_layer_content());
         assert_eq!(d.selection().unwrap().bounds(), IRect::new(5, 5, 50, 20));
+    }
+
+    #[test]
+    fn colour_spaces_convert_assign_and_undo() {
+        use crate::colorspace::Standard;
+        let p3 = ColorSpace::standard(Standard::DisplayP3);
+        let mut d = Document::new(1, "x", 200, 100, Some(Rgba::WHITE));
+        assert!(d.state.space.is_srgb());
+        d.fill_layer(red());
+        d.take_damage();
+        assert!(!d.convert_space(ColorSpace::srgb()) && !d.assign_space(ColorSpace::srgb()), "nothing to do");
+
+        // Converting changes the numbers and keeps the look.
+        assert!(d.convert_space(p3.clone()));
+        assert_eq!(d.undo_label(), Some("Convert to Display P3"));
+        assert_eq!(d.take_damage().rect, d.bounds());
+        let stored = d.active_layer().pixels.get(5, 5);
+        assert_eq!(stored, p3.color_from_srgb(red()).to_px());
+        assert_ne!(stored, red().to_px());
+        assert_eq!(d.state.layers[0].pixels.get(5, 5), Rgba::WHITE.to_px(), "white is white in both");
+        let shown = p3.color_to_srgb(Rgba::from_premul(sample_merged(d.source(), 5, 5)));
+        assert!((shown.r - 1.0).abs() < 1e-3 && shown.g < 1e-3 && shown.b < 1e-3, "{shown:?}");
+
+        // Colours given to the document are sRGB whatever space it is in.
+        d.fill_layer(Rgba::rgb(0.0, 1.0, 0.0));
+        assert_eq!(d.active_layer().pixels.get(5, 5), p3.color_from_srgb(Rgba::rgb(0.0, 1.0, 0.0)).to_px());
+        d.undo();
+
+        // Assigning keeps the numbers and changes the look.
+        assert!(d.assign_space(ColorSpace::srgb()));
+        assert_eq!(d.active_layer().pixels.get(5, 5), stored);
+        d.undo();
+        assert_eq!(d.state.space, p3);
+        d.take_damage();
+        d.undo();
+        assert!(d.state.space.is_srgb());
+        assert_eq!(d.active_layer().pixels.get(5, 5), red().to_px());
+        assert_eq!(d.take_damage().rect, d.bounds(), "the whole image is shown anew");
+        d.redo();
+        assert_eq!(d.state.space, p3);
+
+        // Copies remember their space and are converted where they land.
+        let clip = d.copy().unwrap();
+        assert_eq!(clip.space, p3);
+        let mut plain = Document::new(2, "y", 200, 100, None);
+        plain.paste(&clip);
+        let pasted = plain.active_layer().pixels.get(5, 5);
+        assert!(pasted[0] >= 65500 && pasted[1] <= 40 && pasted[2] <= 40, "{pasted:?}");
+        d.paste(&clip);
+        assert_eq!(d.active_layer().pixels.get(5, 5), stored, "untouched between images of one space");
+
+        // New images are made in the space asked for.
+        let wide = Document::new_in(3, "z", 64, 64, Some(red()), p3.clone());
+        assert_eq!(wide.state.space, p3);
+        assert_eq!(wide.state.layers[0].pixels.get(1, 1), stored);
     }
 
     #[test]

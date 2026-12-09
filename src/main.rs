@@ -7,6 +7,7 @@ mod app;
 mod blend;
 mod brush;
 mod color;
+mod colorspace;
 mod composite;
 mod document;
 mod fill;

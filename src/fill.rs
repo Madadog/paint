@@ -181,9 +181,11 @@ pub fn apply_mask(layer: &mut TileLayer, rect: IRect, mask: &[u8], color: Rgba, 
     layer.compact(rect);
 }
 
-/// Fill from a document position on the active layer. Returns false if
-/// nothing was filled (and no undo step was recorded).
+/// Fill from a document position on the active layer with a colour given
+/// in sRGB. Returns false if nothing was filled (and no undo step was
+/// recorded).
 pub fn bucket_fill(doc: &mut Document, x: i32, y: i32, color: Rgba, opt: FillOptions) -> bool {
+    let color = doc.state.space.color_from_srgb(color);
     let merged;
     let reference = if opt.sample_merged {
         merged = flatten_to_layer(doc.source());

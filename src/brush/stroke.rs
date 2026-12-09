@@ -11,6 +11,7 @@ use eframe::egui::Vec2;
 
 pub struct StrokeParams {
     pub brush: Brush,
+    /// As the colour pickers give it, in sRGB.
     pub color: Rgba,
     /// Screen points per document pixel, for speed-sensitive dynamics.
     pub zoom: f32,
@@ -49,6 +50,8 @@ impl Stroke {
         let mode = if erase { StrokeMode::Erase } else { StrokeMode::Paint(brush.blend) };
         let label = if erase { "Erase" } else { brush.engine.name() };
         let id = doc.begin_stroke(mode, if direct { 1.0 } else { brush.opacity }, label);
+        // Paint goes down in the numbers of the document's colour space.
+        let color = doc.state.space.color_from_srgb(color);
         let snapshot = doc.active_layer().pixels.clone();
         let clone_offset = clone_source.map_or([0, 0], |src| {
             let d = src - first.pos;
@@ -246,6 +249,26 @@ mod tests {
             // After undo every tile is the original again.
             assert!(doc.active_layer().pixels.diff_rect(&before).is_empty(), "{}", brush.name);
         }
+    }
+
+    #[test]
+    fn paint_and_fill_go_down_in_the_images_colour_space() {
+        use crate::colorspace::{ColorSpace, Standard};
+        let p3 = ColorSpace::standard(Standard::DisplayP3);
+        let red = Rgba::rgb(1.0, 0.0, 0.0);
+        let mut doc = Document::new_in(1, "t", 300, 200, Some(Rgba::WHITE), p3.clone());
+        let hard = presets::all().into_iter().find(|b| b.name == "Hard round").unwrap();
+        let line: Vec<RawSample> = (0..40).map(|i| RawSample::new(40.0 + i as f32 * 5.0, 100.0, 1.0, i as f64 * 0.01)).collect();
+        paint_path(&mut doc, StrokeParams { color: red, ..params(hard) }, &line);
+        // The picker's sRGB red is written as Display P3 writes that red...
+        let stored = doc.active_layer().pixels.get(150, 100);
+        assert_eq!(stored, p3.color_from_srgb(red).to_px());
+        // ...and reads back as the red that was picked.
+        let seen = p3.color_to_srgb(Rgba::from_premul(sample_merged(doc.source(), 150, 100)));
+        assert!((seen.r - 1.0).abs() < 1e-3 && seen.g < 1e-3 && seen.b < 1e-3, "{seen:?}");
+        // The bucket does the same.
+        assert!(crate::fill::bucket_fill(&mut doc, 5, 5, red, crate::fill::FillOptions::default()));
+        assert_eq!(doc.active_layer().pixels.get(5, 5), stored);
     }
 
     #[test]

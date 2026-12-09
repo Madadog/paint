@@ -1,0 +1,587 @@
+//! Colour spaces: what the red, green and blue numbers of an image mean.
+//!
+//! Every document works in one RGB colour space, described by an ICC
+//! profile. Its pixels are stored and blended in that space. They are
+//! converted to sRGB to be shown, and the colours chosen in the pickers,
+//! which are sRGB, are converted into it to be painted with.
+
+use crate::color::{Pf, Px, Rgba};
+use crate::tiles::{TileData, TileLayer};
+use moxcms::{
+    ColorProfile, DataColorSpace, Layout, LocalizableString, ProfileText, ToneReprCurve, Transform16BitExecutor, TransformOptions,
+};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+/// The colour spaces Daub can make itself. Others come embedded in files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Standard {
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    Rec2020,
+    ProPhoto,
+    LinearSrgb,
+}
+
+impl Standard {
+    pub const ALL: [Standard; 6] =
+        [Standard::Srgb, Standard::DisplayP3, Standard::AdobeRgb, Standard::Rec2020, Standard::ProPhoto, Standard::LinearSrgb];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Standard::Srgb => "sRGB",
+            Standard::DisplayP3 => "Display P3",
+            Standard::AdobeRgb => "Adobe RGB (1998)",
+            Standard::Rec2020 => "Rec. 2020",
+            Standard::ProPhoto => "ProPhoto RGB",
+            Standard::LinearSrgb => "sRGB (linear light)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Standard::Srgb => "The space of the web and of most screens and files. The safe choice.",
+            Standard::DisplayP3 => "Wider than sRGB, mostly in reds and greens. What recent phones and laptops show.",
+            Standard::AdobeRgb => "Wider than sRGB in greens and cyans. Common in photography and print work.",
+            Standard::Rec2020 => "The very wide space of ultra-high-definition video.",
+            Standard::ProPhoto => "Wider than any screen. For photographs that will be converted later.",
+            Standard::LinearSrgb => "sRGB's colours with numbers proportional to light, so paint mixes the way light does.",
+        }
+    }
+
+    fn index(self) -> usize {
+        Standard::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    fn profile(self) -> ColorProfile {
+        match self {
+            Standard::Srgb => ColorProfile::new_srgb(),
+            Standard::DisplayP3 => ColorProfile::new_display_p3(),
+            Standard::AdobeRgb => ColorProfile::new_adobe_rgb(),
+            Standard::Rec2020 => ColorProfile::new_bt2020(),
+            Standard::ProPhoto => ColorProfile::new_pro_photo_rgb(),
+            Standard::LinearSrgb => {
+                let mut p = ColorProfile::new_srgb();
+                // An empty curve is the identity.
+                let curve = ToneReprCurve::Lut(Vec::new());
+                p.red_trc = Some(curve.clone());
+                p.green_trc = Some(curve.clone());
+                p.blue_trc = Some(curve);
+                p.cicp = None;
+                p.description = Some(ProfileText::Localizable(vec![LocalizableString::new(
+                    "en".to_owned(),
+                    "US".to_owned(),
+                    "sRGB (linear light)".to_owned(),
+                )]));
+                p
+            }
+        }
+    }
+}
+
+/// Pixels handed to a transform at a time.
+const CHUNK: usize = 4096;
+
+/// A conversion of colours from one space to another. Colours the
+/// destination cannot hold are clipped to the nearest it can.
+#[derive(Clone)]
+pub struct Converter(Arc<Transform16BitExecutor>);
+
+impl Converter {
+    fn new(from: &ColorProfile, to: &ColorProfile) -> Result<Converter, String> {
+        // Floating point inside: the fixed-point paths are made for 8-bit data.
+        let options = TransformOptions { prefer_fixed_point: false, ..Default::default() };
+        from.create_transform_16bit(Layout::Rgba, to, Layout::Rgba, options).map(Converter).map_err(|e| e.to_string())
+    }
+
+    /// Convert straight-alpha (not premultiplied) 16-bit RGBA. Alpha is
+    /// carried over unchanged.
+    pub fn straight(&self, src: &[u16], dst: &mut [u16]) {
+        debug_assert!(src.len() == dst.len() && src.len().is_multiple_of(4));
+        if self.0.transform(src, dst).is_err() {
+            dst.copy_from_slice(src);
+        }
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            d[3] = s[3];
+        }
+    }
+
+    /// Convert one colour.
+    pub fn rgba(&self, c: Rgba) -> Rgba {
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+        let src = [q(c.r), q(c.g), q(c.b), 65535];
+        let mut dst = [0u16; 4];
+        self.straight(&src, &mut dst);
+        Rgba { r: dst[0] as f32 / 65535.0, g: dst[1] as f32 / 65535.0, b: dst[2] as f32 / 65535.0, a: c.a }
+    }
+
+    /// Convert stored (premultiplied) pixels where they lie.
+    pub fn pixels(&self, px: &mut [Px]) {
+        let mut src = vec![0u16; CHUNK.min(px.len()) * 4];
+        let mut dst = vec![0u16; src.len()];
+        for block in px.chunks_mut(CHUNK) {
+            let n = block.len() * 4;
+            let mut any = false;
+            for (s, p) in src.chunks_exact_mut(4).zip(block.iter()) {
+                let a = p[3] as u32;
+                if a == 0 {
+                    s.fill(0);
+                } else if a == 65535 {
+                    s.copy_from_slice(p);
+                    any = true;
+                } else {
+                    let un = |c: u16| ((c as u32 * 65535 + a / 2) / a).min(65535) as u16;
+                    s.copy_from_slice(&[un(p[0]), un(p[1]), un(p[2]), 65535]);
+                    any = true;
+                }
+            }
+            if !any {
+                continue;
+            }
+            self.straight(&src[..n], &mut dst[..n]);
+            for (p, d) in block.iter_mut().zip(dst.chunks_exact(4)) {
+                let a = p[3] as u32;
+                if a == 65535 {
+                    *p = [d[0], d[1], d[2], 65535];
+                } else if a != 0 {
+                    let pm = |c: u16| ((c as u32 * a + 32767) / 65535) as u16;
+                    *p = [pm(d[0]), pm(d[1]), pm(d[2]), p[3]];
+                }
+            }
+        }
+    }
+
+    /// Convert working (premultiplied, floating-point) pixels where they lie.
+    pub fn floats(&self, px: &mut [Pf]) {
+        let mut src = vec![0u16; CHUNK.min(px.len()) * 4];
+        let mut dst = vec![0u16; src.len()];
+        for block in px.chunks_mut(CHUNK) {
+            let n = block.len() * 4;
+            let mut any = false;
+            for (s, p) in src.chunks_exact_mut(4).zip(block.iter()) {
+                if p[3] <= 0.0 {
+                    s.fill(0);
+                    continue;
+                }
+                any = true;
+                let k = 65535.0 / p[3];
+                // `as` saturates, which clamps whatever blending overshot.
+                s.copy_from_slice(&[(p[0] * k + 0.5) as u16, (p[1] * k + 0.5) as u16, (p[2] * k + 0.5) as u16, 65535]);
+            }
+            if !any {
+                continue;
+            }
+            self.straight(&src[..n], &mut dst[..n]);
+            for (p, d) in block.iter_mut().zip(dst.chunks_exact(4)) {
+                if p[3] > 0.0 {
+                    let k = p[3] / 65535.0;
+                    *p = [d[0] as f32 * k, d[1] as f32 * k, d[2] as f32 * k, p[3]];
+                }
+            }
+        }
+    }
+
+    /// A converted copy of a layer. Tiles the layer shares (a filled
+    /// background is one tile repeated) are converted once and stay shared.
+    pub fn layer(&self, layer: &TileLayer) -> TileLayer {
+        let mut unique: HashMap<*const TileData, Arc<TileData>> = HashMap::new();
+        for ty in 0..layer.tiles_high() {
+            for tx in 0..layer.tiles_wide() {
+                if let Some(tile) = layer.tile_arc(tx, ty) {
+                    unique.entry(Arc::as_ptr(tile)).or_insert_with(|| tile.clone());
+                }
+            }
+        }
+        let sources: Vec<Arc<TileData>> = unique.into_values().collect();
+        let converted: HashMap<*const TileData, Arc<TileData>> = sources
+            .par_iter()
+            .map(|tile| {
+                let mut out = Box::new(**tile);
+                self.pixels(&mut out[..]);
+                (Arc::as_ptr(tile) as usize, Arc::<TileData>::from(out))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(key, tile)| (key as *const TileData, tile))
+            .collect();
+        let mut out = TileLayer::new(layer.width(), layer.height());
+        for ty in 0..layer.tiles_high() {
+            for tx in 0..layer.tiles_wide() {
+                if let Some(tile) = layer.tile_arc(tx, ty) {
+                    out.set_tile(tx, ty, converted.get(&Arc::as_ptr(tile)).cloned());
+                }
+            }
+        }
+        out
+    }
+}
+
+struct Inner {
+    name: String,
+    standard: Option<Standard>,
+    profile: ColorProfile,
+    /// The profile as it goes into files.
+    icc: Vec<u8>,
+    to_srgb: Option<Converter>,
+    from_srgb: Option<Converter>,
+    linear: bool,
+}
+
+/// An RGB colour space. Cheap to clone and to compare.
+#[derive(Clone)]
+pub struct ColorSpace(Arc<Inner>);
+
+impl std::fmt::Debug for ColorSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ColorSpace({})", self.0.name)
+    }
+}
+
+impl PartialEq for ColorSpace {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || (self.0.standard.is_some() && self.0.standard == other.0.standard) || self.0.icc == other.0.icc
+    }
+}
+
+impl Default for ColorSpace {
+    fn default() -> Self {
+        Self::srgb()
+    }
+}
+
+/// How far apart, in 16-bit steps of linear light, two profiles may put a
+/// colour and still count as the same space. Profiles of one space differ
+/// by a few steps in how their numbers were rounded; different spaces
+/// differ by hundreds.
+const SAME: i32 = 40;
+
+impl ColorSpace {
+    pub fn srgb() -> ColorSpace {
+        Self::standard(Standard::Srgb)
+    }
+
+    pub fn standard(standard: Standard) -> ColorSpace {
+        static MADE: [OnceLock<ColorSpace>; 6] = [const { OnceLock::new() }; 6];
+        MADE[standard.index()]
+            .get_or_init(|| {
+                let profile = standard.profile();
+                let srgb = ColorProfile::new_srgb();
+                let plain = standard == Standard::Srgb;
+                // These are profiles this program builds, between which
+                // conversion always exists.
+                let convert = |from: &ColorProfile, to: &ColorProfile| if plain { None } else { Converter::new(from, to).ok() };
+                ColorSpace(Arc::new(Inner {
+                    name: standard.name().to_owned(),
+                    standard: Some(standard),
+                    icc: profile.encode().unwrap_or_default(),
+                    to_srgb: convert(&profile, &srgb),
+                    from_srgb: convert(&srgb, &profile),
+                    linear: standard == Standard::LinearSrgb,
+                    profile,
+                }))
+            })
+            .clone()
+    }
+
+    /// The space an ICC profile describes: one of the standard ones if it
+    /// behaves as they do, else a space of its own. Fails for profiles
+    /// that are not RGB or cannot be converted both to and from.
+    pub fn from_icc(icc: &[u8]) -> Result<ColorSpace, String> {
+        let profile = ColorProfile::new_from_slice(icc).map_err(|e| format!("unreadable colour profile ({e})"))?;
+        if profile.color_space != DataColorSpace::Rgb {
+            return Err(format!("its colour profile is for {:?} data, not RGB", profile.color_space));
+        }
+        if let Some(standard) = recognise(&profile) {
+            return Ok(Self::standard(standard));
+        }
+        let srgb = ColorProfile::new_srgb();
+        let name = profile_name(&profile).unwrap_or_else(|| "Embedded profile".to_owned());
+        let to_srgb = Converter::new(&profile, &srgb).map_err(|e| format!("its colour profile “{name}” cannot be used ({e})"))?;
+        let from_srgb =
+            Converter::new(&srgb, &profile).map_err(|e| format!("its colour profile “{name}” only describes a device ({e})"))?;
+        // Middle grey comes out much lighter from a linear space.
+        let linear = to_srgb.rgba(Rgba::rgb(0.1, 0.1, 0.1)).g > 0.25;
+        Ok(ColorSpace(Arc::new(Inner {
+            name,
+            standard: None,
+            profile,
+            icc: icc.to_vec(),
+            to_srgb: Some(to_srgb),
+            from_srgb: Some(from_srgb),
+            linear,
+        })))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    pub fn is_srgb(&self) -> bool {
+        self.0.standard == Some(Standard::Srgb)
+    }
+
+    pub fn as_standard(&self) -> Option<Standard> {
+        self.0.standard
+    }
+
+    /// The ICC profile to put in files.
+    pub fn icc(&self) -> &[u8] {
+        &self.0.icc
+    }
+
+    /// Numbers proportional to light: too coarse in the shadows for 8 bits.
+    pub fn is_linear(&self) -> bool {
+        self.0.linear
+    }
+
+    /// The conversion for showing this space's pixels; none for sRGB itself.
+    pub fn to_srgb(&self) -> Option<&Converter> {
+        self.0.to_srgb.as_ref()
+    }
+
+    /// The conversion for bringing sRGB pixels into this space.
+    pub fn srgb_in(&self) -> Option<&Converter> {
+        self.0.from_srgb.as_ref()
+    }
+
+    /// A colour of this space as the nearest sRGB colour.
+    pub fn color_to_srgb(&self, c: Rgba) -> Rgba {
+        self.to_srgb().map_or(c, |k| k.rgba(c))
+    }
+
+    /// An sRGB colour as this space writes it.
+    pub fn color_from_srgb(&self, c: Rgba) -> Rgba {
+        self.srgb_in().map_or(c, |k| k.rgba(c))
+    }
+
+    /// The conversion from this space to another; none if they are the same.
+    pub fn converter_to(&self, other: &ColorSpace) -> Option<Converter> {
+        if self == other {
+            return None;
+        }
+        if other.is_srgb() {
+            return self.0.to_srgb.clone();
+        }
+        if self.is_srgb() {
+            return other.0.from_srgb.clone();
+        }
+        Converter::new(&self.0.profile, &other.0.profile).ok()
+    }
+}
+
+/// A one-off conversion to sRGB for pixels whose profile cannot serve as
+/// a working space (a scanner's, say). Returns the profile's name too.
+pub fn import_to_srgb(icc: &[u8]) -> Option<(Converter, String)> {
+    let profile = ColorProfile::new_from_slice(icc).ok()?;
+    if profile.color_space != DataColorSpace::Rgb {
+        return None;
+    }
+    let name = profile_name(&profile).unwrap_or_else(|| "its embedded profile".to_owned());
+    Some((Converter::new(&profile, &ColorProfile::new_srgb()).ok()?, name))
+}
+
+fn profile_name(profile: &ColorProfile) -> Option<String> {
+    let text = match profile.description.as_ref()? {
+        ProfileText::PlainString(s) => s.clone(),
+        ProfileText::Localizable(all) => all.iter().find(|l| l.language == "en").or(all.first())?.value.clone(),
+        ProfileText::Description(d) => {
+            if d.ascii_string.trim().is_empty() {
+                d.unicode_string.clone()
+            } else {
+                d.ascii_string.clone()
+            }
+        }
+    };
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(60).collect())
+}
+
+/// Where a profile puts a spread of colours, in a linear space wide
+/// enough to hold them all. Two profiles that agree here are the same
+/// space for every purpose, however differently they are written down.
+fn fingerprint(profile: &ColorProfile) -> Option<Vec<u16>> {
+    let mut wide = ColorProfile::new_pro_photo_rgb();
+    let linear = ToneReprCurve::Lut(Vec::new());
+    wide.red_trc = Some(linear.clone());
+    wide.green_trc = Some(linear.clone());
+    wide.blue_trc = Some(linear);
+    let convert = Converter::new(profile, &wide).ok()?;
+    const STEPS: [u16; 6] = [0, 6554, 16384, 32768, 49151, 65535];
+    let mut src = Vec::with_capacity(STEPS.len().pow(3) * 4);
+    for r in STEPS {
+        for g in STEPS {
+            for b in STEPS {
+                src.extend_from_slice(&[r, g, b, 65535]);
+            }
+        }
+    }
+    let mut dst = vec![0u16; src.len()];
+    convert.straight(&src, &mut dst);
+    Some(dst)
+}
+
+/// The standard space a profile amounts to, if any.
+fn recognise(profile: &ColorProfile) -> Option<Standard> {
+    static KNOWN: OnceLock<Vec<(Standard, Vec<u16>)>> = OnceLock::new();
+    let known = KNOWN.get_or_init(|| Standard::ALL.iter().filter_map(|s| Some((*s, fingerprint(&s.profile())?))).collect());
+    let print = fingerprint(profile)?;
+    known.iter().find(|(_, k)| k.iter().zip(&print).all(|(a, b)| (*a as i32 - *b as i32).abs() <= SAME)).map(|(s, _)| *s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiles::IRect;
+
+    fn close(a: Rgba, b: Rgba, tolerance: f32) -> bool {
+        (a.r - b.r).abs() <= tolerance && (a.g - b.g).abs() <= tolerance && (a.b - b.b).abs() <= tolerance
+    }
+
+    #[test]
+    fn srgb_needs_no_conversion_and_the_others_round_trip() {
+        let srgb = ColorSpace::srgb();
+        assert!(srgb.is_srgb() && srgb.to_srgb().is_none() && srgb.srgb_in().is_none());
+        assert_eq!(srgb, ColorSpace::default());
+        let colours = [
+            Rgba::rgb(1.0, 0.0, 0.0),
+            Rgba::rgb(0.2, 0.7, 0.4),
+            Rgba::rgb(0.02, 0.02, 0.05),
+            Rgba::WHITE,
+            Rgba::BLACK,
+            Rgba::rgb(0.5, 0.5, 0.5),
+        ];
+        for standard in Standard::ALL {
+            let space = ColorSpace::standard(standard);
+            assert_eq!(space.as_standard(), Some(standard));
+            assert_eq!(space.name(), standard.name());
+            assert_eq!(space.is_srgb(), standard == Standard::Srgb);
+            assert_eq!(space.is_linear(), standard == Standard::LinearSrgb);
+            for c in colours {
+                // Every one of these spaces holds all of sRGB.
+                let back = space.color_to_srgb(space.color_from_srgb(c));
+                assert!(close(back, c, 1e-3), "{standard:?}: {c:?} came back as {back:?}");
+            }
+            // White and black are the same in all of them.
+            assert!(close(space.color_from_srgb(Rgba::WHITE), Rgba::WHITE, 2e-4), "{standard:?}");
+            assert!(close(space.color_from_srgb(Rgba::BLACK), Rgba::BLACK, 2e-4), "{standard:?}");
+        }
+    }
+
+    #[test]
+    fn conversions_give_the_published_numbers() {
+        // sRGB red in Display P3, as given by the CSS Color 4 sample code.
+        let p3 = ColorSpace::standard(Standard::DisplayP3).color_from_srgb(Rgba::rgb(1.0, 0.0, 0.0));
+        assert!(close(p3, Rgba::rgb(0.9175, 0.2003, 0.1386), 2e-3), "{p3:?}");
+        // Mid grey in linear light: the sRGB transfer function at 0.5.
+        let linear = ColorSpace::standard(Standard::LinearSrgb).color_from_srgb(Rgba::rgb(0.5, 0.5, 0.5));
+        assert!(close(linear, Rgba::rgb(0.21404, 0.21404, 0.21404), 2e-4), "{linear:?}");
+        // Adobe RGB's green is far outside sRGB: it clips to sRGB's.
+        let adobe = ColorSpace::standard(Standard::AdobeRgb);
+        let clipped = adobe.color_to_srgb(Rgba::rgb(0.0, 1.0, 0.0));
+        assert!(close(clipped, Rgba::rgb(0.0, 1.0, 0.0), 1e-3), "{clipped:?}");
+        // sRGB green in Adobe RGB (1998): 144, 255, 60 in the usual 8-bit tables.
+        let green = adobe.color_from_srgb(Rgba::rgb(0.0, 1.0, 0.0));
+        assert!(close(green, Rgba::rgb(0.5649, 1.0, 0.2344), 3e-3), "{green:?}");
+        // Straight from one wide space to another, without passing through sRGB.
+        let direct = adobe.converter_to(&ColorSpace::standard(Standard::Rec2020)).unwrap();
+        let wide = direct.rgba(Rgba::rgb(0.0, 1.0, 0.0));
+        assert!(close(wide, Rgba::rgb(0.2485, 0.9446, 0.1676), 2e-3), "{wide:?}");
+        assert!(adobe.converter_to(&adobe.clone()).is_none());
+    }
+
+    #[test]
+    fn profiles_are_written_read_back_and_recognised() {
+        for standard in Standard::ALL {
+            let made = ColorSpace::standard(standard);
+            assert!(made.icc().len() > 128, "{standard:?}");
+            let read = ColorSpace::from_icc(made.icc()).unwrap();
+            assert_eq!(read.as_standard(), Some(standard));
+            assert_eq!(read, made);
+        }
+        assert!(ColorSpace::from_icc(b"not a profile").is_err());
+        // sRGB as another colour engine (Little CMS) writes it is still sRGB.
+        assert!(ColorSpace::from_icc(include_bytes!("testdata/lcms-srgb.icc")).unwrap().is_srgb());
+
+        // A profile that is none of them stands as its own space.
+        let mut odd = ColorProfile::new_display_p3();
+        odd.red_trc = Some(moxcms::curve_from_gamma(2.0));
+        odd.green_trc = odd.red_trc.clone();
+        odd.blue_trc = odd.red_trc.clone();
+        odd.cicp = None;
+        odd.description = Some(ProfileText::Localizable(vec![LocalizableString::new("en".into(), "US".into(), "Odd P3".into())]));
+        let bytes = odd.encode().unwrap();
+        let space = ColorSpace::from_icc(&bytes).unwrap();
+        assert_eq!((space.as_standard(), space.name()), (None, "Odd P3"));
+        assert_eq!(space.icc(), &bytes[..]);
+        assert!(!space.is_srgb() && !space.is_linear());
+        assert_eq!(space, ColorSpace::from_icc(&bytes).unwrap());
+        assert_ne!(space, ColorSpace::standard(Standard::DisplayP3));
+        let c = Rgba::rgb(0.3, 0.6, 0.9);
+        assert!(close(space.color_to_srgb(space.color_from_srgb(c)), c, 3e-4));
+        // Grey 0.5 at gamma 2 is 0.25 of full light, which sRGB writes as 0.537.
+        let grey = space.color_to_srgb(Rgba::rgb(0.5, 0.5, 0.5));
+        assert!(close(grey, Rgba::rgb(0.5371, 0.5371, 0.5371), 2e-3), "{grey:?}");
+        assert!(import_to_srgb(&bytes).is_some_and(|(_, name)| name == "Odd P3"));
+
+        // Grey and CMYK profiles are turned away.
+        let grey = ColorProfile::new_gray_with_gamma(2.2).encode().unwrap();
+        assert!(ColorSpace::from_icc(&grey).is_err());
+        assert!(import_to_srgb(&grey).is_none());
+    }
+
+    #[test]
+    fn premultiplied_pixels_keep_their_alpha() {
+        let p3 = ColorSpace::standard(Standard::DisplayP3);
+        let convert = p3.srgb_in().unwrap();
+        let red = Rgba::rgb(1.0, 0.0, 0.0);
+        let want = convert.rgba(red);
+        let half = Rgba { a: 0.5, ..red }.to_px();
+        let faint = Rgba { a: 0.01, ..red }.to_px();
+        let mut px = [red.to_px(), half, [0, 0, 0, 0], faint];
+        convert.pixels(&mut px);
+        assert_eq!(px[0], want.to_px());
+        assert_eq!(px[1][3], half[3]);
+        assert!((px[1][0] as f32 / half[3] as f32 - want.r).abs() < 1e-3 && (px[1][1] as f32 / half[3] as f32 - want.g).abs() < 1e-3);
+        assert_eq!(px[2], [0, 0, 0, 0]);
+        assert!(px[3][3] == faint[3] && px[3].iter().take(3).all(|c| *c <= faint[3]), "still premultiplied: {:?}", px[3]);
+
+        // The floating-point path agrees with the stored one.
+        let mut pf = [red.premul(1.0), red.premul(0.5), [0.0; 4], [1.4, -0.2, 0.0, 1.0]];
+        convert.floats(&mut pf);
+        assert!((pf[0][0] - want.r).abs() < 1e-4 && (pf[0][1] - want.g).abs() < 1e-4 && pf[0][3] == 1.0);
+        assert!((pf[1][0] - want.r * 0.5).abs() < 1e-4 && pf[1][3] == 0.5);
+        assert_eq!(pf[2], [0.0; 4]);
+        assert!((pf[3][0] - want.r).abs() < 1e-4, "overshoot is clamped: {:?}", pf[3]);
+    }
+
+    #[test]
+    fn layers_convert_whole_and_keep_sharing_tiles() {
+        let p3 = ColorSpace::standard(Standard::DisplayP3);
+        let convert = p3.srgb_in().unwrap();
+        let red = Rgba::rgb(1.0, 0.0, 0.0);
+        let mut layer = TileLayer::new(300, 200);
+        layer.fill(Rgba::rgb(0.0, 0.0, 1.0).to_px());
+        layer.fill_rect(IRect::new(10, 10, 20, 20), red.to_px());
+        let out = convert.layer(&layer);
+        assert_eq!((out.width(), out.height()), (300, 200));
+        assert_eq!(out.get(15, 15), convert.rgba(red).to_px());
+        assert_eq!(out.get(299, 199), convert.rgba(Rgba::rgb(0.0, 0.0, 1.0)).to_px());
+        assert_eq!(out.allocated_tiles(), layer.allocated_tiles());
+        // Tiles the fill shared are shared still.
+        let distinct = |l: &TileLayer| {
+            let all = (0..l.tiles_high()).flat_map(|ty| (0..l.tiles_wide()).map(move |tx| (tx, ty)));
+            all.filter_map(|(tx, ty)| l.tile_arc(tx, ty).map(Arc::as_ptr)).collect::<std::collections::HashSet<_>>().len()
+        };
+        assert_eq!(distinct(&out), distinct(&layer));
+        assert!(distinct(&out) < out.allocated_tiles());
+        // And back again, to within rounding.
+        let back = p3.to_srgb().unwrap().layer(&out);
+        let p = back.get(15, 15);
+        assert!(p[0] >= 65500 && p[1] <= 40 && p[2] <= 40, "{p:?}");
+        // An empty layer stays empty.
+        assert!(convert.layer(&TileLayer::new(100, 100)).is_blank());
+    }
+}

@@ -1,7 +1,9 @@
-//! Dialogs: new image, canvas size, unsaved changes, tablet settings, help.
+//! Dialogs: new image, canvas size, colour space, unsaved changes, tablet
+//! settings, help.
 
 use super::App;
 use crate::color::Rgba;
+use crate::colorspace::{ColorSpace, Standard};
 use crate::document::DocId;
 use crate::keymap::{self, Action};
 use crate::tablet::PenButtonAction;
@@ -22,11 +24,59 @@ pub struct NewImage {
     width: i32,
     height: i32,
     background: Background,
+    space: Standard,
 }
 
 impl Default for NewImage {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, background: Background::White }
+        Self { width: 1920, height: 1080, background: Background::White, space: Standard::Srgb }
+    }
+}
+
+/// Changing an image's colour space.
+pub struct SpaceDialog {
+    doc: DocId,
+    /// The standard space to move to, unless a profile from a file is chosen.
+    standard: Standard,
+    /// A space read from an ICC profile file, and whether it is the choice.
+    loaded: Option<ColorSpace>,
+    use_loaded: bool,
+    file: String,
+    message: String,
+    /// Change the numbers to keep the look, rather than the other way round.
+    convert: bool,
+}
+
+impl SpaceDialog {
+    pub fn new(doc: DocId, current: &ColorSpace) -> Self {
+        // Offer the likeliest move: out of sRGB to Display P3, else back to sRGB.
+        let standard = if current.is_srgb() { Standard::DisplayP3 } else { Standard::Srgb };
+        Self { doc, standard, loaded: None, use_loaded: false, file: String::new(), message: String::new(), convert: true }
+    }
+
+    /// Read an ICC profile file and make it the choice.
+    pub fn load(&mut self, path: &std::path::Path) {
+        self.file = path.display().to_string();
+        let read = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| ColorSpace::from_icc(&bytes));
+        match read {
+            Ok(space) => {
+                self.message = format!("Read “{}”.", space.name());
+                self.loaded = Some(space);
+                self.use_loaded = true;
+            }
+            Err(e) => {
+                self.message = format!("That file cannot be used: {e}.");
+                self.loaded = None;
+                self.use_loaded = false;
+            }
+        }
+    }
+
+    fn target(&self) -> ColorSpace {
+        match &self.loaded {
+            Some(space) if self.use_loaded => space.clone(),
+            _ => ColorSpace::standard(self.standard),
+        }
     }
 }
 
@@ -74,6 +124,7 @@ enum KeyChange {
 pub struct Dialogs {
     pub new_image: Option<NewImage>,
     pub canvas_size: Option<CanvasSize>,
+    pub color_space: Option<SpaceDialog>,
     pub path: Option<PathDialog>,
     pub error: Option<String>,
     pub tablet: bool,
@@ -85,7 +136,7 @@ pub struct Dialogs {
 impl Dialogs {
     /// True while a dialog that takes over the keyboard is up.
     pub fn any_open(&self) -> bool {
-        self.new_image.is_some() || self.canvas_size.is_some() || self.path.is_some() || self.error.is_some()
+        self.new_image.is_some() || self.canvas_size.is_some() || self.color_space.is_some() || self.path.is_some() || self.error.is_some()
     }
 }
 
@@ -129,6 +180,7 @@ impl App {
     pub(super) fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.new_image_dialog(ctx);
         self.canvas_size_dialog(ctx);
+        self.color_space_dialog(ctx);
         self.path_dialog(ctx);
         self.unsaved_dialog(ctx);
         self.error_dialog(ctx);
@@ -172,6 +224,18 @@ impl App {
                 ui.radio_value(&mut d.background, Background::ToolColor, "Background colour");
                 ui.radio_value(&mut d.background, Background::Black, "Black");
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Colour space");
+                egui::ComboBox::from_id_salt("daub-new-space").selected_text(d.space.name()).show_ui(ui, |ui| {
+                    for standard in Standard::ALL {
+                        ui.selectable_value(&mut d.space, standard, standard.name()).on_hover_text(standard.description());
+                    }
+                });
+            });
+            if d.space != Standard::Srgb {
+                ui.label(RichText::new(d.space.description()).weak().small());
+            }
             result = confirm_row(ui, "Create");
         });
         match result {
@@ -182,7 +246,7 @@ impl App {
                     Background::ToolColor => Some(self.tools.bg),
                     Background::Black => Some(Rgba::BLACK),
                 };
-                self.new_document(d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE), background);
+                self.new_document_in(d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE), background, ColorSpace::standard(d.space));
             }
             Some(false) => {}
             None => self.dialogs.new_image = Some(d),
@@ -234,6 +298,85 @@ impl App {
             }
             Some(false) => {}
             None => self.dialogs.canvas_size = Some(d),
+        }
+    }
+
+    fn color_space_dialog(&mut self, ctx: &egui::Context) {
+        // The file dialog for a profile takes over while it is up.
+        if self.native_dialog_open {
+            return;
+        }
+        let Some(mut d) = self.dialogs.color_space.take() else { return };
+        let Some(di) = self.doc_index(d.doc) else { return };
+        let current = self.docs[di].doc.state.space.clone();
+        let native = !self.simple_dialogs;
+        let mut result = None;
+        let mut browse = false;
+        egui::Modal::new(egui::Id::unique("daub-color-space")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Colour Space");
+            ui.label(format!("This image is in {}.", current.name()));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut d.use_loaded, false, "Change to");
+                egui::ComboBox::from_id_salt("daub-space").selected_text(d.standard.name()).show_ui(ui, |ui| {
+                    for standard in Standard::ALL {
+                        if ui.selectable_value(&mut d.standard, standard, standard.name()).on_hover_text(standard.description()).clicked() {
+                            d.use_loaded = false;
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                let name = d.loaded.as_ref().map_or("A profile from a file", |s| s.name()).to_owned();
+                ui.add_enabled(d.loaded.is_some(), egui::RadioButton::new(d.use_loaded, name)).clicked().then(|| d.use_loaded = true);
+            });
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut d.file).desired_width(230.0).hint_text("/path/to/profile.icc");
+                let entered = ui.add(edit).lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                if (ui.button("Read").clicked() || entered) && !d.file.trim().is_empty() {
+                    let path = PathBuf::from(d.file.trim());
+                    d.load(&path);
+                }
+                if native && ui.button("Browse…").clicked() {
+                    browse = true;
+                }
+            });
+            if !d.message.is_empty() {
+                ui.label(RichText::new(&d.message).weak().small());
+            }
+            let target = d.target();
+            if let Some(standard) = target.as_standard().filter(|_| !d.use_loaded) {
+                ui.label(RichText::new(standard.description()).weak().small());
+            }
+            ui.add_space(8.0);
+            ui.radio_value(&mut d.convert, true, "Convert: keep how the image looks")
+                .on_hover_text("The numbers in every layer are changed so that the colours stay the same, as far as the new space can hold them.");
+            ui.radio_value(&mut d.convert, false, "Assign: keep the numbers")
+                .on_hover_text("Nothing in the layers is changed; the same numbers are read as colours of the new space, so the image looks different. For an image that was given the wrong profile.");
+            if target == current {
+                ui.add_space(4.0);
+                ui.label(RichText::new("The image is in that space already.").weak());
+            } else if d.convert && target.is_srgb() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Colours that sRGB cannot hold become the nearest it can.").weak().small());
+            }
+            result = confirm_row(ui, if d.convert { "Convert" } else { "Assign" });
+        });
+        if browse {
+            self.ask_profile(ctx);
+        }
+        match result {
+            Some(true) => {
+                let target = d.target();
+                let doc = &mut self.docs[di].doc;
+                let changed = if d.convert { doc.convert_space(target.clone()) } else { doc.assign_space(target.clone()) };
+                if changed {
+                    self.notify(format!("{} {}", if d.convert { "Converted to" } else { "Now read as" }, target.name()));
+                }
+            }
+            Some(false) => {}
+            None => self.dialogs.color_space = Some(d),
         }
     }
 

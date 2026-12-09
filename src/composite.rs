@@ -103,15 +103,12 @@ fn to_color32(p: Pf) -> Color32 {
     Color32::from_rgba_premultiplied(q(p[0]).min(a), q(p[1]).min(a), q(p[2]).min(a), a)
 }
 
-/// Box-filter a flattened cell down by `2^lod` into `out` (`64 >> lod` square).
-fn downsample_cell(acc: &[Pf; TILE_AREA], lod: u8, out: &mut [Color32]) {
+/// Box-filter a flattened cell down by `2^lod` where it lies. The result
+/// (`64 >> lod` square) is left at the front of `acc`; returns its length.
+fn downsample_cell(acc: &mut [Pf; TILE_AREA], lod: u8) -> usize {
     let n = (TILE >> lod) as usize;
-    debug_assert_eq!(out.len(), n * n);
     if lod == 0 {
-        for (o, p) in out.iter_mut().zip(acc.iter()) {
-            *o = to_color32(*p);
-        }
-        return;
+        return n * n;
     }
     let block = 1usize << lod;
     let norm = 1.0 / (block * block) as f32;
@@ -127,13 +124,17 @@ fn downsample_cell(acc: &[Pf; TILE_AREA], lod: u8, out: &mut [Color32]) {
                     sum[3] += p[3];
                 }
             }
-            out[oy * n + ox] = to_color32(scale_pf(sum, norm));
+            // Never ahead of what is still to be read: a block starts at or
+            // after the place its average goes.
+            acc[oy * n + ox] = scale_pf(sum, norm);
         }
     }
+    n * n
 }
 
 /// Render a block of cells `[cx0, cx1) × [cy0, cy1)` at the given level of
-/// detail. Returns premultiplied pixels and the image size.
+/// detail, for the screen: in sRGB, whatever space the document works in.
+/// Returns premultiplied pixels and the image size.
 pub fn render_cells(src: Source<'_>, cx0: i32, cy0: i32, cx1: i32, cy1: i32, lod: u8) -> (Vec<Color32>, [usize; 2]) {
     let n = (TILE >> lod) as usize;
     let (cw, ch) = ((cx1 - cx0).max(0) as usize, (cy1 - cy0).max(0) as usize);
@@ -143,14 +144,17 @@ pub fn render_cells(src: Source<'_>, cx0: i32, cy0: i32, cx1: i32, cy1: i32, lod
         return (out, [w, h]);
     }
     let cells: Vec<(i32, i32)> = (cy0..cy1).flat_map(|cy| (cx0..cx1).map(move |cx| (cx, cy))).collect();
+    let to_screen = src.state.space.to_srgb();
     let render_one = |&(cx, cy): &(i32, i32)| -> Option<Vec<Color32>> {
         let mut acc = Box::new([PF_ZERO; TILE_AREA]);
         if !composite_cell(src, cx, cy, &mut acc) {
             return None;
         }
-        let mut px = vec![Color32::TRANSPARENT; n * n];
-        downsample_cell(&acc, lod, &mut px);
-        Some(px)
+        let len = downsample_cell(&mut acc, lod);
+        if let Some(convert) = to_screen {
+            convert.floats(&mut acc[..len]);
+        }
+        Some(acc[..len].iter().map(|p| to_color32(*p)).collect())
     };
     // Small updates (the common case while painting) are not worth a thread hop.
     let rendered: Vec<Option<Vec<Color32>>> =
@@ -274,6 +278,28 @@ mod tests {
         }
         // Outside the canvas is transparent.
         assert_eq!(px[(10 * 128 + 110) as usize], Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn other_colour_spaces_are_shown_in_srgb() {
+        use crate::colorspace::{ColorSpace, Standard};
+        // The same orange, written in the numbers of three spaces, looks the same.
+        let orange = Rgba::rgb(1.0, 0.5, 0.0);
+        for standard in [Standard::DisplayP3, Standard::ProPhoto, Standard::LinearSrgb] {
+            let d = Document::new_in(1, "t", 64, 64, Some(orange), ColorSpace::standard(standard));
+            assert_ne!(d.state.layers[0].pixels.get(0, 0), orange.to_px(), "{standard:?}");
+            for lod in [0, 3] {
+                let (px, _) = render_cells(d.source(), 0, 0, 1, 1, lod);
+                let [r, g, b, a] = px[0].to_array();
+                assert!(r >= 254 && (127..=129).contains(&g) && b <= 1 && a == 255, "{standard:?} at {lod}: {:?}", px[0]);
+            }
+        }
+        // A colour outside sRGB is shown as the nearest one inside.
+        let mut d = Document::new_in(1, "t", 64, 64, None, ColorSpace::standard(Standard::DisplayP3));
+        d.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 32, 64), Rgba { r: 0.0, g: 1.0, b: 0.0, a: 0.5 }.to_px());
+        let (px, _) = render_cells(d.source(), 0, 0, 1, 1, 0);
+        assert_eq!(px[0].to_array(), [0, 128, 0, 128], "premultiplied, clipped to sRGB green");
+        assert_eq!(px[40], Color32::TRANSPARENT);
     }
 
     #[test]

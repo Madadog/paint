@@ -1039,7 +1039,8 @@ impl App {
         let (x, y) = (at.x.floor() as i32, at.y.floor() as i32);
         let px = if self.tools.pick_merged { sample_merged(doc.source(), x, y) } else { doc.active_layer().pixels.get_f(x, y) };
         if px[3] > 0.0 {
-            let mut c = Rgba::from_premul(px);
+            // The pickers work in sRGB; a colour beyond it comes as near as it can.
+            let mut c = doc.state.space.color_to_srgb(Rgba::from_premul(px));
             c.a = 1.0;
             self.set_fg(c);
         }

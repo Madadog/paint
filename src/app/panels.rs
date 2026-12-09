@@ -220,6 +220,9 @@ impl App {
                     if item(ui, has_doc, "Trim to Content", key(Action::Trim)) {
                         cmds.push(Cmd::Trim);
                     }
+                    if item(ui, has_doc, "Colour Space…", key(Action::ColorSpace)) {
+                        cmds.push(Cmd::ColorSpaceDialog);
+                    }
                     ui.separator();
                     if item(ui, has_doc, "Flip Horizontally", key(Action::FlipH)) {
                         cmds.push(Cmd::FlipH);
@@ -456,13 +459,16 @@ impl App {
                         let layer = d.active_layer();
                         ui.label(format!("{}{}", layer.name, if layer.alpha_lock { "  (alpha locked)" } else { "" }));
                         ui.separator();
+                        let space = ui
+                            .add(egui::Label::new(d.state.space.name()).sense(Sense::click()))
+                            .on_hover_text("The colour space this image is in. Click to change it.");
+                        if space.clicked() {
+                            self.cmds.push(Cmd::ColorSpaceDialog);
+                        }
+                        ui.separator();
                         ui.label(format!("{:.0} MB", d.memory_bytes() as f64 / (1024.0 * 1024.0)))
                             .on_hover_text("Memory used by this image's layers");
                     }
-                }
-                if let Some((text, _)) = &self.notice {
-                    ui.separator();
-                    ui.label(RichText::new(text).color(ui.visuals().warn_fg_color));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let pen = &self.tablet.pen;
@@ -482,6 +488,15 @@ impl App {
                     };
                     if ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_text("Tablet settings").clicked() {
                         self.dialogs.tablet = true;
+                    }
+                    // A notice takes what room is left between the two ends,
+                    // and is cut short rather than run over either.
+                    if let Some((text, _)) = &self.notice {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.separator();
+                            let notice = RichText::new(text).color(ui.visuals().warn_fg_color);
+                            ui.add(egui::Label::new(notice).truncate()).on_hover_text(text);
+                        });
                     }
                 });
             });

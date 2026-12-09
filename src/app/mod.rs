@@ -7,6 +7,7 @@ mod panels;
 
 use crate::brush::presets::{self, Preset};
 use crate::color::{ColorState, Rgba};
+use crate::colorspace::ColorSpace;
 use crate::document::{Clip, DocId, Document};
 use crate::io;
 use crate::keymap::{Action, Keymap, Shortcut};
@@ -99,6 +100,7 @@ pub enum Cmd {
     Trim,
     Crop,
     CanvasSizeDialog,
+    ColorSpaceDialog,
     SelectAll,
     Deselect,
     InvertSelection,
@@ -117,6 +119,8 @@ pub enum Cmd {
 enum FileResult {
     Open(Vec<PathBuf>),
     SaveAs(DocId, PathBuf),
+    /// An ICC profile picked for the colour space dialog.
+    Profile(PathBuf),
     Cancelled,
 }
 
@@ -479,8 +483,12 @@ impl App {
     }
 
     fn new_document(&mut self, w: i32, h: i32, background: Option<Rgba>) -> DocId {
+        self.new_document_in(w, h, background, ColorSpace::srgb())
+    }
+
+    fn new_document_in(&mut self, w: i32, h: i32, background: Option<Rgba>, space: ColorSpace) -> DocId {
         self.untitled += 1;
-        let doc = Document::new(0, format!("Untitled-{}", self.untitled), w, h, background);
+        let doc = Document::new_in(0, format!("Untitled-{}", self.untitled), w, h, background, space);
         self.add_document(doc)
     }
 
@@ -504,8 +512,11 @@ impl App {
                 }
                 continue;
             }
-            match io::load(path, 0) {
-                Ok(doc) => {
+            match io::load_noted(path, 0) {
+                Ok((doc, note)) => {
+                    if let Some(note) = note {
+                        self.notify(format!("Opened {}. {note}", doc.name));
+                    }
                     self.add_document(doc);
                     self.note_recent(path);
                 }
@@ -530,17 +541,18 @@ impl App {
             path.set_file_name(name);
         }
         match io::save(&self.docs[di].doc, &path) {
-            Ok(()) => {
+            Ok(colours) => {
                 let d = &mut self.docs[di].doc;
                 let layers = d.state.layers.len();
                 d.name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_owned();
                 d.path = Some(path.clone());
                 d.mark_saved();
                 self.note_recent(&path);
+                let colours = colours.map(|c| format!(" ({c})")).unwrap_or_default();
                 if layers > 1 && !io::keeps_layers(&path) {
-                    self.notify(format!("Saved a flattened image to {}. Use .ora to keep the {layers} layers.", path.display()));
+                    self.notify(format!("Saved a flattened image to {}{colours}. Use .ora to keep the {layers} layers.", path.display()));
                 } else {
-                    self.notify(format!("Saved {}", path.display()));
+                    self.notify(format!("Saved {}{colours}", path.display()));
                 }
                 true
             }
@@ -649,8 +661,34 @@ impl App {
                     self.finish_pending_close(doc);
                 }
             }
+            FileResult::Profile(path) => {
+                if let Some(d) = &mut self.dialogs.color_space {
+                    d.load(&path);
+                }
+            }
             FileResult::Cancelled => {}
         }
+    }
+
+    /// Ask for an ICC profile file; the answer goes to the colour space dialog.
+    fn ask_profile(&mut self, ctx: &egui::Context) {
+        if self.native_dialog_open {
+            return;
+        }
+        self.native_dialog_open = true;
+        let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let dialog = rfd::AsyncFileDialog::new()
+                .set_title("Colour profile")
+                .add_filter("ICC profiles", &["icc", "icm"])
+                .add_filter("All files", &["*"]);
+            let result = match pollster::block_on(dialog.pick_file()) {
+                Some(file) => FileResult::Profile(file.path().to_owned()),
+                None => FileResult::Cancelled,
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
     /// Remove a document and its views without asking.
@@ -942,6 +980,11 @@ impl App {
                     self.dialogs.canvas_size = Some(dialogs::CanvasSize::new(d.id, d.width(), d.height()));
                 }
             }
+            Cmd::ColorSpaceDialog => {
+                if let Some(d) = self.active_doc() {
+                    self.dialogs.color_space = Some(dialogs::SpaceDialog::new(d.id, &d.state.space));
+                }
+            }
             Cmd::SwapColors => {
                 // The picker's memory of each colour changes hands with it.
                 std::mem::swap(&mut self.tools.fg, &mut self.tools.bg);
@@ -966,7 +1009,12 @@ impl App {
             return;
         };
         let (w, h) = (clip.pixels.width() as usize, clip.pixels.height() as usize);
-        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &clip.pixels.to_rgba8());
+        // Other programs get the picture in sRGB, which is what they expect.
+        let rgba = match clip.space.to_srgb() {
+            Some(convert) => convert.layer(&clip.pixels).to_rgba8(),
+            None => clip.pixels.to_rgba8(),
+        };
+        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
         self.clipboard_print = fingerprint(&image);
         ctx.copy_image(image);
         self.notify(format!("{} {w} × {h} px", if cut { "Cut" } else { "Copied" }));
@@ -991,7 +1039,7 @@ impl App {
                 }
                 let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
                 // Not from this image: it goes in the middle.
-                Clip { pixels: crate::tiles::TileLayer::from_rgba8(w as i32, h as i32, &rgba), origin: [-1, -1] }
+                Clip { pixels: crate::tiles::TileLayer::from_rgba8(w as i32, h as i32, &rgba), origin: [-1, -1], space: ColorSpace::srgb() }
             }
             (None, Some(own)) => own.clone(),
             (None, None) => {
@@ -1135,6 +1183,7 @@ impl App {
             Action::SwapColors => Cmd::SwapColors,
             Action::DefaultColors => Cmd::DefaultColors,
             Action::CanvasSize => Cmd::CanvasSizeDialog,
+            Action::ColorSpace => Cmd::ColorSpaceDialog,
             Action::Crop => Cmd::Crop,
             Action::Trim => Cmd::Trim,
             Action::FlipH => Cmd::FlipH,
