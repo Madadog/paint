@@ -2,7 +2,7 @@
 
 A paint program for pens and tablets, written in Rust with [egui](https://github.com/emilk/egui).
 
-![Daub with two images open in three views](docs/screenshot.png)
+![Daub with two images open in three views, a selection, and the triangle colour picker](docs/screenshot.png)
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
@@ -16,6 +16,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
   selection; move, cut, copy and paste (to and from other programs too).
+- **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
+  the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
 - Layers with 18 blend modes, opacity and alpha lock; unlimited-feeling undo
   (100 steps, copy-on-write so it stays cheap); 16-bit-per-channel pixels.
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI and layered
@@ -28,7 +30,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 128 tests
+cargo test                       # 138 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -154,6 +156,36 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
   rotated, resized or cropped. Changing only the selection does not mark the
   image as unsaved.
 
+## Colours
+
+Click the foreground or background chip to choose which one the picker edits.
+The list above the picking area changes its shape:
+
+| Selector | What you pick on |
+|---|---|
+| HSV square | Saturation across and value up, over a strip of hues |
+| HSL square | Saturation across and lightness up — white along the top |
+| OKLCH square | Chroma across and lightness up for one hue; only the colours a screen can show are drawn, so you see how far each hue goes |
+| HSV triangle | A ring of hues round a triangle from the pure hue to white and black |
+| HSV wheel | Hue round a disc, saturation outwards, over a strip for value |
+| OKLCH wheel | Hue round a disc, chroma outwards, at one lightness — every colour on it looks equally light |
+| Sliders only | No picking area |
+
+Under it, the tabs **RGB · HSV · HSL · LCH · CMYK** choose which numbers the
+sliders show. Each slider's strip is coloured with what dragging it would give,
+and the number beside it can be dragged or typed. Any selector works with any
+set of sliders.
+
+OKLCH is the one to reach for when a colour should get lighter or change hue
+without drifting: equal steps look equal, which HSV and HSL only pretend to.
+Asking for more chroma than the screen has gives the most vivid colour there
+is at that lightness and hue. CMYK is plain ink arithmetic for people who
+think in inks, not a print profile.
+
+Each colour remembers what its numbers were in every model, so a hue survives
+a trip through grey or black, and a mix typed in as CMYK or OKLCH stays as
+typed.
+
 ## Keys
 
 | | |
@@ -200,7 +232,7 @@ changes asks first.
 ```
 src/
   main.rs          command line, window set-up
-  color.rs         colour maths, RNG, noise
+  color.rs         pixel formats, colour models (HSV, HSL, OKLCH, CMYK), RNG
   tiles.rs         sparse copy-on-write tile layers (64×64, 16-bit premultiplied)
   blend.rs         blend modes
   composite.rs     layer stack → display pixels at any level of detail
@@ -214,7 +246,7 @@ src/
   view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting
   tablet/          pen back-ends: x11.rs (XInput2), octo.rs (Wayland, Windows);
                    wayland_tests.rs (the mock compositor), sim.rs (a scripted pen)
-  app/             the egui application: canvas windows, panels, dialogs
+  app/             the egui application: canvas windows, panels, colour pickers, dialogs
 vendor/octotablet/ the pen library for Wayland and Windows, with fixes (see VENDORED.md there)
 ```
 

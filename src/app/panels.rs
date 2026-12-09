@@ -60,76 +60,6 @@ fn bar_percent(ui: &mut egui::Ui, label: &str, value: &mut f32) {
     );
 }
 
-/// A saturation/brightness square over a hue strip. Returns true if the
-/// colour was changed.
-fn hsv_picker(ui: &mut egui::Ui, hsv: &mut [f32; 3]) -> bool {
-    let mut changed = false;
-    let width = ui.available_width();
-    let rgb = |h: f32, s: f32, v: f32| {
-        let c = Rgba::from_hsv([h, s, v]).to_rgb8();
-        Color32::from_rgb(c[0], c[1], c[2])
-    };
-    let ring = |painter: &egui::Painter, at: egui::Pos2| {
-        painter.circle_stroke(at, 5.0, egui::Stroke::new(2.5, Color32::from_black_alpha(160)));
-        painter.circle_stroke(at, 5.0, egui::Stroke::new(1.2, Color32::WHITE));
-    };
-
-    // Saturation across, brightness up.
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, (width * 0.7).round()), Sense::click_and_drag());
-    if let Some(p) = resp.interact_pointer_pos() {
-        let s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        let v = 1.0 - ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-        changed |= s != hsv[1] || v != hsv[2];
-        (hsv[1], hsv[2]) = (s, v);
-    }
-    const N: u32 = 12;
-    let mut mesh = egui::Mesh::default();
-    for y in 0..=N {
-        for x in 0..=N {
-            let (s, v) = (x as f32 / N as f32, 1.0 - y as f32 / N as f32);
-            mesh.colored_vertex(egui::pos2(rect.left() + s * rect.width(), rect.top() + (1.0 - v) * rect.height()), rgb(hsv[0], s, v));
-            if x < N && y < N {
-                let i = y * (N + 1) + x;
-                mesh.add_triangle(i, i + 1, i + N + 1);
-                mesh.add_triangle(i + 1, i + N + 2, i + N + 1);
-            }
-        }
-    }
-    let painter = ui.painter_at(rect.expand(1.0));
-    painter.add(egui::Shape::mesh(mesh));
-    ring(&painter, egui::pos2(rect.left() + hsv[1] * rect.width(), rect.top() + (1.0 - hsv[2]) * rect.height()).clamp(rect.min, rect.max));
-
-    ui.add_space(4.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click_and_drag());
-    if let Some(p) = resp.interact_pointer_pos() {
-        // Stop just short of 1, which would wrap round to red's other end.
-        let h = ((p.x - rect.left()) / rect.width()).clamp(0.0, 0.9999);
-        changed |= h != hsv[0];
-        hsv[0] = h;
-    }
-    const H: u32 = 36;
-    let mut mesh = egui::Mesh::default();
-    for x in 0..=H {
-        let h = x as f32 / H as f32;
-        let px = rect.left() + h * rect.width();
-        let c = rgb(h, 1.0, 1.0);
-        mesh.colored_vertex(egui::pos2(px, rect.top()), c);
-        mesh.colored_vertex(egui::pos2(px, rect.bottom()), c);
-        if x < H {
-            let i = x * 2;
-            mesh.add_triangle(i, i + 2, i + 1);
-            mesh.add_triangle(i + 2, i + 3, i + 1);
-        }
-    }
-    let painter = ui.painter_at(rect.expand(1.0));
-    painter.add(egui::Shape::mesh(mesh));
-    let x = rect.left() + hsv[0] * rect.width();
-    let knob = Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(6.0, rect.height() + 2.0));
-    painter.rect_stroke(knob, 2.0, egui::Stroke::new(2.5, Color32::from_black_alpha(160)), egui::StrokeKind::Middle);
-    painter.rect_stroke(knob, 2.0, egui::Stroke::new(1.2, Color32::WHITE), egui::StrokeKind::Middle);
-    changed
-}
-
 fn color32(c: Rgba) -> Color32 {
     let [r, g, b] = c.to_rgb8();
     Color32::from_rgb(r, g, b)
@@ -579,9 +509,9 @@ impl App {
         });
 
         ui.add_space(4.0);
-        let hsv = if self.ui.edit_bg { &mut self.ui.bg_hsv } else { &mut self.ui.fg_hsv };
-        if hsv_picker(ui, hsv) {
-            let c = Rgba::from_hsv(*hsv);
+        let state = if self.ui.edit_bg { &mut self.ui.bg } else { &mut self.ui.fg };
+        if self.ui.picker.show(ui, state) {
+            let c = state.rgba();
             if self.ui.edit_bg {
                 self.tools.bg = c;
             } else {
@@ -589,7 +519,7 @@ impl App {
             }
             self.ui.hex = c.hex();
         }
-        ui.add_space(2.0);
+        ui.add_space(4.0);
 
         ui.horizontal(|ui| {
             ui.label("Hex");

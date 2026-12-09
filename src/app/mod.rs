@@ -1,11 +1,12 @@
 //! The application: open documents, their views, the tools, and the frame loop.
 
 mod canvas;
+mod colors;
 mod dialogs;
 mod panels;
 
 use crate::brush::presets::{self, Preset};
-use crate::color::Rgba;
+use crate::color::{ColorState, Rgba};
 use crate::document::{Clip, DocId, Document};
 use crate::io;
 use crate::projection::{Projection, Quad};
@@ -130,8 +131,9 @@ struct UiState {
     preview: Option<(crate::brush::Brush, Rgba, egui::TextureHandle)>,
     /// The colours as the picker holds them: hue survives a trip through
     /// grey or black, which RGB alone would forget.
-    fg_hsv: [f32; 3],
-    bg_hsv: [f32; 3],
+    fg: ColorState,
+    bg: ColorState,
+    picker: colors::Picker,
     /// The colour picker edits the background colour.
     edit_bg: bool,
     hex: String,
@@ -200,19 +202,6 @@ pub struct App {
     last_title: String,
 }
 
-/// Update picker state for a new colour, keeping the old hue (and
-/// saturation) where the new colour does not define them.
-fn follow(hsv: &mut [f32; 3], c: Rgba) {
-    let [h, s, v] = c.to_hsv();
-    if v > 0.0 {
-        if s > 0.0 {
-            hsv[0] = h;
-        }
-        hsv[1] = s;
-    }
-    hsv[2] = v;
-}
-
 /// A scattering of an image's pixels, enough to tell whether another image
 /// of the same size is the same picture.
 fn fingerprint(image: &egui::ColorImage) -> Vec<egui::Color32> {
@@ -254,8 +243,9 @@ impl App {
                 presets: presets::catalog(),
                 thumbs: HashMap::new(),
                 preview: None,
-                fg_hsv: tools.fg.to_hsv(),
-                bg_hsv: tools.bg.to_hsv(),
+                fg: ColorState::new(tools.fg),
+                bg: ColorState::new(tools.bg),
+                picker: colors::Picker::default(),
                 edit_bg: false,
                 hex: tools.fg.hex(),
                 rename: None,
@@ -351,7 +341,7 @@ impl App {
 
     fn set_fg(&mut self, c: Rgba) {
         self.tools.fg = c;
-        follow(&mut self.ui.fg_hsv, c);
+        self.ui.fg.set_rgb(c);
         if !self.ui.edit_bg {
             self.ui.hex = c.hex();
         }
@@ -359,7 +349,7 @@ impl App {
 
     fn set_bg(&mut self, c: Rgba) {
         self.tools.bg = c;
-        follow(&mut self.ui.bg_hsv, c);
+        self.ui.bg.set_rgb(c);
         if self.ui.edit_bg {
             self.ui.hex = c.hex();
         }
@@ -838,9 +828,10 @@ impl App {
                 }
             }
             Cmd::SwapColors => {
-                let (fg, bg) = (self.tools.bg, self.tools.fg);
-                self.set_fg(fg);
-                self.set_bg(bg);
+                // The picker's memory of each colour changes hands with it.
+                std::mem::swap(&mut self.tools.fg, &mut self.tools.bg);
+                std::mem::swap(&mut self.ui.fg, &mut self.ui.bg);
+                self.ui.hex = if self.ui.edit_bg { self.tools.bg.hex() } else { self.tools.fg.hex() };
             }
             Cmd::DefaultColors => {
                 self.set_fg(Rgba::BLACK);
