@@ -183,6 +183,8 @@ pub struct App {
     hover_seed: u64,
     /// How long the last shape preview took to paint, in seconds.
     preview_cost: f64,
+    /// The same for the last gradient.
+    gradient_cost: f64,
     /// Pixels cut or copied, for pasting into any open image.
     clipboard: Option<Clip>,
     /// A sample of those pixels as they were offered to other programs, to
@@ -288,6 +290,7 @@ impl App {
             hover_frame: 0,
             hover_seed: 0x2545_F491_4F6C_DD1D,
             preview_cost: 0.0,
+            gradient_cost: 0.0,
             clipboard: None,
             clipboard_print: Vec::new(),
             pasted: None,
@@ -410,6 +413,7 @@ impl App {
             },
             tools: settings::Tools {
                 fill: self.tools.fill,
+                gradient: self.tools.gradient,
                 select: self.tools.select,
                 transform: self.tools.transform,
                 pick_from_all_layers: self.tools.pick_merged,
@@ -445,6 +449,7 @@ impl App {
         self.ui.picker.selector = s.colors.selector;
         self.ui.picker.model = s.colors.sliders;
         self.tools.fill = s.tools.fill;
+        self.tools.gradient = s.tools.gradient;
         self.tools.select = s.tools.select;
         self.tools.transform = s.tools.transform;
         self.tools.pick_merged = s.tools.pick_from_all_layers;

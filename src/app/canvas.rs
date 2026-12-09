@@ -5,8 +5,9 @@ use super::{App, Cmd};
 use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams, lay_paths};
 use crate::color::Rgba;
 use crate::composite::sample_merged;
-use crate::document::DocId;
+use crate::document::{DocId, StrokeMode};
 use crate::fill::bucket_fill;
+use crate::gradient::{Gradient, GradientOptions, Ramp};
 use crate::selection::{self, SelectOp, Selection};
 use crate::tablet::PenSample;
 use crate::tiles::{IRect, TileLayer};
@@ -89,6 +90,30 @@ pub struct SelectDrag {
     alt_latched: bool,
 }
 
+/// Everything that decides how a gradient comes out.
+#[derive(Clone, Copy, PartialEq)]
+struct GradientKey {
+    layer: u64,
+    from: Vec2,
+    to: Vec2,
+    options: GradientOptions,
+    fg: Rgba,
+    bg: Rgba,
+}
+
+pub struct GradientDrag {
+    view: ViewId,
+    doc: DocId,
+    button: PointerButton,
+    start: Vec2,
+    end: Vec2,
+    /// When the pointer last moved.
+    moved_at: f64,
+    /// The gradient as it is painted now, provisionally: the stroke it is,
+    /// and what it was made from.
+    shown: Option<(u64, GradientKey)>,
+}
+
 /// The selected pixels being moved apart from the rest of their layer.
 struct Lifted {
     pixels: TileLayer,
@@ -134,6 +159,7 @@ pub enum Drag {
         button: PointerButton,
     },
     Move(Box<MoveDrag>),
+    Gradient(Box<GradientDrag>),
     /// A handle of the transform tool's frame; the tool's session knows which.
     Transform {
         view: ViewId,
@@ -153,6 +179,7 @@ impl Drag {
             Drag::Shape(s) => Some(s.view),
             Drag::Select(s) => Some(s.view),
             Drag::Move(m) => Some(m.view),
+            Drag::Gradient(g) => Some(g.view),
             Drag::Pan { view, .. }
             | Drag::Rotate { view, .. }
             | Drag::Zoom { view, .. }
@@ -168,6 +195,7 @@ impl Drag {
             Drag::Shape(s) => Some(s.doc),
             Drag::Select(s) => Some(s.doc),
             Drag::Move(m) => Some(m.doc),
+            Drag::Gradient(g) => Some(g.doc),
             _ => None,
         }
     }
@@ -179,6 +207,7 @@ impl Drag {
             Drag::Shape(s) => Some(s.button),
             Drag::Select(s) => Some(s.button),
             Drag::Move(m) => Some(m.button),
+            Drag::Gradient(g) => Some(g.button),
             Drag::Pan { button, .. }
             | Drag::Rotate { button, .. }
             | Drag::Zoom { button, .. }
@@ -687,7 +716,15 @@ impl App {
 
         let paints = matches!(
             tool,
-            Tool::Brush | Tool::Eraser | Tool::Fill | Tool::Line | Tool::Rectangle | Tool::Ellipse | Tool::Move | Tool::Transform
+            Tool::Brush
+                | Tool::Eraser
+                | Tool::Fill
+                | Tool::Gradient
+                | Tool::Line
+                | Tool::Rectangle
+                | Tool::Ellipse
+                | Tool::Move
+                | Tool::Transform
         );
         if paints && !self.docs[di].doc.active_layer().visible && !(tool == Tool::Brush && modifiers.alt) {
             self.notify("The active layer is hidden. Show it or pick another layer to work on.");
@@ -820,6 +857,9 @@ impl App {
                     self.drag = Drag::Transform { view, button };
                 }
             }
+            Tool::Gradient => {
+                self.drag = Drag::Gradient(Box::new(GradientDrag { view, doc, button, start: at, end: at, moved_at: now, shown: None }));
+            }
             Tool::SelectRect | Tool::SelectEllipse | Tool::Lasso => {
                 self.drag = Drag::Select(Box::new(SelectDrag {
                     view,
@@ -903,6 +943,10 @@ impl App {
             }
             Drag::Pick { .. } => self.pick(di, at),
             Drag::Transform { .. } => self.transform_moved(at),
+            Drag::Gradient(g) => {
+                g.end = at;
+                g.moved_at = time;
+            }
             Drag::Move(m) => {
                 let d = at - m.start;
                 let new = [d.x.round() as i32, d.y.round() as i32];
@@ -990,6 +1034,19 @@ impl App {
                 }
             }
             Drag::Transform { .. } => self.transform_release(di, modifiers),
+            Drag::Gradient(mut g) => {
+                // What is on screen is the gradient, once it is up to date.
+                self.gradient_update(vi, di, &mut g, modifiers, true);
+                let d = &mut self.docs[di].doc;
+                if let Some((serial, _)) = g.shown
+                    && d.stroke_serial() == Some(serial)
+                {
+                    let all = d.bounds();
+                    d.end_stroke(d.selection().map_or(all, |s| s.bounds()));
+                    let color = self.tools.fg;
+                    self.tools.remember_color(color);
+                }
+            }
             Drag::None | Drag::Pan { .. } | Drag::Rotate { .. } | Drag::Zoom { .. } | Drag::Pick { .. } => {}
         }
     }
@@ -1027,6 +1084,18 @@ impl App {
                 return;
             }
             Drag::Transform { .. } => return self.transform_drag(di, modifiers),
+            Drag::Gradient(_) => {
+                let Drag::Gradient(mut g) = std::mem::replace(&mut self.drag, Drag::None) else { return };
+                // A gradient that is slow to paint (a huge image) waits for
+                // the pointer to rest; the line stands in until then.
+                if self.gradient_cost > 0.03 && now - g.moved_at < 0.08 {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                } else {
+                    self.gradient_update(vi, di, &mut g, modifiers, false);
+                }
+                self.drag = Drag::Gradient(g);
+                return;
+            }
             _ => return,
         }
         let Drag::Stroke(s) = &mut self.drag else { return };
@@ -1057,6 +1126,57 @@ impl App {
         }
     }
 
+    /// The line a gradient drag stands for, as the keys held constrain it.
+    fn gradient_line(g: &GradientDrag, modifiers: Modifiers) -> (Vec2, Vec2) {
+        constrain_shape(Tool::Line, g.start, g.end, modifiers.shift, false)
+    }
+
+    /// Take a provisionally painted gradient off the image again.
+    fn gradient_withdraw(&mut self, di: usize, g: &GradientDrag) {
+        let d = &mut self.docs[di].doc;
+        if let Some((serial, _)) = g.shown
+            && d.stroke_serial() == Some(serial)
+        {
+            d.cancel_stroke();
+        }
+    }
+
+    /// Paint the gradient a drag describes, provisionally, unless that is
+    /// what is there already. A drag that has hardly left its starting
+    /// point paints nothing: a click is not a gradient.
+    fn gradient_update(&mut self, vi: usize, di: usize, g: &mut GradientDrag, modifiers: Modifiers, last: bool) {
+        let (from, to) = Self::gradient_line(g, modifiers);
+        let d = &self.docs[di].doc;
+        let key = GradientKey { layer: d.active_layer().id, from, to, options: self.tools.gradient, fg: self.tools.fg, bg: self.tools.bg };
+        if g.shown.is_some_and(|(serial, k)| k == key && d.stroke_serial() == Some(serial)) {
+            return;
+        }
+        self.gradient_withdraw(di, g);
+        g.shown = None;
+        if (to - from).length() * self.views[vi].zoom < 3.0 {
+            if last {
+                self.notify("Drag to say where the gradient starts and ends.");
+            }
+            return;
+        }
+        let started = Instant::now();
+        let d = &mut self.docs[di].doc;
+        let options = key.options;
+        let (first, second) = options.ends(key.fg, key.bg);
+        let gradient = Gradient { shape: options.shape, from, to, ramp: Ramp::new(first, second, options.mix, &d.state.space) };
+        // An unfinished stroke: it keeps to the selection, blends as the
+        // tool says, and can be withdrawn without a trace.
+        let serial = d.begin_stroke(StrokeMode::Paint(options.blend), options.opacity, "Gradient");
+        let all = d.bounds();
+        let area = d.selection().map_or(all, |s| s.bounds());
+        if let Some(overlay) = d.overlay.as_mut() {
+            gradient.render(&mut overlay.buf, area);
+        }
+        d.damage(area);
+        g.shown = Some((serial, key));
+        self.gradient_cost = started.elapsed().as_secs_f64();
+    }
+
     /// Abandon whatever the pointer was in the middle of.
     pub(super) fn cancel_drag(&mut self) {
         match std::mem::replace(&mut self.drag, Drag::None) {
@@ -1067,6 +1187,11 @@ impl App {
             }
             Drag::Shape(s) => self.drop_preview(s.preview),
             Drag::Transform { .. } => self.transform_drag_cancel(),
+            Drag::Gradient(g) => {
+                if let Some(di) = self.doc_index(g.doc) {
+                    self.gradient_withdraw(di, &g);
+                }
+            }
             Drag::Move(m) => {
                 if let Some(di) = self.doc_index(m.doc) {
                     let d = &mut self.docs[di].doc;
@@ -1134,6 +1259,20 @@ impl App {
             let (a, b) = constrain_shape(s.tool, s.start, s.end, modifiers.shift, self.tools.shape_from_center);
             for line in shape_outline(s.tool, a, b) {
                 paint_outline(painter, &t, &line);
+            }
+        }
+        // The line a gradient runs along, from its start (the ring) to its end.
+        if let Drag::Gradient(g) = &self.drag
+            && g.view == v.id
+        {
+            let (from, to) = Self::gradient_line(g, modifiers);
+            paint_outline(painter, &t, &[from, to]);
+            for (width, color) in [(3.0, Color32::from_black_alpha(160)), (1.0, Color32::WHITE)] {
+                let stroke = egui::Stroke::new(width, color);
+                painter.circle_stroke(t.doc_to_screen(from), 4.5, stroke);
+                let end = t.doc_to_screen(to);
+                painter.line_segment([end - vec2(4.0, 4.0), end + vec2(4.0, 4.0)], stroke);
+                painter.line_segment([end - vec2(4.0, -4.0), end + vec2(4.0, -4.0)], stroke);
             }
         }
         // The area a selection tool is marking out.

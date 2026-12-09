@@ -8,6 +8,7 @@ use crate::brush::preview::render_preview;
 use crate::brush::{Brush, EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, Rotation, SketchMode, Tip};
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
+use crate::gradient;
 use crate::keymap::Action;
 use crate::selection::SelectOp;
 use crate::tools::Tool;
@@ -423,6 +424,29 @@ impl App {
                                 .on_hover_text("Pick the colour you see rather than what is on the active layer");
                         }
                         Tool::Transform => self.transform_options(ui),
+                        Tool::Gradient => {
+                            let o = &mut self.tools.gradient;
+                            for shape in gradient::Shape::ALL {
+                                ui.selectable_value(&mut o.shape, shape, shape.name());
+                            }
+                            ui.separator();
+                            egui::ComboBox::from_id_salt("daub-gradient-fade").selected_text(o.fade.name()).show_ui(ui, |ui| {
+                                for fade in gradient::Fade::ALL {
+                                    ui.selectable_value(&mut o.fade, fade, fade.name());
+                                }
+                            });
+                            ui.checkbox(&mut o.reverse, "Reverse").on_hover_text("Start with what the gradient would otherwise end in");
+                            ui.separator();
+                            ui.label("Blend");
+                            egui::ComboBox::from_id_salt("daub-gradient-mix").selected_text(o.mix.name()).show_ui(ui, |ui| {
+                                for mix in gradient::Mix::ALL {
+                                    ui.selectable_value(&mut o.mix, mix, mix.name()).on_hover_text(mix.description());
+                                }
+                            });
+                            bar_percent(ui, "Opacity", &mut o.opacity);
+                            ui.label("Mode");
+                            blend_combo(ui, "gradient-blend-top", &mut o.blend);
+                        }
                         _ => {}
                     }
                 }

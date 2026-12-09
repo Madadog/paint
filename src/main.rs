@@ -11,6 +11,7 @@ mod colorspace;
 mod composite;
 mod document;
 mod fill;
+mod gradient;
 mod io;
 mod keymap;
 mod projection;

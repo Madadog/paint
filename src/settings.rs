@@ -10,6 +10,7 @@ use crate::app::colors::Selector;
 use crate::brush::Brush;
 use crate::color::Model;
 use crate::fill::FillOptions;
+use crate::gradient::GradientOptions;
 use crate::resample::Filter;
 use crate::tablet::{PenButtonAction, PressureCurve};
 use crate::tools::{SelectOptions, TransformOptions};
@@ -67,6 +68,7 @@ impl Default for Colors {
 #[serde(default)]
 pub struct Tools {
     pub fill: FillOptions,
+    pub gradient: GradientOptions,
     pub select: SelectOptions,
     pub transform: TransformOptions,
     pub pick_from_all_layers: bool,
@@ -79,6 +81,7 @@ impl Default for Tools {
     fn default() -> Self {
         Self {
             fill: FillOptions::default(),
+            gradient: GradientOptions::default(),
             select: SelectOptions::default(),
             transform: TransformOptions::default(),
             pick_from_all_layers: true,

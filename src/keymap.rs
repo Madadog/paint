@@ -317,6 +317,7 @@ impl Action {
                 crate::tools::Tool::Rectangle => "tool.rectangle",
                 crate::tools::Tool::Ellipse => "tool.ellipse",
                 crate::tools::Tool::Move => "tool.move",
+                crate::tools::Tool::Gradient => "tool.gradient",
                 crate::tools::Tool::Transform => "tool.transform",
                 crate::tools::Tool::SelectRect => "tool.select_box",
                 crate::tools::Tool::SelectEllipse => "tool.select_oval",

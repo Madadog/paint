@@ -756,7 +756,7 @@ impl App {
                     ("Right-click", "Pick a colour with any tool"),
                     ("Shift+click", "Straight line from the last stroke, shown while Shift is held"),
                     ("Ctrl+click", "Set the clone brush's source"),
-                    ("Shift (shapes)", "Square, circle, or 15° line"),
+                    ("Shift (shapes, gradients)", "Square, circle, or 15° steps"),
                     ("Shift, Alt at the start of a selection", "Add to it, take from it; both intersect"),
                     ("Shift, Alt while dragging a selection", "Square or circle, from the centre"),
                     ("Shift, Alt with the transform tool", "Keep the shape or snap; scale about the middle"),

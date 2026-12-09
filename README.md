@@ -16,6 +16,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
   selection; move, cut, copy and paste (to and from other programs too).
+- **Gradients** — linear or radial, into the background colour or into
+  nothing, mixed perceptually, and shown as you drag.
 - **Transform and scale** — a frame with handles moves, scales, turns and
   flips the selection or a whole layer, shown live; **Image ▸ Scale Image**
   resamples everything with a choice of methods.
@@ -38,7 +40,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 168 tests
+cargo test                       # 171 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -166,6 +168,25 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
   rotated, scaled, resized or cropped. Changing only the selection does not
   mark the image as unsaved.
 
+## Gradients
+
+The **Gradient** tool (`N`) fills the selection — or the whole layer — with
+the foreground colour running into something else. Press where it should
+start and drag to where it should have run its course; the gradient is on the
+image as you drag, and **Shift** keeps the line to 15° steps.
+
+- **Linear** lays the colours in bands across the line; **Radial** in rings
+  round the point where the drag began.
+- It runs from the **foreground to the background** colour, or from the
+  **foreground to transparent**, which leaves what is underneath showing
+  through. **Reverse** turns it round.
+- **Blend** chooses how the colours in between are found. **Perceptual** (the
+  default) mixes in OKLab, so the steps look even and blue-to-yellow passes
+  through colours rather than grey. **Plain** mixes the image's own numbers,
+  the way layers and brushes mix.
+- **Opacity** and **Mode** work as they do for brushes, and like all paint a
+  gradient respects the selection's soft edges and a layer's alpha lock.
+
 ## Transforming and scaling
 
 The **Transform** tool (`T`) puts a frame round what is selected on the active
@@ -247,7 +268,7 @@ and mouse and pen gestures are fixed.
 | | |
 |---|---|
 | `B` `E` | Brush, eraser |
-| `I` `G` | Colour picker, fill |
+| `I` `G` `N` | Colour picker, fill, gradient |
 | `L` `R` `O` | Line, rectangle, ellipse — drawn with the current brush and shown as you drag; Shift constrains, and “From centre” is in the tool bar |
 | `S` `C` `F` `W` | Select box, oval, lasso, magic wand |
 | `V` `T` `H` | Move the selection (or the whole layer), transform it, pan |
@@ -371,6 +392,7 @@ src/
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, stroke path smoothing, the engines, presets
   fill.rs          bucket fill
+  gradient.rs      gradient fills
   resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas
   keymap.rs        what keys can do, the default keys, the user's changes
@@ -398,7 +420,7 @@ the format.
   the interface by themselves, so Daub looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
-- Perspective and free distortion; text; gradients.
+- Perspective and free distortion; text; gradients with more than two colours.
 - Window layout and the size of the main window are not remembered.
 - Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
   display and the pickers are sRGB (see Colour spaces). No soft-proofing, and

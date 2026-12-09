@@ -5,6 +5,7 @@ use crate::color::Rgba;
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document};
 use crate::fill::{FillOptions, fill_mask};
+use crate::gradient::GradientOptions;
 use crate::resample::Filter;
 use crate::selection::{Mask, SelectOp, Selection};
 use crate::tiles::IRect;
@@ -16,6 +17,7 @@ pub enum Tool {
     Eraser,
     Eyedropper,
     Fill,
+    Gradient,
     Line,
     Rectangle,
     Ellipse,
@@ -29,11 +31,12 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 14] = [
+    pub const ALL: [Tool; 15] = [
         Tool::Brush,
         Tool::Eraser,
         Tool::Eyedropper,
         Tool::Fill,
+        Tool::Gradient,
         Tool::Line,
         Tool::Rectangle,
         Tool::Ellipse,
@@ -52,6 +55,7 @@ impl Tool {
             Tool::Eraser => "Eraser",
             Tool::Eyedropper => "Colour picker",
             Tool::Fill => "Fill",
+            Tool::Gradient => "Gradient",
             Tool::Line => "Line",
             Tool::Rectangle => "Rectangle",
             Tool::Ellipse => "Ellipse",
@@ -71,6 +75,7 @@ impl Tool {
             Tool::Eraser => Key::E,
             Tool::Eyedropper => Key::I,
             Tool::Fill => Key::G,
+            Tool::Gradient => Key::N,
             Tool::Line => Key::L,
             Tool::Rectangle => Key::R,
             Tool::Ellipse => Key::O,
@@ -90,6 +95,7 @@ impl Tool {
             Tool::Eraser => "Erase with the eraser's own brush. Turning a pen over does this automatically.",
             Tool::Eyedropper => "Click or drag to pick the foreground colour from the image.",
             Tool::Fill => "Fill the area under the cursor with the foreground colour.",
+            Tool::Gradient => "Drag from where the foreground colour should start to where it should have faded. Shift snaps to 15° steps.",
             Tool::Line => "Drag to draw a line with the current brush. Shift snaps to 15° steps.",
             Tool::Rectangle => "Drag to draw a rectangle with the current brush. Shift makes it square.",
             Tool::Ellipse => "Drag to draw an ellipse with the current brush. Shift makes it a circle.",
@@ -186,6 +192,7 @@ pub struct ToolState {
     /// The eraser tool keeps its own brush, so switching does not lose either.
     pub eraser: Brush,
     pub fill: FillOptions,
+    pub gradient: GradientOptions,
     /// Colour picker: read the whole image rather than the active layer.
     pub pick_merged: bool,
     pub select: SelectOptions,
@@ -209,6 +216,7 @@ impl Default for ToolState {
             brush: presets::by_name("Hard round").unwrap_or_default(),
             eraser: presets::by_name("Hard eraser").unwrap_or_default(),
             fill: FillOptions::default(),
+            gradient: GradientOptions::default(),
             pick_merged: true,
             select: SelectOptions::default(),
             shape_from_center: false,
