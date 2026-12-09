@@ -356,6 +356,19 @@ impl TileLayer {
         out.intersect(self.bounds())
     }
 
+    /// Bounding rectangle of the tiles that hold anything at all.
+    pub fn allocated_bounds(&self) -> IRect {
+        let mut out = IRect::EMPTY;
+        for ty in 0..self.th {
+            for tx in 0..self.tw {
+                if self.tiles[(ty * self.tw + tx) as usize].is_some() {
+                    out.add(tile_rect(tx, ty));
+                }
+            }
+        }
+        out.intersect(self.bounds())
+    }
+
     /// Bounding box of all pixels with coverage, if any.
     pub fn content_bounds(&self) -> IRect {
         let mut out = IRect::EMPTY;
@@ -463,8 +476,7 @@ impl TileLayer {
         out
     }
 
-    /// From 8-bit straight-alpha RGBA (as decoded image files provide).
-    #[cfg(test)]
+    /// From 8-bit straight-alpha RGBA (as the system clipboard provides).
     pub fn from_rgba8(w: i32, h: i32, data: &[u8]) -> TileLayer {
         assert_eq!(data.len(), (w as usize) * (h as usize) * 4);
         let mut out = TileLayer::new(w, h);

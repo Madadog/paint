@@ -8,6 +8,7 @@ use crate::brush::preview::render_preview;
 use crate::brush::{Brush, EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, Rotation, SketchMode, Tip};
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
+use crate::selection::SelectOp;
 use crate::tools::Tool;
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Vec2, vec2};
 
@@ -169,6 +170,7 @@ impl App {
         };
         let layers = self.active_doc().map_or(0, |d| d.state.layers.len());
         let active_layer = self.active_doc().map_or(0, |d| d.state.active);
+        let selected = self.active_doc().is_some_and(|d| d.selection().is_some());
         let view_list: Vec<(u64, String, bool)> = self
             .views
             .iter()
@@ -220,10 +222,21 @@ impl App {
                         cmds.push(Cmd::Redo);
                     }
                     ui.separator();
-                    if item(ui, has_doc, "Clear Layer", "Del") {
+                    if item(ui, has_doc, "Cut", "Ctrl+X") {
+                        cmds.push(Cmd::Cut);
+                    }
+                    if item(ui, has_doc, "Copy", "Ctrl+C") {
+                        cmds.push(Cmd::Copy);
+                    }
+                    if item(ui, true, "Paste as New Layer", "Ctrl+V") {
+                        cmds.push(Cmd::Paste);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, if selected { "Clear Selection" } else { "Clear Layer" }, "Del") {
                         cmds.push(Cmd::LayerClear);
                     }
-                    if item(ui, has_doc, "Fill Layer with Foreground", "Shift+Backspace") {
+                    let fill = if selected { "Fill Selection with Foreground" } else { "Fill Layer with Foreground" };
+                    if item(ui, has_doc, fill, "Shift+Backspace") {
                         cmds.push(Cmd::LayerFill);
                     }
                     ui.separator();
@@ -241,6 +254,9 @@ impl App {
                 ui.menu_button("Image", |ui| {
                     if item(ui, has_doc, "Canvas Size…", "") {
                         cmds.push(Cmd::CanvasSizeDialog);
+                    }
+                    if item(ui, selected, "Crop to Selection", "") {
+                        cmds.push(Cmd::Crop);
                     }
                     if item(ui, has_doc, "Trim to Content", "") {
                         cmds.push(Cmd::Trim);
@@ -282,6 +298,21 @@ impl App {
                     }
                     if item(ui, active_layer > 0, "Move Down", "") {
                         cmds.push(Cmd::LayerMove(-1));
+                    }
+                });
+                ui.menu_button("Select", |ui| {
+                    if item(ui, has_doc, "All", "Ctrl+A") {
+                        cmds.push(Cmd::SelectAll);
+                    }
+                    if item(ui, selected, "Deselect", "Ctrl+D") {
+                        cmds.push(Cmd::Deselect);
+                    }
+                    if item(ui, has_doc, "Invert", "Ctrl+I") {
+                        cmds.push(Cmd::InvertSelection);
+                    }
+                    ui.separator();
+                    if item(ui, has_doc, "Layer Contents", "") {
+                        cmds.push(Cmd::SelectLayer);
                     }
                 });
                 ui.menu_button("View", |ui| {
@@ -386,6 +417,26 @@ impl App {
                         ui.separator();
                         ui.checkbox(&mut self.tools.shape_from_center, "From centre");
                     }
+                } else if tool.is_select() {
+                    let opt = &mut self.tools.select;
+                    for op in SelectOp::ALL {
+                        ui.selectable_value(&mut opt.op, op, op.name());
+                    }
+                    ui.separator();
+                    ui.label("Feather");
+                    ui.add(Slider::new(&mut opt.feather, 0.0..=100.0).suffix(" px").max_decimals(0))
+                        .on_hover_text("Soften the edge of the selection over this distance");
+                    if matches!(tool, Tool::SelectEllipse | Tool::Lasso) {
+                        ui.checkbox(&mut opt.antialias, "Smooth edge")
+                            .on_hover_text("Anti-alias the edge instead of following whole pixels");
+                    }
+                    if tool == Tool::Wand {
+                        bar_percent(ui, "Tolerance", &mut opt.tolerance);
+                        ui.checkbox(&mut opt.contiguous, "Contiguous")
+                            .on_hover_text("Select only the connected area, not every similar pixel in the image");
+                        ui.checkbox(&mut opt.sample_merged, "All layers")
+                            .on_hover_text("Judge by the whole image rather than the active layer alone");
+                    }
                 } else {
                     match tool {
                         Tool::Fill => {
@@ -431,6 +482,12 @@ impl App {
                             None => ui.label("–"),
                         };
                         ui.separator();
+                        if let Some(sel) = d.selection() {
+                            let b = sel.bounds();
+                            ui.label(format!("Selected {} × {}", b.width(), b.height()))
+                                .on_hover_text(format!("From {}, {} to {}, {}", b.x0, b.y0, b.x1, b.y1));
+                            ui.separator();
+                        }
                         let layer = d.active_layer();
                         ui.label(format!("{}{}", layer.name, if layer.alpha_lock { "  (alpha locked)" } else { "" }));
                         ui.separator();

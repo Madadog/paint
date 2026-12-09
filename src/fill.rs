@@ -190,9 +190,26 @@ pub fn bucket_fill(doc: &mut Document, x: i32, y: i32, color: Rgba, opt: FillOpt
     } else {
         &doc.active_layer().pixels
     };
-    let Some((rect, mask)) = fill_mask(reference, (x, y), opt.tolerance, opt.contiguous) else {
+    let Some((rect, mut mask)) = fill_mask(reference, (x, y), opt.tolerance, opt.contiguous) else {
         return false;
     };
+    // The fill stays inside the selection, fading where its edge is soft.
+    if let Some(sel) = doc.selection() {
+        let w = doc.width();
+        let mut any = false;
+        for y in rect.y0..rect.y1 {
+            for x in rect.x0..rect.x1 {
+                let m = &mut mask[(y * w + x) as usize];
+                if *m != 0 {
+                    *m = ((*m as u32 * sel.get(x, y) as u32 + 127) / 255) as u8;
+                    any |= *m != 0;
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+    }
     doc.checkpoint("Fill");
     let layer = doc.active_layer_mut();
     let lock = layer.alpha_lock;

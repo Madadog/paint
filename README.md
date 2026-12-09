@@ -10,6 +10,12 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Many images, many views** — each image opens in its own window inside the
   main window, and an image can have several views at different zoom, rotation
   and mirroring that all update live as you paint.
+- **Shapes you can see** — lines, rectangles and ellipses are drawn with the
+  real brush while you drag, and so is the Shift+click straight line while
+  Shift is held.
+- **Selections** — box, oval, lasso and magic wand; add, subtract and
+  intersect; feathering; painting, filling and clearing keep inside the
+  selection; move, cut, copy and paste (to and from other programs too).
 - Layers with 18 blend modes, opacity and alpha lock; unlimited-feeling undo
   (100 steps, copy-on-write so it stays cheap); 16-bit-per-channel pixels.
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI and layered
@@ -22,7 +28,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 110 tests
+cargo test                       # 128 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -119,19 +125,53 @@ the window with the mouse or the keyboard.
   the keys below). Rotating or mirroring a view never changes the image.
 - The tools, colours, brush and layer panel follow whichever window is in front.
 
+## Shapes and selections
+
+**Line, rectangle and ellipse** are painted with the current brush as you
+drag, so what you see is what you get when you let go — bristles, scatter,
+opacity and all. Holding **Shift** with a painting tool shows the straight line
+a click would draw from the end of the last stroke. A brush that is slow to
+draw a large shape shows a plain outline while the pointer is moving and the
+real thing when it rests.
+
+**Select box, oval, lasso and magic wand** mark the part of the image that
+edits may touch; marching ants show its edge. While something is selected,
+brushes, the eraser, fill, shapes, **Clear** and **Fill** all stay inside it,
+and soft (feathered or anti-aliased) edges fade the paint accordingly.
+
+- Start a selection with **Shift** to add to the current one, **Alt** to take
+  away from it, both to keep only the overlap — or pick the mode in the tool
+  bar. A plain click with a selection tool lets the selection go.
+- **Feather** in the tool bar softens the edge of the next selection. The
+  magic wand has a tolerance, and can pick one connected area or every
+  matching pixel, from the active layer or the whole image.
+- The **Move** tool drags the selected pixels (the whole layer if nothing is
+  selected). **Edit ▸ Cut / Copy / Paste** work through the system clipboard,
+  so pictures copied in other programs paste in as a new layer.
+- **Select ▸ All / Deselect / Invert / Layer Contents**, and **Image ▸ Crop to
+  Selection**.
+- The selection is part of undo, and follows the image when it is flipped,
+  rotated, resized or cropped. Changing only the selection does not mark the
+  image as unsaved.
+
 ## Keys
 
 | | |
 |---|---|
 | `B` `E` | Brush, eraser |
 | `I` `G` | Colour picker, fill |
-| `L` `R` `O` | Line, rectangle, ellipse — drawn with the current brush; Shift constrains, and “From centre” is in the tool bar |
-| `V` `H` | Move layer, pan |
+| `L` `R` `O` | Line, rectangle, ellipse — drawn with the current brush and shown as you drag; Shift constrains, and “From centre” is in the tool bar |
+| `S` `C` `F` `W` | Select box, oval, lasso, magic wand |
+| `V` `H` | Move the selection (or the whole layer), pan |
 | `[` `]` | Smaller, larger brush |
 | `X` `D` | Swap colours, black and white |
 | Alt+click | Pick a colour while painting |
 | Right-click | Pick a colour with any tool |
-| Shift+click | Straight line from the end of the last stroke |
+| Shift+click | Straight line from the end of the last stroke; hold Shift to see it first |
+| Shift, Alt when starting a selection | Add to it, take away from it; both together intersect |
+| Shift, Alt while dragging a selection | Square or circle, from the centre |
+| Ctrl+`A`, Ctrl+`D`, Ctrl+`I` | Select all, deselect, invert the selection |
+| Ctrl+`X` `C` `V` | Cut, copy, paste as a new layer |
 | Ctrl+click | Set the clone brush's source |
 | `Esc` | Abandon the stroke in progress |
 | Space+drag, middle-drag | Pan |
@@ -146,7 +186,7 @@ the window with the mouse or the keyboard.
 | Ctrl+Shift+`S` | Save as |
 | Ctrl+`Z`, Ctrl+Shift+`Z` | Undo, redo |
 | Ctrl+Shift+`N`, Ctrl+`J`, Ctrl+`E` | New layer, duplicate layer, merge down |
-| `Del`, Shift+Backspace | Clear layer, fill layer |
+| `Del`, Shift+Backspace | Clear, fill — the selection if there is one, otherwise the layer |
 
 ## Files
 
@@ -165,9 +205,10 @@ src/
   blend.rs         blend modes
   composite.rs     layer stack → display pixels at any level of detail
   document.rs      layers, undo history, damage tracking, image operations
+  selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, stroke path smoothing, the engines, presets
   fill.rs          bucket fill
-  tools.rs         tools and shape construction
+  tools.rs         tools, shape construction, selection areas
   io.rs            flat image formats and OpenRaster
   projection.rs    per-image GPU texture pyramid, refreshed only where pixels changed
   view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting
@@ -190,7 +231,7 @@ the format.
   the interface by themselves, so Daub looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
-- Selections, transforms, text and gradients.
+- Transforms (scale, rotate) of a selection or layer, text and gradients.
 - Brushes you save and the tablet curve last for the session only; nothing is
   written to a settings file.
 - Colour management: pixels are treated as sRGB throughout.

@@ -2,16 +2,18 @@
 //! input into painting and navigation.
 
 use super::{App, Cmd};
-use crate::brush::{EngineKind, RawSample, Rotation, Stroke, StrokeParams, paint_paths};
+use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams, lay_paths};
 use crate::color::Rgba;
 use crate::composite::sample_merged;
 use crate::document::DocId;
 use crate::fill::bucket_fill;
+use crate::selection::{self, SelectOp, Selection};
 use crate::tablet::PenSample;
-use crate::tiles::TileLayer;
-use crate::tools::{Tool, constrain_shape, shape_outline, shape_samples};
-use crate::view::{CanvasStyle, ViewId, ViewTransform, paint_canvas, paint_outline};
+use crate::tiles::{IRect, TileLayer};
+use crate::tools::{Tool, constrain_shape, select_area, select_outline, shape_outline, shape_samples, wand_area};
+use crate::view::{CanvasStyle, ViewId, ViewTransform, paint_ants, paint_canvas, paint_outline};
 use eframe::egui::{self, Color32, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Vec2, vec2};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Height of the strip of view controls under each canvas.
@@ -33,16 +35,89 @@ pub struct StrokeDrag {
     erase: bool,
 }
 
+/// Everything that decides how a provisional shape comes out. While this
+/// stays the same, the preview on screen is still right.
+#[derive(Clone, PartialEq)]
+pub struct PreviewKey {
+    doc: DocId,
+    layer: u64,
+    tool: Tool,
+    a: Vec2,
+    b: Vec2,
+    brush: Brush,
+    color: Rgba,
+    erase: bool,
+    zoom: f32,
+    clone_source: Option<Vec2>,
+}
+
+/// A shape painted into the image provisionally: on screen exactly as it
+/// will come out, but an unfinished stroke that can still be withdrawn.
+pub struct Preview {
+    key: PreviewKey,
+    stroke: Stroke,
+}
+
+pub struct ShapeDrag {
+    view: ViewId,
+    doc: DocId,
+    button: PointerButton,
+    tool: Tool,
+    start: Vec2,
+    end: Vec2,
+    /// The same for every redraw, so that a brush with random scatter does
+    /// not shimmer as the shape is dragged.
+    seed: u64,
+    /// When the pointer last moved.
+    moved_at: f64,
+    preview: Option<Preview>,
+}
+
+pub struct SelectDrag {
+    view: ViewId,
+    doc: DocId,
+    button: PointerButton,
+    tool: Tool,
+    op: SelectOp,
+    start: Vec2,
+    end: Vec2,
+    /// The path of a lasso.
+    points: Vec<Vec2>,
+    /// Shift and Alt as held when the drag began chose `op`. Only once let
+    /// go and pressed again do they constrain the shape instead.
+    shift_latched: bool,
+    alt_latched: bool,
+}
+
+/// The selected pixels being moved apart from the rest of their layer.
+struct Lifted {
+    pixels: TileLayer,
+    rest: TileLayer,
+    selection: Arc<Selection>,
+}
+
+pub struct MoveDrag {
+    view: ViewId,
+    doc: DocId,
+    button: PointerButton,
+    start: Vec2,
+    original: TileLayer,
+    offset: [i32; 2],
+    /// Set when a selection is moved rather than the whole layer.
+    lifted: Option<Lifted>,
+}
+
 /// What the pointer is doing on a canvas between press and release.
 pub enum Drag {
     None,
     Stroke(Box<StrokeDrag>),
-    Shape { view: ViewId, doc: DocId, button: PointerButton, tool: Tool, start: Vec2, end: Vec2 },
+    Shape(Box<ShapeDrag>),
+    Select(Box<SelectDrag>),
     Pan { view: ViewId, button: PointerButton, last: Pos2 },
     Rotate { view: ViewId, button: PointerButton, last: f32 },
     Zoom { view: ViewId, button: PointerButton, anchor: Pos2, last: Pos2 },
     Pick { view: ViewId, button: PointerButton },
-    Move { view: ViewId, doc: DocId, button: PointerButton, start: Vec2, original: TileLayer, offset: [i32; 2] },
+    Move(Box<MoveDrag>),
 }
 
 impl Drag {
@@ -54,12 +129,10 @@ impl Drag {
         match self {
             Drag::None => None,
             Drag::Stroke(s) => Some(s.view),
-            Drag::Shape { view, .. }
-            | Drag::Pan { view, .. }
-            | Drag::Rotate { view, .. }
-            | Drag::Zoom { view, .. }
-            | Drag::Pick { view, .. }
-            | Drag::Move { view, .. } => Some(*view),
+            Drag::Shape(s) => Some(s.view),
+            Drag::Select(s) => Some(s.view),
+            Drag::Move(m) => Some(m.view),
+            Drag::Pan { view, .. } | Drag::Rotate { view, .. } | Drag::Zoom { view, .. } | Drag::Pick { view, .. } => Some(*view),
         }
     }
 
@@ -67,7 +140,9 @@ impl Drag {
     pub fn doc(&self) -> Option<DocId> {
         match self {
             Drag::Stroke(s) => Some(s.doc),
-            Drag::Shape { doc, .. } | Drag::Move { doc, .. } => Some(*doc),
+            Drag::Shape(s) => Some(s.doc),
+            Drag::Select(s) => Some(s.doc),
+            Drag::Move(m) => Some(m.doc),
             _ => None,
         }
     }
@@ -76,13 +151,20 @@ impl Drag {
         match self {
             Drag::None => None,
             Drag::Stroke(s) => Some(s.button),
-            Drag::Shape { button, .. }
-            | Drag::Pan { button, .. }
-            | Drag::Rotate { button, .. }
-            | Drag::Zoom { button, .. }
-            | Drag::Pick { button, .. }
-            | Drag::Move { button, .. } => Some(*button),
+            Drag::Shape(s) => Some(s.button),
+            Drag::Select(s) => Some(s.button),
+            Drag::Move(m) => Some(m.button),
+            Drag::Pan { button, .. } | Drag::Rotate { button, .. } | Drag::Zoom { button, .. } | Drag::Pick { button, .. } => Some(*button),
         }
+    }
+}
+
+impl SelectDrag {
+    /// The corners of the box or oval as the keys held now constrain it.
+    fn corners(&self, modifiers: Modifiers) -> (Vec2, Vec2) {
+        let regular = modifiers.shift && !self.shift_latched;
+        let from_center = modifiers.alt && !self.alt_latched;
+        constrain_shape(Tool::Rectangle, self.start, self.end, regular, from_center)
     }
 }
 
@@ -122,6 +204,11 @@ impl App {
         let deadline = Instant::now() + Duration::from_millis(10);
         for vi in 0..self.views.len() {
             self.show_view(ctx, vi, area, deadline);
+        }
+        // The Shift+click line is shown only while a canvas asks for it.
+        if self.hover.is_some() && self.hover_frame != self.frame {
+            self.clear_hover();
+            ctx.request_repaint();
         }
         for v in &mut self.views {
             if !v.open {
@@ -407,7 +494,115 @@ impl App {
         if !self.drag.is_none() && !input.any_down && !released && !waiting_for_pen {
             self.drag_released(vi, di, input.now, input.modifiers);
         }
-        self.drag_frame(ctx, vi, di, rect, input.now);
+        self.drag_frame(ctx, vi, di, rect, input.now, input.modifiers);
+        self.hover_line(vi, di, hovered && !popup_open && !input.space, input.modifiers, input.now);
+    }
+
+    // ----------------------------------------------------------- previews
+
+    /// What a shape drawn now with `tool` from `a` to `b` depends on.
+    fn preview_key(&self, vi: usize, di: usize, tool: Tool, a: Vec2, b: Vec2, erase: bool) -> PreviewKey {
+        let doc = &self.docs[di].doc;
+        let mut brush = if erase { self.tools.eraser.clone() } else { self.tools.brush.clone() };
+        // A stabiliser would round the corners off.
+        brush.smoothing = 0.0;
+        let clone_source = match self.tools.clone_source {
+            Some((d, p)) if d == doc.id && brush.engine == EngineKind::Clone && !erase => Some(p),
+            _ => None,
+        };
+        PreviewKey {
+            doc: doc.id,
+            layer: doc.active_layer().id,
+            tool,
+            a,
+            b,
+            brush,
+            color: self.tools.fg,
+            erase,
+            zoom: self.views[vi].zoom,
+            clone_source,
+        }
+    }
+
+    /// Paint the shape a key describes as an unfinished stroke.
+    fn lay_preview(&mut self, di: usize, key: PreviewKey, seed: u64) -> Option<Preview> {
+        let started = Instant::now();
+        let params = StrokeParams {
+            brush: key.brush.clone(),
+            color: key.color,
+            zoom: key.zoom,
+            seed,
+            erase: key.erase,
+            clone_source: key.clone_source,
+        };
+        let paths = shape_samples(key.tool, key.a, key.b, key.zoom);
+        let stroke = lay_paths(&mut self.docs[di].doc, params, &paths)?;
+        self.preview_cost = started.elapsed().as_secs_f64();
+        Some(Preview { key, stroke })
+    }
+
+    fn drop_preview(&mut self, preview: Option<Preview>) {
+        if let Some(p) = preview
+            && let Some(di) = self.doc_index(p.key.doc)
+        {
+            p.stroke.cancel(&mut self.docs[di].doc);
+        }
+    }
+
+    /// Withdraw the previewed Shift+click line, if one is showing.
+    pub(super) fn clear_hover(&mut self) {
+        let hover = self.hover.take();
+        self.drop_preview(hover);
+    }
+
+    /// While Shift is held over a canvas with a brush, show the straight
+    /// line that a click would draw from where the last stroke ended.
+    fn hover_line(&mut self, vi: usize, di: usize, hovered: bool, modifiers: Modifiers, now: f64) {
+        let doc = &self.docs[di].doc;
+        let tool = self.tools.tool;
+        let wanted = hovered
+            && self.drag.is_none()
+            && matches!(tool, Tool::Brush | Tool::Eraser)
+            && modifiers.shift
+            && !(modifiers.alt || modifiers.ctrl || modifiers.command)
+            && doc.active_layer().visible;
+        let from = self.last_stroke_end.filter(|(d, _)| *d == doc.id).map(|(_, p)| p);
+        let (Some(from), Some(to), true) = (from, self.views[vi].hover, wanted) else {
+            self.clear_hover();
+            return;
+        };
+        let erase = tool == Tool::Eraser || (self.tablet.pen_in_use(now) && self.tablet.pen.eraser);
+        let key = self.preview_key(vi, di, Tool::Line, from, to, erase);
+        if key.brush.engine == EngineKind::Clone && !erase && key.clone_source.is_none() {
+            self.clear_hover();
+            return;
+        }
+        self.hover_frame = self.frame;
+        if self.hover.as_ref().is_some_and(|p| p.key == key && p.stroke.is_live(&self.docs[di].doc)) {
+            return;
+        }
+        self.clear_hover();
+        let seed = self.hover_seed;
+        self.hover = self.lay_preview(di, key, seed);
+    }
+
+    /// Keep the shape being dragged out painted as it currently stands.
+    fn shape_frame(&mut self, ctx: &egui::Context, vi: usize, di: usize, now: f64, modifiers: Modifiers) {
+        let Drag::Shape(mut s) = std::mem::replace(&mut self.drag, Drag::None) else { return };
+        let (a, b) = constrain_shape(s.tool, s.start, s.end, modifiers.shift, self.tools.shape_from_center);
+        let key = self.preview_key(vi, di, s.tool, a, b, false);
+        let current = s.preview.as_ref().is_some_and(|p| p.key == key && p.stroke.is_live(&self.docs[di].doc));
+        if !current {
+            self.drop_preview(s.preview.take());
+            // A shape that is slow to paint (a huge brush) waits for the
+            // pointer to rest; the plain outline stands in until then.
+            if self.preview_cost > 0.03 && now - s.moved_at < 0.08 {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            } else {
+                s.preview = self.lay_preview(di, key, s.seed);
+            }
+        }
+        self.drag = Drag::Shape(s);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -430,6 +625,9 @@ impl App {
         let at = t.screen_to_doc(pos);
         let tool = self.tools.tool;
         self.active = Some(view);
+        // A previewed line is withdrawn before anything reads or changes the
+        // image; the click that wants it draws it afresh, from the same seed.
+        self.clear_hover();
 
         // Navigation works the same whatever the tool.
         if space || button == PointerButton::Middle || (tool == Tool::Pan && button == PointerButton::Primary) {
@@ -486,15 +684,18 @@ impl App {
                 let seed = self.next_seed();
                 let params = StrokeParams { brush, color, zoom, seed, erase, clone_source };
 
-                // Shift+click joins the previous stroke's end with a straight line.
+                // Shift+click joins the previous stroke's end with a straight
+                // line: the one that was being previewed while Shift was held.
                 if modifiers.shift
                     && let Some((d, from)) = self.last_stroke_end
                     && d == doc
                 {
-                    let mut params = params;
-                    params.brush.smoothing = 0.0;
-                    let paths = shape_samples(Tool::Line, from, at, zoom);
-                    paint_paths(&mut self.docs[di].doc, params, &paths);
+                    let key = self.preview_key(vi, di, Tool::Line, from, at, erase);
+                    let seed = self.hover_seed;
+                    if let Some(line) = self.lay_preview(di, key, seed) {
+                        line.stroke.end(&mut self.docs[di].doc);
+                    }
+                    self.hover_seed = self.next_seed();
                     self.last_stroke_end = Some((doc, at));
                     if !erase {
                         self.tools.remember_color(color);
@@ -555,12 +756,54 @@ impl App {
                 }
             }
             Tool::Line | Tool::Rectangle | Tool::Ellipse => {
-                self.drag = Drag::Shape { view, doc, button, tool, start: at, end: at };
+                if self.tools.brush.engine == EngineKind::Clone {
+                    self.notify("The clone brush cannot draw shapes.");
+                    return;
+                }
+                let seed = self.next_seed();
+                self.drag =
+                    Drag::Shape(Box::new(ShapeDrag { view, doc, button, tool, start: at, end: at, seed, moved_at: now, preview: None }));
             }
             Tool::Move => {
                 let d = &mut self.docs[di].doc;
-                d.checkpoint("Move layer");
-                self.drag = Drag::Move { view, doc, button, start: at, original: d.active_layer().pixels.clone(), offset: [0, 0] };
+                let selection = d.selection().cloned();
+                d.checkpoint(if selection.is_some() { "Move selection" } else { "Move layer" });
+                let original = d.active_layer().pixels.clone();
+                let lifted = selection.map(|selection| {
+                    let mut rest = original.clone();
+                    selection::erase(&mut rest, &selection);
+                    Lifted { pixels: selection::extract(&original, &selection), rest, selection }
+                });
+                self.drag = Drag::Move(Box::new(MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted }));
+            }
+            Tool::SelectRect | Tool::SelectEllipse | Tool::Lasso => {
+                self.drag = Drag::Select(Box::new(SelectDrag {
+                    view,
+                    doc,
+                    button,
+                    tool,
+                    op: self.tools.select.op_for(modifiers),
+                    start: at,
+                    end: at,
+                    points: vec![at],
+                    shift_latched: modifiers.shift,
+                    alt_latched: modifiers.alt,
+                }));
+            }
+            Tool::Wand => {
+                let op = self.tools.select.op_for(modifiers);
+                let d = &mut self.docs[di].doc;
+                match wand_area(d, at.x.floor() as i32, at.y.floor() as i32, &self.tools.select) {
+                    Some(area) => {
+                        d.select(area, op, "Magic wand");
+                    }
+                    // A click off the image, like one with the other
+                    // selection tools, lets the selection go.
+                    None if op == SelectOp::Replace => {
+                        d.deselect();
+                    }
+                    None => {}
+                }
             }
             Tool::Pan => {}
         }
@@ -586,7 +829,17 @@ impl App {
                     s.last_time = time;
                 }
             }
-            Drag::Shape { end, .. } => *end = at,
+            Drag::Shape(s) => {
+                s.end = at;
+                s.moved_at = time;
+            }
+            Drag::Select(s) => {
+                s.end = at;
+                // Points closer together than a screen point or so add nothing.
+                if s.tool == Tool::Lasso && s.points.last().is_none_or(|p| (at - *p).length() * t.zoom >= 1.5) {
+                    s.points.push(at);
+                }
+            }
             Drag::Pan { last, .. } => {
                 self.views[vi].pan(rect, pos - *last);
                 *last = pos;
@@ -605,15 +858,26 @@ impl App {
                 *last = pos;
             }
             Drag::Pick { .. } => self.pick(di, at),
-            Drag::Move { start, original, offset, .. } => {
-                let d = at - *start;
+            Drag::Move(m) => {
+                let d = at - m.start;
                 let new = [d.x.round() as i32, d.y.round() as i32];
-                if new != *offset {
-                    *offset = new;
+                if new != m.offset {
+                    let old = std::mem::replace(&mut m.offset, new);
                     let doc = &mut self.docs[di].doc;
                     let (w, h) = (doc.width(), doc.height());
-                    doc.active_layer_mut().pixels = original.shifted(w, h, new[0], new[1]);
-                    doc.damage_all();
+                    match &m.lifted {
+                        Some(lifted) => {
+                            let mut pixels = lifted.rest.clone();
+                            selection::compose_over(&mut pixels, &lifted.pixels.shifted(w, h, new[0], new[1]));
+                            doc.active_layer_mut().pixels = pixels;
+                            let b = lifted.selection.bounds();
+                            doc.damage(b.translate(old[0], old[1]).union(b.translate(new[0], new[1])));
+                        }
+                        None => {
+                            doc.active_layer_mut().pixels = m.original.shifted(w, h, new[0], new[1]);
+                            doc.damage_all();
+                        }
+                    }
                 }
             }
         }
@@ -632,26 +896,52 @@ impl App {
                     self.finish_stroke(*s, vi, di);
                 }
             }
-            Drag::Shape { tool, start, end, doc, .. } => {
+            Drag::Shape(s) => {
+                let ShapeDrag { tool, start, end, doc, seed, preview, .. } = *s;
                 let (a, b) = constrain_shape(tool, start, end, modifiers.shift, self.tools.shape_from_center);
-                let zoom = self.views[vi].zoom;
-                let mut brush = self.tools.brush.clone();
-                // A stabiliser would round the corners off.
-                brush.smoothing = 0.0;
-                if brush.engine == EngineKind::Clone {
-                    self.notify("The clone brush cannot draw shapes.");
-                    return;
+                let key = self.preview_key(vi, di, tool, a, b, false);
+                // What is on screen is the shape, if it is up to date.
+                let shape = match preview {
+                    Some(p) if p.key == key && p.stroke.is_live(&self.docs[di].doc) => Some(p),
+                    stale => {
+                        self.drop_preview(stale);
+                        self.lay_preview(di, key, seed)
+                    }
+                };
+                if let Some(shape) = shape {
+                    shape.stroke.end(&mut self.docs[di].doc);
                 }
                 let color = self.tools.fg;
-                let seed = self.next_seed();
-                let params = StrokeParams { brush, color, zoom, seed, erase: false, clone_source: None };
-                paint_paths(&mut self.docs[di].doc, params, &shape_samples(tool, a, b, zoom));
                 self.tools.remember_color(color);
                 self.last_stroke_end = Some((doc, if tool == Tool::Line { b } else { a }));
             }
-            Drag::Move { offset, .. } => {
-                if offset == [0, 0] {
-                    self.docs[di].doc.discard_checkpoint();
+            Drag::Select(s) => {
+                let zoom = self.views[vi].zoom;
+                let (a, b) = s.corners(modifiers);
+                let d = &mut self.docs[di].doc;
+                // Barely moving is a click, not a tiny selection.
+                let reach = if s.tool == Tool::Lasso {
+                    s.points.iter().map(|p| (*p - s.start).length()).fold(0.0, f32::max)
+                } else {
+                    (b - a).abs().max_elem()
+                };
+                if reach * zoom < 3.0 || (s.tool == Tool::Lasso && s.points.len() < 3) {
+                    if s.op == SelectOp::Replace {
+                        d.deselect();
+                    }
+                    return;
+                }
+                let area = select_area(s.tool, a, b, &s.points, &self.tools.select, d.width(), d.height());
+                d.select(area, s.op, s.tool.name());
+            }
+            Drag::Move(m) => {
+                let d = &mut self.docs[di].doc;
+                if m.offset == [0, 0] {
+                    d.discard_checkpoint();
+                } else if let Some(lifted) = &m.lifted {
+                    // The selection travels with its pixels.
+                    let moved = lifted.selection.shifted(d.width(), d.height(), m.offset[0], m.offset[1]);
+                    d.state.selection = (!moved.is_empty()).then(|| Arc::new(moved));
                 }
             }
             Drag::None | Drag::Pan { .. } | Drag::Rotate { .. } | Drag::Zoom { .. } | Drag::Pick { .. } => {}
@@ -678,11 +968,21 @@ impl App {
     }
 
     /// Work a drag needs every frame, whether or not the pointer moved.
-    fn drag_frame(&mut self, ctx: &egui::Context, vi: usize, di: usize, rect: Rect, now: f64) {
-        let Drag::Stroke(s) = &mut self.drag else { return };
-        if s.view != self.views[vi].id {
+    fn drag_frame(&mut self, ctx: &egui::Context, vi: usize, di: usize, rect: Rect, now: f64, modifiers: Modifiers) {
+        if self.drag.view() != Some(self.views[vi].id) {
             return;
         }
+        match &mut self.drag {
+            Drag::Stroke(_) => {}
+            Drag::Shape(_) => return self.shape_frame(ctx, vi, di, now, modifiers),
+            Drag::Select(s) => {
+                s.shift_latched &= modifiers.shift;
+                s.alt_latched &= modifiers.alt;
+                return;
+            }
+            _ => return,
+        }
+        let Drag::Stroke(s) = &mut self.drag else { return };
         let doc = &mut self.docs[di].doc;
         if s.from_pen {
             let t = self.views[vi].transform(rect);
@@ -718,11 +1018,12 @@ impl App {
                     s.stroke.cancel(&mut self.docs[di].doc);
                 }
             }
-            Drag::Move { doc, original, offset, .. } => {
-                if let Some(di) = self.doc_index(doc) {
+            Drag::Shape(s) => self.drop_preview(s.preview),
+            Drag::Move(m) => {
+                if let Some(di) = self.doc_index(m.doc) {
                     let d = &mut self.docs[di].doc;
-                    if offset != [0, 0] {
-                        d.active_layer_mut().pixels = original;
+                    if m.offset != [0, 0] {
+                        d.active_layer_mut().pixels = m.original;
                         d.damage_all();
                     }
                     d.discard_checkpoint();
@@ -755,12 +1056,39 @@ impl App {
         let (modifiers, space, pointer) = ctx.input(|i| (i.modifiers, i.key_down(Key::Space), i.pointer.latest_pos()));
         let tool = self.tools.tool;
 
-        // The shape being dragged out.
-        if let Drag::Shape { view, tool, start, end, .. } = &self.drag
-            && *view == v.id
+        // The selection, as marching ants. While it is being moved they
+        // go along with the pixels.
+        if let Some(sel) = self.docs[di].doc.selection() {
+            let offset = match &self.drag {
+                Drag::Move(m) if m.doc == doc_id && m.lifted.is_some() => vec2(m.offset[0] as f32, m.offset[1] as f32),
+                _ => Vec2::ZERO,
+            };
+            let bounds = self.docs[di].doc.bounds();
+            let shift = IRect::covering(-offset.x, -offset.y, -offset.x, -offset.y);
+            let visible = v.visible_doc_rect(rect, bounds.expand(1)).translate(shift.x0, shift.y0).expand(1);
+            if let Some(texture) = &self.ants {
+                paint_ants(painter, v, rect, sel, visible, offset, texture.id(), self.now);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // The shape being dragged out, in outline until it has been painted
+        // (which is at once, unless the brush is a slow one).
+        if let Drag::Shape(s) = &self.drag
+            && s.view == v.id
+            && s.preview.is_none()
         {
-            let (a, b) = constrain_shape(*tool, *start, *end, modifiers.shift, self.tools.shape_from_center);
-            for line in shape_outline(*tool, a, b) {
+            let (a, b) = constrain_shape(s.tool, s.start, s.end, modifiers.shift, self.tools.shape_from_center);
+            for line in shape_outline(s.tool, a, b) {
+                paint_outline(painter, &t, &line);
+            }
+        }
+        // The area a selection tool is marking out.
+        if let Drag::Select(s) = &self.drag
+            && s.view == v.id
+        {
+            let (a, b) = s.corners(modifiers);
+            for line in select_outline(s.tool, a, b, &s.points) {
                 paint_outline(painter, &t, &line);
             }
         }
@@ -817,7 +1145,7 @@ impl App {
             }
             // Shapes want a precise point; big brushes need no arrow at all.
             if tool.is_shape() || radius < 6.0 { CursorIcon::Crosshair } else { CursorIcon::None }
-        } else if tool == Tool::Move {
+        } else if tool == Tool::Move || matches!(self.drag, Drag::Move(_)) {
             CursorIcon::Move
         } else {
             CursorIcon::Crosshair

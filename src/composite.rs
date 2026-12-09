@@ -4,6 +4,7 @@
 use crate::blend::{BlendMode, blend};
 use crate::color::{PF_ZERO, PX_ZERO, Pf, f_to_px, px_to_f, scale_pf};
 use crate::document::{DocState, StrokeMode, StrokeOverlay};
+use crate::selection::MaskTile;
 use crate::tiles::{TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer};
 use eframe::egui::Color32;
 use rayon::prelude::*;
@@ -18,23 +19,26 @@ pub struct Source<'a> {
     pub overlay: Option<&'a StrokeOverlay>,
 }
 
-/// Combine one layer tile with the in-progress stroke over it.
+/// Combine one layer tile with the in-progress stroke over it. The stroke
+/// shows only as far as `mask`, the selection, lets it.
 pub fn merge_stroke_tile(
     layer: Option<&TileData>,
     stroke: &TileData,
     opacity: f32,
     mode: StrokeMode,
     alpha_lock: bool,
+    mask: MaskTile<'_>,
     out: &mut TileData,
 ) {
     for i in 0..TILE_AREA {
         let l = layer.map_or(PX_ZERO, |t| t[i]);
         let s = stroke[i];
-        if s[3] == 0 {
+        let m = mask.at(i);
+        if s[3] == 0 || m == 0 {
             out[i] = l;
             continue;
         }
-        let s = scale_pf(px_to_f(s), opacity);
+        let s = scale_pf(px_to_f(s), if m == 255 { opacity } else { opacity * (m as f32 / 255.0) });
         let l = px_to_f(l);
         out[i] = f_to_px(match mode {
             StrokeMode::Paint(m) => blend(l, s, m, alpha_lock),
@@ -56,9 +60,12 @@ pub fn composite_cell(src: Source<'_>, tx: i32, ty: i32, acc: &mut [Pf; TILE_ARE
         if let Some(ov) = src.overlay.filter(|ov| ov.layer == index)
             && let Some(stroke) = ov.buf.tile(tx, ty)
         {
-            merged = Box::new([PX_ZERO; TILE_AREA]);
-            merge_stroke_tile(tile, stroke, ov.opacity, ov.mode, ov.alpha_lock, &mut merged);
-            tile = Some(&*merged);
+            let mask = ov.mask.as_ref().map_or(MaskTile::Full, |m| m.tile(tx, ty));
+            if !matches!(mask, MaskTile::Empty) {
+                merged = Box::new([PX_ZERO; TILE_AREA]);
+                merge_stroke_tile(tile, stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
+                tile = Some(&*merged);
+            }
         }
         let Some(tile) = tile else { continue };
         let op = layer.opacity.min(1.0);
@@ -207,7 +214,8 @@ pub fn sample_merged(src: Source<'_>, x: i32, y: i32) -> Pf {
         }
         let mut p = layer.pixels.get_f(x, y);
         if let Some(ov) = src.overlay.filter(|ov| ov.layer == index) {
-            let s = scale_pf(ov.buf.get_f(x, y), ov.opacity);
+            let cover = ov.mask.as_ref().map_or(1.0, |m| m.get(x, y) as f32 / 255.0);
+            let s = scale_pf(ov.buf.get_f(x, y), ov.opacity * cover);
             if s[3] > 0.0 {
                 p = match ov.mode {
                     StrokeMode::Paint(m) => blend(p, s, m, ov.alpha_lock),

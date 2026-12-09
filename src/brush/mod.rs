@@ -12,7 +12,7 @@ use crate::blend::BlendMode;
 use crate::color::{Rgba, Rng};
 use crate::tiles::{IRect, TileLayer};
 pub use path::{RawSample, StrokePoint};
-pub use stroke::{Stroke, StrokeParams, paint_paths};
+pub use stroke::{Stroke, StrokeParams, lay_paths};
 pub use tips::Tip;
 
 /// The algorithm a brush paints with.

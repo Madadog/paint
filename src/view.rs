@@ -6,6 +6,7 @@
 
 use crate::document::DocId;
 use crate::projection::{Lod, Projection, Quad};
+use crate::selection::Selection;
 use crate::tiles::IRect;
 use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
@@ -345,6 +346,78 @@ pub fn paint_canvas(
         }
     }
     complete
+}
+
+/// Make the texture marching ants are drawn with: one white and one black dash.
+pub fn ants_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let (a, b) = (Color32::WHITE, Color32::BLACK);
+    let image = egui::ColorImage::new([8, 1], vec![a, a, a, a, b, b, b, b]);
+    let options = egui::TextureOptions {
+        magnification: egui::TextureFilter::Nearest,
+        minification: egui::TextureFilter::Nearest,
+        wrap_mode: egui::TextureWrapMode::Repeat,
+        mipmap_mode: None,
+    };
+    ctx.load_texture("daub-ants", image, options)
+}
+
+/// Draw the boundary of a selection as "marching ants": a black-and-white
+/// dashed line that crawls along as `time` advances. Only the part within
+/// `visible` is drawn; `offset` displaces it (a selection being moved).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_ants(
+    painter: &egui::Painter,
+    view: &View,
+    canvas: Rect,
+    selection: &Selection,
+    visible: IRect,
+    offset: Vec2,
+    texture: TextureId,
+    time: f64,
+) {
+    /// Screen points for one white and one black dash together.
+    const PERIOD: f32 = 8.0;
+    /// Beyond this many pieces (a wand selection of noise, seen from afar)
+    /// the rest are left out rather than stalling the interface.
+    const LIMIT: usize = 60_000;
+    let ppp = painter.pixels_per_point();
+    let t = view.transform(canvas);
+    // A whole number of physical pixels wide, and centred so as to cover
+    // them exactly while the view is not rotated.
+    let width_px = ppp.round().max(1.0);
+    let half = width_px * 0.5 / ppp;
+    let nudge = if width_px as i32 % 2 == 1 { 0.5 } else { 0.0 };
+    let snap = |p: Pos2| {
+        if view.rotation == 0.0 { pos2(((p.x * ppp).floor() + nudge) / ppp, ((p.y * ppp).floor() + nudge) / ppp) } else { p }
+    };
+    let phase = (time * 1.25).fract() as f32;
+    let mut mesh = Mesh::with_texture(texture);
+    selection.outline_in(visible.expand(1), |s| {
+        if mesh.vertices.len() >= LIMIT * 4 {
+            return;
+        }
+        let p = vec2(s.x as f32, s.y as f32) + offset;
+        let q = p + if s.vertical { vec2(0.0, s.len as f32) } else { vec2(s.len as f32, 0.0) };
+        let (a, b) = (snap(t.doc_to_screen(p)), snap(t.doc_to_screen(q)));
+        let length = (b - a).length();
+        if length < 1e-3 {
+            return;
+        }
+        let n = (b - a).rot90() / length * half;
+        // Dashes are placed by position in the image, so that pieces of
+        // one straight edge join up.
+        let along = if s.vertical { p.y } else { p.x } * view.zoom / PERIOD - phase;
+        let u0 = along - along.floor();
+        let u1 = u0 + length / PERIOD;
+        let i = mesh.vertices.len() as u32;
+        for (pos, u, v) in [(a - n, u0, 0.0), (b - n, u1, 0.0), (b + n, u1, 1.0), (a + n, u0, 1.0)] {
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: pos2(u, v), color: Color32::WHITE });
+        }
+        mesh.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+    });
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
 }
 
 /// Draw a polyline given in document space, as a two-tone line that shows

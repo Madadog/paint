@@ -478,7 +478,8 @@ impl App {
                         ("B  E", "Brush, eraser"),
                         ("I  G", "Colour picker, fill"),
                         ("L  R  O", "Line, rectangle, ellipse"),
-                        ("V  H", "Move layer, pan"),
+                        ("S  C  F  W", "Select box, oval, lasso, magic wand"),
+                        ("V  H", "Move the selection or layer, pan"),
                         ("[  ]", "Smaller, larger brush"),
                         ("X  D", "Swap colours, black and white"),
                     ],
@@ -488,10 +489,20 @@ impl App {
                     &[
                         ("Alt+click", "Pick a colour while painting"),
                         ("Right-click", "Pick a colour with any tool"),
-                        ("Shift+click", "Straight line from the last stroke"),
+                        ("Shift+click", "Straight line from the last stroke, shown while Shift is held"),
                         ("Ctrl+click", "Set the clone brush's source"),
                         ("Shift (shapes)", "Square, circle, or 15° line"),
                         ("Esc", "Abandon the stroke in progress"),
+                    ],
+                ),
+                (
+                    "Selecting",
+                    &[
+                        ("Shift, Alt at the start", "Add to, take from the selection; both intersect"),
+                        ("Shift, Alt while dragging", "Square or circle, from the centre"),
+                        ("Ctrl+A, Ctrl+D", "Select all, deselect"),
+                        ("Ctrl+I", "Invert the selection"),
+                        ("Ctrl+X  C  V", "Cut, copy, paste as a new layer"),
                     ],
                 ),
                 (
@@ -523,7 +534,7 @@ impl App {
                         ("Ctrl+Z, Ctrl+Shift+Z", "Undo, redo"),
                         ("Ctrl+Shift+N", "New layer"),
                         ("Ctrl+J, Ctrl+E", "Duplicate layer, merge down"),
-                        ("Del, Shift+Backspace", "Clear layer, fill layer"),
+                        ("Del, Shift+Backspace", "Clear, fill the selection or layer"),
                     ],
                 ),
             ];

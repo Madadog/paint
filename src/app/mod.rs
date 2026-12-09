@@ -6,13 +6,13 @@ mod panels;
 
 use crate::brush::presets::{self, Preset};
 use crate::color::Rgba;
-use crate::document::{DocId, Document};
+use crate::document::{Clip, DocId, Document};
 use crate::io;
 use crate::projection::{Projection, Quad};
 use crate::tablet::{BackendChoice, PenSample, Tablet};
 use crate::tools::{Tool, ToolState};
 use crate::view::{View, ViewId};
-use canvas::Drag;
+use canvas::{Drag, Preview};
 use eframe::egui::{self, Key, Modifiers, Rect, Vec2, pos2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -92,7 +92,18 @@ pub enum Cmd {
     FlipV,
     Rotate90(bool),
     Trim,
+    Crop,
     CanvasSizeDialog,
+    SelectAll,
+    Deselect,
+    InvertSelection,
+    SelectLayer,
+    Cut,
+    Copy,
+    /// Paste what Daub copied, or failing that ask the system clipboard.
+    Paste,
+    /// The system delivered a paste (Ctrl+V, or the answer to that request).
+    Pasted,
     SwapColors,
     DefaultColors,
     CancelDrag,
@@ -145,6 +156,22 @@ pub struct App {
     pen_backlog: Vec<PenSample>,
     /// Where the last stroke ended, for Shift+click lines.
     last_stroke_end: Option<(DocId, Vec2)>,
+    /// The line a Shift+click would draw, shown while Shift is held.
+    hover: Option<Preview>,
+    /// Frame on which a canvas last asked for that line.
+    hover_frame: u64,
+    /// Random seed of the next Shift+click line, so that the click draws
+    /// what was shown.
+    hover_seed: u64,
+    /// How long the last shape preview took to paint, in seconds.
+    preview_cost: f64,
+    /// Pixels cut or copied, for pasting into any open image.
+    clipboard: Option<Clip>,
+    /// A sample of those pixels as they were offered to other programs, to
+    /// recognise them when the system hands them back.
+    clipboard_print: Vec<egui::Color32>,
+    /// An image the system clipboard delivered, waiting to be pasted.
+    pasted: Option<std::sync::Arc<egui::ColorImage>>,
     /// Ignore the pointer until every button is up (after a touch gesture).
     suppress_pointer: bool,
     /// Frame on which canvas input was last handled.
@@ -155,6 +182,7 @@ pub struct App {
     frame: u64,
     seed: u64,
     checker: Option<egui::TextureHandle>,
+    ants: Option<egui::TextureHandle>,
     quads: Vec<Quad>,
     /// The area the document windows live in.
     mdi_rect: Rect,
@@ -183,6 +211,23 @@ fn follow(hsv: &mut [f32; 3], c: Rgba) {
         hsv[1] = s;
     }
     hsv[2] = v;
+}
+
+/// A scattering of an image's pixels, enough to tell whether another image
+/// of the same size is the same picture.
+fn fingerprint(image: &egui::ColorImage) -> Vec<egui::Color32> {
+    const N: usize = 16;
+    let [w, h] = image.resolution();
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    (0..N * N).map(|i| image.pixels()[((i / N) * 2 + 1) * h / (2 * N) * w + ((i % N) * 2 + 1) * w / (2 * N)]).collect()
+}
+
+/// True if two fingerprints agree, give or take the rounding that a trip
+/// through the clipboard's straight-alpha format causes.
+fn prints_match(a: &[egui::Color32], b: &[egui::Color32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.to_array().iter().zip(q.to_array()).all(|(x, y)| x.abs_diff(y) <= 8))
 }
 
 /// Where the built-in path box starts out: the folder Daub was run from.
@@ -224,6 +269,13 @@ impl App {
             drag: Drag::None,
             pen_backlog: Vec::new(),
             last_stroke_end: None,
+            hover: None,
+            hover_frame: 0,
+            hover_seed: 0x2545_F491_4F6C_DD1D,
+            preview_cost: 0.0,
+            clipboard: None,
+            clipboard_print: Vec::new(),
+            pasted: None,
             suppress_pointer: false,
             input_frame: 0,
             popup_open: false,
@@ -231,6 +283,7 @@ impl App {
             frame: 0,
             seed: 0x9E37_79B9_7F4A_7C15,
             checker: None,
+            ants: None,
             quads: Vec::new(),
             mdi_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
             dialogs: dialogs::Dialogs::default(),
@@ -362,6 +415,8 @@ impl App {
 
     /// Write a document to `path` and make that its file from now on.
     fn save_doc_to(&mut self, doc: DocId, mut path: PathBuf) -> bool {
+        // A line that is only being previewed is not part of the image.
+        self.clear_hover();
         let Some(di) = self.doc_index(doc) else { return false };
         if !io::is_supported(&path) {
             // No (or an unknown) extension: choose by whether layers matter.
@@ -590,6 +645,10 @@ impl App {
     // ----- commands ------------------------------------------------------
 
     fn run_commands(&mut self, ctx: &egui::Context) {
+        if !self.cmds.is_empty() {
+            // Commands act on the image proper, not on a previewed line.
+            self.clear_hover();
+        }
         // Commands may queue further commands; those run next frame.
         for cmd in std::mem::take(&mut self.cmds) {
             self.run(ctx, cmd);
@@ -750,6 +809,29 @@ impl App {
                     self.notify("Nothing to trim");
                 }
             }
+            Cmd::Crop => {
+                let mut cropped = false;
+                self.edit_doc(|d| cropped = d.crop_to_selection());
+                if cropped {
+                    self.refit_active_doc();
+                } else {
+                    self.notify("Select the area to keep first");
+                }
+            }
+            Cmd::SelectAll => self.edit_doc(|d| d.select_all()),
+            Cmd::Deselect => self.edit_doc(|d| {
+                d.deselect();
+            }),
+            Cmd::InvertSelection => self.edit_doc(|d| d.invert_selection()),
+            Cmd::SelectLayer => {
+                let mut found = true;
+                self.edit_doc(|d| found = d.select_layer_content());
+                if !found {
+                    self.notify("The layer has nothing on it to select");
+                }
+            }
+            Cmd::Copy | Cmd::Cut => self.copy(ctx, cmd == Cmd::Cut),
+            Cmd::Paste | Cmd::Pasted => self.paste(ctx, cmd == Cmd::Paste),
             Cmd::CanvasSizeDialog => {
                 if let Some(d) = self.active_doc() {
                     self.dialogs.canvas_size = Some(dialogs::CanvasSize::new(d.id, d.width(), d.height()));
@@ -765,6 +847,61 @@ impl App {
                 self.set_bg(Rgba::WHITE);
             }
             Cmd::CancelDrag => self.cancel_drag(),
+        }
+    }
+
+    /// Copy (or cut) the selected pixels of the active layer, for pasting
+    /// here and, as an ordinary picture, in other programs.
+    fn copy(&mut self, ctx: &egui::Context, cut: bool) {
+        let Some(doc) = self.active_doc_mut() else { return };
+        let clip = if cut { doc.cut() } else { doc.copy() };
+        let Some(clip) = clip else {
+            self.notify("Nothing to copy: the layer is empty there");
+            return;
+        };
+        let (w, h) = (clip.pixels.width() as usize, clip.pixels.height() as usize);
+        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &clip.pixels.to_rgba8());
+        self.clipboard_print = fingerprint(&image);
+        ctx.copy_image(image);
+        self.notify(format!("{} {w} × {h} px", if cut { "Cut" } else { "Copied" }));
+        self.clipboard = Some(clip);
+    }
+
+    /// Paste as a new layer: Daub's own copy at full quality if that is what
+    /// the system clipboard holds (or it holds nothing we can use), else the
+    /// picture another program put there.
+    fn paste(&mut self, ctx: &egui::Context, may_ask: bool) {
+        let delivered = self.pasted.take();
+        let ours = |image: &egui::ColorImage, own: &Clip| {
+            image.resolution() == [own.pixels.width() as usize, own.pixels.height() as usize]
+                && prints_match(&fingerprint(image), &self.clipboard_print)
+        };
+        let clip = match (&delivered, &self.clipboard) {
+            (Some(image), Some(own)) if ours(image, own) => own.clone(),
+            (Some(image), _) => {
+                let [w, h] = image.resolution();
+                if w == 0 || h == 0 {
+                    return;
+                }
+                let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                // Not from this image: it goes in the middle.
+                Clip { pixels: crate::tiles::TileLayer::from_rgba8(w as i32, h as i32, &rgba), origin: [-1, -1] }
+            }
+            (None, Some(own)) => own.clone(),
+            (None, None) => {
+                if may_ask {
+                    // The answer, if there is one, comes back as an event.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+                return;
+            }
+        };
+        if self.active_doc().is_none() {
+            self.new_document(clip.pixels.width(), clip.pixels.height(), None);
+        }
+        if let Some(doc) = self.active_doc_mut() {
+            doc.paste(&clip);
+            self.notify("Pasted as a new layer");
         }
     }
 
@@ -819,6 +956,34 @@ impl App {
                 }
             }
         });
+        // In a text box these belong to the text.
+        if !ctx.text_edit_focused() {
+            ctx.input_mut(|i| {
+                for (mods, key, command) in [
+                    (cmd_shift, Key::A, Cmd::Deselect),
+                    (cmd, Key::A, Cmd::SelectAll),
+                    (cmd, Key::D, Cmd::Deselect),
+                    (cmd, Key::I, Cmd::InvertSelection),
+                ] {
+                    if i.consume_key(mods, key) {
+                        out.push(command);
+                    }
+                }
+                // Ctrl+C, X and V arrive as clipboard events.
+                for event in &i.events {
+                    match event {
+                        egui::Event::Copy => out.push(Cmd::Copy),
+                        egui::Event::Cut => out.push(Cmd::Cut),
+                        egui::Event::Paste(_) => out.push(Cmd::Pasted),
+                        egui::Event::PasteImage(image) => {
+                            self.pasted = Some(image.clone());
+                            out.push(Cmd::Pasted);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
         if !ctx.text_edit_focused() && !self.popup_open {
             let none = Modifiers::NONE;
             let mut tool = None;
@@ -916,6 +1081,7 @@ impl eframe::App for App {
         self.now = ctx.input(|i| i.time);
         if self.checker.is_none() {
             self.checker = Some(crate::view::checker_texture(&ctx));
+            self.ants = Some(crate::view::ants_texture(&ctx));
         }
         if self.notice.as_ref().is_some_and(|(_, until)| *until < self.now) {
             self.notice = None;

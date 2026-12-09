@@ -5,6 +5,7 @@ use super::path::PathBuilder;
 use super::{Brush, Engine, PaintCtx, RawSample, StrokePoint, make_engine};
 use crate::color::{Rgba, Rng};
 use crate::document::{Document, StrokeMode};
+use crate::selection;
 use crate::tiles::{IRect, TileLayer};
 use eframe::egui::Vec2;
 
@@ -21,6 +22,10 @@ pub struct StrokeParams {
 }
 
 pub struct Stroke {
+    /// Which of the document's strokes this is. Should the document drop
+    /// the stroke behind our back (an edit elsewhere abandons it), nothing
+    /// further is painted and ending or cancelling does nothing.
+    id: u64,
     brush: Brush,
     color: Rgba,
     engine: Box<dyn Engine>,
@@ -43,7 +48,7 @@ impl Stroke {
         let erase = (erase || brush.erase) && !direct;
         let mode = if erase { StrokeMode::Erase } else { StrokeMode::Paint(brush.blend) };
         let label = if erase { "Erase" } else { brush.engine.name() };
-        doc.begin_stroke(mode, if direct { 1.0 } else { brush.opacity }, label);
+        let id = doc.begin_stroke(mode, if direct { 1.0 } else { brush.opacity }, label);
         let snapshot = doc.active_layer().pixels.clone();
         let clone_offset = clone_source.map_or([0, 0], |src| {
             let d = src - first.pos;
@@ -52,6 +57,7 @@ impl Stroke {
         let mut path = PathBuilder::new(brush.smoothing, zoom);
         let p0 = path.begin(first);
         let mut stroke = Stroke {
+            id,
             engine: make_engine(brush.engine),
             brush,
             color,
@@ -71,7 +77,7 @@ impl Stroke {
 
     fn with_ctx(&mut self, doc: &mut Document, f: impl FnOnce(&mut dyn Engine, &mut PaintCtx<'_>, &Brush)) {
         let clip = doc.state.bounds();
-        let Some(overlay) = doc.overlay.as_mut() else { return };
+        let Some(overlay) = doc.overlay.as_mut().filter(|o| o.serial() == self.id) else { return };
         let Some(layer) = doc.state.layers.get_mut(overlay.layer) else { return };
         let mut cx = PaintCtx {
             layer: &mut layer.pixels,
@@ -86,8 +92,21 @@ impl Stroke {
         };
         f(&mut *self.engine, &mut cx, &self.brush);
         let dirty = cx.dirty;
+        // Indirect brushes are held to the selection when their buffer is
+        // merged; direct ones have just edited the layer and are held here.
+        if self.brush.engine.is_direct()
+            && let Some(mask) = &overlay.mask
+        {
+            selection::restrict(&mut layer.pixels, &self.snapshot, mask, dirty);
+        }
         self.dirty.add(dirty);
         doc.damage(dirty);
+    }
+
+    /// True while the document still holds this stroke as its stroke in
+    /// progress.
+    pub fn is_live(&self, doc: &Document) -> bool {
+        doc.stroke_serial() == Some(self.id)
     }
 
     fn run_scratch(&mut self, doc: &mut Document) {
@@ -139,6 +158,9 @@ impl Stroke {
 
     /// Finish the stroke and bake it into the layer.
     pub fn end(mut self, doc: &mut Document) {
+        if !self.is_live(doc) {
+            return;
+        }
         self.path.finish(&mut self.scratch);
         self.run_scratch(doc);
         let at = self.last;
@@ -148,7 +170,9 @@ impl Stroke {
 
     /// Abandon the stroke, leaving the document as it was.
     pub fn cancel(self, doc: &mut Document) {
-        doc.cancel_stroke();
+        if self.is_live(doc) {
+            doc.cancel_stroke();
+        }
     }
 }
 
@@ -160,17 +184,27 @@ pub fn paint_path(doc: &mut Document, params: StrokeParams, samples: &[RawSample
     stroke.end(doc);
 }
 
-/// Draw several disconnected (or sharply joined) paths as one stroke.
-pub fn paint_paths(doc: &mut Document, params: StrokeParams, paths: &[Vec<RawSample>]) {
+/// Lay several disconnected (or sharply joined) paths down as one stroke and
+/// leave it unfinished: it shows in the image, and the caller decides
+/// whether to end it or to cancel it. Shape previews are made this way.
+pub fn lay_paths(doc: &mut Document, params: StrokeParams, paths: &[Vec<RawSample>]) -> Option<Stroke> {
     let mut paths = paths.iter().filter(|p| !p.is_empty());
-    let Some(first) = paths.next() else { return };
+    let first = paths.next()?;
     let mut stroke = Stroke::begin(doc, params, first[0]);
     stroke.add(doc, &first[1..]);
     for path in paths {
         stroke.jump(doc, path[0]);
         stroke.add(doc, &path[1..]);
     }
-    stroke.end(doc);
+    Some(stroke)
+}
+
+/// Draw several disconnected (or sharply joined) paths as one stroke.
+#[cfg(test)]
+pub fn paint_paths(doc: &mut Document, params: StrokeParams, paths: &[Vec<RawSample>]) {
+    if let Some(stroke) = lay_paths(doc, params, paths) {
+        stroke.end(doc);
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +463,120 @@ mod tests {
             assert!(all.iter().any(|b| b.engine == kind), "no preset uses {kind:?}");
         }
         assert!(all.iter().any(|b| b.tip != Tip::Round));
+    }
+
+    fn line(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<RawSample> {
+        (0..=40)
+            .map(|i| {
+                let k = i as f32 / 40.0;
+                RawSample::new(x0 + (x1 - x0) * k, y0 + (y1 - y0) * k, 1.0, k as f64 * 0.2)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_laid_stroke_shows_but_is_provisional() {
+        for name in ["Hard round", "Smudge"] {
+            let mut doc = Document::new(1, "t", 300, 200, Some(Rgba::WHITE));
+            doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 150, 200), Rgba::rgb(1.0, 0.0, 0.0).to_px());
+            doc.checkpoint("something to redo");
+            doc.undo();
+            doc.mark_saved();
+            doc.take_damage();
+            let before = doc.active_layer().pixels.clone();
+            let shown = |doc: &Document| sample_merged(doc.source(), 160, 100);
+            let untouched = shown(&doc);
+
+            let mut brush = presets::by_name(name).unwrap();
+            brush.size = 30.0;
+            let stroke = lay_paths(&mut doc, params(brush.clone()), &[line(100.0, 100.0, 220.0, 100.0)]).unwrap();
+            // On screen, yet nothing is recorded: no undo step, redo intact,
+            // and the image does not count as changed.
+            assert!(stroke.is_live(&doc));
+            assert_ne!(shown(&doc), untouched, "{name}");
+            assert_eq!((doc.undo_depth(), doc.redo_label().is_some(), doc.is_modified()), (0, true, false), "{name}");
+            assert!(!doc.take_damage().rect.is_empty());
+
+            // Withdrawn, it leaves no trace and repaints only where it was.
+            stroke.cancel(&mut doc);
+            assert_eq!(shown(&doc), untouched, "{name}");
+            assert!(doc.active_layer().pixels.diff_rect(&before).is_empty(), "{name}");
+            let damage = doc.take_damage().rect;
+            assert!(!damage.is_empty() && damage.y0 >= 64 && damage.y1 <= 128, "{name}: {damage:?}");
+            assert!(doc.redo_label().is_some());
+
+            // Laid again and ended, it is one ordinary undo step.
+            let stroke = lay_paths(&mut doc, params(brush), &[line(100.0, 100.0, 220.0, 100.0)]).unwrap();
+            let live = shown(&doc);
+            stroke.end(&mut doc);
+            assert_eq!(shown(&doc), live, "{name}");
+            assert_eq!((doc.undo_depth(), doc.redo_label().is_some(), doc.is_modified()), (1, false, true), "{name}");
+            doc.undo();
+            assert!(doc.active_layer().pixels.diff_rect(&before).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_same_seed_lays_the_same_stroke() {
+        let brush = presets::by_name("Spray can").or_else(|| presets::all().into_iter().find(|b| b.engine == EngineKind::Spray)).unwrap();
+        let paint = |seed: u64| {
+            let mut doc = Document::new(1, "t", 300, 200, None);
+            let mut p = params(brush.clone());
+            p.seed = seed;
+            paint_path(&mut doc, p, &line(40.0, 100.0, 260.0, 100.0));
+            doc.active_layer().pixels.to_rgba8()
+        };
+        assert!(paint(7) == paint(7), "a preview and the stroke that replaces it must agree");
+        assert!(paint(7) != paint(8));
+    }
+
+    #[test]
+    fn an_edit_elsewhere_abandons_the_stroke_and_the_stroke_knows() {
+        let mut doc = Document::new(1, "t", 200, 200, None);
+        let mut brush = presets::by_name("Hard round").unwrap();
+        brush.size = 20.0;
+        let first = lay_paths(&mut doc, params(brush.clone()), &[line(20.0, 50.0, 180.0, 50.0)]).unwrap();
+        // Any recorded edit drops the provisional stroke first.
+        doc.add_layer();
+        assert!(doc.overlay.is_none() && !first.is_live(&doc));
+        // A later stroke is not touched by the stale one.
+        let second = lay_paths(&mut doc, params(brush), &[line(20.0, 150.0, 180.0, 150.0)]).unwrap();
+        first.cancel(&mut doc);
+        assert!(second.is_live(&doc));
+        second.end(&mut doc);
+        assert!(doc.active_layer().pixels.get(100, 150)[3] > 60000);
+        assert_eq!(doc.active_layer().pixels.get(100, 50)[3], 0);
+        assert_eq!(doc.undo_depth(), 2);
+    }
+
+    #[test]
+    fn strokes_stay_inside_the_selection() {
+        use crate::selection::Selection;
+        for name in ["Hard round", "Hard eraser", "Smudge", "Blur", "Wet oil"] {
+            let mut doc = Document::new(1, "t", 300, 200, None);
+            doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 300, 100), Rgba::rgb(0.0, 0.5, 1.0).to_px());
+            doc.set_selection(Some(Selection::from_rect(300, 200, IRect::new(100, 40, 200, 160))), "select");
+            let before = doc.active_layer().pixels.clone();
+            let mut brush = presets::by_name(name).unwrap();
+            brush.size = 40.0;
+            // Diagonally across the selection, starting and ending outside it.
+            let stroke = lay_paths(&mut doc, params(brush), &[line(20.0, 60.0, 280.0, 140.0)]).unwrap();
+            // Held to the selection while still provisional…
+            assert_eq!(sample_merged(doc.source(), 40, 66), px_f(&doc, 40, 66), "{name}");
+            stroke.end(&mut doc);
+            // …and once baked.
+            let after = &doc.active_layer().pixels;
+            let mut changed_inside = false;
+            for y in 0..200 {
+                for x in 0..300 {
+                    let inside = (100..200).contains(&x) && (40..160).contains(&y);
+                    let same = after.get(x, y) == before.get(x, y);
+                    assert!(inside || same, "{name} changed {x},{y} outside the selection");
+                    changed_inside |= inside && !same;
+                }
+            }
+            assert!(changed_inside, "{name} did nothing inside the selection");
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod document;
 mod fill;
 mod io;
 mod projection;
+mod selection;
 mod tablet;
 mod tiles;
 mod tools;

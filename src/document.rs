@@ -8,8 +8,10 @@
 use crate::blend::{BlendMode, blend};
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::composite::{self, Source, merge_stroke_tile};
+use crate::selection::{self, MaskTile, SelectOp, Selection};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub type DocId = u64;
@@ -34,12 +36,21 @@ pub struct DocState {
     /// Bottom to top.
     pub layers: Vec<Layer>,
     pub active: usize,
+    /// Where edits may land; `None` means anywhere.
+    pub selection: Option<Arc<Selection>>,
 }
 
 impl DocState {
     pub fn bounds(&self) -> IRect {
         IRect::from_size(self.width, self.height)
     }
+}
+
+/// Pixels lifted out of an image, and where their top-left corner was.
+#[derive(Clone)]
+pub struct Clip {
+    pub pixels: TileLayer,
+    pub origin: [i32; 2],
 }
 
 /// How the stroke buffer combines with its layer.
@@ -52,17 +63,38 @@ pub enum StrokeMode {
 /// A stroke in progress. Paint is accumulated in `buf` and composited onto
 /// the layer at `opacity`, so overlapping dabs within one stroke never exceed
 /// the stroke opacity. It is baked into the layer when the stroke ends.
+///
+/// Until then the stroke is provisional: nothing is recorded for undo, and
+/// [`Document::cancel_stroke`] leaves the document exactly as it was. Shape
+/// previews rely on that — they are strokes that are redrawn as the pointer
+/// moves and only ended when the button comes up.
 pub struct StrokeOverlay {
     pub layer: usize,
     pub buf: TileLayer,
     pub opacity: f32,
     pub mode: StrokeMode,
     pub alpha_lock: bool,
+    /// Paint lands only where this allows: the selection when the stroke began.
+    pub mask: Option<Arc<Selection>>,
+    /// The layer as it was before the stroke. Direct brushes edit the layer
+    /// itself, so this is what cancelling restores and undo goes back to.
+    original: TileLayer,
+    label: String,
+    serial: u64,
+}
+
+impl StrokeOverlay {
+    /// Identifies this stroke among all the document has had.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
 }
 
 struct UndoEntry {
     label: String,
     state: DocState,
+    /// The step changed only the selection, which is not saved in files.
+    quiet: bool,
 }
 
 /// What changed on screen since the last [`Document::take_damage`].
@@ -87,6 +119,7 @@ pub struct Document {
     change_counter: u64,
     saved_counter: u64,
     next_layer_id: u64,
+    next_stroke: u64,
     coalesce: Option<(u64, Instant)>,
 }
 
@@ -112,7 +145,7 @@ impl Document {
             id,
             name: name.into(),
             path: None,
-            state: DocState { width: width.max(1), height: height.max(1), layers: Vec::new(), active: 0 },
+            state: DocState { width: width.max(1), height: height.max(1), layers: Vec::new(), active: 0, selection: None },
             overlay: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -122,6 +155,7 @@ impl Document {
             change_counter: 0,
             saved_counter: 0,
             next_layer_id: 1,
+            next_stroke: 1,
             coalesce: None,
         }
     }
@@ -191,14 +225,29 @@ impl Document {
     // ----- undo ---------------------------------------------------------
 
     /// Record the current state as an undo step. Call *before* modifying.
+    /// A stroke still in progress is abandoned first: it was drawn on the
+    /// state this step replaces.
     pub fn checkpoint(&mut self, label: impl Into<String>) {
+        self.cancel_stroke();
         self.coalesce = None;
-        self.push_undo(label.into());
+        let state = self.state.clone();
+        self.push_undo(label.into(), state, false);
+    }
+
+    /// A checkpoint for a step that changes only the selection. Such steps
+    /// can be undone like any other but do not make the image count as
+    /// changed, since files do not hold the selection.
+    pub fn checkpoint_selection(&mut self, label: impl Into<String>) {
+        self.cancel_stroke();
+        self.coalesce = None;
+        let state = self.state.clone();
+        self.push_undo(label.into(), state, true);
     }
 
     /// Like [`Self::checkpoint`], but repeated calls with the same `key` in
     /// quick succession (a slider being dragged) collapse into one undo step.
     pub fn checkpoint_coalesced(&mut self, label: &str, key: u64) {
+        self.cancel_stroke();
         let now = Instant::now();
         if let Some((k, at)) = self.coalesce
             && k == key
@@ -208,25 +257,36 @@ impl Document {
             self.change_counter += 1;
             return;
         }
-        self.push_undo(label.to_owned());
+        let state = self.state.clone();
+        self.push_undo(label.to_owned(), state, false);
         self.coalesce = Some((key, now));
     }
 
-    fn push_undo(&mut self, label: String) {
-        self.undo.push(UndoEntry { label, state: self.state.clone() });
+    /// Step the change counter, taking the saved mark along if the step is
+    /// one that files do not record and the image was unchanged before it.
+    fn count_change(&mut self, forward: bool, quiet: bool) {
+        let clean = !self.is_modified();
+        self.change_counter = if forward { self.change_counter.wrapping_add(1) } else { self.change_counter.wrapping_sub(1) };
+        if quiet && clean {
+            self.saved_counter = self.change_counter;
+        }
+    }
+
+    fn push_undo(&mut self, label: String, state: DocState, quiet: bool) {
+        self.undo.push(UndoEntry { label, state, quiet });
         if self.undo.len() > self.undo_limit.max(1) {
             let extra = self.undo.len() - self.undo_limit.max(1);
             self.undo.drain(..extra);
         }
         self.redo.clear();
-        self.change_counter += 1;
+        self.count_change(true, quiet);
     }
 
     /// Drop the most recent checkpoint without restoring it (the edit it
     /// guarded turned out to change nothing).
     pub fn discard_checkpoint(&mut self) {
-        if self.undo.pop().is_some() {
-            self.change_counter -= 1;
+        if let Some(entry) = self.undo.pop() {
+            self.count_change(false, entry.quiet);
         }
     }
 
@@ -248,8 +308,8 @@ impl Document {
         let Some(entry) = self.undo.pop() else { return false };
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.damage_between(&previous);
-        self.redo.push(UndoEntry { label: entry.label, state: previous });
-        self.change_counter = self.change_counter.wrapping_sub(1);
+        self.redo.push(UndoEntry { label: entry.label, state: previous, quiet: entry.quiet });
+        self.count_change(false, entry.quiet);
         self.coalesce = None;
         true
     }
@@ -259,8 +319,8 @@ impl Document {
         let Some(entry) = self.redo.pop() else { return false };
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.damage_between(&previous);
-        self.undo.push(UndoEntry { label: entry.label, state: previous });
-        self.change_counter += 1;
+        self.undo.push(UndoEntry { label: entry.label, state: previous, quiet: entry.quiet });
+        self.count_change(true, entry.quiet);
         self.coalesce = None;
         true
     }
@@ -300,35 +360,57 @@ impl Document {
 
     /// Start a stroke on the active layer. Indirect brushes draw into the
     /// overlay buffer; direct brushes (smudge, blur…) edit the layer itself.
-    pub fn begin_stroke(&mut self, mode: StrokeMode, opacity: f32, label: &str) {
+    /// Returns the stroke's serial number.
+    pub fn begin_stroke(&mut self, mode: StrokeMode, opacity: f32, label: &str) -> u64 {
         self.cancel_stroke();
-        self.checkpoint(label);
-        let layer = self.state.active;
+        let layer = self.state.active.min(self.state.layers.len() - 1);
+        let serial = self.next_stroke;
+        self.next_stroke += 1;
         self.overlay = Some(StrokeOverlay {
             layer,
             buf: TileLayer::new(self.state.width, self.state.height),
             opacity: opacity.clamp(0.0, 1.0),
             mode,
             alpha_lock: self.state.layers[layer].alpha_lock,
+            mask: self.state.selection.clone(),
+            original: self.state.layers[layer].pixels.clone(),
+            label: label.to_owned(),
+            serial,
         });
+        serial
     }
 
-    /// Bake the overlay into its layer. `dirty` is everything the stroke
-    /// touched; if empty, the undo step taken by `begin_stroke` is dropped.
+    /// The serial number of the stroke in progress, if there is one.
+    pub fn stroke_serial(&self) -> Option<u64> {
+        self.overlay.as_ref().map(|o| o.serial)
+    }
+
+    /// Bake the overlay into its layer and record the stroke as an undo
+    /// step. `dirty` is everything the stroke touched; if it is empty the
+    /// stroke leaves no trace at all.
     pub fn end_stroke(&mut self, dirty: IRect) {
         let Some(ov) = self.overlay.take() else { return };
-        if dirty.is_empty() {
-            self.discard_checkpoint();
+        if dirty.is_empty() || ov.layer >= self.state.layers.len() {
             return;
         }
-        let Some(layer) = self.state.layers.get_mut(ov.layer) else { return };
+        // Undo goes back to the layer as the stroke found it.
+        let mut before = self.state.clone();
+        before.layers[ov.layer].pixels = ov.original;
+        self.coalesce = None;
+        self.push_undo(ov.label, before, false);
+
+        let layer = &mut self.state.layers[ov.layer];
         let (tw, th) = (ov.buf.tiles_wide(), ov.buf.tiles_high());
         let mut merged = Box::new([PX_ZERO; TILE_AREA]);
         let mut touched = IRect::EMPTY;
         for ty in 0..th {
             for tx in 0..tw {
                 let Some(stroke) = ov.buf.tile(tx, ty) else { continue };
-                merge_stroke_tile(layer.pixels.tile(tx, ty), stroke, ov.opacity, ov.mode, ov.alpha_lock, &mut merged);
+                let mask = ov.mask.as_ref().map_or(MaskTile::Full, |m| m.tile(tx, ty));
+                if matches!(mask, MaskTile::Empty) {
+                    continue;
+                }
+                merge_stroke_tile(layer.pixels.tile(tx, ty), stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
                 *layer.pixels.tile_mut(tx, ty) = *merged;
                 touched.add(tile_rect(tx, ty));
             }
@@ -337,18 +419,18 @@ impl Document {
         self.damage(dirty.union(touched));
     }
 
-    /// Abandon the stroke in progress and restore the layer.
+    /// Abandon the stroke in progress, leaving the document as it was.
     pub fn cancel_stroke(&mut self) {
-        if self.overlay.take().is_some() {
-            // `begin_stroke` took a checkpoint; direct brushes may already
-            // have edited the layer, so restore rather than just dropping it.
-            if let Some(entry) = self.undo.pop() {
-                let current = std::mem::replace(&mut self.state, entry.state);
-                self.damage_between(&current);
-                self.change_counter -= 1;
-            }
-            self.damage_all();
+        let Some(ov) = self.overlay.take() else { return };
+        let mut rect = ov.buf.allocated_bounds();
+        if let Some(layer) = self.state.layers.get_mut(ov.layer)
+            && (layer.pixels.width(), layer.pixels.height()) == (ov.original.width(), ov.original.height())
+        {
+            // Direct brushes have been editing the layer itself.
+            rect.add(layer.pixels.diff_rect(&ov.original));
+            layer.pixels = ov.original;
         }
+        self.damage(rect);
     }
 
     // ----- layer operations --------------------------------------------
@@ -436,15 +518,30 @@ impl Document {
         self.damage_all();
     }
 
+    /// Empty the active layer, or just the selected part of it.
     pub fn clear_layer(&mut self) {
-        self.checkpoint("Clear layer");
-        self.active_layer_mut().pixels.clear();
-        self.damage_all();
+        self.checkpoint(if self.state.selection.is_some() { "Clear selection" } else { "Clear layer" });
+        match self.state.selection.clone() {
+            Some(sel) => {
+                let changed = selection::erase(&mut self.active_layer_mut().pixels, &sel);
+                self.damage(changed);
+            }
+            None => {
+                self.active_layer_mut().pixels.clear();
+                self.damage_all();
+            }
+        }
     }
 
+    /// Fill the active layer, or just the selected part of it.
     pub fn fill_layer(&mut self, color: Rgba) {
-        self.checkpoint("Fill layer");
+        self.checkpoint(if self.state.selection.is_some() { "Fill selection" } else { "Fill layer" });
         let lock = self.active_layer().alpha_lock;
+        if let Some(sel) = self.state.selection.clone() {
+            let changed = selection::fill(&mut self.active_layer_mut().pixels, &sel, color, lock);
+            self.damage(changed);
+            return;
+        }
         let layer = self.active_layer_mut();
         if lock {
             let src = color.premul(1.0);
@@ -472,12 +569,130 @@ impl Document {
         self.damage_all();
     }
 
+    // ----- selection ---------------------------------------------------
+
+    pub fn selection(&self) -> Option<&Arc<Selection>> {
+        self.state.selection.as_ref()
+    }
+
+    /// Replace the selection as one undo step. An empty selection counts as
+    /// none. Returns false if there was none before and is none now.
+    pub fn set_selection(&mut self, selection: Option<Selection>, label: &str) -> bool {
+        let selection = selection.filter(|s| !s.is_empty());
+        if selection.is_none() && self.state.selection.is_none() {
+            return false;
+        }
+        self.checkpoint_selection(label);
+        self.state.selection = selection.map(Arc::new);
+        true
+    }
+
+    /// Combine a newly drawn area with the selection.
+    pub fn select(&mut self, area: Selection, op: SelectOp, label: &str) -> bool {
+        let new = match (&self.state.selection, op) {
+            (_, SelectOp::Replace) | (None, SelectOp::Add) => Some(area),
+            (Some(old), op) => Some(old.combined(&area, op)),
+            // Nothing selected: nothing to take from or to keep part of.
+            (None, _) => None,
+        };
+        self.set_selection(new, label)
+    }
+
+    pub fn select_all(&mut self) {
+        self.set_selection(Some(Selection::all(self.state.width, self.state.height)), "Select all");
+    }
+
+    pub fn deselect(&mut self) -> bool {
+        self.set_selection(None, "Deselect")
+    }
+
+    /// Swap what is selected and what is not. With no selection, which lets
+    /// edits land anywhere, there is nothing to exclude: everything becomes
+    /// selected explicitly.
+    pub fn invert_selection(&mut self) {
+        let new = match &self.state.selection {
+            Some(sel) => sel.inverted(),
+            None => Selection::all(self.state.width, self.state.height),
+        };
+        self.set_selection(Some(new), "Invert selection");
+    }
+
+    /// Select what is painted on the active layer, as strongly as it is opaque.
+    pub fn select_layer_content(&mut self) -> bool {
+        let pixels = &self.active_layer().pixels;
+        let area =
+            Selection::from_fn(self.state.width, self.state.height, pixels.content_bounds(), |x, y| (pixels.get(x, y)[3] >> 8) as u8);
+        if area.is_empty() {
+            return false;
+        }
+        self.set_selection(Some(area), "Select layer contents")
+    }
+
+    /// The selected pixels of the active layer (all of it without a
+    /// selection), cut down to what is actually painted.
+    pub fn copy(&self) -> Option<Clip> {
+        let layer = &self.active_layer().pixels;
+        let lifted = match &self.state.selection {
+            Some(sel) => selection::extract(layer, sel),
+            None => layer.clone(),
+        };
+        let b = lifted.content_bounds();
+        if b.is_empty() {
+            return None;
+        }
+        Some(Clip { pixels: lifted.shifted(b.width(), b.height(), -b.x0, -b.y0), origin: [b.x0, b.y0] })
+    }
+
+    /// Like [`Self::copy`], and remove the pixels from the layer.
+    pub fn cut(&mut self) -> Option<Clip> {
+        let clip = self.copy()?;
+        self.checkpoint("Cut");
+        match self.state.selection.clone() {
+            Some(sel) => {
+                let changed = selection::erase(&mut self.active_layer_mut().pixels, &sel);
+                self.damage(changed);
+            }
+            None => {
+                self.active_layer_mut().pixels.clear();
+                self.damage_all();
+            }
+        }
+        Some(clip)
+    }
+
+    /// Put copied pixels on a new layer above the active one: where they
+    /// came from if they fit there, otherwise in the middle of the image.
+    pub fn paste(&mut self, clip: &Clip) {
+        self.checkpoint("Paste");
+        let (w, h) = (self.state.width, self.state.height);
+        let (cw, ch) = (clip.pixels.width(), clip.pixels.height());
+        let [mut x, mut y] = clip.origin;
+        if x < 0 || y < 0 || x + cw > w || y + ch > h {
+            (x, y) = ((w - cw) / 2, (h - ch) / 2);
+        }
+        let name = (1..)
+            .map(|n| if n == 1 { "Pasted".to_owned() } else { format!("Pasted {n}") })
+            .find(|name| self.state.layers.iter().all(|l| l.name != *name))
+            .unwrap();
+        let mut layer = self.fresh_layer(name);
+        layer.pixels = clip.pixels.shifted(w, h, x, y);
+        let at = (self.state.active + 1).min(self.state.layers.len());
+        self.state.layers.insert(at, layer);
+        self.state.active = at;
+        // The new layer is what gets moved next, all of it.
+        self.state.selection = None;
+        self.damage(IRect::new(x, y, x + cw, y + ch));
+    }
+
     // ----- whole-canvas operations -------------------------------------
 
-    fn replace_pixels(&mut self, w: i32, h: i32, f: impl Fn(&TileLayer) -> TileLayer) {
+    /// Rebuild every layer, and the selection with them, for a canvas of
+    /// `w`×`h`.
+    fn replace_pixels(&mut self, w: i32, h: i32, f: impl Fn(&TileLayer) -> TileLayer, g: impl Fn(&Selection) -> Selection) {
         for layer in &mut self.state.layers {
             layer.pixels = f(&layer.pixels);
         }
+        self.state.selection = self.state.selection.take().map(|s| g(&s)).filter(|s| !s.is_empty()).map(Arc::new);
         if (w, h) != (self.state.width, self.state.height) {
             self.state.width = w;
             self.state.height = h;
@@ -488,30 +703,33 @@ impl Document {
 
     /// Change the canvas size, placing the old content at `(dx, dy)`.
     pub fn resize_canvas(&mut self, w: i32, h: i32, dx: i32, dy: i32) {
+        self.reframe("Canvas size", w, h, dx, dy);
+    }
+
+    fn reframe(&mut self, label: &str, w: i32, h: i32, dx: i32, dy: i32) {
         let (w, h) = (w.max(1), h.max(1));
-        self.checkpoint("Canvas size");
-        self.replace_pixels(w, h, |p| p.shifted(w, h, dx, dy));
+        self.checkpoint(label);
+        self.replace_pixels(w, h, |p| p.shifted(w, h, dx, dy), |s| s.shifted(w, h, dx, dy));
     }
 
     pub fn flip_horizontal(&mut self) {
         self.checkpoint("Flip horizontal");
         let (w, h) = (self.state.width, self.state.height);
-        self.replace_pixels(w, h, |p| p.remapped(w, h, |x, y| (w - 1 - x, y)));
+        self.replace_pixels(w, h, |p| p.remapped(w, h, |x, y| (w - 1 - x, y)), |s| s.remapped(w, h, |x, y| (w - 1 - x, y)));
     }
 
     pub fn flip_vertical(&mut self) {
         self.checkpoint("Flip vertical");
         let (w, h) = (self.state.width, self.state.height);
-        self.replace_pixels(w, h, |p| p.remapped(w, h, |x, y| (x, h - 1 - y)));
+        self.replace_pixels(w, h, |p| p.remapped(w, h, |x, y| (x, h - 1 - y)), |s| s.remapped(w, h, |x, y| (x, h - 1 - y)));
     }
 
     /// Rotate a quarter turn, clockwise or anticlockwise.
     pub fn rotate_quarter(&mut self, clockwise: bool) {
         self.checkpoint(if clockwise { "Rotate 90° clockwise" } else { "Rotate 90° anticlockwise" });
         let (w, h) = (self.state.width, self.state.height);
-        self.replace_pixels(h, w, |p| {
-            if clockwise { p.remapped(h, w, |x, y| (y, h - 1 - x)) } else { p.remapped(h, w, |x, y| (w - 1 - y, x)) }
-        });
+        let from = move |x: i32, y: i32| if clockwise { (y, h - 1 - x) } else { (w - 1 - y, x) };
+        self.replace_pixels(h, w, |p| p.remapped(h, w, from), |s| s.remapped(h, w, from));
     }
 
     /// Crop the canvas to the bounding box of everything drawn.
@@ -523,7 +741,17 @@ impl Document {
         if b.is_empty() || b == self.bounds() {
             return false;
         }
-        self.resize_canvas(b.width(), b.height(), -b.x0, -b.y0);
+        self.reframe("Trim to content", b.width(), b.height(), -b.x0, -b.y0);
+        true
+    }
+
+    /// Crop the canvas to the bounding box of the selection.
+    pub fn crop_to_selection(&mut self) -> bool {
+        let Some(b) = self.state.selection.as_ref().map(|s| s.bounds()) else { return false };
+        if b.is_empty() || b == self.bounds() {
+            return false;
+        }
+        self.reframe("Crop to selection", b.width(), b.height(), -b.x0, -b.y0);
         true
     }
 
@@ -635,6 +863,112 @@ mod tests {
         d.end_stroke(IRect::new(5, 5, 20, 20));
         assert_eq!(d.active_layer().pixels.get(7, 7), red().to_px());
         assert_eq!(d.active_layer().pixels.get(15, 15), PX_ZERO);
+    }
+
+    #[test]
+    fn selection_steps_undo_without_marking_the_image_changed() {
+        let mut d = Document::new(1, "x", 200, 100, None);
+        d.select_all();
+        assert!(d.selection().is_some() && !d.is_modified());
+        d.invert_selection();
+        assert!(d.selection().is_none(), "everything inverted is nothing, which is no selection");
+        assert_eq!(d.undo_depth(), 2);
+        assert!(!d.deselect() && d.undo_depth() == 2, "deselecting nothing is not a step");
+        d.undo();
+        d.undo();
+        assert!(d.selection().is_none() && !d.is_modified());
+        d.redo();
+        assert!(d.selection().is_some() && !d.is_modified());
+
+        // A real edit in between still counts, in both directions.
+        d.checkpoint("paint");
+        d.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 10, 10), red().to_px());
+        assert!(d.is_modified());
+        d.mark_saved();
+        d.deselect();
+        assert!(!d.is_modified());
+        d.undo();
+        assert!(!d.is_modified());
+        d.undo();
+        assert!(d.is_modified(), "the paint that was saved is gone");
+        d.redo();
+        assert!(!d.is_modified());
+
+        // With no selection, inverting selects everything; areas combine.
+        let mut d = Document::new(1, "x", 200, 100, None);
+        d.invert_selection();
+        assert_eq!(d.selection().unwrap().bounds(), d.bounds());
+        d.select(Selection::from_rect(200, 100, IRect::new(0, 0, 150, 100)), SelectOp::Subtract, "s");
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(150, 0, 200, 100));
+        d.deselect();
+        assert!(!d.select(Selection::from_rect(200, 100, IRect::new(0, 0, 9, 9)), SelectOp::Intersect, "s"));
+        assert!(d.select(Selection::from_rect(200, 100, IRect::new(0, 0, 9, 9)), SelectOp::Add, "s"));
+    }
+
+    #[test]
+    fn clear_fill_cut_and_paste_follow_the_selection() {
+        let mut d = Document::new(1, "x", 200, 100, None);
+        d.active_layer_mut().pixels.fill(red().to_px());
+        d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(20, 10, 80, 60))), "select");
+        d.take_damage();
+        d.clear_layer();
+        assert_eq!((d.active_layer().pixels.get(30, 30), d.active_layer().pixels.get(100, 30)), (PX_ZERO, red().to_px()));
+        assert_eq!(d.take_damage().rect, IRect::new(20, 10, 80, 60));
+        let blue = Rgba::rgb(0.0, 0.0, 1.0);
+        d.fill_layer(blue);
+        assert_eq!((d.active_layer().pixels.get(30, 30), d.active_layer().pixels.get(100, 30)), (blue.to_px(), red().to_px()));
+
+        // Cut takes the pixels and remembers where they were.
+        let clip = d.cut().unwrap();
+        assert_eq!((clip.pixels.width(), clip.pixels.height(), clip.origin), (60, 50, [20, 10]));
+        assert_eq!(clip.pixels.get(0, 0), blue.to_px());
+        assert_eq!(d.active_layer().pixels.get(30, 30), PX_ZERO);
+        assert!(d.copy().is_none(), "nothing is left there to copy");
+
+        // Pasting makes a layer with them in the same place, deselected.
+        d.paste(&clip);
+        assert_eq!(d.state.layers.len(), 2);
+        assert_eq!((d.active_layer().name.as_str(), d.state.active), ("Pasted", 1));
+        assert_eq!((d.active_layer().pixels.get(20, 10), d.active_layer().pixels.get(19, 10)), (blue.to_px(), PX_ZERO));
+        assert!(d.selection().is_none());
+        d.undo();
+        assert!(d.state.layers.len() == 1 && d.selection().is_some());
+
+        // In an image too small to hold them where they were, they are centred.
+        let mut small = Document::new(2, "y", 70, 70, None);
+        small.paste(&clip);
+        assert_eq!(small.active_layer().pixels.content_bounds(), IRect::new(5, 10, 65, 60));
+        // Without a selection the whole layer's contents are copied.
+        assert_eq!(small.copy().unwrap().origin, [5, 10]);
+    }
+
+    #[test]
+    fn the_selection_follows_the_canvas() {
+        let mut d = Document::new(1, "x", 200, 100, None);
+        d.active_layer_mut().pixels.fill(red().to_px());
+        d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(20, 10, 80, 60))), "select");
+        d.flip_horizontal();
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(120, 10, 180, 60));
+        d.rotate_quarter(true);
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(40, 120, 90, 180));
+        d.rotate_quarter(false);
+        d.resize_canvas(300, 200, 50, 50);
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(170, 60, 230, 110));
+        assert!(d.crop_to_selection());
+        assert_eq!((d.width(), d.height()), (60, 50));
+        assert_eq!(d.selection().unwrap().bounds(), d.bounds());
+        assert_eq!(d.active_layer().pixels.get(0, 0), red().to_px());
+        assert!(!d.crop_to_selection(), "already cropped");
+        // Shrinking the canvas away from the selection drops it.
+        d.undo();
+        d.resize_canvas(100, 100, 0, 0);
+        assert!(d.selection().is_none());
+        // Select what is on a layer.
+        let mut d = Document::new(1, "x", 200, 100, None);
+        assert!(!d.select_layer_content());
+        d.active_layer_mut().pixels.fill_rect(IRect::new(5, 5, 50, 20), red().to_px());
+        assert!(d.select_layer_content());
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(5, 5, 50, 20));
     }
 
     #[test]
