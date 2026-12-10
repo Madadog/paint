@@ -427,7 +427,7 @@ impl ColorSpace {
                 ColorSpace(Arc::new(Inner {
                     name: standard.name().to_owned(),
                     standard: Some(standard),
-                    icc: profile.encode().unwrap_or_default(),
+                    icc: conforming(profile.encode().unwrap_or_default()),
                     to_srgb: convert(&profile, &srgb),
                     from_srgb: convert(&srgb, &profile),
                     wide_to_srgb: if plain { None } else { Wide::new(&profile, &srgb) },
@@ -598,6 +598,54 @@ fn fingerprint(profile: &ColorProfile) -> Option<Vec<u16>> {
     Some(dst)
 }
 
+/// A profile as the ICC specification asks for it: every tag starting on a
+/// multiple of four bytes, the whole a multiple of four long, and the
+/// illuminant in its header the D50 the specification spells out. The
+/// encoder leaves tags wherever they fall and rounds D50 its own way;
+/// readers built on libpng answer a version 4 profile of an odd length by
+/// ignoring it, and complain of the other. Anything that cannot be
+/// followed is given back as it came.
+fn conforming(icc: Vec<u8>) -> Vec<u8> {
+    const HEAD: usize = 128;
+    /// D50 as the specification writes it: 0.9642, 1, 0.8249.
+    const D50: [u32; 3] = [0x0000_f6d6, 0x0001_0000, 0x0000_d32d];
+    fn word(icc: &[u8], at: usize) -> Option<usize> {
+        icc.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    }
+    let Some(count) = word(&icc, HEAD) else { return icc };
+    let Some(table) = count.checked_mul(12).map(|n| HEAD + 4 + n).filter(|end| *end <= icc.len()) else { return icc };
+    let mut out = icc[..table].to_vec();
+    // Tags may share their data: each stretch of it is written once.
+    let mut moved: Vec<((usize, usize), usize)> = Vec::new();
+    for entry in (HEAD + 4..table).step_by(12) {
+        let (Some(start), Some(len)) = (word(&icc, entry + 4), word(&icc, entry + 8)) else { return icc };
+        let Some(data) = start.checked_add(len).and_then(|end| icc.get(start..end)) else { return icc };
+        let at = match moved.iter().find(|(old, _)| *old == (start, len)) {
+            Some((_, at)) => *at,
+            None => {
+                out.resize(out.len().next_multiple_of(4), 0);
+                moved.push(((start, len), out.len()));
+                out.extend_from_slice(data);
+                moved[moved.len() - 1].1
+            }
+        };
+        out[entry + 4..entry + 8].copy_from_slice(&(at as u32).to_be_bytes());
+    }
+    out.resize(out.len().next_multiple_of(4), 0);
+    let len = out.len() as u32;
+    out[..4].copy_from_slice(&len.to_be_bytes());
+    // A checksum of the old layout would be wrong for this one; none is allowed.
+    out[84..100].fill(0);
+    // An illuminant that is D50 but for its last digits is written as D50.
+    let is_d50 = (0..3).all(|i| word(&out, 68 + i * 4).is_some_and(|v| (v as i64 - D50[i] as i64).abs() < 64));
+    if is_d50 {
+        for (i, v) in D50.iter().enumerate() {
+            out[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    out
+}
+
 /// The standard space a profile amounts to, if any.
 fn recognise(profile: &ColorProfile) -> Option<Standard> {
     static KNOWN: OnceLock<Vec<(Standard, Vec<u16>)>> = OnceLock::new();
@@ -613,6 +661,36 @@ mod tests {
 
     fn close(a: Rgba, b: Rgba, tolerance: f32) -> bool {
         (a.r - b.r).abs() <= tolerance && (a.g - b.g).abs() <= tolerance && (a.b - b.b).abs() <= tolerance
+    }
+
+    #[test]
+    fn the_profiles_written_are_laid_out_as_icc_asks() {
+        let word = |icc: &[u8], at: usize| u32::from_be_bytes([icc[at], icc[at + 1], icc[at + 2], icc[at + 3]]) as usize;
+        for standard in Standard::ALL {
+            let space = ColorSpace::standard(standard);
+            let icc = space.icc();
+            assert_eq!(icc.len() % 4, 0, "{standard:?} is {} bytes", icc.len());
+            assert_eq!(word(icc, 0), icc.len(), "{standard:?} says how long it is");
+            assert_eq!([word(icc, 68), word(icc, 72), word(icc, 76)], [0xf6d6, 0x10000, 0xd32d], "{standard:?} is told under D50");
+            let count = word(icc, 128);
+            assert!(count >= 9, "{standard:?} kept its tags");
+            for entry in (132..132 + count * 12).step_by(12) {
+                let (start, len) = (word(icc, entry + 4), word(icc, entry + 8));
+                assert_eq!(start % 4, 0, "{standard:?}: a tag starts at {start}");
+                assert!(start >= 132 + count * 12 && start + len <= icc.len(), "{standard:?}: a tag lies outside the profile");
+            }
+            // And it still reads as the space it was made for.
+            let back = ColorSpace::from_icc(icc).unwrap();
+            assert_eq!(back.as_standard(), Some(standard));
+            assert_eq!(back.name(), standard.name());
+        }
+        // Laying out a second time changes nothing, and what is no profile is left be.
+        let p3 = ColorSpace::standard(Standard::DisplayP3).icc().to_vec();
+        assert_eq!(conforming(p3.clone()), p3);
+        assert_eq!(conforming(vec![1, 2, 3]), vec![1, 2, 3]);
+        let mut torn = p3.clone();
+        torn.truncate(200);
+        assert_eq!(conforming(torn.clone()), torn);
     }
 
     #[test]

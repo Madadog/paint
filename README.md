@@ -53,7 +53,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 209 tests
+cargo test                       # 210 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
