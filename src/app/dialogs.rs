@@ -10,6 +10,7 @@ use crate::gradient::{Fade, MAX_STOPS, Stop, Stops};
 use crate::keymap::{self, Action};
 use crate::resample::Filter;
 use crate::selection::Reshape;
+use crate::settings::ScreenSettings;
 use crate::tablet::PenButtonAction;
 use crate::tiles::TileLayer;
 use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, pos2, vec2};
@@ -67,8 +68,7 @@ impl SpaceDialog {
     /// Read an ICC profile file and make it the choice.
     pub fn load(&mut self, path: &std::path::Path) {
         self.file = path.display().to_string();
-        let read = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| ColorSpace::from_icc(&bytes));
-        match read {
+        match read_space(path) {
             Ok(space) => {
                 self.message = format!("Read “{}”.", space.name());
                 self.loaded = Some(space);
@@ -87,6 +87,67 @@ impl SpaceDialog {
             Some(space) if self.use_loaded => space.clone(),
             _ => ColorSpace::standard(self.standard),
         }
+    }
+}
+
+/// Read an ICC profile from a file as a colour space.
+fn read_space(path: &std::path::Path) -> Result<ColorSpace, String> {
+    std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| ColorSpace::from_icc(&bytes))
+}
+
+/// Saying what colours the screen shows.
+pub struct ScreenDialog {
+    standard: Standard,
+    /// A space read from an ICC profile file, and whether it is the choice.
+    loaded: Option<ColorSpace>,
+    use_loaded: bool,
+    file: String,
+    message: String,
+    /// How things stood when the window opened, to go back to.
+    before: ScreenSettings,
+}
+
+impl ScreenDialog {
+    /// The spaces a screen can be said to show.
+    const SCREENS: [(Standard, &str); 4] = [
+        (Standard::Srgb, "most screens"),
+        (Standard::DisplayP3, "recent laptops, phones and wide-gamut monitors"),
+        (Standard::AdobeRgb, "monitors made for print work"),
+        (Standard::Rec2020, "the widest video screens"),
+    ];
+
+    pub fn new(current: &ScreenSettings, space: &ColorSpace) -> Self {
+        let from_file = current.profile.is_some() && space.as_standard() != Some(current.space);
+        Self {
+            standard: if Self::SCREENS.iter().any(|(s, _)| *s == current.space) { current.space } else { Standard::Srgb },
+            loaded: from_file.then(|| space.clone()),
+            use_loaded: from_file,
+            file: current.profile.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            message: String::new(),
+            before: current.clone(),
+        }
+    }
+
+    /// Read an ICC profile file and make it the choice.
+    pub fn load(&mut self, path: &std::path::Path) {
+        self.file = path.display().to_string();
+        match read_space(path) {
+            Ok(space) => {
+                self.message = format!("Read “{}”.", space.name());
+                self.loaded = Some(space);
+                self.use_loaded = true;
+            }
+            Err(e) => {
+                self.message = format!("That file cannot be used: {e}.");
+                self.loaded = None;
+                self.use_loaded = false;
+            }
+        }
+    }
+
+    fn choice(&self) -> ScreenSettings {
+        let profile = (self.use_loaded && self.loaded.is_some()).then(|| PathBuf::from(self.file.trim()));
+        ScreenSettings { space: self.standard, profile }
     }
 }
 
@@ -344,6 +405,7 @@ pub struct Dialogs {
     pub canvas_size: Option<CanvasSize>,
     pub scale_image: Option<ScaleImage>,
     pub color_space: Option<SpaceDialog>,
+    pub screen: Option<ScreenDialog>,
     pub reshape: Option<ReshapeDialog>,
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
@@ -375,6 +437,7 @@ impl Dialogs {
             || self.canvas_size.is_some()
             || self.scale_image.is_some()
             || self.color_space.is_some()
+            || self.screen.is_some()
             || self.reshape.is_some()
             || self.effect.is_some()
             || self.path.is_some()
@@ -477,6 +540,7 @@ impl App {
         self.canvas_size_dialog(ctx);
         self.scale_image_dialog(ctx);
         self.color_space_dialog(ctx);
+        self.screen_dialog(ctx);
         self.reshape_dialog(ctx);
         self.effect_dialog(ctx);
         self.path_dialog(ctx);
@@ -889,6 +953,78 @@ impl App {
             }
             Some(false) => {}
             None => self.dialogs.color_space = Some(d),
+        }
+    }
+
+    fn screen_dialog(&mut self, ctx: &egui::Context) {
+        // The file dialog for a profile takes over while it is up.
+        if self.native_dialog_open {
+            return;
+        }
+        let Some(mut d) = self.dialogs.screen.take() else { return };
+        let native = !self.simple_dialogs;
+        let mut result = None;
+        let mut browse = false;
+        egui::Modal::new(egui::Id::unique("daub-screen")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("Screen Colours");
+            ui.label("The colours this screen shows. Images, the colour pickers and the swatches are converted to them.");
+            ui.add_space(6.0);
+            for (standard, hint) in ScreenDialog::SCREENS {
+                ui.horizontal(|ui| {
+                    if ui.radio(!d.use_loaded && d.standard == standard, standard.name()).clicked() {
+                        d.standard = standard;
+                        d.use_loaded = false;
+                    }
+                    ui.label(RichText::new(hint).weak().small());
+                });
+            }
+            ui.horizontal(|ui| {
+                let name = d.loaded.as_ref().map_or("The screen's own profile, from a file", |s| s.name()).to_owned();
+                ui.add_enabled(d.loaded.is_some(), egui::RadioButton::new(d.use_loaded, name)).clicked().then(|| d.use_loaded = true);
+            });
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut d.file).desired_width(250.0).hint_text("/path/to/screen.icc");
+                let entered = ui.add(edit).lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                if (ui.button("Read").clicked() || entered) && !d.file.trim().is_empty() {
+                    let path = PathBuf::from(d.file.trim());
+                    d.load(&path);
+                }
+                if native && ui.button("Browse…").clicked() {
+                    browse = true;
+                }
+            });
+            if !d.message.is_empty() {
+                ui.label(RichText::new(&d.message).weak().small());
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Daub cannot ask the system what the screen is. Change this only if the screen shows more than sRGB and nothing else \
+                     is converting for it: if the pure colours of an sRGB picture look stronger here than in a colour-managed program, \
+                     that is the case. If they look the same, the system is already converting, and this should stay at sRGB.",
+                )
+                .weak()
+                .small(),
+            );
+            result = confirm_row(ui, "OK");
+        });
+        if browse {
+            self.ask_profile(ctx);
+        }
+        // The screen follows the choice while the window is up, to judge by.
+        match result {
+            Some(false) => self.set_screen(d.before.clone()),
+            done => {
+                if d.choice() != self.screen_choice {
+                    self.set_screen(d.choice());
+                }
+                if done.is_none() {
+                    self.dialogs.screen = Some(d);
+                } else {
+                    self.notify(format!("The screen is taken to show {}", self.screen.name()));
+                }
+            }
         }
     }
 

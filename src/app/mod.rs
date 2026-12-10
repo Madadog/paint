@@ -206,6 +206,8 @@ struct UiState {
     pixel_grid: bool,
     /// New images keep 16 bits per channel in their files.
     deep_new: bool,
+    /// The space the colour pickers' numbers are in: the active image's.
+    picker_space: ColorSpace,
     custom_count: u32,
 }
 
@@ -223,6 +225,9 @@ pub struct App {
     last_effect: Option<Effect>,
     /// Pixels the transform tool has taken up and not yet put down.
     transform: Option<Box<transform::Session>>,
+    /// The colours the screen shows, and how that was chosen.
+    screen: ColorSpace,
+    screen_choice: settings::ScreenSettings,
     /// A text being written with the text tool.
     text: Option<Box<text::Session>>,
     /// The fonts there are: looked up when the text tool first wants them.
@@ -352,6 +357,7 @@ impl App {
                 show_panels: true,
                 pixel_grid: true,
                 deep_new: false,
+                picker_space: ColorSpace::srgb(),
                 custom_count: 0,
             },
             tools,
@@ -360,6 +366,8 @@ impl App {
             effects: HashMap::new(),
             last_effect: None,
             transform: None,
+            screen: ColorSpace::srgb(),
+            screen_choice: settings::ScreenSettings::default(),
             text: None,
             fonts: None,
             transform_frames: HashMap::new(),
@@ -459,20 +467,58 @@ impl App {
         self.notice = Some((text.into(), self.now + 5.0));
     }
 
+    /// A tool colour in the numbers the pickers show: those of the active
+    /// image's space, and the nearest it has if it has not got the colour.
+    fn picked(&self, c: Rgba) -> Rgba {
+        self.ui.picker_space.color_from_srgb(c)
+    }
+
+    /// A tool colour as the screen is to be sent it.
+    fn on_screen(&self, c: Rgba) -> egui::Color32 {
+        let [r, g, b] = self.screen.color_from_srgb(c).to_rgb8();
+        egui::Color32::from_rgb(r, g, b)
+    }
+
+    /// How the pickers' colours get onto the screen.
+    fn look(&self) -> colors::Look {
+        colors::Look { space: self.ui.picker_space.clone(), screen: self.screen.clone() }
+    }
+
     fn set_fg(&mut self, c: Rgba) {
         self.tools.fg = c;
-        self.ui.fg.set_rgb(c);
+        let own = self.picked(c);
+        self.ui.fg.set_rgb(own);
         if !self.ui.edit_bg {
-            self.ui.hex = c.hex();
+            self.ui.hex = own.hex();
         }
     }
 
     fn set_bg(&mut self, c: Rgba) {
         self.tools.bg = c;
-        self.ui.bg.set_rgb(c);
+        let own = self.picked(c);
+        self.ui.bg.set_rgb(own);
         if self.ui.edit_bg {
-            self.ui.hex = c.hex();
+            self.ui.hex = own.hex();
         }
+    }
+
+    /// The pickers work in the space of the image in front: when that is
+    /// another one, they take up the colours again in its numbers.
+    fn follow_picker_space(&mut self) {
+        let space = self.active_doc().map_or_else(ColorSpace::srgb, |d| d.state.space.for_picking());
+        if space != self.ui.picker_space {
+            self.ui.picker_space = space;
+            let (fg, bg) = (self.picked(self.tools.fg), self.picked(self.tools.bg));
+            self.ui.fg = ColorState::new(fg);
+            self.ui.bg = ColorState::new(bg);
+            self.ui.hex = if self.ui.edit_bg { bg.hex() } else { fg.hex() };
+        }
+    }
+
+    /// Take the screen to show the colours of `choice`.
+    pub(super) fn set_screen(&mut self, choice: settings::ScreenSettings) {
+        self.screen = choice.space();
+        self.screen_choice = choice;
     }
 
     // ----- settings ------------------------------------------------------
@@ -511,7 +557,7 @@ impl App {
                 scale_filter: self.tools.scale_filter,
             },
             tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
-            view: settings::ViewSettings { pixel_grid: self.ui.pixel_grid },
+            view: settings::ViewSettings { pixel_grid: self.ui.pixel_grid, screen: self.screen_choice.clone() },
             files: settings::FileSettings { sixteen_bits: self.ui.deep_new },
             window: settings::WindowSettings {
                 panels: self.ui.show_panels,
@@ -566,6 +612,7 @@ impl App {
         self.tablet.curve = s.tablet.curve;
         self.tablet.buttons = s.tablet.buttons;
         self.ui.pixel_grid = s.view.pixel_grid;
+        self.set_screen(s.view.screen.clone());
         self.ui.deep_new = s.files.sixteen_bits;
         self.window = s.window.clone();
         self.ui.show_panels = s.window.panels;
@@ -799,6 +846,8 @@ impl App {
             }
             FileResult::Profile(path) => {
                 if let Some(d) = &mut self.dialogs.color_space {
+                    d.load(&path);
+                } else if let Some(d) = &mut self.dialogs.screen {
                     d.load(&path);
                 }
             }
@@ -1665,6 +1714,10 @@ impl App {
                 self.ui.pixel_grid = !self.ui.pixel_grid;
                 return;
             }
+            Action::ScreenColors => {
+                self.dialogs.screen = Some(dialogs::ScreenDialog::new(&self.screen_choice, &self.screen));
+                return;
+            }
             Action::TogglePanels => {
                 self.ui.show_panels = !self.ui.show_panels;
                 return;
@@ -1776,6 +1829,7 @@ impl eframe::App for App {
         self.handle_close_request(&ctx);
         self.transform_guard();
         self.text_guard();
+        self.follow_picker_space();
         // Dialogs own the keyboard while they are up.
         if !self.dialogs.any_open() && self.pending_close.is_none() {
             self.shortcuts(&ctx);

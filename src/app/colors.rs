@@ -4,7 +4,8 @@
 //! Everything edits a [`ColorState`], which keeps each model's own numbers,
 //! so a hue chosen on a wheel is still there after a trip through black.
 
-use crate::color::{self, ColorState, Model, OKLCH_CHROMA_MAX};
+use crate::color::{self, ColorState, Model, OKLCH_CHROMA_MAX, Rgba};
+use crate::colorspace::ColorSpace;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
 use std::f32::consts::TAU;
 
@@ -82,7 +83,7 @@ pub struct Picker {
     pub selector: Selector,
     /// The model the sliders show.
     pub model: Model,
-    field: Option<(Field, egui::TextureHandle)>,
+    field: Option<(Field, Look, egui::TextureHandle)>,
     grabbed: Option<Part>,
 }
 
@@ -95,6 +96,31 @@ impl Default for Picker {
 fn c32(rgb: [f32; 3]) -> Color32 {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     Color32::from_rgb(q(rgb[0]), q(rgb[1]), q(rgb[2]))
+}
+
+/// How the colours a picker works with get onto the screen.
+#[derive(Clone, PartialEq)]
+pub struct Look {
+    /// The space the picker's numbers are in: the image's.
+    pub space: ColorSpace,
+    /// The space the screen shows.
+    pub screen: ColorSpace,
+}
+
+impl Look {
+    /// The numbers go to the screen as they are.
+    fn plain(&self) -> bool {
+        self.space == self.screen
+    }
+
+    /// One of the picker's colours as the screen is to be sent it.
+    pub fn c32(&self, rgb: [f32; 3]) -> Color32 {
+        if self.plain() {
+            return c32(rgb);
+        }
+        let c = self.screen.color_from_srgb(self.space.color_to_srgb(Rgba::rgb(rgb[0], rgb[1], rgb[2])));
+        c32([c.r, c.g, c.b])
+    }
 }
 
 /// The ring that marks the current colour: light on dark, so it shows on
@@ -117,7 +143,7 @@ fn hue_of(d: Vec2) -> f32 {
 
 /// A strip of colours with a handle at `t` (`0.0..=1.0`). Returns the new
 /// position while the pointer is moving the handle.
-fn bar(ui: &mut egui::Ui, size: Vec2, t: f32, stops: u32, color_at: impl Fn(f32) -> [f32; 3]) -> Option<f32> {
+fn bar(ui: &mut egui::Ui, look: &Look, size: Vec2, t: f32, stops: u32, color_at: impl Fn(f32) -> [f32; 3]) -> Option<f32> {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let new = resp.interact_pointer_pos().map(|p| ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0)).filter(|n| *n != t);
     if !ui.is_rect_visible(rect) {
@@ -127,7 +153,7 @@ fn bar(ui: &mut egui::Ui, size: Vec2, t: f32, stops: u32, color_at: impl Fn(f32)
     for i in 0..=stops {
         let f = i as f32 / stops as f32;
         let x = rect.left() + f * rect.width();
-        let c = c32(color_at(f));
+        let c = look.c32(color_at(f));
         mesh.colored_vertex(pos2(x, rect.top()), c);
         mesh.colored_vertex(pos2(x, rect.bottom()), c);
         if i < stops {
@@ -146,10 +172,10 @@ fn bar(ui: &mut egui::Ui, size: Vec2, t: f32, stops: u32, color_at: impl Fn(f32)
 }
 
 /// A strip running the whole width of the panel.
-fn wide_bar(ui: &mut egui::Ui, t: f32, stops: u32, color_at: impl Fn(f32) -> [f32; 3]) -> Option<f32> {
+fn wide_bar(ui: &mut egui::Ui, look: &Look, t: f32, stops: u32, color_at: impl Fn(f32) -> [f32; 3]) -> Option<f32> {
     ui.add_space(4.0);
     let size = vec2(ui.available_width(), 16.0);
-    bar(ui, size, t, stops, color_at)
+    bar(ui, look, size, t, stops, color_at)
 }
 
 /// Where in a rectangle the pointer is, as fractions: across, and up from
@@ -200,7 +226,7 @@ fn nearest_in_triangle(p: Pos2, tri: [Pos2; 3]) -> Pos2 {
 
 /// The chroma × lightness plane of one hue. Colours the screen cannot show
 /// are left clear, so the shape of what is available shows.
-fn lch_square_image(hue: f32) -> egui::ColorImage {
+fn lch_square_image(look: &Look, hue: f32) -> egui::ColorImage {
     const W: usize = 128;
     const H: usize = 90;
     let step = OKLCH_CHROMA_MAX / W as f32;
@@ -213,7 +239,7 @@ fn lch_square_image(hue: f32) -> egui::ColorImage {
             // How much of this pixel lies inside the boundary.
             let cover = ((max - chroma) / step + 0.5).clamp(0.0, 1.0);
             pixels.push(if cover > 0.0 {
-                c32(color::oklch_to_rgb([lightness, chroma.min(max), hue])).gamma_multiply(cover)
+                look.c32(color::oklch_to_rgb([lightness, chroma.min(max), hue])).gamma_multiply(cover)
             } else {
                 Color32::TRANSPARENT
             });
@@ -224,7 +250,7 @@ fn lch_square_image(hue: f32) -> egui::ColorImage {
 
 /// The hue × chroma disc at one lightness, clear where the screen has no
 /// such colour.
-fn lch_wheel_image(lightness: f32) -> egui::ColorImage {
+fn lch_wheel_image(look: &Look, lightness: f32) -> egui::ColorImage {
     const N: usize = 176;
     const SPOKES: usize = 360;
     let limits: Vec<f32> = (0..SPOKES).map(|i| color::oklch_max_chroma(lightness, i as f32 / SPOKES as f32)).collect();
@@ -241,7 +267,7 @@ fn lch_wheel_image(lightness: f32) -> egui::ColorImage {
             let max = limits[k] + (limits[(k + 1) % SPOKES] - limits[k]) * f;
             let cover = ((max - chroma) / step + 0.5).clamp(0.0, 1.0);
             pixels.push(if cover > 0.0 {
-                c32(color::oklch_to_rgb([lightness, chroma.min(max), hue])).gamma_multiply(cover)
+                look.c32(color::oklch_to_rgb([lightness, chroma.min(max), hue])).gamma_multiply(cover)
             } else {
                 Color32::TRANSPARENT
             });
@@ -252,7 +278,7 @@ fn lch_wheel_image(lightness: f32) -> egui::ColorImage {
 
 impl Picker {
     /// Show the selector and the sliders. Returns true if the colour changed.
-    pub fn show(&mut self, ui: &mut egui::Ui, state: &mut ColorState) -> bool {
+    pub fn show(&mut self, ui: &mut egui::Ui, state: &mut ColorState, look: &Look) -> bool {
         egui::ComboBox::from_id_salt("daub-colour-selector").width(ui.available_width()).selected_text(self.selector.name()).show_ui(
             ui,
             |ui| {
@@ -263,12 +289,12 @@ impl Picker {
         );
         ui.add_space(4.0);
         let mut changed = match self.selector {
-            Selector::HsvSquare => square(ui, state, Model::Hsv),
-            Selector::HslSquare => square(ui, state, Model::Hsl),
-            Selector::LchSquare => self.lch_square(ui, state),
-            Selector::Triangle => self.triangle(ui, state),
-            Selector::HsvWheel => hsv_wheel(ui, state),
-            Selector::LchWheel => self.lch_wheel(ui, state),
+            Selector::HsvSquare => square(ui, look, state, Model::Hsv),
+            Selector::HslSquare => square(ui, look, state, Model::Hsl),
+            Selector::LchSquare => self.lch_square(ui, state, look),
+            Selector::Triangle => self.triangle(ui, state, look),
+            Selector::HsvWheel => hsv_wheel(ui, look, state),
+            Selector::LchWheel => self.lch_wheel(ui, state, look),
             Selector::Hidden => false,
         };
         if self.selector != Selector::Hidden {
@@ -283,13 +309,13 @@ impl Picker {
                 }
             }
         });
-        changed |= self.sliders(ui, state);
+        changed |= self.sliders(ui, state, look);
         changed
     }
 
     /// One row per number of the model: its letter, a strip showing what
     /// each position would give, and the number itself.
-    fn sliders(&mut self, ui: &mut egui::Ui, state: &mut ColorState) -> bool {
+    fn sliders(&mut self, ui: &mut egui::Ui, state: &mut ColorState, look: &Look) -> bool {
         const NUMBER: f32 = 46.0;
         const LETTER: f32 = 11.0;
         let model = self.model;
@@ -308,7 +334,7 @@ impl Picker {
                     w[i] = t * ch.max;
                     model.to_rgb(w)
                 };
-                if let Some(t) = bar(ui, vec2(width, 16.0), v[i] / ch.max, stops, at) {
+                if let Some(t) = bar(ui, look, vec2(width, 16.0), v[i] / ch.max, stops, at) {
                     v[i] = t * ch.max;
                 }
                 let top = (ch.max * ch.scale) as f64;
@@ -327,33 +353,35 @@ impl Picker {
         true
     }
 
-    fn field(&mut self, ctx: &egui::Context, want: Field) -> egui::TextureId {
-        if let Some((have, texture)) = &self.field
+    fn field(&mut self, ctx: &egui::Context, want: Field, look: &Look) -> egui::TextureId {
+        if let Some((have, shown, texture)) = &self.field
             && *have == want
+            && shown == look
         {
             return texture.id();
         }
         let image = match want {
-            Field::Square(hue) => lch_square_image(hue as f32 / Field::HUE_STEPS),
-            Field::Wheel(lightness) => lch_wheel_image(lightness as f32 / Field::LIGHT_STEPS),
+            Field::Square(hue) => lch_square_image(look, hue as f32 / Field::HUE_STEPS),
+            Field::Wheel(lightness) => lch_wheel_image(look, lightness as f32 / Field::LIGHT_STEPS),
         };
         let options = egui::TextureOptions::LINEAR;
         match &mut self.field {
-            Some((have, texture)) => {
+            Some((have, shown, texture)) => {
                 texture.set(image, options);
                 *have = want;
+                *shown = look.clone();
                 texture.id()
             }
             None => {
                 let texture = ctx.load_texture("daub-colour-field", image, options);
                 let id = texture.id();
-                self.field = Some((want, texture));
+                self.field = Some((want, look.clone(), texture));
                 id
             }
         }
     }
 
-    fn lch_square(&mut self, ui: &mut egui::Ui, state: &mut ColorState) -> bool {
+    fn lch_square(&mut self, ui: &mut egui::Ui, state: &mut ColorState, look: &Look) -> bool {
         let mut lch = state.get(Model::Oklch);
         let before = lch;
         let (rect, resp) = ui.allocate_exact_size(square_size(ui), Sense::click_and_drag());
@@ -362,14 +390,14 @@ impl Picker {
             lch[0] = y;
             lch[1] = (x * OKLCH_CHROMA_MAX).min(color::oklch_max_chroma(y, lch[2]));
         }
-        let texture = self.field(ui.ctx(), Field::Square((lch[2] * Field::HUE_STEPS).round() as u16));
+        let texture = self.field(ui.ctx(), Field::Square((lch[2] * Field::HUE_STEPS).round() as u16), look);
         let painter = ui.painter_at(rect.expand(1.0));
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
         painter.image(texture, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         marker(&painter, pos2(rect.left() + lch[1] / OKLCH_CHROMA_MAX * rect.width(), rect.bottom() - lch[0] * rect.height()));
 
         // An even lightness and chroma, so the strip shows hue and nothing else.
-        if let Some(h) = wide_bar(ui, lch[2], 48, |t| color::oklch_to_rgb([0.75, 0.12, t])) {
+        if let Some(h) = wide_bar(ui, look, lch[2], 48, |t| color::oklch_to_rgb([0.75, 0.12, t])) {
             lch[2] = h;
         }
         if lch == before {
@@ -379,7 +407,7 @@ impl Picker {
         true
     }
 
-    fn lch_wheel(&mut self, ui: &mut egui::Ui, state: &mut ColorState) -> bool {
+    fn lch_wheel(&mut self, ui: &mut egui::Ui, state: &mut ColorState, look: &Look) -> bool {
         let mut lch = state.get(Model::Oklch);
         let before = lch;
         let (rect, resp) = round_area(ui);
@@ -391,7 +419,7 @@ impl Picker {
             }
             lch[1] = ((d.length() / radius).min(1.0) * OKLCH_CHROMA_MAX).min(color::oklch_max_chroma(lch[0], lch[2]));
         }
-        let texture = self.field(ui.ctx(), Field::Wheel((lch[0] * Field::LIGHT_STEPS).round() as u16));
+        let texture = self.field(ui.ctx(), Field::Wheel((lch[0] * Field::LIGHT_STEPS).round() as u16), look);
         let painter = ui.painter_at(rect.expand(1.0));
         painter.circle_filled(center, radius, ui.visuals().extreme_bg_color);
         let disc = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
@@ -399,7 +427,7 @@ impl Picker {
         painter.circle_stroke(center, radius, Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
         marker(&painter, center + spoke(lch[2]) * (lch[1] / OKLCH_CHROMA_MAX * radius));
 
-        if let Some(l) = wide_bar(ui, lch[0], 36, |t| color::oklch_to_rgb([t, before[1], before[2]])) {
+        if let Some(l) = wide_bar(ui, look, lch[0], 36, |t| color::oklch_to_rgb([t, before[1], before[2]])) {
             lch[0] = l;
         }
         if lch == before {
@@ -411,7 +439,7 @@ impl Picker {
 
     /// A ring of hues round a triangle whose corners are the pure hue (to
     /// the right), white (upper left) and black (lower left).
-    fn triangle(&mut self, ui: &mut egui::Ui, state: &mut ColorState) -> bool {
+    fn triangle(&mut self, ui: &mut egui::Ui, state: &mut ColorState, look: &Look) -> bool {
         const RING: f32 = 15.0;
         let mut hsv = state.get(Model::Hsv);
         let before = hsv;
@@ -450,7 +478,7 @@ impl Picker {
         let mut mesh = egui::Mesh::default();
         for k in 0..=N {
             let turn = k as f32 / N as f32;
-            let c = c32(color::hsv_to_rgb([turn, 1.0, 1.0]));
+            let c = look.c32(color::hsv_to_rgb([turn, 1.0, 1.0]));
             mesh.colored_vertex(center + spoke(turn) * outer, c);
             mesh.colored_vertex(center + spoke(turn) * inner, c);
             if k < N {
@@ -460,7 +488,7 @@ impl Picker {
             }
         }
         let base = mesh.vertices.len() as u32;
-        mesh.colored_vertex(tri[0], c32(color::hsv_to_rgb([hsv[0], 1.0, 1.0])));
+        mesh.colored_vertex(tri[0], look.c32(color::hsv_to_rgb([hsv[0], 1.0, 1.0])));
         mesh.colored_vertex(tri[1], Color32::WHITE);
         mesh.colored_vertex(tri[2], Color32::BLACK);
         mesh.add_triangle(base, base + 1, base + 2);
@@ -484,7 +512,7 @@ impl Picker {
 }
 
 /// Saturation across and value or lightness up, over a strip of hues.
-fn square(ui: &mut egui::Ui, state: &mut ColorState, model: Model) -> bool {
+fn square(ui: &mut egui::Ui, look: &Look, state: &mut ColorState, model: Model) -> bool {
     let mut v = state.get(model);
     let before = v;
     let (rect, resp) = ui.allocate_exact_size(square_size(ui), Sense::click_and_drag());
@@ -492,18 +520,19 @@ fn square(ui: &mut egui::Ui, state: &mut ColorState, model: Model) -> bool {
         (v[1], v[2]) = across_and_up(rect, p);
     }
     // Twelve steps put a row on HSL's corner at half lightness; between
-    // rows both models run straight, so the mesh is exact.
-    const N: u32 = 12;
+    // rows both models run straight, so the mesh is exact. On the way to
+    // another space's screen the runs bend a little: more steps follow them.
+    let n: u32 = if look.plain() { 12 } else { 24 };
     let mut mesh = egui::Mesh::default();
-    for y in 0..=N {
-        for x in 0..=N {
-            let (across, up) = (x as f32 / N as f32, 1.0 - y as f32 / N as f32);
+    for y in 0..=n {
+        for x in 0..=n {
+            let (across, up) = (x as f32 / n as f32, 1.0 - y as f32 / n as f32);
             let at = pos2(rect.left() + across * rect.width(), rect.bottom() - up * rect.height());
-            mesh.colored_vertex(at, c32(model.to_rgb([v[0], across, up, 0.0])));
-            if x < N && y < N {
-                let i = y * (N + 1) + x;
-                mesh.add_triangle(i, i + 1, i + N + 1);
-                mesh.add_triangle(i + 1, i + N + 2, i + N + 1);
+            mesh.colored_vertex(at, look.c32(model.to_rgb([v[0], across, up, 0.0])));
+            if x < n && y < n {
+                let i = y * (n + 1) + x;
+                mesh.add_triangle(i, i + 1, i + n + 1);
+                mesh.add_triangle(i + 1, i + n + 2, i + n + 1);
             }
         }
     }
@@ -511,7 +540,7 @@ fn square(ui: &mut egui::Ui, state: &mut ColorState, model: Model) -> bool {
     painter.add(egui::Shape::mesh(mesh));
     marker(&painter, pos2(rect.left() + v[1] * rect.width(), rect.bottom() - v[2] * rect.height()));
 
-    if let Some(h) = wide_bar(ui, v[0], 36, |t| color::hsv_to_rgb([t, 1.0, 1.0])) {
+    if let Some(h) = wide_bar(ui, look, v[0], 36, |t| color::hsv_to_rgb([t, 1.0, 1.0])) {
         v[0] = h;
     }
     if v == before {
@@ -523,7 +552,7 @@ fn square(ui: &mut egui::Ui, state: &mut ColorState, model: Model) -> bool {
 
 /// Hue round a disc and saturation outwards, at the current value, over a
 /// strip for the value.
-fn hsv_wheel(ui: &mut egui::Ui, state: &mut ColorState) -> bool {
+fn hsv_wheel(ui: &mut egui::Ui, look: &Look, state: &mut ColorState) -> bool {
     let mut hsv = state.get(Model::Hsv);
     let before = hsv;
     let (rect, resp) = round_area(ui);
@@ -540,10 +569,10 @@ fn hsv_wheel(ui: &mut egui::Ui, state: &mut ColorState) -> bool {
     const N: u32 = 72;
     let value = hsv[2];
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, c32([value; 3]));
+    mesh.colored_vertex(center, look.c32([value; 3]));
     for k in 0..=N {
         let turn = k as f32 / N as f32;
-        mesh.colored_vertex(center + spoke(turn) * radius, c32(color::hsv_to_rgb([turn, 1.0, value])));
+        mesh.colored_vertex(center + spoke(turn) * radius, look.c32(color::hsv_to_rgb([turn, 1.0, value])));
         if k < N {
             mesh.add_triangle(0, k + 1, k + 2);
         }
@@ -553,7 +582,7 @@ fn hsv_wheel(ui: &mut egui::Ui, state: &mut ColorState) -> bool {
     painter.circle_stroke(center, radius, Stroke::new(1.5, ui.visuals().panel_fill));
     marker(&painter, center + spoke(hsv[0]) * (hsv[1] * radius));
 
-    if let Some(v) = wide_bar(ui, hsv[2], 2, |t| color::hsv_to_rgb([before[0], before[1], t])) {
+    if let Some(v) = wide_bar(ui, look, hsv[2], 2, |t| color::hsv_to_rgb([before[0], before[1], t])) {
         hsv[2] = v;
     }
     if hsv == before {
@@ -591,8 +620,29 @@ mod tests {
     }
 
     #[test]
+    fn pickers_show_the_images_colours_as_the_screen_has_them() {
+        use crate::colorspace::Standard;
+        let (srgb, p3) = (ColorSpace::srgb(), ColorSpace::standard(Standard::DisplayP3));
+        let look = |space: &ColorSpace, screen: &ColorSpace| Look { space: space.clone(), screen: screen.clone() };
+        let red = [1.0, 0.0, 0.0];
+        // Where image and screen agree the numbers go straight through.
+        assert!(look(&srgb, &srgb).plain() && look(&p3, &p3).plain() && !look(&p3, &srgb).plain());
+        assert_eq!(look(&srgb, &srgb).c32(red), Color32::from_rgb(255, 0, 0));
+        assert_eq!(look(&p3, &p3).c32(red), Color32::from_rgb(255, 0, 0));
+        // sRGB's red on a wider screen is less than that screen's reddest.
+        assert_eq!(look(&srgb, &p3).c32(red), Color32::from_rgb(234, 51, 35));
+        // A wide image's reddest red is more than an sRGB screen has: it
+        // shows as the nearest, the same as a red that is only sRGB's.
+        assert_eq!(look(&p3, &srgb).c32(red), Color32::from_rgb(255, 0, 0));
+        assert_eq!(look(&p3, &srgb).c32([0.9175, 0.2003, 0.1386]), Color32::from_rgb(255, 0, 0));
+        // Greys are greys everywhere.
+        assert_eq!(look(&p3, &srgb).c32([0.5; 3]), Color32::from_rgb(128, 128, 128));
+    }
+
+    #[test]
     fn the_oklch_fields_show_only_colours_the_screen_has() {
-        let square = lch_square_image(0.4);
+        let plain = Look { space: ColorSpace::srgb(), screen: ColorSpace::srgb() };
+        let square = lch_square_image(&plain, 0.4);
         let [w, h] = square.resolution();
         let at = |x: usize, y: usize| square.pixels()[y * w + x];
         // No chroma is always there; full chroma near white never is.
@@ -600,7 +650,7 @@ mod tests {
         assert_eq!(at(w - 1, 1).a(), 0);
         assert!(at(w / 3, h / 4).a() == 255, "a light green exists");
 
-        let wheel = lch_wheel_image(0.7);
+        let wheel = lch_wheel_image(&plain, 0.7);
         let [n, _] = wheel.resolution();
         let at = |x: usize, y: usize| wheel.pixels()[y * n + x];
         let mid = at(n / 2, n / 2);

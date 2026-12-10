@@ -10,6 +10,7 @@ use crate::app::RightTab;
 use crate::app::colors::Selector;
 use crate::brush::Brush;
 use crate::color::{Model, Rgba};
+use crate::colorspace::{ColorSpace, Standard};
 use crate::fill::FillOptions;
 use crate::gradient::{GradientOptions, Stop, Stops};
 use crate::resample::Filter;
@@ -161,11 +162,36 @@ impl Default for TabletSettings {
 #[serde(default)]
 pub struct ViewSettings {
     pub pixel_grid: bool,
+    pub screen: ScreenSettings,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        Self { pixel_grid: true }
+        Self { pixel_grid: true, screen: ScreenSettings::default() }
+    }
+}
+
+/// What colours the screen shows: one of the standard spaces, or what
+/// an ICC profile in a file says.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenSettings {
+    pub space: Standard,
+    /// Used instead of `space` as long as the file can be read.
+    pub profile: Option<PathBuf>,
+}
+
+impl Default for ScreenSettings {
+    fn default() -> Self {
+        Self { space: Standard::Srgb, profile: None }
+    }
+}
+
+impl ScreenSettings {
+    /// The space these settings name: sRGB if the profile's file has gone.
+    pub fn space(&self) -> ColorSpace {
+        let read = |path: &PathBuf| std::fs::read(path).ok().and_then(|bytes| ColorSpace::from_icc(&bytes).ok());
+        self.profile.as_ref().and_then(read).unwrap_or_else(|| ColorSpace::standard(self.space))
     }
 }
 
@@ -276,6 +302,7 @@ impl Settings {
         take(&mut file, "tools", &mut out.tools);
         take(&mut file, "tablet", &mut out.tablet);
         take(&mut file, "view", &mut out.view);
+        take(&mut file, "files", &mut out.files);
         take(&mut file, "window", &mut out.window);
         out.window = out.window.sane();
         take(&mut file, "recent_files", &mut out.recent_files);
@@ -338,6 +365,9 @@ mod tests {
         s.tablet.curve.gamma = 0.7;
         s.tablet.buttons = [PenButtonAction::Nothing, PenButtonAction::Pan];
         s.view.pixel_grid = false;
+        s.view.screen = ScreenSettings { space: Standard::DisplayP3, profile: Some(PathBuf::from("/no/such/screen.icc")) };
+        s.files.sixteen_bits = true;
+        s.tools.text.family = "Hack".to_owned();
         s.window = WindowSettings {
             size: [1000.0, 700.0],
             position: Some([40.0, 60.0]),
@@ -349,6 +379,20 @@ mod tests {
         };
         s.recent_files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.ora")];
         s
+    }
+
+    #[test]
+    fn the_screen_is_what_the_settings_say_or_else_plain() {
+        // A profile whose file has gone leaves the space named beside it.
+        let gone = ScreenSettings { space: Standard::DisplayP3, profile: Some(PathBuf::from("/no/such/screen.icc")) };
+        assert_eq!(gone.space(), ColorSpace::standard(Standard::DisplayP3));
+        assert!(ScreenSettings::default().space().is_srgb());
+        // One that can be read is the screen, whatever is named beside it.
+        let path = std::env::temp_dir().join(format!("daub-screen-{}.icc", std::process::id()));
+        std::fs::write(&path, ColorSpace::standard(Standard::AdobeRgb).icc()).unwrap();
+        let read = ScreenSettings { space: Standard::Srgb, profile: Some(path.clone()) };
+        assert_eq!(read.space(), ColorSpace::standard(Standard::AdobeRgb));
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

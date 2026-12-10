@@ -1,9 +1,13 @@
 //! Colour spaces: what the red, green and blue numbers of an image mean.
 //!
 //! Every document works in one RGB colour space, described by an ICC
-//! profile. Its pixels are stored and blended in that space. They are
-//! converted to sRGB to be shown, and the colours chosen in the pickers,
-//! which are sRGB, are converted into it to be painted with.
+//! profile. Its pixels are stored and blended in that space, and
+//! converted to the screen's space to be shown.
+//!
+//! The colours the tools hold are written in sRGB's terms, but not kept
+//! to its range: a number below 0 or above 1 says a colour sRGB has not
+//! got, so one colour can be carried between images of any space, and is
+//! converted into an image's space to be painted with.
 
 use crate::color::{Pf, Px, Rgba};
 use crate::tiles::{TileData, TileLayer};
@@ -218,6 +222,151 @@ impl Converter {
     }
 }
 
+/// A tone curve: how a channel's number becomes an amount of light.
+#[derive(Clone, Debug)]
+enum Curve {
+    /// `(a·x + b)^g + e` from `d` up, and `c·x + f` below it.
+    Formula { g: f64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 },
+    /// Samples at equal steps from 0 to 1.
+    Table(Vec<f64>),
+}
+
+impl Curve {
+    fn of(trc: &ToneReprCurve) -> Option<Curve> {
+        let formula = |g: f64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64| {
+            (g > 0.0 && a != 0.0 && [g, a, b, c, d, e, f].iter().all(|v| v.is_finite())).then_some(Curve::Formula { g, a, b, c, d, e, f })
+        };
+        match trc {
+            ToneReprCurve::Lut(table) => match table.len() {
+                // No samples is the straight line; one is a plain gamma.
+                0 => formula(1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+                1 => formula(table[0] as f64 / 256.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                _ => Some(Curve::Table(table.iter().map(|&v| v as f64 / 65535.0).collect())),
+            },
+            // The five kinds of formula an ICC profile can give.
+            ToneReprCurve::Parametric(p) => match p.iter().map(|&v| v as f64).collect::<Vec<_>>()[..] {
+                [g] => formula(g, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                [g, a, b] => formula(g, a, b, 0.0, -b / a, 0.0, 0.0),
+                [g, a, b, c] => formula(g, a, b, 0.0, -b / a, c, c),
+                [g, a, b, c, d] => formula(g, a, b, c, d, 0.0, 0.0),
+                [g, a, b, c, d, e, f] => formula(g, a, b, c, d, e, f),
+                _ => None,
+            },
+        }
+    }
+
+    /// The light a number stands for. Below zero the curve is mirrored,
+    /// and above one a formula simply goes on; a table stops at its ends.
+    fn light(&self, x: f64) -> f64 {
+        if x < 0.0 {
+            return -self.light(-x);
+        }
+        match self {
+            Curve::Formula { g, a, b, c, d, e, f } => {
+                if x >= *d {
+                    (a * x + b).max(0.0).powf(*g) + e
+                } else {
+                    c * x + f
+                }
+            }
+            Curve::Table(table) => {
+                let at = x.min(1.0) * (table.len() - 1) as f64;
+                let i = (at as usize).min(table.len() - 2);
+                table[i] + (table[i + 1] - table[i]) * (at - i as f64)
+            }
+        }
+    }
+
+    /// The number that stands for an amount of light: [`Self::light`] backwards.
+    fn number(&self, y: f64) -> f64 {
+        if y < 0.0 {
+            return -self.number(-y);
+        }
+        match self {
+            Curve::Formula { g, a, b, c, d, e, f } => {
+                let join = (a * d + b).max(0.0).powf(*g) + e;
+                if y >= join {
+                    ((y - e).max(0.0).powf(1.0 / g) - b) / a
+                } else if *c != 0.0 {
+                    (y - f) / c
+                } else {
+                    *d
+                }
+            }
+            Curve::Table(_) => {
+                // The samples rise, so the place is found by halving.
+                let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                for _ in 0..40 {
+                    let mid = (lo + hi) * 0.5;
+                    if self.light(mid) < y { lo = mid } else { hi = mid }
+                }
+                (lo + hi) * 0.5
+            }
+        }
+    }
+}
+
+type Matrix = [[f64; 3]; 3];
+
+fn times(a: &Matrix, b: &Matrix) -> Matrix {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+}
+
+fn inverse(m: &Matrix) -> Option<Matrix> {
+    let cofactor = |i: usize, j: usize| {
+        let (r0, r1, c0, c1) = ((i + 1) % 3, (i + 2) % 3, (j + 1) % 3, (j + 2) % 3);
+        m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]
+    };
+    let det: f64 = (0..3).map(|j| m[0][j] * cofactor(0, j)).sum();
+    (det.abs() > 1e-12).then(|| std::array::from_fn(|i| std::array::from_fn(|j| cofactor(j, i) / det)))
+}
+
+/// A profile as three primaries and three curves, if that is all it is:
+/// the matrix takes light in its primaries to the profile connection space.
+fn primaries(profile: &ColorProfile) -> Option<([Curve; 3], Matrix)> {
+    let tables = [
+        &profile.lut_a_to_b_perceptual,
+        &profile.lut_a_to_b_colorimetric,
+        &profile.lut_a_to_b_saturation,
+        &profile.lut_b_to_a_perceptual,
+        &profile.lut_b_to_a_colorimetric,
+        &profile.lut_b_to_a_saturation,
+    ];
+    if tables.iter().any(|t| t.is_some()) {
+        return None;
+    }
+    let curve = |trc: &Option<ToneReprCurve>| trc.as_ref().and_then(Curve::of);
+    let curves = [curve(&profile.red_trc)?, curve(&profile.green_trc)?, curve(&profile.blue_trc)?];
+    let (r, g, b) = (profile.red_colorant, profile.green_colorant, profile.blue_colorant);
+    Some((curves, [[r.x, g.x, b.x], [r.y, g.y, b.y], [r.z, g.z, b.z]]))
+}
+
+/// A conversion of single colours that does not stop at the edge of
+/// the destination: what it cannot hold comes out below 0 or above 1.
+/// Only profiles that are three primaries and their curves can be
+/// followed out there; others clip, as a [`Converter`] does.
+#[derive(Clone)]
+struct Wide {
+    light: [Curve; 3],
+    matrix: Matrix,
+    number: [Curve; 3],
+}
+
+impl Wide {
+    fn new(from: &ColorProfile, to: &ColorProfile) -> Option<Wide> {
+        let (light, out) = primaries(from)?;
+        let (number, back) = primaries(to)?;
+        Some(Wide { light, matrix: times(&inverse(&back)?, &out), number })
+    }
+
+    fn rgba(&self, c: Rgba) -> Option<Rgba> {
+        let light: [f64; 3] = std::array::from_fn(|i| self.light[i].light([c.r, c.g, c.b][i] as f64));
+        let out: [f32; 3] =
+            std::array::from_fn(|i| self.number[i].number((0..3).map(|k| self.matrix[i][k] * light[k]).sum::<f64>()) as f32);
+        out.iter().all(|v| v.is_finite()).then_some(Rgba { r: out[0], g: out[1], b: out[2], a: c.a })
+    }
+}
+
 struct Inner {
     name: String,
     standard: Option<Standard>,
@@ -226,6 +375,9 @@ struct Inner {
     icc: Vec<u8>,
     to_srgb: Option<Converter>,
     from_srgb: Option<Converter>,
+    /// The same for single colours, beyond either space's range.
+    wide_to_srgb: Option<Wide>,
+    wide_from_srgb: Option<Wide>,
     linear: bool,
 }
 
@@ -278,6 +430,8 @@ impl ColorSpace {
                     icc: profile.encode().unwrap_or_default(),
                     to_srgb: convert(&profile, &srgb),
                     from_srgb: convert(&srgb, &profile),
+                    wide_to_srgb: if plain { None } else { Wide::new(&profile, &srgb) },
+                    wide_from_srgb: if plain { None } else { Wide::new(&srgb, &profile) },
                     linear: standard == Standard::LinearSrgb,
                     profile,
                 }))
@@ -306,6 +460,8 @@ impl ColorSpace {
         Ok(ColorSpace(Arc::new(Inner {
             name,
             standard: None,
+            wide_to_srgb: Wide::new(&profile, &srgb),
+            wide_from_srgb: Wide::new(&srgb, &profile),
             profile,
             icc: icc.to_vec(),
             to_srgb: Some(to_srgb),
@@ -346,14 +502,33 @@ impl ColorSpace {
         self.0.from_srgb.as_ref()
     }
 
-    /// A colour of this space as the nearest sRGB colour.
+    /// A colour of this space in sRGB's terms: with numbers below 0 or
+    /// above 1 if sRGB has no such colour (see the top of this file).
     pub fn color_to_srgb(&self, c: Rgba) -> Rgba {
-        self.to_srgb().map_or(c, |k| k.rgba(c))
+        if self.is_srgb() {
+            return c;
+        }
+        let wide = self.0.wide_to_srgb.as_ref().and_then(|k| k.rgba(c));
+        wide.or_else(|| self.to_srgb().map(|k| k.rgba(c))).unwrap_or(c)
     }
 
-    /// An sRGB colour as this space writes it.
+    /// A colour given in sRGB's terms as this space writes it: the
+    /// nearest it has, if it has not got that one.
     pub fn color_from_srgb(&self, c: Rgba) -> Rgba {
-        self.srgb_in().map_or(c, |k| k.rgba(c))
+        let c = if self.is_srgb() {
+            c
+        } else {
+            let wide = self.0.wide_from_srgb.as_ref().and_then(|k| k.rgba(c));
+            wide.or_else(|| self.srgb_in().map(|k| k.rgba(c))).unwrap_or(c)
+        };
+        Rgba { r: c.r.clamp(0.0, 1.0), g: c.g.clamp(0.0, 1.0), b: c.b.clamp(0.0, 1.0), a: c.a }
+    }
+
+    /// The space the colour pickers work in for an image in this one: the
+    /// same colours, but never with numbers proportional to light, which
+    /// would squeeze every dark colour into a corner of them.
+    pub fn for_picking(&self) -> ColorSpace {
+        if self.is_linear() { ColorSpace::srgb() } else { self.clone() }
     }
 
     /// The conversion from this space to another; none if they are the same.
@@ -441,6 +616,38 @@ mod tests {
     }
 
     #[test]
+    fn colours_beyond_srgb_survive_the_trip_through_it() {
+        let near = |a: Rgba, b: Rgba| (a.r - b.r).abs() < 2e-3 && (a.g - b.g).abs() < 2e-3 && (a.b - b.b).abs() < 2e-3;
+        let samples = [
+            Rgba::rgb(1.0, 0.0, 0.0),
+            Rgba::rgb(0.0, 1.0, 0.0),
+            Rgba::rgb(0.0, 0.0, 1.0),
+            Rgba::rgb(0.2, 0.9, 0.4),
+            Rgba::rgb(0.5, 0.5, 0.5),
+        ];
+        for standard in Standard::ALL {
+            let space = ColorSpace::standard(standard);
+            for c in samples {
+                // Written in sRGB's terms and read back, nothing is lost.
+                let wide = space.color_to_srgb(c);
+                assert!(near(space.color_from_srgb(wide), c), "{standard:?}: {c:?} by way of {wide:?}");
+            }
+        }
+        // The red of Display P3 is one sRGB has not got: it takes numbers
+        // outside sRGB's range to say it.
+        let p3 = ColorSpace::standard(Standard::DisplayP3);
+        let red = p3.color_to_srgb(Rgba::rgb(1.0, 0.0, 0.0));
+        assert!(red.r > 1.05 && red.g < -0.1 && red.b < -0.05, "{red:?}");
+        // Painted where it cannot be, it is the nearest there is.
+        assert_eq!(ColorSpace::srgb().color_from_srgb(red), Rgba::rgb(1.0, 0.0, 0.0));
+        // Colours every space has are the same by either road.
+        let grey = Rgba::rgb(0.5, 0.5, 0.5);
+        assert!(near(p3.color_to_srgb(grey), grey));
+        // Pickers do not work in numbers proportional to light.
+        assert!(ColorSpace::standard(Standard::LinearSrgb).for_picking().is_srgb());
+        assert_eq!(p3.for_picking(), p3);
+    }
+    #[test]
     fn srgb_needs_no_conversion_and_the_others_round_trip() {
         let srgb = ColorSpace::srgb();
         assert!(srgb.is_srgb() && srgb.to_srgb().is_none() && srgb.srgb_in().is_none());
@@ -478,10 +685,13 @@ mod tests {
         // Mid grey in linear light: the sRGB transfer function at 0.5.
         let linear = ColorSpace::standard(Standard::LinearSrgb).color_from_srgb(Rgba::rgb(0.5, 0.5, 0.5));
         assert!(close(linear, Rgba::rgb(0.21404, 0.21404, 0.21404), 2e-4), "{linear:?}");
-        // Adobe RGB's green is far outside sRGB: it clips to sRGB's.
+        // Adobe RGB's green is far outside sRGB: as pixels it clips to
+        // sRGB's, and as a colour it is written with numbers below zero.
         let adobe = ColorSpace::standard(Standard::AdobeRgb);
-        let clipped = adobe.color_to_srgb(Rgba::rgb(0.0, 1.0, 0.0));
+        let clipped = adobe.to_srgb().unwrap().rgba(Rgba::rgb(0.0, 1.0, 0.0));
         assert!(close(clipped, Rgba::rgb(0.0, 1.0, 0.0), 1e-3), "{clipped:?}");
+        let beyond = adobe.color_to_srgb(Rgba::rgb(0.0, 1.0, 0.0));
+        assert!(close(beyond, Rgba::rgb(-0.6642, 1.0, -0.2293), 2e-3), "{beyond:?}");
         // sRGB green in Adobe RGB (1998): 144, 255, 60 in the usual 8-bit tables.
         let green = adobe.color_from_srgb(Rgba::rgb(0.0, 1.0, 0.0));
         assert!(close(green, Rgba::rgb(0.5649, 1.0, 0.2344), 3e-3), "{green:?}");

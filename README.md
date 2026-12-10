@@ -34,6 +34,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
   ProPhoto RGB, linear light, or whatever ICC profile its file came with; it
   can be converted to another, and the profile goes back out with the file.
+  The pickers reach every colour the image can hold, and a wide-gamut screen
+  can be sent them as they are.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
 - Layers with 18 blend modes, opacity and alpha lock, in **groups** that fade,
@@ -51,7 +53,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 205 tests
+cargo test                       # 209 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -402,7 +404,7 @@ The list above the picking area changes its shape:
 |---|---|
 | HSV square | Saturation across and value up, over a strip of hues |
 | HSL square | Saturation across and lightness up — white along the top |
-| OKLCH square | Chroma across and lightness up for one hue; only the colours a screen can show are drawn, so you see how far each hue goes |
+| OKLCH square | Chroma across and lightness up for one hue; only the colours there are to pick are drawn, so you see how far each hue goes |
 | HSV triangle | A ring of hues round a triangle from the pure hue to white and black |
 | HSV wheel | Hue round a disc, saturation outwards, over a strip for value |
 | OKLCH wheel | Hue round a disc, chroma outwards, at one lightness — every colour on it looks equally light |
@@ -415,13 +417,18 @@ set of sliders.
 
 OKLCH is the one to reach for when a colour should get lighter or change hue
 without drifting: equal steps look equal, which HSV and HSL only pretend to.
-Asking for more chroma than the screen has gives the most vivid colour there
+Asking for more chroma than there is gives the most vivid colour there
 is at that lightness and hue. CMYK is plain ink arithmetic for people who
 think in inks, not a print profile.
 
 Each colour remembers what its numbers were in every model, so a hue survives
 a trip through grey or black, and a mix typed in as CMYK or OKLCH stays as
 typed.
+
+In an image that is not sRGB, all of this counts in that image's own numbers,
+so the pickers reach every colour it can hold (see Colour spaces). OKLCH is
+then worked out as though those numbers were sRGB's: still even to the eye,
+though its figures are no longer the published ones.
 
 ### Palettes
 
@@ -553,18 +560,44 @@ are set to keep 16 (see Files).
 
 What to know about it:
 
-- The screen is taken to be sRGB: images are converted to sRGB to be shown,
-  so on a wide-gamut monitor colours beyond sRGB are still shown clipped.
-  They are kept in the image and in the files.
-- The colour pickers are sRGB. A colour you pick is converted into the
-  image's space when it is painted, and the eyedropper brings colours back
-  the other way, so the same swatch looks the same in every image; colours
-  outside sRGB can be opened, kept and converted but not picked.
+- The colour pickers work in the space of the image in front. Their squares,
+  wheels, sliders and the hex box count in that image's numbers, so `#ff0000`
+  in a Display P3 image is Display P3's red, which sRGB has not got; a small
+  “in Display P3” under the picker says so whenever it is not sRGB. (For a
+  linear-light image they count as sRGB does, since nobody picks colours by
+  amounts of light.)
+- The colours you paint with are colours, not numbers: bring another image
+  to the front and the same foreground colour is painted there as the same
+  colour, the picker showing it in the new image's numbers. An image that
+  has not got the colour is given the nearest it has. The eyedropper picks
+  up wide colours as they are.
+- Swatches, palette files and the settings file hold colours as sRGB hex, so
+  a colour beyond sRGB is clipped once it is put in a palette, and the
+  foreground and background colours come back clipped after a restart.
 - Copy and paste between images of different spaces converts the pixels;
   other programs are handed sRGB.
 - Profiles that are not RGB (grey, CMYK) and device-only profiles are not
   painted in: a device profile's pixels are converted to sRGB on opening, and
   otherwise the file is read as sRGB, with a notice either way.
+
+### The screen
+
+Daub does not ask the system what the screen can show. It takes the screen
+to be sRGB until told otherwise in **View ▸ Screen Colours…**, which offers
+sRGB, Display P3, Adobe RGB and Rec. 2020, or reads the screen's own ICC
+profile from a file (the system's display settings say which one is in use).
+The choice is remembered.
+
+Images, the pickers, the foreground and background colours and the swatches
+are then converted to the screen's space instead of to sRGB, so on a
+wide-gamut screen a Display P3 image shows its own reds rather than sRGB's.
+Colours the screen has not got are still shown as the nearest it has. The
+rest of the window is left alone, including gradient strips and brush
+previews. This is right for a system that passes a window's numbers to the
+screen untouched, as a desktop with no colour management of its own does;
+where the system converts a window's colours for the screen itself, leave it
+on sRGB. Set to a space the screen does not have, everything looks too dull
+or too vivid, but nothing in an image or a file changes.
 
 ## Files
 
@@ -641,9 +674,9 @@ the format.
   and no text along a path or in a box that wraps it.
 - Adjustment layers and clipping one layer to another; moving a layer and its
   mask together; dragging rows of the layer list.
-- Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
-  display and the pickers are sRGB (see Colour spaces). No soft-proofing, and
-  no grey or CMYK images.
+- Finding out the screen's colour profile by itself, or telling the system
+  what a window's colours are: the screen's space is set by hand (see Colour
+  spaces). No HDR, no soft-proofing, and no grey or CMYK images.
 
 ## Licence
 

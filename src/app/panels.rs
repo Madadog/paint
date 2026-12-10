@@ -193,9 +193,9 @@ fn item(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
 }
 
 /// A colour swatch `size` points square.
-fn swatch(ui: &mut egui::Ui, c: Rgba, size: f32, picked: bool) -> egui::Response {
+fn swatch(ui: &mut egui::Ui, screen: &ColorSpace, c: Rgba, size: f32, picked: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    ui.painter().rect_filled(rect, 2.0, color32(c));
+    ui.painter().rect_filled(rect, 2.0, color32(screen.color_from_srgb(c)));
     if picked {
         ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
         ui.painter().rect_stroke(rect.shrink(2.0), 1.0, egui::Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Inside);
@@ -487,6 +487,9 @@ impl App {
                     ui.separator();
                     if ui.checkbox(&mut self.ui.pixel_grid, "Pixel Grid When Zoomed In").clicked() {
                         ui.close();
+                    }
+                    if item(ui, true, "Screen Colours…", key(Action::ScreenColors)) {
+                        self.act(Action::ScreenColors);
                     }
                     if ui
                         .add(
@@ -840,14 +843,14 @@ impl App {
             let outline = |selected: bool| {
                 if selected { egui::Stroke::new(2.0, Color32::WHITE) } else { egui::Stroke::new(1.0, Color32::from_gray(20)) }
             };
-            painter.rect(bg, 3.0, color32(self.tools.bg), outline(self.ui.edit_bg), egui::StrokeKind::Inside);
-            painter.rect(fg, 3.0, color32(self.tools.fg), outline(!self.ui.edit_bg), egui::StrokeKind::Inside);
+            painter.rect(bg, 3.0, self.on_screen(self.tools.bg), outline(self.ui.edit_bg), egui::StrokeKind::Inside);
+            painter.rect(fg, 3.0, self.on_screen(self.tools.fg), outline(!self.ui.edit_bg), egui::StrokeKind::Inside);
             if resp.clicked()
                 && let Some(p) = resp.interact_pointer_pos()
             {
                 // The foreground chip is on top where they overlap.
                 self.ui.edit_bg = !fg.contains(p) && bg.contains(p);
-                self.ui.hex = if self.ui.edit_bg { self.tools.bg.hex() } else { self.tools.fg.hex() };
+                self.ui.hex = self.picked(if self.ui.edit_bg { self.tools.bg } else { self.tools.fg }).hex();
             }
             resp.on_hover_text("Foreground and background colours. Click one to edit it.");
             ui.vertical(|ui| {
@@ -861,15 +864,24 @@ impl App {
         });
 
         ui.add_space(4.0);
+        let look = self.look();
         let state = if self.ui.edit_bg { &mut self.ui.bg } else { &mut self.ui.fg };
-        if self.ui.picker.show(ui, state) {
-            let c = state.rgba();
+        if self.ui.picker.show(ui, state, &look) {
+            // The picker's numbers are the image's; the tools keep the
+            // colour in terms that hold for every image.
+            let own = state.rgba();
+            let c = look.space.color_to_srgb(own);
             if self.ui.edit_bg {
                 self.tools.bg = c;
             } else {
                 self.tools.fg = c;
             }
-            self.ui.hex = c.hex();
+            self.ui.hex = own.hex();
+        }
+        if !look.space.is_srgb() {
+            ui.label(RichText::new(format!("in {}", look.space.name())).weak().small()).on_hover_text(
+                "The pickers, their numbers and the hex code are in the colour space of the image in front, so every colour it can hold can be picked.",
+            );
         }
         ui.add_space(4.0);
 
@@ -877,10 +889,11 @@ impl App {
             ui.label("Hex");
             let resp = ui.add(egui::TextEdit::singleline(&mut self.ui.hex).desired_width(72.0).font(egui::TextStyle::Monospace));
             if resp.lost_focus() {
-                match Rgba::parse_hex(&self.ui.hex) {
+                // The code is in the pickers' numbers, like the sliders.
+                match Rgba::parse_hex(&self.ui.hex).map(|own| self.ui.picker_space.color_to_srgb(own)) {
                     Some(c) if self.ui.edit_bg => self.set_bg(c),
                     Some(c) => self.set_fg(c),
-                    None => self.ui.hex = if self.ui.edit_bg { self.tools.bg.hex() } else { self.tools.fg.hex() },
+                    None => self.ui.hex = self.picked(if self.ui.edit_bg { self.tools.bg } else { self.tools.fg }).hex(),
                 }
             }
         });
@@ -892,7 +905,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(2.0);
                 for &c in &self.tools.recent {
-                    let r = swatch(ui, c, 20.0, false);
+                    let r = swatch(ui, &self.screen, c, 20.0, false);
                     if r.clicked() {
                         chosen = Some((c, false));
                     } else if r.secondary_clicked() {
@@ -977,7 +990,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(1.0);
             for (i, &c) in colors.iter().enumerate() {
-                let r = swatch(ui, c, 14.0, pick == Some(i)).on_hover_text(c.hex());
+                let r = swatch(ui, &self.screen, c, 14.0, pick == Some(i)).on_hover_text(c.hex());
                 if r.clicked() {
                     chosen = Some((c, false));
                     clicked = Some(i);

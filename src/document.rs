@@ -1789,7 +1789,9 @@ mod tests {
         assert_eq!(d.undo_label(), Some("Convert to Display P3"));
         assert_eq!(d.take_damage().rect, d.bounds());
         let stored = d.active_layer().pixels.get(5, 5);
-        assert_eq!(stored, p3.color_from_srgb(red()).to_px());
+        // Pixels and single colours go by different sums: they agree to a step.
+        let painted = p3.color_from_srgb(red()).to_px();
+        assert!(stored.iter().zip(painted).all(|(a, b)| a.abs_diff(b) <= 2), "{stored:?} and {painted:?}");
         assert_ne!(stored, red().to_px());
         assert_eq!(d.state.layers[0].pixels.get(5, 5), Rgba::WHITE.to_px(), "white is white in both");
         let shown = p3.color_to_srgb(Rgba::from_premul(sample_merged(d.source(), 5, 5)));
@@ -1826,7 +1828,7 @@ mod tests {
         // New images are made in the space asked for.
         let wide = Document::new_in(3, "z", 64, 64, Some(red()), p3.clone());
         assert_eq!(wide.state.space, p3);
-        assert_eq!(wide.state.layers[0].pixels.get(1, 1), stored);
+        assert_eq!(wide.state.layers[0].pixels.get(1, 1), painted);
     }
 
     #[test]

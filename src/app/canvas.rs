@@ -385,6 +385,7 @@ impl App {
             checker_size: 8.0,
             pixel_grid: self.ui.pixel_grid,
         };
+        entry.proj.set_screen(&self.screen);
         let complete =
             paint_canvas(&painter, rect, &self.views[vi], &entry.doc, &mut entry.proj, &style, self.frame, deadline, &mut self.quads);
         if !complete {

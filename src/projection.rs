@@ -8,6 +8,7 @@
 //! the same cache. Tiles are created lazily, updated only where the document
 //! was damaged, and dropped when no view has used them for a while.
 
+use crate::colorspace::{ColorSpace, Converter};
 use crate::composite::{MAX_LOD, Source, render_cells};
 use crate::tiles::{IRect, TILE, TILE_SHIFT};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
@@ -83,13 +84,36 @@ pub struct Projection {
     cells_h: i32,
     levels: Vec<Level>,
     name: String,
+    /// The space the screen shows.
+    screen: ColorSpace,
+    /// The way there from the space the image was last drawn from.
+    to_screen: Option<(ColorSpace, Option<Converter>)>,
 }
 
 impl Projection {
     pub fn new(name: impl Into<String>, width: i32, height: i32) -> Self {
-        let mut p = Self { width: 0, height: 0, cells_w: 0, cells_h: 0, levels: Vec::new(), name: name.into() };
+        let mut p = Self {
+            width: 0,
+            height: 0,
+            cells_w: 0,
+            cells_h: 0,
+            levels: Vec::new(),
+            name: name.into(),
+            screen: ColorSpace::srgb(),
+            to_screen: None,
+        };
         p.resize(width, height);
         p
+    }
+
+    /// Say what space the screen shows. Everything is drawn anew if that
+    /// is news.
+    pub fn set_screen(&mut self, screen: &ColorSpace) {
+        if self.screen != *screen {
+            self.screen = screen.clone();
+            self.to_screen = None;
+            self.resize(self.width, self.height);
+        }
     }
 
     /// Discard everything and start over for a new canvas size.
@@ -138,6 +162,11 @@ impl Projection {
     /// `deadline` passes. Returns false if work remains (ask for another frame).
     pub fn prepare(&mut self, ctx: &egui::Context, src: Source<'_>, lod: Lod, visible: IRect, frame: u64, deadline: Instant) -> bool {
         let Some((cx0, cy0, cx1, cy1)) = self.cells_of(visible) else { return true };
+        let space = &src.state.space;
+        if self.to_screen.as_ref().is_none_or(|(from, _)| from != space) {
+            self.to_screen = Some((space.clone(), space.converter_to(&self.screen)));
+        }
+        let to_screen = self.to_screen.as_ref().and_then(|(_, convert)| convert.clone());
         let (cells_w, cells_h) = (self.cells_w, self.cells_h);
         let name = &self.name;
         let level = &mut self.levels[lod.index()];
@@ -169,7 +198,7 @@ impl Projection {
                         continue;
                     }
                     did_work = true;
-                    let (pixels, size) = render_cells(src, x0, y0, x1, y1, lod.level);
+                    let (pixels, size) = render_cells(src, x0, y0, x1, y1, lod.level, to_screen.as_ref());
                     let image = ColorImage::new(size, pixels);
                     match &mut tile.tex {
                         Some(tex) => {
