@@ -22,6 +22,7 @@ mod selection;
 mod settings;
 mod symmetry;
 mod tablet;
+mod text;
 mod tiles;
 mod tools;
 mod view;

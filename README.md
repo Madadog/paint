@@ -27,6 +27,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   flips the selection or a whole layer, or pulls it into perspective by
   its corners, shown live; **Image ▸ Scale Image**
   resamples everything with a choice of methods.
+- **Text** — in any font on the computer, typed in a box and shown on the
+  image as you type, on a layer of its own or straight onto the paint.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
 - **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
@@ -48,7 +50,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 199 tests
+cargo test                       # 205 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -352,6 +354,44 @@ and the selection — to a new size in pixels or per cent, by bicubic, Lanczos,
 linear or nearest-pixel resampling. **Image ▸ Canvas Size…** changes the size
 without scaling anything.
 
+## Text
+
+With the **Text** tool (`A`), click where the text should start. A small box
+opens to type in, and the text appears on the image as you type, in the
+foreground colour. Drag on the image to move it, or click somewhere else to
+put it there.
+
+The tool bar sets how it looks, and the text on the image follows every
+change, the colour included:
+
+- the **font** — the list has a box to find one by name; the first two,
+  Ubuntu Light and Hack, come with Daub, and the rest are the fonts on the
+  computer — and which of the family's faces (Bold, Italic…);
+- the **size**, in pixels: the height of the font's em square, as in other
+  programs;
+- **Left**, **Centre** or **Right**: which way the lines run from the point
+  you clicked;
+- the room between **lines**, as a multiple of what the font asks for, and
+  extra room between **letters**;
+- **Smooth** edges, or — unticked — every pixel either inked or not, which
+  is what pixel art wants;
+- **New layer**: the text goes on a layer of its own, named after what it
+  says. Unticked, it goes onto the active layer like paint from a brush —
+  inside the selection, on the mask if that is what is being painted, and
+  only onto what is already painted where **Lock alpha** is on.
+
+**Ctrl+Enter** (or **Apply**) keeps the text and **Esc** (or **Cancel**) gives
+it up. As with the transform tool, anything else that changes the image —
+another tool, a menu command, saving — keeps it first, and a text is one step
+to undo. A text with nothing in it leaves nothing behind.
+
+Once kept, a text is paint: it can be moved, transformed and painted over,
+but not typed in again. Letters are set one after another, left to right,
+with the font's kerning; letters the font does not have are borrowed from
+Daub's own (which have plain symbols and emoji in outline). There is no
+shaping, so scripts whose letters join or reorder, and right-to-left text,
+come out as separate letters.
+
 ## Colours
 
 Click the foreground or background chip to choose which one the picker edits.
@@ -416,6 +456,7 @@ and mouse and pen gestures are fixed.
 | `L` `R` `O` | Line, rectangle, ellipse — drawn with the current brush and shown as you drag; Shift constrains, and “From centre” is in the tool bar |
 | `S` `C` `F` `W` | Select box, oval, lasso, magic wand |
 | `V` `T` `H` | Move the selection (or the whole layer), transform it, pan |
+| `A` | Text |
 | `[` `]` | Smaller, larger brush |
 | `X` `D` | Swap colours, black and white |
 | Alt+click | Pick a colour while painting |
@@ -427,6 +468,7 @@ and mouse and pen gestures are fixed.
 | Ctrl+`X` `C` `V` | Cut, copy, paste as a new layer |
 | Ctrl+click | Set the clone brush's source |
 | `Enter`, `Esc` | Keep, or give up, what the transform tool has done |
+| Ctrl+`Enter`, `Esc` | Keep, or give up, the text being typed |
 | `Esc` | Abandon the stroke in progress |
 | Space+drag, middle-drag | Pan |
 | Wheel, Ctrl+Space+drag | Zoom |
@@ -551,6 +593,7 @@ src/
   fill.rs          bucket fill
   gradient.rs      gradient fills
   symmetry.rs      mirror lines and turns for painting in several places at once
+  text.rs          the system's fonts, setting lines of text, painting them
   filters.rs       filters and colour adjustments
   resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas
@@ -563,7 +606,7 @@ src/
   tablet/          pen back-ends: x11.rs (XInput2), octo.rs (Wayland, Windows);
                    wayland_tests.rs (the mock compositor), sim.rs (a scripted pen)
   app/             the egui application: canvas windows, panels, colour pickers,
-                   dialogs, the transform tool
+                   dialogs, the transform and text tools
 vendor/octotablet/ the pen library for Wayland and Windows, with fixes (see VENDORED.md there)
 ```
 
@@ -580,7 +623,10 @@ the format.
   the interface by themselves, so Daub looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
-- Text. Warping by a mesh or by brush (the transform tool keeps flat sheets flat).
+- Warping by a mesh or by brush (the transform tool keeps flat sheets flat).
+- Text that stays text: once kept it is paint, and cannot be typed in again.
+  No shaping either: no ligatures, joined scripts or right-to-left lines,
+  and no text along a path or in a box that wraps it.
 - Adjustment layers and clipping one layer to another; moving a layer and its
   mask together; dragging rows of the layer list.
 - Showing colours beyond sRGB on a wide-gamut screen, and picking them: the

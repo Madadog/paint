@@ -8,6 +8,7 @@ use crate::fill::{FillOptions, fill_mask};
 use crate::gradient::GradientOptions;
 use crate::resample::Filter;
 use crate::selection::{Mask, SelectOp, Selection};
+use crate::text::TextOptions;
 use crate::tiles::IRect;
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
 
@@ -27,11 +28,12 @@ pub enum Tool {
     SelectEllipse,
     Lasso,
     Wand,
+    Text,
     Pan,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 15] = [
+    pub const ALL: [Tool; 16] = [
         Tool::Brush,
         Tool::Eraser,
         Tool::Eyedropper,
@@ -46,6 +48,7 @@ impl Tool {
         Tool::SelectEllipse,
         Tool::Lasso,
         Tool::Wand,
+        Tool::Text,
         Tool::Pan,
     ];
 
@@ -65,6 +68,7 @@ impl Tool {
             Tool::SelectEllipse => "Select oval",
             Tool::Lasso => "Lasso",
             Tool::Wand => "Magic wand",
+            Tool::Text => "Text",
             Tool::Pan => "Pan",
         }
     }
@@ -85,6 +89,7 @@ impl Tool {
             Tool::SelectEllipse => Key::C,
             Tool::Lasso => Key::F,
             Tool::Wand => Key::W,
+            Tool::Text => Key::A,
             Tool::Pan => Key::H,
         }
     }
@@ -111,6 +116,9 @@ impl Tool {
             }
             Tool::Lasso => "Draw round an area to select it. Start with Shift to add, Alt to subtract, both to intersect.",
             Tool::Wand => "Click to select the area of similar colour. Shift adds, Alt subtracts, both intersect.",
+            Tool::Text => {
+                "Click where the text should start and type it in the box. Drag on the image to move it. Ctrl+Enter keeps it, Esc gives it up."
+            }
             Tool::Pan => "Drag to scroll the view. Space or the middle button does this with any tool.",
         }
     }
@@ -201,6 +209,8 @@ pub struct ToolState {
     /// Shapes grow from the press point outwards.
     pub shape_from_center: bool,
     pub transform: TransformOptions,
+    /// How the text tool sets its text.
+    pub text: TextOptions,
     /// How Scale Image works out the new pixels.
     pub scale_filter: Filter,
     /// Where the clone brush copies from: set with Ctrl+click.
@@ -223,6 +233,7 @@ impl Default for ToolState {
             select: SelectOptions::default(),
             shape_from_center: false,
             transform: TransformOptions::default(),
+            text: TextOptions::default(),
             scale_filter: Filter::Cubic,
             clone_source: None,
             recent: Vec::new(),

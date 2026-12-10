@@ -372,6 +372,7 @@ impl Action {
                 crate::tools::Tool::SelectEllipse => "tool.select_oval",
                 crate::tools::Tool::Lasso => "tool.lasso",
                 crate::tools::Tool::Wand => "tool.magic_wand",
+                crate::tools::Tool::Text => "tool.text",
                 crate::tools::Tool::Pan => "tool.pan",
             },
             BrushSmaller => "brush.smaller",

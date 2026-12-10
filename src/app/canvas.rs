@@ -167,6 +167,18 @@ pub enum Drag {
         view: ViewId,
         button: PointerButton,
     },
+    /// The text being written, held to move it.
+    Text {
+        view: ViewId,
+        button: PointerButton,
+        /// Where the pointer went down, and where the text was then.
+        from: Vec2,
+        start: Vec2,
+        /// The pointer has gone far enough to be dragging.
+        moved: bool,
+        /// The press began the text.
+        fresh: bool,
+    },
 }
 
 impl Drag {
@@ -186,7 +198,8 @@ impl Drag {
             | Drag::Rotate { view, .. }
             | Drag::Zoom { view, .. }
             | Drag::Pick { view, .. }
-            | Drag::Transform { view, .. } => Some(*view),
+            | Drag::Transform { view, .. }
+            | Drag::Text { view, .. } => Some(*view),
         }
     }
 
@@ -214,7 +227,8 @@ impl Drag {
             | Drag::Rotate { button, .. }
             | Drag::Zoom { button, .. }
             | Drag::Pick { button, .. }
-            | Drag::Transform { button, .. } => Some(*button),
+            | Drag::Transform { button, .. }
+            | Drag::Text { button, .. } => Some(*button),
         }
     }
 }
@@ -698,6 +712,9 @@ impl App {
         if tool != Tool::Transform {
             self.apply_transform();
         }
+        if tool != Tool::Text {
+            self.apply_text();
+        }
 
         // Navigation works the same whatever the tool.
         if space || button == PointerButton::Middle || (tool == Tool::Pan && button == PointerButton::Primary) {
@@ -900,6 +917,7 @@ impl App {
                     None => {}
                 }
             }
+            Tool::Text => self.text_press(view, di, at, button),
             Tool::Pan => {}
         }
         let _ = ctx;
@@ -954,6 +972,14 @@ impl App {
             }
             Drag::Pick { .. } => self.pick(di, at),
             Drag::Transform { .. } => self.transform_moved(at),
+            Drag::Text { from, start, moved, .. } => {
+                // A hand that only trembles is clicking, not dragging.
+                *moved |= (at - *from).length() * t.zoom > 3.0;
+                if *moved && let Some(s) = self.text.as_mut() {
+                    let d = at - *from;
+                    s.origin = *start + vec2(d.x.round(), d.y.round());
+                }
+            }
             Drag::Gradient(g) => {
                 g.end = at;
                 g.moved_at = time;
@@ -1045,6 +1071,7 @@ impl App {
                 }
             }
             Drag::Transform { .. } => self.transform_release(di, modifiers),
+            held @ Drag::Text { .. } => self.text_release(held),
             Drag::Gradient(mut g) => {
                 // What is on screen is the gradient, once it is up to date.
                 self.gradient_update(vi, di, &mut g, modifiers, true);
@@ -1199,6 +1226,7 @@ impl App {
             }
             Drag::Shape(s) => self.drop_preview(s.preview),
             Drag::Transform { .. } => self.transform_drag_cancel(),
+            held @ Drag::Text { .. } => self.text_drag_cancel(held),
             Drag::Gradient(g) => {
                 if let Some(di) = self.doc_index(g.doc) {
                     self.gradient_withdraw(di, &g);
@@ -1341,6 +1369,9 @@ impl App {
             None
         };
 
+        // Where the text being written sits.
+        self.text_overlay(painter, &t, doc_id);
+
         if !(hovered || owns) {
             return;
         }
@@ -1382,6 +1413,9 @@ impl App {
             CursorIcon::Move
         } else if let Some(icon) = transform_icon {
             icon
+        } else if tool == Tool::Text {
+            // A press begins a text, or moves the one being written.
+            if self.text_pending() { CursorIcon::Move } else { CursorIcon::Text }
         } else {
             CursorIcon::Crosshair
         };

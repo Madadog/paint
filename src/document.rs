@@ -565,6 +565,20 @@ impl Document {
         }
     }
 
+    /// Take the most recent step back as if it had never been taken: the
+    /// image is as it was before, and the step cannot be redone. What
+    /// could be redone before it was taken can be redone again.
+    pub fn revert_checkpoint(&mut self) {
+        self.cancel_stroke();
+        let Some(entry) = self.undo.pop() else { return };
+        let previous = std::mem::replace(&mut self.state, entry.state);
+        self.keep_target(&previous);
+        self.damage_between(&previous);
+        self.count_change(false, entry.quiet);
+        self.redo = std::mem::take(&mut self.withdrawn);
+        self.coalesce = None;
+    }
+
     pub fn undo_label(&self) -> Option<&str> {
         self.undo.last().map(|e| e.label.as_str())
     }
@@ -818,6 +832,13 @@ impl Document {
     pub fn add_layer(&mut self) {
         self.checkpoint("Add layer");
         let layer = self.fresh_layer(self.free_name("Layer"));
+        self.insert_layer(layer);
+    }
+
+    /// Add a layer as part of a step already begun: the caller has made
+    /// the checkpoint.
+    pub fn add_layer_in_step(&mut self, name: &str) {
+        let layer = self.fresh_layer(self.free_name(name));
         self.insert_layer(layer);
     }
 

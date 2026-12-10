@@ -630,6 +630,7 @@ impl App {
                                 .on_hover_text("Pick the colour you see rather than what is on the active layer");
                         }
                         Tool::Transform => self.transform_options(ui),
+                        Tool::Text => self.text_options(ui),
                         Tool::Gradient => {
                             let o = &mut self.tools.gradient;
                             egui::ComboBox::from_id_salt("daub-gradient-shape").selected_text(o.shape.name()).width(84.0).show_ui(

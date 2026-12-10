@@ -4,6 +4,7 @@ mod canvas;
 pub mod colors;
 mod dialogs;
 mod panels;
+mod text;
 pub use panels::RightTab;
 mod transform;
 
@@ -189,6 +190,8 @@ struct UiState {
     gradient: usize,
     /// The new name being typed for the palette in use.
     palette_rename: Option<(String, bool)>,
+    /// What is typed to find a font in the text tool's list.
+    font_filter: String,
     /// Height of the layer list, as last laid out.
     layers_height: f32,
     /// New image windows open filling the work area, as the one in front does.
@@ -216,6 +219,10 @@ pub struct App {
     last_effect: Option<Effect>,
     /// Pixels the transform tool has taken up and not yet put down.
     transform: Option<Box<transform::Session>>,
+    /// A text being written with the text tool.
+    text: Option<Box<text::Session>>,
+    /// The fonts there are: looked up when the text tool first wants them.
+    fonts: Option<crate::text::Library>,
     /// Where that tool's frame would start out in each image, and the
     /// revision and layer that was worked out for.
     transform_frames: HashMap<DocId, ((u64, Target), Option<IRect>)>,
@@ -333,6 +340,7 @@ impl App {
                 gradients: Stops::builtin(),
                 gradient: 0,
                 palette_rename: None,
+                font_filter: String::new(),
                 layers_height: 300.0,
                 maximize_images: false,
                 right_tab: panels::RightTab::Brushes,
@@ -347,6 +355,8 @@ impl App {
             effects: HashMap::new(),
             last_effect: None,
             transform: None,
+            text: None,
+            fonts: None,
             transform_frames: HashMap::new(),
             pen_backlog: Vec::new(),
             last_stroke_end: None,
@@ -490,6 +500,7 @@ impl App {
                 gradient: self.tools.gradient,
                 select: self.tools.select,
                 transform: self.tools.transform,
+                text: self.tools.text.clone(),
                 pick_from_all_layers: self.tools.pick_merged,
                 shapes_from_centre: self.tools.shape_from_center,
                 scale_filter: self.tools.scale_filter,
@@ -542,6 +553,7 @@ impl App {
         self.tools.gradient = s.tools.gradient;
         self.tools.select = s.tools.select;
         self.tools.transform = s.tools.transform;
+        self.tools.text = s.tools.text.clone();
         self.tools.pick_merged = s.tools.pick_from_all_layers;
         self.tools.shape_from_center = s.tools.shapes_from_centre;
         self.tools.scale_filter = s.tools.scale_filter;
@@ -1046,6 +1058,23 @@ impl App {
                 _ => {}
             }
         }
+        // The same for a text that is being written.
+        if self.text_pending() {
+            match cmd {
+                Cmd::Undo => {
+                    self.cancel_text();
+                    self.notify("Text cancelled");
+                    return;
+                }
+                Cmd::CancelDrag if !busy => {
+                    self.cancel_text();
+                    self.notify("Text cancelled");
+                    return;
+                }
+                _ if edits => self.apply_text(),
+                _ => {}
+            }
+        }
         match cmd {
             Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::default()),
             Cmd::Open => self.ask_open(ctx),
@@ -1442,6 +1471,15 @@ impl App {
         {
             self.apply_transform();
         }
+        // And keeps a text, when it is not the box it is typed in that
+        // has the keyboard.
+        if self.text_pending()
+            && self.drag.is_none()
+            && !ctx.text_edit_focused()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
+        {
+            self.apply_text();
+        }
         // A text box keeps the keyboard, but for a few commands on command
         // keys; an open menu keeps plain keys for finding its entries.
         let typing = ctx.text_edit_focused();
@@ -1718,6 +1756,7 @@ impl eframe::App for App {
         self.watch_window(&ctx);
         self.handle_close_request(&ctx);
         self.transform_guard();
+        self.text_guard();
         // Dialogs own the keyboard while they are up.
         if !self.dialogs.any_open() && self.pending_close.is_none() {
             self.shortcuts(&ctx);
@@ -1745,7 +1784,9 @@ impl eframe::App for App {
         self.mdi_rect = area;
         // The panels may have changed the tool, the layer or the numbers.
         self.transform_guard();
+        self.text_guard();
         self.show_views(&ctx, area);
+        self.text_window(&ctx);
         self.show_dialogs(&ctx);
         self.run_commands(&ctx);
 

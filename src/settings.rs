@@ -14,6 +14,7 @@ use crate::fill::FillOptions;
 use crate::gradient::{GradientOptions, Stop, Stops};
 use crate::resample::Filter;
 use crate::tablet::{PenButtonAction, PressureCurve};
+use crate::text::TextOptions;
 use crate::tools::{SelectOptions, TransformOptions};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,7 @@ pub struct Tools {
     pub gradient: GradientOptions,
     pub select: SelectOptions,
     pub transform: TransformOptions,
+    pub text: TextOptions,
     pub pick_from_all_layers: bool,
     pub shapes_from_centre: bool,
     /// How Scale Image works out the new pixels.
@@ -133,6 +135,7 @@ impl Default for Tools {
             gradient: GradientOptions::default(),
             select: SelectOptions::default(),
             transform: TransformOptions::default(),
+            text: TextOptions::default(),
             pick_from_all_layers: true,
             shapes_from_centre: false,
             scale_filter: Filter::Cubic,
