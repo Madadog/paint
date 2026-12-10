@@ -20,6 +20,7 @@ mod projection;
 mod resample;
 mod selection;
 mod settings;
+mod symmetry;
 mod tablet;
 mod tiles;
 mod tools;

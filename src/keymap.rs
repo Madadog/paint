@@ -190,6 +190,7 @@ pub enum Action {
     Tool(Tool),
     BrushSmaller,
     BrushLarger,
+    ToggleSymmetry,
     Cancel,
 }
 
@@ -263,7 +264,7 @@ impl Action {
             Maximize,
         ]);
         out.extend(crate::tools::Tool::ALL.map(Tool));
-        out.extend([BrushSmaller, BrushLarger, Cancel]);
+        out.extend([BrushSmaller, BrushLarger, ToggleSymmetry, Cancel]);
         out
     }
 
@@ -360,6 +361,7 @@ impl Action {
             },
             BrushSmaller => "brush.smaller",
             BrushLarger => "brush.larger",
+            ToggleSymmetry => "brush.symmetry",
             Cancel => "other.cancel",
         }
     }
@@ -428,6 +430,7 @@ impl Action {
             Tool(t) => t.name(),
             BrushSmaller => "Smaller brush",
             BrushLarger => "Larger brush",
+            ToggleSymmetry => "Symmetry on or off",
             Cancel => "Abandon the stroke in progress",
         }
     }

@@ -12,6 +12,7 @@ use crate::composite::{self, Source, merge_stroke_tile};
 use crate::filters::Effect;
 use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
+use crate::symmetry::{Arm, Symmetry};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -118,6 +119,9 @@ pub struct Document {
     pub path: Option<PathBuf>,
     pub state: DocState,
     pub overlay: Option<StrokeOverlay>,
+    /// How painting is repeated across the canvas. A setting of the
+    /// window rather than part of the picture: undo leaves it alone.
+    pub symmetry: Symmetry,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
     /// What could be redone before the latest step was taken, kept in
@@ -175,6 +179,7 @@ impl Document {
                 space: ColorSpace::srgb(),
             },
             overlay: None,
+            symmetry: Symmetry::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             withdrawn: Vec::new(),
@@ -646,6 +651,11 @@ impl Document {
         self.state.layers[index].pixels = pixels;
         self.damage(changed);
         true
+    }
+
+    /// Every place a stroke painted on this image goes.
+    pub fn symmetry_arms(&self) -> Vec<Arm> {
+        self.symmetry.arms(self.state.width, self.state.height)
     }
 
     /// Work an adjustment or filter on the active layer, or the selected

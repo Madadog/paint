@@ -48,8 +48,8 @@ pub fn render_preview(brush: &Brush, w: i32, h: i32, ink: Rgba, paper: Rgba, sca
         }
     }
     let samples = sample_stroke(w as f32, h as f32);
-    let params =
-        StrokeParams { brush, color: ink, zoom: 1.0, seed: 0x5EED, erase: false, clone_source: Some(vec2(w as f32 * 0.2, h as f32 * 0.5)) };
+    let clone_source = Some(vec2(w as f32 * 0.2, h as f32 * 0.5));
+    let params = StrokeParams { brush, color: ink, zoom: 1.0, seed: 0x5EED, erase: false, clone_source, symmetry: Vec::new() };
     paint_path(&mut doc, params, &samples);
     doc
 }

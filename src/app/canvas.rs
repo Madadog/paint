@@ -9,6 +9,7 @@ use crate::document::{DocId, StrokeMode};
 use crate::fill::bucket_fill;
 use crate::gradient::{Gradient, GradientOptions, Ramp};
 use crate::selection::{self, SelectOp, Selection};
+use crate::symmetry::{Symmetry, clip_line};
 use crate::tablet::PenSample;
 use crate::tiles::{IRect, TileLayer};
 use crate::tools::{Tool, constrain_shape, select_area, select_outline, shape_outline, shape_samples, wand_area};
@@ -50,6 +51,7 @@ pub struct PreviewKey {
     erase: bool,
     zoom: f32,
     clone_source: Option<Vec2>,
+    symmetry: Symmetry,
 }
 
 /// A shape painted into the image provisionally: on screen exactly as it
@@ -582,6 +584,7 @@ impl App {
             erase,
             zoom: self.views[vi].zoom,
             clone_source,
+            symmetry: doc.symmetry,
         }
     }
 
@@ -595,6 +598,7 @@ impl App {
             seed,
             erase: key.erase,
             clone_source: key.clone_source,
+            symmetry: key.symmetry.arms(self.docs[di].doc.state.width, self.docs[di].doc.state.height),
         };
         let paths = shape_samples(key.tool, key.a, key.b, key.zoom);
         let stroke = lay_paths(&mut self.docs[di].doc, params, &paths)?;
@@ -758,7 +762,8 @@ impl App {
                 let zoom = self.views[vi].zoom;
                 let color = self.tools.fg;
                 let seed = self.next_seed();
-                let params = StrokeParams { brush, color, zoom, seed, erase, clone_source };
+                let symmetry = self.docs[di].doc.symmetry_arms();
+                let params = StrokeParams { brush, color, zoom, seed, erase, clone_source, symmetry };
 
                 // Shift+click joins the previous stroke's end with a straight
                 // line: the one that was being previewed while Shift was held.
@@ -1248,6 +1253,27 @@ impl App {
                 paint_ants(painter, v, rect, sel, visible, offset, texture.id(), self.now);
             }
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // The lines painting is repeated across, while a painting tool is held.
+        let symmetry = self.docs[di].doc.symmetry;
+        if symmetry.on && tool.uses_brush() {
+            let (w, h) = (self.docs[di].doc.state.width, self.docs[di].doc.state.height);
+            let centre = symmetry.centre_px(w, h);
+            let line = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 200, 255, 210));
+            let shade = egui::Stroke::new(3.0, Color32::from_black_alpha(70));
+            for (dir, both) in symmetry.lines() {
+                if let Some([a, b]) = clip_line(centre, dir, both, w, h) {
+                    let ends = [t.doc_to_screen(a), t.doc_to_screen(b)];
+                    painter.line_segment(ends, shade);
+                    painter.line_segment(ends, line);
+                }
+            }
+            if centre.x >= 0.0 && centre.y >= 0.0 && centre.x <= w as f32 && centre.y <= h as f32 {
+                let c = t.doc_to_screen(centre);
+                painter.circle_stroke(c, 4.0, shade);
+                painter.circle_stroke(c, 4.0, line);
+            }
         }
 
         // The shape being dragged out, in outline until it has been painted

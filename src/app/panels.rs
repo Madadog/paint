@@ -13,6 +13,7 @@ use crate::gradient;
 use crate::keymap::Action;
 use crate::palette::Palette;
 use crate::selection::SelectOp;
+use crate::symmetry::{MAX_COUNT, SymmetryKind};
 use crate::tools::Tool;
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Vec2, vec2};
 
@@ -413,6 +414,47 @@ impl App {
         }
     }
 
+    /// The tool bar's button for how painting repeats across the image,
+    /// and the menu behind it.
+    fn symmetry_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(doc) = self.active_doc_mut() else { return };
+        let (w, h) = (doc.state.width as f32, doc.state.height as f32);
+        let sym = &mut doc.symmetry;
+        let label = if sym.on { format!("Symmetry: {}", sym.kind.name().to_lowercase()) } else { "Symmetry".to_owned() };
+        let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let button = egui::containers::menu::MenuButton::new(label).config(config);
+        let (response, _) = button.ui(ui, |ui| {
+            ui.set_min_width(200.0);
+            ui.checkbox(&mut sym.on, "Repeat what is painted");
+            ui.separator();
+            for kind in SymmetryKind::ALL {
+                if ui.radio_value(&mut sym.kind, kind, kind.name()).clicked() {
+                    sym.on = true;
+                }
+            }
+            ui.add_enabled_ui(sym.kind.counted(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(Slider::new(&mut sym.count, 2..=MAX_COUNT));
+                    ui.label("Copies");
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Centre");
+                for (part, size) in sym.centre.iter_mut().zip([w, h]) {
+                    let mut px = *part * size;
+                    if ui.add(egui::DragValue::new(&mut px).range(0.0..=size).max_decimals(0).suffix(" px")).changed() {
+                        *part = px / size;
+                    }
+                }
+                if ui.button("Middle").clicked() {
+                    sym.centre = [0.5, 0.5];
+                }
+            });
+        });
+        response.on_hover_text("Paint in several places at once: across a mirror line, or turned round a centre");
+    }
+
     // ------------------------------------------------------- tool options
 
     pub(super) fn tool_options(&mut self, ui: &mut egui::Ui) {
@@ -440,6 +482,8 @@ impl App {
                         ui.separator();
                         ui.checkbox(&mut self.tools.shape_from_center, "From centre");
                     }
+                    ui.separator();
+                    self.symmetry_menu(ui);
                 } else if tool.is_select() {
                     let opt = &mut self.tools.select;
                     for op in SelectOp::ALL {

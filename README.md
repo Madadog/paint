@@ -13,6 +13,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Shapes you can see** — lines, rectangles and ellipses are drawn with the
   real brush while you drag, and so is the Shift+click straight line while
   Shift is held.
+- **Symmetry** — paint across a mirror, four ways, or as a kaleidoscope
+  round a centre, with every brush and with the shape tools.
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
   selection; move, cut, copy and paste (to and from other programs too).
@@ -42,7 +44,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 183 tests
+cargo test                       # 187 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -182,6 +184,27 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
 - The selection is part of undo, and follows the image when it is flipped,
   rotated, scaled, resized or cropped. Changing only the selection does not
   mark the image as unsaved.
+
+## Symmetry
+
+**Symmetry**, on the tool bar of the brush, eraser and shape tools, makes the
+image repeat what is painted on it — every copy laid down as you draw, and
+all of them one undo step.
+
+- **Left and right** and **Top and bottom** paint across a mirror line;
+  **Four ways** across both.
+- **Turned** paints so many copies, each turned a step further round the
+  centre; **Kaleidoscope** adds the mirror image of each. **Copies** sets
+  how many, from 2 to 32.
+- The lines are drawn over the image while a painting tool is held. They
+  cross in the middle of the canvas unless **Centre** says otherwise.
+
+Each copy is painted by a brush of its own, so a slanted nib slants the other
+way in the mirror and brushes that smear or mix do so where they are. Marks
+that depend on chance — scatter, bristles, spray — are alike rather than
+identical. Symmetry belongs to the image's window, not to the picture: it is
+not saved with the file and undo leaves it alone. **Edit ▸ Keyboard
+Shortcuts…** can give turning it on and off a key.
 
 ## Gradients
 
@@ -454,6 +477,7 @@ src/
   brush/           brush model, tips, stroke path smoothing, the engines, presets
   fill.rs          bucket fill
   gradient.rs      gradient fills
+  symmetry.rs      mirror lines and turns for painting in several places at once
   filters.rs       filters and colour adjustments
   resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas

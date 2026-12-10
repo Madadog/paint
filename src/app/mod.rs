@@ -1474,6 +1474,18 @@ impl App {
                 self.tools.tool = tool;
                 return;
             }
+            Action::ToggleSymmetry => {
+                if let Some(doc) = self.active_doc_mut() {
+                    doc.symmetry.on = !doc.symmetry.on;
+                    let text = if doc.symmetry.on {
+                        format!("Symmetry: {}", doc.symmetry.kind.name().to_lowercase())
+                    } else {
+                        "Symmetry off".to_owned()
+                    };
+                    self.notify(text);
+                }
+                return;
+            }
             Action::BrushSmaller | Action::BrushLarger => {
                 let b = self.tools.active_brush_mut();
                 // Roughly 10% a press, but always at least a pixel.
