@@ -3,7 +3,7 @@
 
 use crate::blend::{BlendMode, blend};
 use crate::color::{PF_ZERO, PX_ZERO, Pf, f_to_px, px_to_f, scale_pf};
-use crate::document::{DocState, StrokeMode, StrokeOverlay};
+use crate::document::{DocState, StrokeMode, StrokeOverlay, mask_cover};
 use crate::selection::MaskTile;
 use crate::tiles::{TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer};
 use eframe::egui::Color32;
@@ -47,53 +47,115 @@ pub fn merge_stroke_tile(
     }
 }
 
-/// Flatten one 64×64 cell of the document. Returns false if it is empty.
-pub fn composite_cell(src: Source<'_>, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA]) -> bool {
-    acc.fill(PF_ZERO);
-    let mut any = false;
+/// Lay one picture's tile onto what has been flattened so far, at an
+/// opacity, through a mask's tile if there is one. `source` gives the
+/// pixels, or nothing where the picture is clear; `first` says that
+/// nothing has been laid down yet.
+#[inline(always)]
+fn lay(
+    acc: &mut [Pf; TILE_AREA],
+    first: bool,
+    opacity: f32,
+    mode: BlendMode,
+    cover: Option<&TileData>,
+    source: impl Fn(usize) -> Option<Pf>,
+) {
+    let through = |i: usize| match cover {
+        Some(mask) => opacity * mask_cover(mask[i]),
+        None => opacity,
+    };
+    if mode != BlendMode::Normal {
+        for (i, a) in acc.iter_mut().enumerate() {
+            if let Some(p) = source(i) {
+                *a = blend(*a, scale_pf(p, through(i)), mode, false);
+            }
+        }
+    } else if first && opacity >= 1.0 && cover.is_none() {
+        // The first to contribute, at full opacity: a straight copy.
+        for (i, a) in acc.iter_mut().enumerate() {
+            *a = source(i).unwrap_or(PF_ZERO);
+        }
+    } else {
+        for (i, a) in acc.iter_mut().enumerate() {
+            if let Some(p) = source(i) {
+                let s = scale_pf(p, through(i));
+                let k = 1.0 - s[3];
+                *a = [s[0] + a[0] * k, s[1] + a[1] * k, s[2] + a[2] * k, s[3] + a[3] * k];
+            }
+        }
+    }
+}
+
+/// The rows `from..to` hold the rows at `depth` and all that their
+/// groups hold. Starting at `at`, find the next row at that depth: the
+/// rows before it, if any, are what it holds.
+fn next_row(state: &DocState, at: usize, to: usize, depth: u8) -> usize {
+    (at..to).find(|&i| state.layers[i].depth <= depth).unwrap_or(to - 1)
+}
+
+/// Flatten the rows `from..to` of one 64×64 cell onto `acc`. `any` says
+/// whether anything is there already; returns whether anything is now.
+#[allow(clippy::too_many_arguments)]
+fn composite_rows(src: Source<'_>, from: usize, to: usize, depth: u8, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA], mut any: bool) -> bool {
     let mut merged: Box<TileData>;
-    for (index, layer) in src.state.layers.iter().enumerate() {
+    let mut merged_mask: Box<TileData>;
+    let mut at = from;
+    while at < to {
+        let index = next_row(src.state, at, to, depth);
+        let held = at..index;
+        at = index + 1;
+        let layer = &src.state.layers[index];
         if !layer.visible || layer.opacity <= 0.0 {
             continue;
         }
-        let mut tile = layer.pixels.tile(tx, ty);
-        if let Some(ov) = src.overlay.filter(|ov| ov.layer == index)
-            && let Some(stroke) = ov.buf.tile(tx, ty)
-        {
+        let stroke = src.overlay.filter(|ov| ov.layer == index).and_then(|ov| {
+            let stroke = ov.buf.tile(tx, ty)?;
             let mask = ov.mask.as_ref().map_or(MaskTile::Full, |m| m.tile(tx, ty));
-            if !matches!(mask, MaskTile::Empty) {
-                merged = Box::new([PX_ZERO; TILE_AREA]);
-                merge_stroke_tile(tile, stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
-                tile = Some(&*merged);
+            (!matches!(mask, MaskTile::Empty)).then_some((ov, stroke, mask))
+        });
+        // How much shows: the mask, with a stroke on it if there is one.
+        let mut cover = layer.mask_on().and_then(|m| m.tile(tx, ty));
+        if let Some((ov, stroke, mask)) = stroke
+            && ov.on_mask
+            && layer.mask_on().is_some()
+        {
+            merged_mask = Box::new([PX_ZERO; TILE_AREA]);
+            merge_stroke_tile(cover, stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged_mask);
+            cover = Some(&*merged_mask);
+        }
+        let op = layer.opacity.min(1.0);
+        if layer.group.is_some() {
+            if !layer.isolated() {
+                any = composite_rows(src, held.start, held.end, depth + 1, tx, ty, acc, any);
+                continue;
             }
+            let mut inner = Box::new([PF_ZERO; TILE_AREA]);
+            if !composite_rows(src, held.start, held.end, depth + 1, tx, ty, &mut inner, false) {
+                continue;
+            }
+            lay(acc, !any, op, layer.blend, cover, |i| (inner[i][3] != 0.0).then_some(inner[i]));
+            any = true;
+            continue;
+        }
+        let mut tile = layer.pixels.tile(tx, ty);
+        if let Some((ov, stroke, mask)) = stroke
+            && !ov.on_mask
+        {
+            merged = Box::new([PX_ZERO; TILE_AREA]);
+            merge_stroke_tile(tile, stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
+            tile = Some(&*merged);
         }
         let Some(tile) = tile else { continue };
-        let op = layer.opacity.min(1.0);
-        if layer.blend == BlendMode::Normal {
-            if !any && op >= 1.0 {
-                // First contributing layer at full opacity: a straight copy.
-                for (a, p) in acc.iter_mut().zip(tile.iter()) {
-                    *a = px_to_f(*p);
-                }
-            } else {
-                for (a, p) in acc.iter_mut().zip(tile.iter()) {
-                    if p[3] != 0 {
-                        let s = scale_pf(px_to_f(*p), op);
-                        let k = 1.0 - s[3];
-                        *a = [s[0] + a[0] * k, s[1] + a[1] * k, s[2] + a[2] * k, s[3] + a[3] * k];
-                    }
-                }
-            }
-        } else {
-            for (a, p) in acc.iter_mut().zip(tile.iter()) {
-                if p[3] != 0 {
-                    *a = blend(*a, scale_pf(px_to_f(*p), op), layer.blend, false);
-                }
-            }
-        }
+        lay(acc, !any, op, layer.blend, cover, |i| (tile[i][3] != 0).then(|| px_to_f(tile[i])));
         any = true;
     }
     any
+}
+
+/// Flatten one 64×64 cell of the document. Returns false if it is empty.
+pub fn composite_cell(src: Source<'_>, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA]) -> bool {
+    acc.fill(PF_ZERO);
+    composite_rows(src, 0, src.state.layers.len(), 0, tx, ty, acc, false)
 }
 
 #[inline(always)]
@@ -172,15 +234,22 @@ pub fn render_cells(src: Source<'_>, cx0: i32, cy0: i32, cx1: i32, cy1: i32, lod
 
 /// Flatten the whole document into a single layer.
 pub fn flatten_to_layer(src: Source<'_>) -> TileLayer {
+    flatten_rows(src, 0, src.state.layers.len())
+}
+
+/// Flatten some rows of the layer list, which must be all that one
+/// group holds, or every row there is, into a single layer.
+pub fn flatten_rows(src: Source<'_>, from: usize, to: usize) -> TileLayer {
     let st = src.state;
     let mut out = TileLayer::new(st.width, st.height);
+    let depth = st.layers[from..to].iter().map(|l| l.depth).min().unwrap_or(0);
     let (tw, th) = (out.tiles_wide(), out.tiles_high());
     let cells: Vec<(i32, i32)> = (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))).collect();
     let tiles: Vec<Option<Box<TileData>>> = cells
         .par_iter()
         .map(|&(tx, ty)| {
             let mut acc = Box::new([PF_ZERO; TILE_AREA]);
-            if !composite_cell(src, tx, ty, &mut acc) {
+            if !composite_rows(src, from, to, depth, tx, ty, &mut acc, false) {
                 return None;
             }
             let mut t = Box::new([PX_ZERO; TILE_AREA]);
@@ -208,26 +277,47 @@ pub fn flatten_rgba8(src: Source<'_>) -> Vec<u8> {
 /// The flattened colour of a single document pixel.
 pub fn sample_merged(src: Source<'_>, x: i32, y: i32) -> Pf {
     let st = src.state;
-    let mut acc = PF_ZERO;
     if x < 0 || y < 0 || x >= st.width || y >= st.height {
-        return acc;
+        return PF_ZERO;
     }
-    for (index, layer) in st.layers.iter().enumerate() {
+    sample_rows(src, 0, st.layers.len(), 0, x, y, PF_ZERO)
+}
+
+/// One pixel of the rows `from..to`, laid onto `acc`.
+fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i32, mut acc: Pf) -> Pf {
+    let mut at = from;
+    while at < to {
+        let index = next_row(src.state, at, to, depth);
+        let held = at..index;
+        at = index + 1;
+        let layer = &src.state.layers[index];
         if !layer.visible || layer.opacity <= 0.0 {
             continue;
         }
-        let mut p = layer.pixels.get_f(x, y);
-        if let Some(ov) = src.overlay.filter(|ov| ov.layer == index) {
+        // A stroke in progress goes onto the paint or onto the mask.
+        let stroked = |p: Pf, on_mask: bool| {
+            let Some(ov) = src.overlay.filter(|ov| ov.layer == index && ov.on_mask == on_mask) else { return p };
             let cover = ov.mask.as_ref().map_or(1.0, |m| m.get(x, y) as f32 / 255.0);
             let s = scale_pf(ov.buf.get_f(x, y), ov.opacity * cover);
-            if s[3] > 0.0 {
-                p = match ov.mode {
-                    StrokeMode::Paint(m) => blend(p, s, m, ov.alpha_lock),
-                    StrokeMode::Erase => scale_pf(p, 1.0 - s[3]),
-                };
+            if s[3] <= 0.0 {
+                return p;
             }
-        }
-        acc = blend(acc, scale_pf(p, layer.opacity.min(1.0)), layer.blend, false);
+            match ov.mode {
+                StrokeMode::Paint(m) => blend(p, s, m, ov.alpha_lock),
+                StrokeMode::Erase => scale_pf(p, 1.0 - s[3]),
+            }
+        };
+        let cover = layer.mask_on().map_or(1.0, |m| mask_cover(f_to_px(stroked(m.get_f(x, y), true))));
+        let p = if layer.group.is_some() {
+            if !layer.isolated() {
+                acc = sample_rows(src, held.start, held.end, depth + 1, x, y, acc);
+                continue;
+            }
+            sample_rows(src, held.start, held.end, depth + 1, x, y, PF_ZERO)
+        } else {
+            stroked(layer.pixels.get_f(x, y), false)
+        };
+        acc = blend(acc, scale_pf(p, layer.opacity.min(1.0) * cover), layer.blend, false);
     }
     acc
 }

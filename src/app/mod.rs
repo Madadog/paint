@@ -10,7 +10,7 @@ mod transform;
 use crate::brush::presets::{self, Preset};
 use crate::color::{ColorState, Rgba};
 use crate::colorspace::ColorSpace;
-use crate::document::{Clip, DocId, Document};
+use crate::document::{Clip, DocId, Document, Target};
 use crate::filters::{Effect, EffectKind};
 use crate::gradient::Stops;
 use crate::io;
@@ -101,6 +101,19 @@ pub enum Cmd {
     LayerDelete,
     LayerMergeDown,
     LayerMove(i32),
+    LayerGroup,
+    LayerUngroup,
+    /// Give the active layer a mask, or take it away for good.
+    MaskAdd,
+    MaskDelete,
+    /// Work the mask into the layer's paint.
+    MaskApply,
+    /// Switch the mask off or on.
+    MaskToggle,
+    /// Select what the mask lets show.
+    MaskSelect,
+    /// Send edits to the mask (or back to the layer's paint).
+    MaskEdit(bool),
     LayerClear,
     LayerFill,
     Flatten,
@@ -205,7 +218,7 @@ pub struct App {
     transform: Option<Box<transform::Session>>,
     /// Where that tool's frame would start out in each image, and the
     /// revision and layer that was worked out for.
-    transform_frames: HashMap<DocId, ((u64, u64), Option<IRect>)>,
+    transform_frames: HashMap<DocId, ((u64, Target), Option<IRect>)>,
     /// Pen samples not yet consumed by a stroke.
     pen_backlog: Vec<PenSample>,
     /// Where the last stroke ended, for Shift+click lines.
@@ -1144,10 +1157,72 @@ impl App {
             Cmd::LayerDelete => self.edit_doc(|d| d.delete_layer()),
             Cmd::LayerMergeDown => self.edit_doc(|d| d.merge_down()),
             Cmd::LayerMove(delta) => self.edit_doc(|d| d.move_layer(delta)),
-            Cmd::LayerClear => self.edit_doc(|d| d.clear_layer()),
+            Cmd::LayerGroup => {
+                let mut done = true;
+                self.edit_doc(|d| done = d.group_layer());
+                if !done {
+                    self.notify("Groups cannot go any deeper than this");
+                }
+            }
+            Cmd::LayerUngroup => {
+                let mut done = true;
+                self.edit_doc(|d| done = d.ungroup());
+                if !done {
+                    self.notify("This layer is not in a group");
+                }
+            }
+            Cmd::MaskAdd => {
+                let mut selected = false;
+                let mut done = false;
+                self.edit_doc(|d| {
+                    selected = d.selection().is_some();
+                    done = d.add_mask();
+                });
+                self.notify(match (done, selected) {
+                    (false, _) => "The layer has a mask already",
+                    (true, true) => "Mask added: the layer shows where it was selected. Paint on the mask in black to hide, white to show.",
+                    (true, false) => "Mask added. Paint on it in black to hide the layer, white to show it.",
+                });
+            }
+            Cmd::MaskDelete | Cmd::MaskApply | Cmd::MaskToggle | Cmd::MaskSelect => {
+                let mut done = true;
+                self.edit_doc(|d| {
+                    done = match cmd {
+                        Cmd::MaskDelete => d.delete_mask(),
+                        Cmd::MaskApply => d.apply_mask(),
+                        Cmd::MaskToggle => d.toggle_mask(),
+                        _ => d.select_mask(),
+                    }
+                });
+                if !done {
+                    self.notify(if cmd == Cmd::MaskApply {
+                        "There is no mask on a layer of paint to apply"
+                    } else {
+                        "The layer has no mask"
+                    });
+                }
+            }
+            Cmd::MaskEdit(on) => {
+                let mut has = true;
+                self.edit_doc(|d| {
+                    has = d.active_layer().mask.is_some();
+                    d.cancel_stroke();
+                    d.edit_mask = on && has;
+                });
+                if on && !has {
+                    self.notify("The layer has no mask. Layer ▸ Add Mask gives it one.");
+                }
+            }
+            Cmd::LayerClear => {
+                if self.can_edit() {
+                    self.edit_doc(|d| d.clear_layer());
+                }
+            }
             Cmd::LayerFill => {
                 let c = self.tools.fg;
-                self.edit_doc(|d| d.fill_layer(c));
+                if self.can_edit() {
+                    self.edit_doc(|d| d.fill_layer(c));
+                }
             }
             Cmd::Flatten => self.edit_doc(|d| d.flatten()),
             Cmd::FlipH => self.edit_doc(|d| d.flip_horizontal()),
@@ -1227,8 +1302,21 @@ impl App {
         }
     }
 
+    /// Whether the active image has a picture to edit. A group has none
+    /// but its mask; say so if that is what stands in the way.
+    pub(super) fn can_edit(&mut self) -> bool {
+        if self.active_doc().is_none_or(|d| d.paintable()) {
+            return true;
+        }
+        self.notify("A group has no paint of its own. Pick one of its layers, or give the group a mask and work on that.");
+        false
+    }
+
     /// Work an effect on the active layer right away.
     fn run_effect(&mut self, effect: Effect) {
+        if !self.can_edit() {
+            return;
+        }
         let Some(doc) = self.active_doc_mut() else { return };
         let selected = doc.selection().is_some();
         if doc.apply_effect(&effect) {
@@ -1246,14 +1334,20 @@ impl App {
             return;
         }
         let effect = self.effects.get(&kind).copied().unwrap_or_else(|| kind.start());
+        if !self.can_edit() {
+            return;
+        }
         if let Some(d) = self.active_doc() {
-            self.dialogs.effect = Some(dialogs::EffectDialog::new(d.id, d.active_layer(), effect));
+            self.dialogs.effect = dialogs::EffectDialog::new(d, effect);
         }
     }
 
     /// Copy (or cut) the selected pixels of the active layer, for pasting
     /// here and, as an ordinary picture, in other programs.
     fn copy(&mut self, ctx: &egui::Context, cut: bool) {
+        if !self.can_edit() {
+            return;
+        }
         let Some(doc) = self.active_doc_mut() else { return };
         let clip = if cut { doc.cut() } else { doc.copy() };
         let Some(clip) = clip else {
@@ -1458,6 +1552,11 @@ impl App {
             Action::LayerMergeDown => Cmd::LayerMergeDown,
             Action::LayerUp => Cmd::LayerMove(1),
             Action::LayerDown => Cmd::LayerMove(-1),
+            Action::LayerGroup => Cmd::LayerGroup,
+            Action::LayerUngroup => Cmd::LayerUngroup,
+            Action::MaskAdd => Cmd::MaskAdd,
+            Action::MaskToggle => Cmd::MaskToggle,
+            Action::MaskEdit => Cmd::MaskEdit(!self.active_doc().is_some_and(|d| d.editing_mask())),
             Action::SelectAll => Cmd::SelectAll,
             Action::Deselect => Cmd::Deselect,
             Action::InvertSelection => Cmd::InvertSelection,

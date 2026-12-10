@@ -5,7 +5,7 @@ use super::{App, Cmd};
 use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams, lay_paths};
 use crate::color::Rgba;
 use crate::composite::sample_merged;
-use crate::document::{DocId, StrokeMode};
+use crate::document::{DocId, StrokeMode, Target};
 use crate::fill::bucket_fill;
 use crate::gradient::{Gradient, GradientOptions, Ramp};
 use crate::selection::{self, SelectOp, Selection};
@@ -42,7 +42,7 @@ pub struct StrokeDrag {
 #[derive(Clone, PartialEq)]
 pub struct PreviewKey {
     doc: DocId,
-    layer: u64,
+    target: Target,
     tool: Tool,
     a: Vec2,
     b: Vec2,
@@ -95,7 +95,7 @@ pub struct SelectDrag {
 /// Everything that decides how a gradient comes out.
 #[derive(Clone, Copy, PartialEq)]
 struct GradientKey {
-    layer: u64,
+    target: Target,
     from: Vec2,
     to: Vec2,
     options: GradientOptions,
@@ -575,7 +575,7 @@ impl App {
         };
         PreviewKey {
             doc: doc.id,
-            layer: doc.active_layer().id,
+            target: doc.active_target(),
             tool,
             a,
             b,
@@ -630,7 +630,8 @@ impl App {
             && matches!(tool, Tool::Brush | Tool::Eraser)
             && modifiers.shift
             && !(modifiers.alt || modifiers.ctrl || modifiers.command)
-            && doc.active_layer().visible;
+            && doc.target_shown()
+            && doc.paintable();
         let from = self.last_stroke_end.filter(|(d, _)| *d == doc.id).map(|(_, p)| p);
         let (Some(from), Some(to), true) = (from, self.views[vi].hover, wanted) else {
             self.clear_hover();
@@ -730,9 +731,14 @@ impl App {
                 | Tool::Move
                 | Tool::Transform
         );
-        if paints && !self.docs[di].doc.active_layer().visible && !(tool == Tool::Brush && modifiers.alt) {
-            self.notify("The active layer is hidden. Show it or pick another layer to work on.");
-            return;
+        if paints && !(tool == Tool::Brush && modifiers.alt) {
+            if !self.docs[di].doc.target_shown() {
+                self.notify("The active layer is hidden. Show it or pick another layer to work on.");
+                return;
+            }
+            if !self.can_edit() {
+                return;
+            }
         }
 
         match tool {
@@ -849,7 +855,7 @@ impl App {
                 let d = &mut self.docs[di].doc;
                 let selection = d.selection().cloned();
                 d.checkpoint(if selection.is_some() { "Move selection" } else { "Move layer" });
-                let original = d.active_layer().pixels.clone();
+                let original = d.target().clone();
                 let lifted = selection.map(|selection| {
                     let mut rest = original.clone();
                     selection::erase(&mut rest, &selection);
@@ -963,12 +969,12 @@ impl App {
                         Some(lifted) => {
                             let mut pixels = lifted.rest.clone();
                             selection::compose_over(&mut pixels, &lifted.pixels.shifted(w, h, new[0], new[1]));
-                            doc.active_layer_mut().pixels = pixels;
+                            *doc.target_mut() = pixels;
                             let b = lifted.selection.bounds();
                             doc.damage(b.translate(old[0], old[1]).union(b.translate(new[0], new[1])));
                         }
                         None => {
-                            doc.active_layer_mut().pixels = m.original.shifted(w, h, new[0], new[1]);
+                            *doc.target_mut() = m.original.shifted(w, h, new[0], new[1]);
                             doc.damage_all();
                         }
                     }
@@ -1152,7 +1158,7 @@ impl App {
     fn gradient_update(&mut self, vi: usize, di: usize, g: &mut GradientDrag, modifiers: Modifiers, last: bool) {
         let (from, to) = Self::gradient_line(g, modifiers);
         let d = &self.docs[di].doc;
-        let key = GradientKey { layer: d.active_layer().id, from, to, options: self.tools.gradient, fg: self.tools.fg, bg: self.tools.bg };
+        let key = GradientKey { target: d.active_target(), from, to, options: self.tools.gradient, fg: self.tools.fg, bg: self.tools.bg };
         if g.shown.is_some_and(|(serial, k)| k == key && d.stroke_serial() == Some(serial)) {
             return;
         }
@@ -1202,7 +1208,7 @@ impl App {
                 if let Some(di) = self.doc_index(m.doc) {
                     let d = &mut self.docs[di].doc;
                     if m.offset != [0, 0] {
-                        d.active_layer_mut().pixels = m.original;
+                        *d.target_mut() = m.original;
                         d.damage_all();
                     }
                     d.discard_checkpoint();
@@ -1216,7 +1222,7 @@ impl App {
     fn pick(&mut self, di: usize, at: Vec2) {
         let doc = &self.docs[di].doc;
         let (x, y) = (at.x.floor() as i32, at.y.floor() as i32);
-        let px = if self.tools.pick_merged { sample_merged(doc.source(), x, y) } else { doc.active_layer().pixels.get_f(x, y) };
+        let px = if self.tools.pick_merged { sample_merged(doc.source(), x, y) } else { doc.target().get_f(x, y) };
         if px[3] > 0.0 {
             // The pickers work in sRGB; a colour beyond it comes as near as it can.
             let mut c = doc.state.space.color_to_srgb(Rgba::from_premul(px));

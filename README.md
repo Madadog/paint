@@ -34,8 +34,10 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be converted to another, and the profile goes back out with the file.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
-- Layers with 18 blend modes, opacity and alpha lock; unlimited-feeling undo
-  (100 steps, copy-on-write so it stays cheap); 16-bit-per-channel pixels.
+- Layers with 18 blend modes, opacity and alpha lock, in **groups** that fade,
+  blend and hide as one, with **masks** that hide part of a layer or group
+  without rubbing it out; unlimited-feeling undo (100 steps, copy-on-write so
+  it stays cheap); 16-bit-per-channel pixels.
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI and layered
   OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint).
 
@@ -46,7 +48,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 194 tests
+cargo test                       # 199 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -144,6 +146,46 @@ the window with the mouse or the keyboard.
 - Each view has its own zoom, rotation and mirror (bottom bar of the window, or
   the keys below). Rotating or mirroring a view never changes the image.
 - The tools, colours, brush and layer panel follow whichever window is in front.
+
+## Layers, groups and masks
+
+The layer list is at the bottom right, top layer first. Click a row to work
+on it, double-click to rename it, and click the eye to hide it. Above the
+list are the active row's blend mode, opacity and **Lock alpha**, and the
+buttons that add, copy, delete, move and merge rows.
+
+**Groups.** **Group** (Ctrl+`G`) puts the active layer in a group of its
+own; **▲** and **▼** then carry layers into a group, through it and out the
+other side, and carry a group with everything in it. A new layer made with
+a group selected goes inside it. The triangle beside a group's name folds
+its rows away. Hiding a group hides all of it, and **Dup** and **Del** take
+the whole group. **Ungroup** (Ctrl+Shift+`G`) takes the group apart and
+leaves its layers; **Merge** on a group makes one layer of it.
+
+A group left as it is changes nothing to look at: its layers blend with
+what lies below, just as before they were grouped. Give the group an
+opacity, a blend mode or a mask and it is flattened first and then treated
+as one picture — so a group at 50% fades as a whole instead of letting its
+lower layers show through its upper ones. **Isolate** asks for that
+flattening even without any of those, which keeps a Multiply or Screen
+layer inside the group from reaching what is underneath the group.
+
+**Masks.** **Mask ▸ Add Mask** gives the active layer or group a mask: a
+picture of its own, where black hides the layer, white shows it and greys
+do so in part. With something selected the new mask shows just the
+selection. The mask appears as a small picture at the end of the row; click
+it (or **Paint on: Mask**, or Ctrl+`\`) and every tool that paints works
+on the mask instead of the layer — brushes, the eraser (which shows the
+layer again), fill, gradients for a soft fade, shapes, filters such as
+blur and invert, Move and Transform. Colours count by their lightness.
+Click the layer's name to paint on the layer again.
+
+Shift+click the mask's picture to switch it off and on. **Select From
+Mask** turns what shows into a selection, **Apply Mask** removes for good
+what the mask hides, and **Delete Mask** throws the mask away and shows
+the whole layer. Merging a layer down works its mask in. Move and
+Transform act on whichever of the two is being painted on: the layer and
+its mask do not move together.
 
 ## History
 
@@ -398,6 +440,8 @@ and mouse and pen gestures are fixed.
 | Ctrl+Shift+`S` | Save as |
 | Ctrl+`Z`, Ctrl+Shift+`Z` | Undo, redo |
 | Ctrl+Shift+`N`, Ctrl+`J`, Ctrl+`E` | New layer, duplicate layer, merge down |
+| Ctrl+`G`, Ctrl+Shift+`G` | Group the layer, ungroup |
+| Ctrl+`\` | Paint on the layer's mask, or on the layer again |
 | Ctrl+`U`, Ctrl+`L`, Ctrl+Shift+`I` | Hue and saturation, levels, invert colours |
 | Ctrl+`F` | Repeat the last filter |
 | `Del`, Shift+Backspace | Clear, fill — the selection if there is one, otherwise the layer |
@@ -485,6 +529,12 @@ other formats save the flattened picture (JPEG on a white background), and Daub
 says so when layers were dropped. Closing an image or quitting with unsaved
 changes asks first.
 
+Groups are OpenRaster's own stacks, so they open as groups in other
+programs and theirs open as groups here. OpenRaster has no masks: Daub
+keeps them in the file in a way only Daub reads, so another program shows
+those layers unmasked — though the flattened picture every `.ora` carries
+is right.
+
 ## How the code is laid out
 
 ```
@@ -531,6 +581,8 @@ the format.
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Text. Warping by a mesh or by brush (the transform tool keeps flat sheets flat).
+- Adjustment layers and clipping one layer to another; moving a layer and its
+  mask together; dragging rows of the layer list.
 - Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
   display and the pickers are sRGB (see Colour spaces). No soft-proofing, and
   no grey or CMYK images.

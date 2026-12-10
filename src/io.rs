@@ -13,7 +13,7 @@ use crate::blend::BlendMode;
 use crate::color::Px;
 use crate::colorspace::{self, ColorSpace, Converter};
 use crate::composite::flatten_to_layer;
-use crate::document::{DocId, Document};
+use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat};
 use std::io::{BufRead, Read, Seek, Write};
@@ -191,42 +191,72 @@ fn load_flat(path: &Path, id: DocId) -> Result<(Document, Option<String>), Strin
     Ok((doc, tagged.note))
 }
 
-struct OraLayer {
-    name: String,
+/// A picture kept in an OpenRaster file, and where its corner goes.
+struct OraPicture {
     src: String,
     x: i32,
     y: i32,
+}
+
+/// A row of the layer list as an OpenRaster file describes it.
+struct OraLayer {
+    name: String,
+    /// The layer's paint; a group has none.
+    picture: Option<OraPicture>,
+    /// What makes the row a group, if it is one.
+    group: Option<Group>,
+    depth: u8,
     opacity: f32,
     visible: bool,
     blend: BlendMode,
     alpha_lock: bool,
     selected: bool,
+    /// The mask and whether it is switched on: something only Daub writes.
+    mask: Option<(OraPicture, bool)>,
 }
 
-/// Collect the layers of a stack element, top first, folding group
-/// opacity and visibility into their members.
-fn collect_layers(node: roxmltree::Node<'_, '_>, opacity: f32, visible: bool, out: &mut Vec<OraLayer>) {
+/// Collect the rows of a stack element, top first. Groups nested deeper
+/// than the layer list goes are folded into the deepest group there is.
+fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLayer>) {
     for child in node.children().filter(|n| n.is_element()) {
         let attr = |name: &str| child.attribute(name);
-        let own_opacity = attr("opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
-        let own_visible = attr("visibility").is_none_or(|v| v != "hidden");
-        match child.tag_name().name() {
-            "stack" => collect_layers(child, opacity * own_opacity, visible && own_visible, out),
-            "layer" => {
-                let Some(src) = attr("src") else { continue };
-                out.push(OraLayer {
-                    name: attr("name").unwrap_or("Layer").to_owned(),
-                    src: src.to_owned(),
-                    x: attr("x").and_then(|v| v.parse().ok()).unwrap_or(0),
-                    y: attr("y").and_then(|v| v.parse().ok()).unwrap_or(0),
-                    opacity: opacity * own_opacity,
-                    visible: visible && own_visible,
-                    blend: BlendMode::from_svg_name(attr("composite-op").unwrap_or("svg:src-over")),
-                    alpha_lock: attr("alpha-lock") == Some("true"),
-                    selected: attr("selected") == Some("true"),
-                });
-            }
-            _ => {}
+        let number = |name: &str| attr(name).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let stack = match child.tag_name().name() {
+            "stack" => true,
+            "layer" => false,
+            _ => continue,
+        };
+        let picture = attr("src").map(|src| OraPicture { src: src.to_owned(), x: number("x"), y: number("y") });
+        if !stack && picture.is_none() {
+            continue;
+        }
+        let opacity = attr("opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+        let grouped = stack && depth < MAX_DEPTH;
+        if stack && !grouped {
+            // Too deep to be a group of its own: its layers join the one
+            // they are in, which is right unless it had settings.
+            collect_layers(child, depth, out);
+            continue;
+        }
+        out.push(OraLayer {
+            name: attr("name").unwrap_or(if stack { "Group" } else { "Layer" }).to_owned(),
+            picture: picture.filter(|_| !stack),
+            // A stack is one picture unless the file says its layers
+            // may blend with what is below it.
+            group: stack.then(|| Group { isolate: attr("isolation") != Some("auto"), folded: false }),
+            depth,
+            opacity,
+            visible: attr("visibility").is_none_or(|v| v != "hidden"),
+            blend: BlendMode::from_svg_name(attr("composite-op").unwrap_or("svg:src-over")),
+            alpha_lock: attr("alpha-lock") == Some("true"),
+            selected: attr("selected") == Some("true"),
+            mask: attr("daub-mask-src").map(|src| {
+                let picture = OraPicture { src: src.to_owned(), x: number("daub-mask-x"), y: number("daub-mask-y") };
+                (picture, attr("daub-mask") != Some("off"))
+            }),
+        });
+        if stack {
+            collect_layers(child, depth + 1, out);
         }
     }
 }
@@ -245,43 +275,65 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
     let (Some(w), Some(h)) = (dim("w"), dim("h")) else {
         return Err("bad stack.xml: missing image size".to_owned());
     };
+    // The outermost stack is the image itself, not a group in it.
     let mut layers = Vec::new();
-    collect_layers(root, 1.0, true, &mut layers);
-    if layers.is_empty() {
+    match root.children().find(|n| n.is_element() && n.tag_name().name() == "stack") {
+        Some(stack) => collect_layers(stack, 0, &mut layers),
+        None => collect_layers(root, 0, &mut layers),
+    }
+    if layers.iter().all(|l| l.picture.is_none()) {
         return Err("the file has no layers".to_owned());
     }
 
     let mut doc = Document::empty(id, file_stem(path), w, h);
     let mut active = None;
     let mut note = None;
+    let mut space_known = false;
+    let mut read = |picture: &OraPicture| -> Result<(TileLayer, Tagged), String> {
+        let src = &picture.src;
+        let mut bytes = Vec::new();
+        zip.by_name(src).map_err(|_| format!("layer image {src} is missing"))?.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let (img, icc) = decode(image::ImageReader::new(std::io::Cursor::new(&bytes))).map_err(|e| format!("{src}: {e}"))?;
+        Ok((layer_from_image(img, w, h, picture.x, picture.y), read_profile(icc.as_deref())))
+    };
     // The file lists layers top first; documents store them bottom first.
     for (index, l) in layers.iter().rev().enumerate() {
-        let mut bytes = Vec::new();
-        zip.by_name(&l.src).map_err(|_| format!("layer image {} is missing", l.src))?.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        let (img, icc) = decode(image::ImageReader::new(std::io::Cursor::new(&bytes))).map_err(|e| format!("{}: {e}", l.src))?;
-        let tagged = read_profile(icc.as_deref());
-        let mut pixels = layer_from_image(img, w, h, l.x, l.y);
-        if let Some(convert) = &tagged.import {
-            pixels = convert.layer(&pixels);
+        let mut pixels = TileLayer::new(w, h);
+        if let Some(picture) = &l.picture {
+            let tagged;
+            (pixels, tagged) = read(picture)?;
+            if let Some(convert) = &tagged.import {
+                pixels = convert.layer(&pixels);
+            }
+            if !space_known {
+                // The bottom layer says what space the image is in.
+                space_known = true;
+                doc.state.space = tagged.space;
+                note = tagged.note;
+            } else if let Some(convert) = tagged.space.converter_to(&doc.state.space) {
+                // A layer in some other space is brought into it.
+                pixels = convert.layer(&pixels);
+            }
         }
-        if index == 0 {
-            // The bottom layer says what space the image is in.
-            doc.state.space = tagged.space;
-            note = tagged.note;
-        } else if let Some(convert) = tagged.space.converter_to(&doc.state.space) {
-            // A layer in some other space is brought into it.
-            pixels = convert.layer(&pixels);
-        }
+        // A mask's numbers say how much shows: they are no colours to convert.
+        let mask = match &l.mask {
+            Some((picture, on)) => Some(LayerMask { pixels: read(picture)?.0, on: *on }),
+            None => None,
+        };
         let layer = doc.push_layer(l.name.clone(), pixels);
         layer.opacity = l.opacity;
         layer.visible = l.visible;
         layer.blend = l.blend;
         layer.alpha_lock = l.alpha_lock;
+        layer.group = l.group;
+        layer.depth = l.depth;
+        layer.mask = mask;
         if l.selected {
             active = Some(index);
         }
     }
     doc.state.active = active.unwrap_or(doc.state.layers.len() - 1);
+    doc.state.tidy();
     Ok((doc, note))
 }
 
@@ -397,39 +449,75 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     zip.start_file("mimetype", stored).map_err(err)?;
     zip.write_all(b"image/openraster").map_err(io)?;
 
-    let mut stack = String::new();
-    stack.push_str("<?xml version='1.0' encoding='UTF-8'?>\n");
-    stack.push_str(&format!("<image version=\"0.0.3\" w=\"{}\" h=\"{}\" xres=\"72\" yres=\"72\">\n  <stack>\n", st.width, st.height));
-    for (index, layer) in st.layers.iter().enumerate().rev() {
-        // Store only the part of the layer that has anything on it.
-        let mut rect = layer.pixels.content_bounds();
+    // A picture goes in as a PNG of the part that has anything on it:
+    // outside sRGB at full depth, and colours with the profile.
+    let mut picture = |name: &str, pixels: &TileLayer, colours: bool| -> Result<IRect, String> {
+        let mut rect = pixels.content_bounds();
         if rect.is_empty() {
             rect = IRect::new(0, 0, 1, 1);
         }
-        let name = format!("data/layer{index}.png");
         let (lw, lh) = (rect.width() as u32, rect.height() as u32);
-        // Outside sRGB every layer carries the profile, at full depth.
         let png = if st.space.is_srgb() {
-            encode_png(&layer_rgba8(&layer.pixels, rect), lw, lh, ExtendedColorType::Rgba8, None)?
+            encode_png(&layer_rgba8(pixels, rect), lw, lh, ExtendedColorType::Rgba8, None)?
         } else {
-            encode_png(&layer_rgba16(&layer.pixels, rect), lw, lh, ExtendedColorType::Rgba16, Some(st.space.icc()))?
+            encode_png(&layer_rgba16(pixels, rect), lw, lh, ExtendedColorType::Rgba16, colours.then(|| st.space.icc()))?
         };
         // PNG data is already compressed.
-        zip.start_file(name.as_str(), stored).map_err(err)?;
+        zip.start_file(name, stored).map_err(err)?;
         zip.write_all(&png).map_err(io)?;
-        stack.push_str(&format!(
-            "    <layer name=\"{}\" visibility=\"{}\" opacity=\"{:.4}\" composite-op=\"{}\" src=\"{}\" x=\"{}\" y=\"{}\"{}{} />\n",
+        Ok(rect)
+    };
+
+    let mut stack = String::new();
+    stack.push_str("<?xml version='1.0' encoding='UTF-8'?>\n");
+    stack.push_str(&format!("<image version=\"0.0.3\" w=\"{}\" h=\"{}\" xres=\"72\" yres=\"72\">\n  <stack>\n", st.width, st.height));
+    // How many groups are open as the rows go by, top first.
+    let mut open = 0;
+    let close = |stack: &mut String, open: &mut u8, to: u8| {
+        while *open > to {
+            *open -= 1;
+            stack.push_str(&format!("{}</stack>\n", "  ".repeat(*open as usize + 2)));
+        }
+    };
+    for (index, layer) in st.layers.iter().enumerate().rev() {
+        close(&mut stack, &mut open, layer.depth);
+        let mut attrs = format!(
+            "name=\"{}\" visibility=\"{}\" opacity=\"{:.4}\" composite-op=\"{}\"",
             xml_escape(&layer.name),
             if layer.visible { "visible" } else { "hidden" },
             layer.opacity,
             layer.blend.svg_name(),
-            name,
-            rect.x0,
-            rect.y0,
-            if layer.alpha_lock { " alpha-lock=\"true\"" } else { "" },
-            if index == st.active { " selected=\"true\"" } else { "" },
-        ));
+        );
+        if let Some(group) = layer.group {
+            attrs.push_str(if group.isolate { " isolation=\"isolate\"" } else { " isolation=\"auto\"" });
+        } else {
+            let name = format!("data/layer{index}.png");
+            let rect = picture(&name, &layer.pixels, true)?;
+            attrs.push_str(&format!(" src=\"{name}\" x=\"{}\" y=\"{}\"", rect.x0, rect.y0));
+        }
+        if layer.alpha_lock {
+            attrs.push_str(" alpha-lock=\"true\"");
+        }
+        if index == st.active {
+            attrs.push_str(" selected=\"true\"");
+        }
+        // OpenRaster has no masks. Other programs pass these by and show
+        // the layer whole; the flattened picture in the file is right.
+        if let Some(mask) = &layer.mask {
+            let name = format!("data/layer{index}-mask.png");
+            let rect = picture(&name, &mask.pixels, false)?;
+            attrs.push_str(&format!(" daub-mask-src=\"{name}\" daub-mask-x=\"{}\" daub-mask-y=\"{}\"", rect.x0, rect.y0));
+            attrs.push_str(if mask.on { " daub-mask=\"on\"" } else { " daub-mask=\"off\"" });
+        }
+        let indent = "  ".repeat(open as usize + 2);
+        if layer.group.is_some() {
+            stack.push_str(&format!("{indent}<stack {attrs}>\n"));
+            open += 1;
+        } else {
+            stack.push_str(&format!("{indent}<layer {attrs} />\n"));
+        }
     }
+    close(&mut stack, &mut open, 0);
     stack.push_str("  </stack>\n</image>\n");
     zip.start_file("stack.xml", SimpleFileOptions::default()).map_err(err)?;
     zip.write_all(stack.as_bytes()).map_err(io)?;
@@ -460,6 +548,8 @@ mod tests {
     use super::*;
     use crate::color::Rgba;
     use crate::composite::flatten_rgba8;
+    use crate::document::mask_cover;
+    use crate::selection::{SelectOp, Selection};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("daub-io-test-{}", std::process::id()));
@@ -546,14 +636,69 @@ mod tests {
         zip.finish().unwrap();
 
         let doc = load(&path, 1).unwrap();
-        let names: Vec<_> = doc.state.layers.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, ["base", "hidden", "in group"]);
-        let top = &doc.state.layers[2];
-        assert_eq!((top.opacity, top.blend, top.visible), (0.5, BlendMode::Screen, true));
-        assert!(!doc.state.layers[1].visible);
-        assert_eq!(top.pixels.content_bounds(), IRect::new(3, 4, 5, 6));
+        let names: Vec<_> = doc.state.layers.iter().map(|l| (l.name.as_str(), l.depth, l.group.is_some())).collect();
+        assert_eq!(names, [("base", 0, false), ("hidden", 1, false), ("Group", 0, true), ("in group", 1, false), ("group", 0, true)]);
+        // What a stack says stays with the stack: its layers keep their own.
+        let (inside, group) = (&doc.state.layers[3], &doc.state.layers[4]);
+        assert_eq!((inside.opacity, inside.blend, inside.visible), (1.0, BlendMode::Screen, true));
+        assert_eq!((group.opacity, group.group), (0.5, Some(Group { isolate: true, folded: false })));
+        assert!(doc.state.layers[1].visible && !doc.state.layers[2].visible && !doc.state.shown(1));
+        assert_eq!(inside.pixels.content_bounds(), IRect::new(3, 4, 5, 6));
         // A layer hanging off the canvas is clipped, not rejected.
         assert_eq!(doc.state.layers[0].pixels.content_bounds(), IRect::new(0, 0, 1, 1));
+        // The group shows at half strength; the hidden one not at all.
+        let px = flatten_rgba8(doc.source());
+        assert_eq!(px[(4 * 8 + 3) * 4..][..4], [255, 0, 0, 128]);
+        assert_eq!(px[(8 + 1) * 4..][..4], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn openraster_keeps_groups_and_masks() {
+        let mut doc = Document::new(1, "t", 150, 100, Some(Rgba::WHITE));
+        doc.active_layer_mut().pixels.fill_rect(IRect::new(10, 10, 140, 90), Rgba::rgb(1.0, 0.0, 0.0).to_px());
+        // A mask that hides the right half of the red.
+        doc.select(Selection::from_rect(150, 100, IRect::new(0, 0, 75, 100)), SelectOp::Replace, "select");
+        assert!(doc.add_mask());
+        doc.deselect();
+        // In a group, with a blue layer above it that multiplies.
+        assert!(doc.group_layer());
+        doc.add_layer();
+        doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 40, 150, 60), Rgba::rgb(0.0, 0.0, 1.0).to_px());
+        doc.active_layer_mut().blend = BlendMode::Multiply;
+        // And a group within the group, switched off, with a mask of its own that is off too.
+        assert!(doc.group_layer());
+        doc.active_layer_mut().visible = false;
+        doc.state.active = 4;
+        assert!(doc.add_mask() && doc.toggle_mask());
+        doc.active_layer_mut().group = Some(Group { isolate: true, folded: false });
+        let depths: Vec<_> = doc.state.layers.iter().map(|l| (l.depth, l.group.is_some())).collect();
+        assert_eq!(depths, [(0, false), (1, false), (2, false), (1, true), (0, true)]);
+
+        for space in [ColorSpace::srgb(), ColorSpace::standard(colorspace::Standard::DisplayP3)] {
+            doc.state.space = space;
+            let path = scratch("groups.ora");
+            save(&doc, &path).unwrap();
+            let back = load(&path, 2).unwrap();
+            assert_eq!(back.state.layers.len(), 5);
+            assert_eq!(back.state.active, 4);
+            for (a, b) in doc.state.layers.iter().zip(&back.state.layers) {
+                assert_eq!((&a.name, a.depth, a.group, a.visible, a.blend), (&b.name, b.depth, b.group, b.visible, b.blend));
+                assert_eq!(a.mask.as_ref().map(|m| m.on), b.mask.as_ref().map(|m| m.on), "{}", a.name);
+            }
+            // The masks say the same, and the image looks the same.
+            let (m, n) = (doc.state.layers[1].mask.as_ref().unwrap(), back.state.layers[1].mask.as_ref().unwrap());
+            for (x, y) in [(5, 5), (74, 50), (75, 50), (149, 99)] {
+                assert!((mask_cover(m.pixels.get(x, y)) - mask_cover(n.pixels.get(x, y))).abs() < 0.003, "at {x},{y}");
+            }
+            assert_eq!(flatten_rgba8(doc.source()), flatten_rgba8(back.source()));
+            // What other programs go by is there too, and says what shows.
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            let mut xml = String::new();
+            zip.by_name("stack.xml").unwrap().read_to_string(&mut xml).unwrap();
+            assert_eq!(xml.matches("<stack ").count(), 2, "{xml}");
+            assert_eq!(xml.matches("</stack>").count(), 3, "{xml}");
+            assert!(xml.contains("isolation=\"isolate\"") && xml.contains("isolation=\"auto\""), "{xml}");
+        }
     }
 
     #[test]

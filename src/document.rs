@@ -20,6 +20,31 @@ use std::time::Instant;
 
 pub type DocId = u64;
 
+/// The deepest a layer can sit inside groups.
+pub const MAX_DEPTH: u8 = 8;
+
+/// A picture that says how much of its layer shows: all of it where the
+/// picture is white or has nothing on it, none of it where it is black.
+/// Being a picture, every tool that paints can work on it.
+#[derive(Clone)]
+pub struct LayerMask {
+    pub pixels: TileLayer,
+    /// Switched off, the layer shows as if it had no mask.
+    pub on: bool,
+}
+
+/// What makes a row of the layer list a group.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Group {
+    /// The group's layers blend among themselves only. Otherwise they
+    /// blend with what lies below the group as if they were not in one,
+    /// unless the group needs a picture of its own to work on: because
+    /// it is partly transparent, blended other than normally, or masked.
+    pub isolate: bool,
+    /// Its layers are hidden in the layer list.
+    pub folded: bool,
+}
+
 #[derive(Clone)]
 pub struct Layer {
     pub id: u64,
@@ -29,7 +54,60 @@ pub struct Layer {
     pub blend: BlendMode,
     /// Painting keeps the layer's existing transparency.
     pub alpha_lock: bool,
+    /// The layer's paint. A group has none of its own.
     pub pixels: TileLayer,
+    pub mask: Option<LayerMask>,
+    /// A group holds the rows below it that are one deeper than it is.
+    pub group: Option<Group>,
+    /// How many groups the row is inside.
+    pub depth: u8,
+}
+
+impl Layer {
+    /// The mask, if it is there and switched on.
+    pub fn mask_on(&self) -> Option<&TileLayer> {
+        self.mask.as_ref().filter(|m| m.on).map(|m| &m.pixels)
+    }
+
+    /// Whether a group is laid down as one picture.
+    pub fn isolated(&self) -> bool {
+        self.group.is_some_and(|g| g.isolate) || self.opacity < 1.0 || self.blend != BlendMode::Normal || self.mask_on().is_some()
+    }
+
+    /// One of the layer's two pictures: its paint, or its mask.
+    pub fn picture(&self, mask: bool) -> Option<&TileLayer> {
+        match mask {
+            true => self.mask.as_ref().map(|m| &m.pixels),
+            false => self.group.is_none().then_some(&self.pixels),
+        }
+    }
+
+    pub fn picture_mut(&mut self, mask: bool) -> Option<&mut TileLayer> {
+        match mask {
+            true => self.mask.as_mut().map(|m| &mut m.pixels),
+            false => self.group.is_none().then_some(&mut self.pixels),
+        }
+    }
+}
+
+/// A step of the active row up or down the layer list.
+struct LayerMove {
+    /// The rows to turn round, and by how much.
+    rows: std::ops::RangeInclusive<usize>,
+    turn: usize,
+    /// The change of depth for the row and all it holds.
+    deeper: i8,
+    /// A group to unfold: the one the row goes into.
+    unfold: Option<usize>,
+    /// Where the row ends up.
+    active: usize,
+}
+
+/// One of a document's pictures, by the id of its layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub layer: u64,
+    pub mask: bool,
 }
 
 /// Everything undo needs to restore.
@@ -50,6 +128,95 @@ impl DocState {
     pub fn bounds(&self) -> IRect {
         IRect::from_size(self.width, self.height)
     }
+
+    /// The lowest row that belongs to the one at `index`: itself, or the
+    /// bottom of what a group holds.
+    pub fn unit_start(&self, index: usize) -> usize {
+        let depth = self.layers[index].depth;
+        let mut start = index;
+        if self.layers[index].group.is_some() {
+            while start > 0 && self.layers[start - 1].depth > depth {
+                start -= 1;
+            }
+        }
+        start
+    }
+
+    /// The group a row is in.
+    pub fn parent(&self, index: usize) -> Option<usize> {
+        let depth = self.layers[index].depth;
+        (index + 1..self.layers.len()).find(|&i| self.layers[i].depth < depth).filter(|_| depth > 0)
+    }
+
+    /// Whether a row shows in the image: it and every group round it.
+    pub fn shown(&self, index: usize) -> bool {
+        self.layers[index].visible && self.parent(index).is_none_or(|p| self.shown(p))
+    }
+
+    /// Make the depths ones a tree of groups can have: a row is at most
+    /// one deeper than the row above it, and then only below a group.
+    pub fn tidy(&mut self) {
+        let mut most = 0;
+        for layer in self.layers.iter_mut().rev() {
+            layer.depth = layer.depth.min(most).min(MAX_DEPTH);
+            most = layer.depth + layer.group.is_some() as u8;
+        }
+        self.active = self.active.min(self.layers.len().saturating_sub(1));
+    }
+}
+
+/// How much of a layer a pixel of its mask lets through: the pixel's
+/// lightness as it would be on white paper.
+#[inline(always)]
+pub fn mask_cover(m: crate::color::Px) -> f32 {
+    if m[3] == 0 {
+        return 1.0;
+    }
+    let p = px_to_f(m);
+    (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] + (1.0 - p[3])).clamp(0.0, 1.0)
+}
+
+/// A mask's picture with white wherever it had nothing: the same mask,
+/// in a form that adjustments can work on.
+pub fn mask_on_white(mask: &TileLayer) -> TileLayer {
+    let mut out = mask.clone();
+    let white = Arc::new([[65535u16; 4]; TILE_AREA]);
+    for ty in 0..mask.tiles_high() {
+        for tx in 0..mask.tiles_wide() {
+            match mask.tile(tx, ty) {
+                None => out.set_tile(tx, ty, Some(white.clone())),
+                Some(tile) if tile.iter().all(|p| p[3] == 65535) => {}
+                Some(_) => {
+                    for p in out.tile_mut(tx, ty).iter_mut() {
+                        let rest = 65535 - p[3];
+                        *p = [p[0] + rest, p[1] + rest, p[2] + rest, 65535];
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A layer's paint as its mask lets it show.
+fn masked(pixels: &TileLayer, mask: &TileLayer) -> TileLayer {
+    let mut out = pixels.clone();
+    for ty in 0..pixels.tiles_high() {
+        for tx in 0..pixels.tiles_wide() {
+            let (Some(_), Some(cover)) = (pixels.tile(tx, ty), mask.tile(tx, ty)) else { continue };
+            if cover.iter().all(|m| mask_cover(*m) >= 1.0) {
+                continue;
+            }
+            for (p, m) in out.tile_mut(tx, ty).iter_mut().zip(cover.iter()) {
+                if p[3] != 0 {
+                    *p = f_to_px(scale_pf(px_to_f(*p), mask_cover(*m)));
+                }
+            }
+        }
+    }
+    let all = out.bounds();
+    out.compact(all);
+    out
 }
 
 /// Pixels lifted out of an image, where their top-left corner was, and
@@ -78,14 +245,17 @@ pub enum StrokeMode {
 /// moves and only ended when the button comes up.
 pub struct StrokeOverlay {
     pub layer: usize,
+    /// The stroke is on the layer's mask, not on its paint.
+    pub on_mask: bool,
     pub buf: TileLayer,
     pub opacity: f32,
     pub mode: StrokeMode,
     pub alpha_lock: bool,
     /// Paint lands only where this allows: the selection when the stroke began.
     pub mask: Option<Arc<Selection>>,
-    /// The layer as it was before the stroke. Direct brushes edit the layer
-    /// itself, so this is what cancelling restores and undo goes back to.
+    /// The picture as it was before the stroke. Direct brushes edit the
+    /// picture itself, so this is what cancelling restores and undo goes
+    /// back to.
     original: TileLayer,
     label: String,
     serial: u64,
@@ -122,6 +292,9 @@ pub struct Document {
     /// How painting is repeated across the canvas. A setting of the
     /// window rather than part of the picture: undo leaves it alone.
     pub symmetry: Symmetry,
+    /// Edits go to the active layer's mask, if it has one, and not to
+    /// its paint.
+    pub edit_mask: bool,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
     /// What could be redone before the latest step was taken, kept in
@@ -180,6 +353,7 @@ impl Document {
             },
             overlay: None,
             symmetry: Symmetry::default(),
+            edit_mask: false,
             undo: Vec::new(),
             redo: Vec::new(),
             withdrawn: Vec::new(),
@@ -209,6 +383,9 @@ impl Document {
             blend: BlendMode::Normal,
             alpha_lock: false,
             pixels,
+            mask: None,
+            group: None,
+            depth: 0,
         });
         self.state.active = self.state.layers.len() - 1;
         self.damage_all();
@@ -238,6 +415,63 @@ impl Document {
     pub fn active_layer_mut(&mut self) -> &mut Layer {
         let i = self.state.active.min(self.state.layers.len() - 1);
         &mut self.state.layers[i]
+    }
+
+    // ----- what edits go to ---------------------------------------------
+
+    /// Edits are going to the active layer's mask: because that is what
+    /// was asked for, or because the layer is a group, which has nothing
+    /// else to edit.
+    pub fn editing_mask(&self) -> bool {
+        let layer = self.active_layer();
+        layer.mask.is_some() && (self.edit_mask || layer.group.is_some())
+    }
+
+    /// Whether there is a picture to edit: a group has only its mask.
+    pub fn paintable(&self) -> bool {
+        self.active_layer().group.is_none() || self.editing_mask()
+    }
+
+    /// Whether what is edited shows in the image.
+    pub fn target_shown(&self) -> bool {
+        self.state.shown(self.state.active.min(self.state.layers.len() - 1))
+    }
+
+    /// The picture edits go to: the active layer's paint, or its mask.
+    pub fn target(&self) -> &TileLayer {
+        let layer = self.active_layer();
+        match &layer.mask {
+            Some(mask) if self.editing_mask() => &mask.pixels,
+            _ => &layer.pixels,
+        }
+    }
+
+    pub fn target_mut(&mut self) -> &mut TileLayer {
+        let mask = self.editing_mask();
+        let layer = self.active_layer_mut();
+        match &mut layer.mask {
+            Some(m) if mask => &mut m.pixels,
+            _ => &mut layer.pixels,
+        }
+    }
+
+    /// Whether painting has to keep the transparency of what it lands on.
+    pub fn target_lock(&self) -> bool {
+        !self.editing_mask() && self.active_layer().alpha_lock
+    }
+
+    /// The picture edits go to, in a form that outlives a change of
+    /// active layer.
+    pub fn active_target(&self) -> Target {
+        Target { layer: self.active_layer().id, mask: self.editing_mask() }
+    }
+
+    pub fn picture(&self, target: Target) -> Option<&TileLayer> {
+        self.state.layers.iter().find(|l| l.id == target.layer)?.picture(target.mask)
+    }
+
+    pub fn picture_mut(&mut self, target: Target) -> Option<&mut TileLayer> {
+        self.state.layers.iter_mut().find(|l| l.id == target.layer)?.picture_mut(target.mask)
     }
 
     // ----- damage -------------------------------------------------------
@@ -377,6 +611,7 @@ impl Document {
         let Some(entry) = self.undo.pop() else { return false };
         self.withdrawn.clear();
         let previous = std::mem::replace(&mut self.state, entry.state);
+        self.keep_target(&previous);
         self.damage_between(&previous);
         self.redo.push(UndoEntry { label: entry.label, state: previous, quiet: entry.quiet });
         self.count_change(false, entry.quiet);
@@ -389,11 +624,19 @@ impl Document {
         let Some(entry) = self.redo.pop() else { return false };
         self.withdrawn.clear();
         let previous = std::mem::replace(&mut self.state, entry.state);
+        self.keep_target(&previous);
         self.damage_between(&previous);
         self.undo.push(UndoEntry { label: entry.label, state: previous, quiet: entry.quiet });
         self.count_change(true, entry.quiet);
         self.coalesce = None;
         true
+    }
+
+    /// After a step back or forward, edits stay with a mask only if the
+    /// layer worked on is still the same one.
+    fn keep_target(&mut self, previous: &DocState) {
+        let active = |state: &DocState| state.layers.get(state.active).map(|l| l.id);
+        self.edit_mask &= active(&self.state) == active(previous);
     }
 
     /// Damage whatever differs between `self.state` and `old`.
@@ -410,11 +653,23 @@ impl Document {
         }
         let mut rect = IRect::EMPTY;
         for (a, b) in new.layers.iter().zip(&old.layers) {
-            if a.id != b.id || a.visible != b.visible || a.opacity != b.opacity || a.blend != b.blend {
+            let same_mask = a.mask.as_ref().map(|m| m.on) == b.mask.as_ref().map(|m| m.on);
+            let same_group = a.group.map(|g| g.isolate) == b.group.map(|g| g.isolate);
+            if a.id != b.id
+                || a.visible != b.visible
+                || a.opacity != b.opacity
+                || a.blend != b.blend
+                || a.depth != b.depth
+                || !same_mask
+                || !same_group
+            {
                 self.damage_all();
                 return;
             }
             rect.add(a.pixels.diff_rect(&b.pixels));
+            if let (Some(a), Some(b)) = (&a.mask, &b.mask) {
+                rect.add(a.pixels.diff_rect(&b.pixels));
+            }
         }
         self.damage(rect);
     }
@@ -436,9 +691,9 @@ impl Document {
 
     // ----- strokes ------------------------------------------------------
 
-    /// Start a stroke on the active layer. Indirect brushes draw into the
-    /// overlay buffer; direct brushes (smudge, blur…) edit the layer itself.
-    /// Returns the stroke's serial number.
+    /// Start a stroke on the picture being edited. Indirect brushes draw
+    /// into the overlay buffer; direct brushes (smudge, blur…) edit the
+    /// picture itself. Returns the stroke's serial number.
     pub fn begin_stroke(&mut self, mode: StrokeMode, opacity: f32, label: &str) -> u64 {
         self.cancel_stroke();
         let layer = self.state.active.min(self.state.layers.len() - 1);
@@ -446,12 +701,13 @@ impl Document {
         self.next_stroke += 1;
         self.overlay = Some(StrokeOverlay {
             layer,
+            on_mask: self.editing_mask(),
             buf: TileLayer::new(self.state.width, self.state.height),
             opacity: opacity.clamp(0.0, 1.0),
             mode,
-            alpha_lock: self.state.layers[layer].alpha_lock,
+            alpha_lock: self.target_lock(),
             mask: self.state.selection.clone(),
-            original: self.state.layers[layer].pixels.clone(),
+            original: self.target().clone(),
             label: label.to_owned(),
             serial,
         });
@@ -463,21 +719,23 @@ impl Document {
         self.overlay.as_ref().map(|o| o.serial)
     }
 
-    /// Bake the overlay into its layer and record the stroke as an undo
+    /// Bake the overlay into its picture and record the stroke as an undo
     /// step. `dirty` is everything the stroke touched; if it is empty the
     /// stroke leaves no trace at all.
     pub fn end_stroke(&mut self, dirty: IRect) {
         let Some(ov) = self.overlay.take() else { return };
-        if dirty.is_empty() || ov.layer >= self.state.layers.len() {
+        if dirty.is_empty() || self.state.layers.get(ov.layer).is_none_or(|l| l.picture(ov.on_mask).is_none()) {
             return;
         }
-        // Undo goes back to the layer as the stroke found it.
+        // Undo goes back to the picture as the stroke found it.
         let mut before = self.state.clone();
-        before.layers[ov.layer].pixels = ov.original;
+        if let Some(picture) = before.layers[ov.layer].picture_mut(ov.on_mask) {
+            *picture = ov.original;
+        }
         self.coalesce = None;
         self.push_undo(ov.label, before, false);
 
-        let layer = &mut self.state.layers[ov.layer];
+        let Some(picture) = self.state.layers[ov.layer].picture_mut(ov.on_mask) else { return };
         let (tw, th) = (ov.buf.tiles_wide(), ov.buf.tiles_high());
         let mut merged = Box::new([PX_ZERO; TILE_AREA]);
         let mut touched = IRect::EMPTY;
@@ -488,12 +746,12 @@ impl Document {
                 if matches!(mask, MaskTile::Empty) {
                     continue;
                 }
-                merge_stroke_tile(layer.pixels.tile(tx, ty), stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
-                *layer.pixels.tile_mut(tx, ty) = *merged;
+                merge_stroke_tile(picture.tile(tx, ty), stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
+                *picture.tile_mut(tx, ty) = *merged;
                 touched.add(tile_rect(tx, ty));
             }
         }
-        layer.pixels.compact(touched);
+        picture.compact(touched);
         self.damage(dirty.union(touched));
     }
 
@@ -501,12 +759,12 @@ impl Document {
     pub fn cancel_stroke(&mut self) {
         let Some(ov) = self.overlay.take() else { return };
         let mut rect = ov.buf.allocated_bounds();
-        if let Some(layer) = self.state.layers.get_mut(ov.layer)
-            && (layer.pixels.width(), layer.pixels.height()) == (ov.original.width(), ov.original.height())
+        if let Some(picture) = self.state.layers.get_mut(ov.layer).and_then(|l| l.picture_mut(ov.on_mask))
+            && (picture.width(), picture.height()) == (ov.original.width(), ov.original.height())
         {
-            // Direct brushes have been editing the layer itself.
-            rect.add(layer.pixels.diff_rect(&ov.original));
-            layer.pixels = ov.original;
+            // Direct brushes have been editing the picture itself.
+            rect.add(picture.diff_rect(&ov.original));
+            *picture = ov.original;
         }
         self.damage(rect);
     }
@@ -524,66 +782,235 @@ impl Document {
             blend: BlendMode::Normal,
             alpha_lock: false,
             pixels: TileLayer::new(self.state.width, self.state.height),
+            mask: None,
+            group: None,
+            depth: 0,
         }
+    }
+
+    /// The first of "Layer 1", "Layer 2"… that no row has yet.
+    fn free_name(&self, stem: &str) -> String {
+        (1..).map(|n| format!("{stem} {n}")).find(|name| self.state.layers.iter().all(|l| l.name != *name)).unwrap()
+    }
+
+    /// Where a new layer goes, and how deep: above the active one, or
+    /// at the top of the active group.
+    fn place_above(&mut self) -> (usize, u8) {
+        let at = self.state.active.min(self.state.layers.len().saturating_sub(1));
+        match self.state.layers.get_mut(at) {
+            Some(Layer { group: Some(group), depth, .. }) if *depth < MAX_DEPTH => {
+                group.folded = false;
+                (at, *depth + 1)
+            }
+            Some(layer) => (at + 1, layer.depth),
+            None => (0, 0),
+        }
+    }
+
+    fn insert_layer(&mut self, mut layer: Layer) {
+        let (at, depth) = self.place_above();
+        layer.depth = depth;
+        self.state.layers.insert(at, layer);
+        self.state.active = at;
+        self.edit_mask = false;
     }
 
     pub fn add_layer(&mut self) {
         self.checkpoint("Add layer");
-        // The first "Layer N" not already taken.
-        let name = (1..).map(|n| format!("Layer {n}")).find(|name| self.state.layers.iter().all(|l| l.name != *name)).unwrap();
-        let layer = self.fresh_layer(name);
-        let at = (self.state.active + 1).min(self.state.layers.len());
-        self.state.layers.insert(at, layer);
-        self.state.active = at;
+        let layer = self.fresh_layer(self.free_name("Layer"));
+        self.insert_layer(layer);
     }
 
+    /// Put the active layer, or group, in a new group of its own.
+    pub fn group_layer(&mut self) -> bool {
+        let top = self.state.active.min(self.state.layers.len() - 1);
+        let start = self.state.unit_start(top);
+        if self.state.layers[start..=top].iter().any(|l| l.depth >= MAX_DEPTH) {
+            return false;
+        }
+        self.checkpoint("Group");
+        let mut group = self.fresh_layer(self.free_name("Group"));
+        group.group = Some(Group::default());
+        group.depth = self.state.layers[top].depth;
+        for layer in &mut self.state.layers[start..=top] {
+            layer.depth += 1;
+        }
+        self.state.layers.insert(top + 1, group);
+        self.damage_all();
+        true
+    }
+
+    /// The group that ungrouping would take apart: the active one, or
+    /// the one the active layer is in.
+    pub fn group_to_dissolve(&self) -> Option<usize> {
+        let at = self.state.active.min(self.state.layers.len() - 1);
+        if self.state.layers[at].group.is_some() { Some(at) } else { self.state.parent(at) }
+    }
+
+    /// Take a group apart, leaving its layers where they are.
+    pub fn ungroup(&mut self) -> bool {
+        let Some(group) = self.group_to_dissolve() else { return false };
+        self.checkpoint("Ungroup");
+        let start = self.state.unit_start(group);
+        for layer in &mut self.state.layers[start..group] {
+            layer.depth -= 1;
+        }
+        self.state.layers.remove(group);
+        if self.state.layers.is_empty() {
+            let layer = self.fresh_layer("Layer 1".to_owned());
+            self.state.layers.push(layer);
+        }
+        if self.state.active >= group {
+            self.state.active = self.state.active.saturating_sub(1);
+        }
+        self.state.tidy();
+        self.edit_mask = false;
+        self.damage_all();
+        true
+    }
+
+    /// Copy the active layer, or the active group with all that is in it.
     pub fn duplicate_layer(&mut self) {
         self.checkpoint("Duplicate layer");
-        let mut copy = self.active_layer().clone();
-        copy.id = self.next_layer_id;
-        self.next_layer_id += 1;
-        copy.name = format!("{} copy", copy.name);
-        let at = self.state.active + 1;
-        self.state.layers.insert(at, copy);
-        self.state.active = at;
+        let top = self.state.active.min(self.state.layers.len() - 1);
+        let start = self.state.unit_start(top);
+        let mut copies = self.state.layers[start..=top].to_vec();
+        for copy in &mut copies {
+            copy.id = self.next_layer_id;
+            self.next_layer_id += 1;
+        }
+        let last = copies.len() - 1;
+        copies[last].name = format!("{} copy", copies[last].name);
+        self.state.layers.splice(top + 1..top + 1, copies);
+        self.state.active = top + 1 + last;
         self.damage_all();
     }
 
+    /// Whether the active row can go without taking every row with it.
+    pub fn can_delete_layer(&self) -> bool {
+        let top = self.state.active.min(self.state.layers.len() - 1);
+        top - self.state.unit_start(top) + 1 < self.state.layers.len()
+    }
+
+    /// Remove the active layer, or the active group and all that is in it.
     pub fn delete_layer(&mut self) {
-        if self.state.layers.len() <= 1 {
+        if !self.can_delete_layer() {
             return;
         }
         self.checkpoint("Delete layer");
-        self.state.layers.remove(self.state.active);
-        self.state.active = self.state.active.saturating_sub(1).min(self.state.layers.len() - 1);
+        let top = self.state.active.min(self.state.layers.len() - 1);
+        let start = self.state.unit_start(top);
+        self.state.layers.drain(start..=top);
+        self.state.active = start.saturating_sub(1).min(self.state.layers.len() - 1);
+        self.edit_mask = false;
         self.damage_all();
+    }
+
+    /// What moving the active row one place up (`+1`) or down (`-1`)
+    /// comes to. Rows move with all they hold, and go into and out of
+    /// groups on the way.
+    fn layer_move(&self, delta: i32) -> Option<LayerMove> {
+        let layers = &self.state.layers;
+        let top = self.state.active.min(layers.len() - 1);
+        let start = self.state.unit_start(top);
+        let depth = layers[top].depth;
+        let size = top - start + 1;
+        let room = layers[start..=top].iter().all(|l| l.depth < MAX_DEPTH);
+        let step = |rows, turn, deeper, unfold, active| Some(LayerMove { rows, turn, deeper, unfold, active });
+        if delta > 0 {
+            // The row above that is no deeper: the group this one is in,
+            // or the next row at its own depth.
+            let above = (top + 1..layers.len()).find(|&i| layers[i].depth <= depth)?;
+            if layers[above].depth < depth {
+                // Out through the top of its group.
+                step(start..=above, size, -1, None, above)
+            } else if layers[above].group.is_some() {
+                // In at the bottom of the group above.
+                room.then_some(())?;
+                step(start..=top, 0, 1, Some(above), top)
+            } else {
+                step(start..=above, size, 0, None, above)
+            }
+        } else {
+            match start.checked_sub(1).filter(|&i| layers[i].depth >= depth) {
+                // Out through the bottom of its group.
+                None if depth > 0 => step(start..=top, 0, -1, None, top),
+                None => None,
+                // In at the top of the group below.
+                Some(below) if layers[below].group.is_some() => {
+                    room.then_some(())?;
+                    step(below..=top, 1, 1, Some(top), top - 1)
+                }
+                Some(below) => step(below..=top, 1, 0, None, top - 1),
+            }
+        }
+    }
+
+    pub fn can_move_layer(&self, delta: i32) -> bool {
+        self.layer_move(delta).is_some()
     }
 
     /// Move the active layer up (`+1`) or down (`-1`) the stack.
     pub fn move_layer(&mut self, delta: i32) {
-        let from = self.state.active as i32;
-        let to = from + delta;
-        if to < 0 || to >= self.state.layers.len() as i32 {
-            return;
-        }
+        let Some(step) = self.layer_move(delta) else { return };
         self.checkpoint("Reorder layer");
-        self.state.layers.swap(from as usize, to as usize);
-        self.state.active = to as usize;
+        let top = self.state.active.min(self.state.layers.len() - 1);
+        let start = self.state.unit_start(top);
+        for layer in &mut self.state.layers[start..=top] {
+            layer.depth = layer.depth.saturating_add_signed(step.deeper);
+        }
+        self.state.layers[step.rows].rotate_left(step.turn);
+        self.state.active = step.active;
+        if let Some(group) = step.unfold.and_then(|g| self.state.layers[g].group.as_mut()) {
+            group.folded = false;
+        }
+        self.state.tidy();
         self.damage_all();
     }
 
+    /// What Merge Down would do with the active row, if anything: make
+    /// one layer of a group, or put a layer into the one below it.
+    pub fn can_merge_down(&self) -> bool {
+        let layers = &self.state.layers;
+        let top = self.state.active.min(layers.len() - 1);
+        layers[top].group.is_some() || (top > 0 && layers[top - 1].group.is_none() && layers[top - 1].depth == layers[top].depth)
+    }
+
     pub fn merge_down(&mut self) {
-        let top = self.state.active;
-        if top == 0 {
+        if !self.can_merge_down() {
+            return;
+        }
+        let top = self.state.active.min(self.state.layers.len() - 1);
+        self.edit_mask = false;
+        if self.state.layers[top].group.is_some() {
+            // The group's layers become one, which keeps what the group had.
+            self.checkpoint("Merge group");
+            let start = self.state.unit_start(top);
+            let pixels = composite::flatten_rows(Source { state: &self.state, overlay: None }, start, top);
+            let group = &mut self.state.layers[top];
+            group.group = None;
+            group.pixels = pixels;
+            self.state.layers.drain(start..top);
+            self.state.active = start;
+            self.damage_all();
             return;
         }
         self.checkpoint("Merge down");
         let upper = self.state.layers.remove(top);
         let lower = &mut self.state.layers[top - 1];
+        // Masks are worked into the paint first: the two layers' paint
+        // becomes one, which neither mask would suit.
+        if let Some(mask) = lower.mask.take().filter(|m| m.on) {
+            lower.pixels = masked(&lower.pixels, &mask.pixels);
+        }
+        let from = match upper.mask_on() {
+            Some(mask) => masked(&upper.pixels, mask),
+            None => upper.pixels,
+        };
         let op = upper.opacity.min(1.0);
-        for ty in 0..upper.pixels.tiles_high() {
-            for tx in 0..upper.pixels.tiles_wide() {
-                let Some(src) = upper.pixels.tile(tx, ty) else { continue };
+        for ty in 0..from.tiles_high() {
+            for tx in 0..from.tiles_wide() {
+                let Some(src) = from.tile(tx, ty) else { continue };
                 let dst = lower.pixels.tile_mut(tx, ty);
                 for (d, s) in dst.iter_mut().zip(src.iter()) {
                     if s[3] != 0 {
@@ -596,37 +1023,124 @@ impl Document {
         self.damage_all();
     }
 
-    /// Empty the active layer, or just the selected part of it.
+    // ----- masks --------------------------------------------------------
+
+    /// Give the active layer a mask: one that shows only what is selected,
+    /// or all of the layer when nothing is. Edits then go to the mask.
+    pub fn add_mask(&mut self) -> bool {
+        if self.active_layer().mask.is_some() {
+            return false;
+        }
+        self.checkpoint("Add mask");
+        let (w, h) = (self.state.width, self.state.height);
+        let mut pixels = TileLayer::new(w, h);
+        match &self.state.selection {
+            Some(sel) => {
+                pixels.fill(Rgba::BLACK.to_px());
+                selection::fill(&mut pixels, sel, Rgba::WHITE, false);
+            }
+            None => pixels.fill(Rgba::WHITE.to_px()),
+        }
+        self.active_layer_mut().mask = Some(LayerMask { pixels, on: true });
+        self.edit_mask = true;
+        self.damage_all();
+        true
+    }
+
+    /// Throw the active layer's mask away: all of the layer shows again.
+    pub fn delete_mask(&mut self) -> bool {
+        if self.active_layer().mask.is_none() {
+            return false;
+        }
+        self.checkpoint("Delete mask");
+        self.active_layer_mut().mask = None;
+        self.edit_mask = false;
+        self.damage_all();
+        true
+    }
+
+    /// Whether the active layer's mask can be worked into its paint: a
+    /// group has no paint of its own.
+    pub fn can_apply_mask(&self) -> bool {
+        self.active_layer().mask.is_some() && self.active_layer().group.is_none()
+    }
+
+    /// Remove from the active layer what its mask hides, and the mask.
+    pub fn apply_mask(&mut self) -> bool {
+        if !self.can_apply_mask() {
+            return false;
+        }
+        self.checkpoint("Apply mask");
+        let layer = self.active_layer_mut();
+        if let Some(mask) = layer.mask.take() {
+            layer.pixels = masked(&layer.pixels, &mask.pixels);
+        }
+        self.edit_mask = false;
+        self.damage_all();
+        true
+    }
+
+    /// Switch the active layer's mask off, or on again.
+    pub fn toggle_mask(&mut self) -> bool {
+        if self.active_layer().mask.is_none() {
+            return false;
+        }
+        let on = self.active_layer().mask.as_ref().is_some_and(|m| m.on);
+        self.checkpoint(if on { "Mask off" } else { "Mask on" });
+        if let Some(mask) = &mut self.active_layer_mut().mask {
+            mask.on = !on;
+        }
+        self.damage_all();
+        true
+    }
+
+    /// Select what the active layer's mask lets show.
+    pub fn select_mask(&mut self) -> bool {
+        let Some(mask) = &self.active_layer().mask else { return false };
+        let pixels = &mask.pixels;
+        let area = Selection::from_fn(self.state.width, self.state.height, self.bounds(), |x, y| {
+            (mask_cover(pixels.get(x, y)) * 255.0 + 0.5) as u8
+        });
+        self.set_selection(Some(area), "Select from mask")
+    }
+
+    /// Empty the picture being edited, or just the selected part of it.
     pub fn clear_layer(&mut self) {
+        if !self.paintable() {
+            return;
+        }
         self.checkpoint(if self.state.selection.is_some() { "Clear selection" } else { "Clear layer" });
         match self.state.selection.clone() {
             Some(sel) => {
-                let changed = selection::erase(&mut self.active_layer_mut().pixels, &sel);
+                let changed = selection::erase(self.target_mut(), &sel);
                 self.damage(changed);
             }
             None => {
-                self.active_layer_mut().pixels.clear();
+                self.target_mut().clear();
                 self.damage_all();
             }
         }
     }
 
-    /// Fill the active layer, or just the selected part of it, with a
-    /// colour given in sRGB.
+    /// Fill the picture being edited, or just the selected part of it,
+    /// with a colour given in sRGB.
     pub fn fill_layer(&mut self, color: Rgba) {
+        if !self.paintable() {
+            return;
+        }
         self.checkpoint(if self.state.selection.is_some() { "Fill selection" } else { "Fill layer" });
         let color = self.state.space.color_from_srgb(color);
-        let lock = self.active_layer().alpha_lock;
+        let lock = self.target_lock();
         if let Some(sel) = self.state.selection.clone() {
-            let changed = selection::fill(&mut self.active_layer_mut().pixels, &sel, color, lock);
+            let changed = selection::fill(self.target_mut(), &sel, color, lock);
             self.damage(changed);
             return;
         }
-        let layer = self.active_layer_mut();
+        let pixels = self.target_mut();
         if lock {
             let src = color.premul(1.0);
-            let b = layer.pixels.bounds();
-            layer.pixels.for_each_tile_mut(b, |t, _| {
+            let b = pixels.bounds();
+            pixels.for_each_tile_mut(b, |t, _| {
                 for p in t.iter_mut() {
                     if p[3] != 0 {
                         *p = f_to_px(blend(px_to_f(*p), src, BlendMode::Normal, true));
@@ -634,23 +1148,32 @@ impl Document {
                 }
             });
         } else {
-            layer.pixels.fill(color.to_px());
+            pixels.fill(color.to_px());
         }
         self.damage_all();
     }
 
-    /// Give a layer new pixels as one undo step. False, and no step, if
+    /// Give a picture new pixels as one undo step. False, and no step, if
     /// they are the ones it has.
-    pub fn replace_layer_pixels(&mut self, index: usize, label: &str, pixels: TileLayer) -> bool {
-        let Some(layer) = self.state.layers.get(index) else { return false };
-        let changed = pixels.diff_rect(&layer.pixels);
+    pub fn replace_pixels_of(&mut self, target: Target, label: &str, pixels: TileLayer) -> bool {
+        let Some(picture) = self.picture(target) else { return false };
+        let changed = pixels.diff_rect(picture);
         if changed.is_empty() {
             return false;
         }
         self.checkpoint(label);
-        self.state.layers[index].pixels = pixels;
+        if let Some(picture) = self.picture_mut(target) {
+            *picture = pixels;
+        }
         self.damage(changed);
         true
+    }
+
+    /// What an adjustment or filter starts from when it works on a
+    /// picture: a mask counts as white where nothing is painted on it.
+    pub fn effect_source(&self, target: Target) -> Option<TileLayer> {
+        let picture = self.picture(target)?;
+        Some(if target.mask { mask_on_white(picture) } else { picture.clone() })
     }
 
     /// Every place a stroke painted on this image goes.
@@ -658,13 +1181,16 @@ impl Document {
         self.symmetry.arms(self.state.width, self.state.height)
     }
 
-    /// Work an adjustment or filter on the active layer, or the selected
-    /// part of it. False if there was nothing there to change.
+    /// Work an adjustment or filter on the picture being edited, or the
+    /// selected part of it. False if there was nothing there to change.
     pub fn apply_effect(&mut self, effect: &Effect) -> bool {
-        let index = self.state.active.min(self.state.layers.len() - 1);
-        let layer = &self.state.layers[index];
-        let pixels = effect.apply_for(&layer.pixels, self.state.selection.as_deref(), layer.alpha_lock);
-        self.replace_layer_pixels(index, effect.name(), pixels)
+        if !self.paintable() {
+            return false;
+        }
+        let target = self.active_target();
+        let Some(source) = self.effect_source(target) else { return false };
+        let pixels = effect.apply_for(&source, self.state.selection.as_deref(), self.target_lock());
+        self.replace_pixels_of(target, effect.name(), pixels)
     }
 
     pub fn flatten(&mut self) {
@@ -674,6 +1200,7 @@ impl Document {
         layer.pixels = pixels;
         self.state.layers = vec![layer];
         self.state.active = 0;
+        self.edit_mask = false;
         self.damage_all();
     }
 
@@ -742,10 +1269,13 @@ impl Document {
         self.set_selection(Some(area), "Select layer contents")
     }
 
-    /// The selected pixels of the active layer (all of it without a
-    /// selection), cut down to what is actually painted.
+    /// The selected pixels of the picture being edited (all of it without
+    /// a selection), cut down to what is actually painted.
     pub fn copy(&self) -> Option<Clip> {
-        let layer = &self.active_layer().pixels;
+        if !self.paintable() {
+            return None;
+        }
+        let layer = self.target();
         let lifted = match &self.state.selection {
             Some(sel) => selection::extract(layer, sel),
             None => layer.clone(),
@@ -757,17 +1287,17 @@ impl Document {
         Some(Clip { pixels: lifted.shifted(b.width(), b.height(), -b.x0, -b.y0), origin: [b.x0, b.y0], space: self.state.space.clone() })
     }
 
-    /// Like [`Self::copy`], and remove the pixels from the layer.
+    /// Like [`Self::copy`], and remove the pixels from the picture.
     pub fn cut(&mut self) -> Option<Clip> {
         let clip = self.copy()?;
         self.checkpoint("Cut");
         match self.state.selection.clone() {
             Some(sel) => {
-                let changed = selection::erase(&mut self.active_layer_mut().pixels, &sel);
+                let changed = selection::erase(self.target_mut(), &sel);
                 self.damage(changed);
             }
             None => {
-                self.active_layer_mut().pixels.clear();
+                self.target_mut().clear();
                 self.damage_all();
             }
         }
@@ -794,9 +1324,7 @@ impl Document {
             Some(convert) => convert.layer(&clip.pixels).shifted(w, h, x, y),
             None => clip.pixels.shifted(w, h, x, y),
         };
-        let at = (self.state.active + 1).min(self.state.layers.len());
-        self.state.layers.insert(at, layer);
-        self.state.active = at;
+        self.insert_layer(layer);
         // The new layer is what gets moved next, all of it.
         self.state.selection = None;
         self.damage(IRect::new(x, y, x + cw, y + ch));
@@ -809,6 +1337,9 @@ impl Document {
     fn replace_pixels(&mut self, w: i32, h: i32, f: impl Fn(&TileLayer) -> TileLayer, g: impl Fn(&Selection) -> Selection) {
         for layer in &mut self.state.layers {
             layer.pixels = f(&layer.pixels);
+            if let Some(mask) = &mut layer.mask {
+                mask.pixels = f(&mask.pixels);
+            }
         }
         self.state.selection = self.state.selection.take().map(|s| g(&s)).filter(|s| !s.is_empty()).map(Arc::new);
         if (w, h) != (self.state.width, self.state.height) {
@@ -919,10 +1450,10 @@ impl Document {
     pub fn memory_bytes(&self) -> usize {
         // Tiles shared between layers (or within a filled one) count once.
         let mut seen = std::collections::HashSet::new();
-        for l in &self.state.layers {
-            for ty in 0..l.pixels.tiles_high() {
-                for tx in 0..l.pixels.tiles_wide() {
-                    if let Some(tile) = l.pixels.tile_arc(tx, ty) {
+        for pixels in self.state.layers.iter().flat_map(|l| std::iter::once(&l.pixels).chain(l.mask.as_ref().map(|m| &m.pixels))) {
+            for ty in 0..pixels.tiles_high() {
+                for tx in 0..pixels.tiles_wide() {
+                    if let Some(tile) = pixels.tile_arc(tx, ty) {
                         seen.insert(std::sync::Arc::as_ptr(tile));
                     }
                 }
@@ -1265,8 +1796,10 @@ mod tests {
         assert_eq!(d.state.active, 2);
         d.move_layer(-1);
         assert_eq!(d.state.active, 1);
-        d.move_layer(-5); // out of range: ignored
-        assert_eq!(d.state.active, 1);
+        d.move_layer(-1);
+        d.move_layer(-1); // nowhere further down to go: ignored
+        assert_eq!((d.state.active, d.can_move_layer(-1), d.can_move_layer(1)), (0, false, true));
+        d.move_layer(1);
         d.state.active = 2;
         d.merge_down();
         assert_eq!(d.state.layers.len(), 2);
@@ -1279,6 +1812,229 @@ mod tests {
         assert_eq!(d.state.layers.len(), 1);
         d.flatten();
         assert_eq!(d.state.layers.len(), 1);
+    }
+
+    /// The rows of the layer list, bottom first, as "name" and depth.
+    fn rows(d: &Document) -> Vec<(String, u8)> {
+        d.state.layers.iter().map(|l| (l.name.clone(), l.depth)).collect()
+    }
+
+    fn row(name: &str, depth: u8) -> (String, u8) {
+        (name.to_owned(), depth)
+    }
+
+    #[test]
+    fn groups_hold_layers_which_go_in_and_out() {
+        let mut d = Document::new(1, "x", 64, 64, Some(Rgba::WHITE));
+        d.add_layer();
+        d.state.active = 1;
+        assert!(d.group_layer());
+        assert_eq!(rows(&d), [row("Background", 0), row("Layer 1", 1), row("Group 1", 0), row("Layer 2", 0)]);
+        assert_eq!((d.state.active, d.state.parent(1), d.state.unit_start(2)), (1, Some(2), 1));
+        // Down and out of the group, and back in at the bottom of it.
+        d.move_layer(-1);
+        assert_eq!((rows(&d)[1].clone(), d.state.active), (row("Layer 1", 0), 1));
+        d.move_layer(-1);
+        assert_eq!(rows(&d), [row("Layer 1", 0), row("Background", 0), row("Group 1", 0), row("Layer 2", 0)]);
+        d.move_layer(1);
+        d.move_layer(1);
+        assert_eq!(rows(&d), [row("Background", 0), row("Layer 1", 1), row("Group 1", 0), row("Layer 2", 0)]);
+        // Up and out through the top, on over the layer above, and back.
+        d.move_layer(1);
+        assert_eq!((rows(&d), d.state.active), (vec![row("Background", 0), row("Group 1", 0), row("Layer 1", 0), row("Layer 2", 0)], 2));
+        d.move_layer(1);
+        assert_eq!((d.state.active, d.can_move_layer(1)), (3, false));
+        d.move_layer(-1);
+        d.move_layer(-1);
+        assert_eq!((rows(&d), d.state.active), (vec![row("Background", 0), row("Layer 1", 1), row("Group 1", 0), row("Layer 2", 0)], 1));
+        // The layer above comes down into the group, on top.
+        d.state.active = 3;
+        d.move_layer(-1);
+        assert_eq!((rows(&d), d.state.active), (vec![row("Background", 0), row("Layer 1", 1), row("Layer 2", 1), row("Group 1", 0)], 2));
+        // A new layer made on the group goes into it; one made on a layer goes above that.
+        d.state.active = 3;
+        d.add_layer();
+        assert_eq!((rows(&d)[3].clone(), d.state.active), (row("Layer 3", 1), 3));
+        // A group moves, is copied and goes with all it holds.
+        d.state.active = 4;
+        d.move_layer(-1);
+        assert_eq!(rows(&d).last(), Some(&row("Background", 0)));
+        assert_eq!((d.state.active, d.state.unit_start(3)), (3, 0));
+        d.duplicate_layer();
+        assert_eq!(d.state.layers.len(), 9);
+        assert_eq!((rows(&d)[7].clone(), d.state.unit_start(7), d.state.active), (row("Group 1 copy", 0), 4, 7));
+        let ids: std::collections::HashSet<u64> = d.state.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 9, "every copy is a layer of its own");
+        // A group within a group, as deep as groups go and no deeper.
+        d.state.active = 5;
+        let mut made = 0;
+        while d.group_layer() {
+            made += 1;
+        }
+        assert_eq!((d.state.layers[5].depth, made), (MAX_DEPTH, MAX_DEPTH - 1));
+        for _ in 0..made {
+            assert!(d.ungroup());
+        }
+        assert_eq!((d.state.layers.len(), d.state.layers.iter().map(|l| l.depth).max()), (9, Some(1)));
+        d.state.active = 3;
+        d.delete_layer();
+        assert_eq!(rows(&d), [row("Layer 1", 1), row("Layer 2", 1), row("Layer 3", 1), row("Group 1 copy", 0), row("Background", 0)]);
+        // Taking a group apart leaves its layers; every step undoes.
+        d.state.active = 3;
+        assert!(d.ungroup());
+        assert!(d.state.layers.iter().all(|l| l.depth == 0 && l.group.is_none()));
+        assert!(!d.ungroup());
+        while d.undo() {}
+        assert_eq!(rows(&d), [row("Background", 0), row("Layer 1", 0)]);
+    }
+
+    #[test]
+    fn groups_show_as_their_layers_would() {
+        let mut d = Document::new(1, "x", 64, 64, Some(Rgba::rgb(0.5, 0.5, 0.5)));
+        d.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 32, 64), red().to_px());
+        d.active_layer_mut().blend = BlendMode::Multiply;
+        d.add_layer();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 64, 32), Rgba::rgb(0.0, 0.0, 1.0).to_px());
+        let look =
+            |d: &Document| [(8, 8), (8, 48), (48, 8), (48, 48)].map(|(x, y)| sample_merged(d.source(), x, y).map(|v| (v * 1000.0).round()));
+        let loose = look(&d);
+        assert_eq!(loose[1], [500.0, 0.0, 0.0, 1000.0], "red multiplied onto grey");
+        // Grouping changes nothing to see: the layers still meet what is below.
+        d.state.active = 1;
+        assert!(d.group_layer());
+        d.state.active = 3;
+        d.move_layer(-1);
+        assert_eq!(rows(&d), [row("Background", 0), row("Layer 1", 1), row("Layer 2", 1), row("Group 1", 0)]);
+        assert_eq!(look(&d), loose);
+        // Isolated, the red has nothing to multiply with and is plain red.
+        d.state.active = 3;
+        d.active_layer_mut().group = Some(Group { isolate: true, folded: false });
+        assert_eq!(look(&d)[1], [1000.0, 0.0, 0.0, 1000.0]);
+        // At half strength the group fades as one picture: blue over red
+        // stays blue, where two half-clear layers would let red through.
+        d.active_layer_mut().group = Some(Group::default());
+        d.active_layer_mut().opacity = 0.5;
+        assert_eq!(look(&d)[0], [250.0, 250.0, 750.0, 1000.0]);
+        assert_eq!(look(&d)[3], [500.0, 500.0, 500.0, 1000.0], "nothing of the group here");
+        // Hidden, none of it shows, whatever its layers say.
+        d.active_layer_mut().visible = false;
+        assert!(d.state.layers[1].visible && !d.state.shown(1));
+        assert_eq!(look(&d)[0], [500.0, 500.0, 500.0, 1000.0]);
+        d.active_layer_mut().visible = true;
+        // Flattening, and making the group one layer, keep the look.
+        let before = look(&d);
+        d.merge_down();
+        assert_eq!((rows(&d), d.state.active), (vec![row("Background", 0), row("Group 1", 0)], 1));
+        assert!(d.active_layer().group.is_none() && d.active_layer().opacity == 0.5);
+        assert_eq!(look(&d), before);
+        d.flatten();
+        assert_eq!(look(&d), before);
+    }
+
+    #[test]
+    fn masks_hide_without_removing() {
+        let mut d = Document::new(1, "x", 128, 64, Some(Rgba::WHITE));
+        d.active_layer_mut().pixels.fill(red().to_px());
+        let look = |d: &Document, x, y| sample_merged(d.source(), x, y).map(|v| (v * 1000.0).round());
+        let (white, pink, full) = ([1000.0; 4], [1000.0, 500.0, 500.0, 1000.0], [1000.0, 0.0, 0.0, 1000.0]);
+        assert!(d.add_mask() && d.editing_mask() && !d.add_mask());
+        assert_eq!(look(&d, 10, 10), full, "a new mask shows everything");
+        // A stroke on the mask: black hides, and shows before it is finished.
+        d.begin_stroke(StrokeMode::Paint(BlendMode::Normal), 1.0, "paint");
+        d.overlay.as_mut().unwrap().buf.fill_rect(IRect::new(0, 0, 64, 64), Rgba::BLACK.to_px());
+        assert_eq!((look(&d, 10, 10), look(&d, 100, 10)), (white, full));
+        d.end_stroke(IRect::new(0, 0, 64, 64));
+        assert_eq!((look(&d, 10, 10), look(&d, 100, 10)), (white, full));
+        assert_eq!(d.active_layer().pixels.get(10, 10), red().to_px(), "the paint is still there");
+        // Grey hides half; rubbing the mask out shows the layer again.
+        d.begin_stroke(StrokeMode::Paint(BlendMode::Normal), 1.0, "paint");
+        d.overlay.as_mut().unwrap().buf.fill_rect(IRect::new(64, 0, 128, 64), Rgba::rgb(0.5, 0.5, 0.5).to_px());
+        d.end_stroke(IRect::new(64, 0, 128, 64));
+        assert_eq!(look(&d, 100, 10), pink);
+        d.begin_stroke(StrokeMode::Erase, 1.0, "erase");
+        d.overlay.as_mut().unwrap().buf.fill_rect(IRect::new(0, 0, 32, 64), Rgba::BLACK.to_px());
+        d.end_stroke(IRect::new(0, 0, 32, 64));
+        assert_eq!((look(&d, 10, 10), look(&d, 40, 10)), (full, white));
+        // The whole image, flattened, agrees with a pixel looked up.
+        let flat = composite::flatten_to_layer(d.source());
+        for x in [10, 40, 100] {
+            assert_eq!(flat.get_f(x, 10).map(|v| (v * 1000.0).round()), look(&d, x, 10));
+        }
+        // Inverting a mask turns it round even where nothing was painted on it.
+        assert!(d.apply_effect(&Effect::Invert));
+        assert_eq!((look(&d, 10, 10), look(&d, 40, 10), look(&d, 100, 10)), (white, full, pink));
+        assert!(d.undo());
+        // Selecting from the mask gives what shows; switched off, the mask does nothing.
+        assert!(d.select_mask());
+        assert_eq!([10, 40, 100].map(|x| d.selection().unwrap().get(x, 10)), [255, 0, 128]);
+        d.deselect();
+        assert!(d.toggle_mask());
+        assert_eq!(look(&d, 40, 10), full);
+        assert!(d.toggle_mask());
+        // Edits go to the paint again once the layer is what is edited.
+        d.edit_mask = false;
+        d.fill_layer(Rgba::rgb(0.0, 0.0, 1.0));
+        assert_eq!((look(&d, 10, 10), look(&d, 40, 10)), ([0.0, 0.0, 1000.0, 1000.0], white));
+        // The canvas turned on its side takes the mask along.
+        d.rotate_quarter(true);
+        assert_eq!(
+            (look(&d, 10, 10), look(&d, 10, 40), look(&d, 10, 100)),
+            ([0.0, 0.0, 1000.0, 1000.0], white, [500.0, 500.0, 1000.0, 1000.0])
+        );
+        d.rotate_quarter(false);
+        // Applied, the mask is gone and so is the paint it hid.
+        assert!(d.apply_mask() && d.active_layer().mask.is_none());
+        assert_eq!((d.active_layer().pixels.get(40, 10), look(&d, 40, 10)), (PX_ZERO, white));
+        assert_eq!(d.active_layer().pixels.get(100, 10)[3], 32768);
+        assert!(!d.apply_mask() && !d.delete_mask() && !d.toggle_mask() && !d.select_mask());
+        // A mask made with something selected shows just that.
+        d.select(Selection::from_rect(128, 64, IRect::new(0, 0, 16, 64)), SelectOp::Replace, "select");
+        assert!(d.add_mask());
+        d.deselect();
+        assert_eq!((look(&d, 10, 10), look(&d, 20, 10)), ([0.0, 0.0, 1000.0, 1000.0], white));
+        assert!(d.delete_mask());
+        assert_eq!(look(&d, 20, 10), [0.0, 0.0, 1000.0, 1000.0]);
+    }
+
+    #[test]
+    fn groups_take_masks_and_merging_works_masks_in() {
+        let mut d = Document::new(1, "x", 64, 64, Some(Rgba::WHITE));
+        d.active_layer_mut().pixels.fill(red().to_px());
+        d.add_layer();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 64, 32), Rgba::BLACK.to_px());
+        let look = |d: &Document, x, y| sample_merged(d.source(), x, y).map(|v| (v * 1000.0).round());
+        // A group cannot be painted on, but its mask can: it hides all the group holds.
+        d.state.active = 1;
+        d.group_layer();
+        d.state.active = 3;
+        d.move_layer(-1);
+        d.state.active = 3;
+        assert!(d.active_layer().group.is_some() && !d.paintable());
+        let depth = d.undo_depth();
+        d.fill_layer(Rgba::BLACK);
+        d.clear_layer();
+        assert!(d.copy().is_none() && !d.apply_effect(&Effect::Invert));
+        assert_eq!(d.undo_depth(), depth, "nothing happens to a group that has no picture");
+        d.select(Selection::from_rect(64, 64, IRect::new(0, 0, 32, 64)), SelectOp::Replace, "select");
+        assert!(d.add_mask() && d.paintable() && !d.can_apply_mask());
+        d.deselect();
+        assert_eq!([(8, 8), (8, 48), (48, 8), (48, 48)].map(|(x, y)| look(&d, x, y)[1]), [0.0, 0.0, 1000.0, 1000.0]);
+        assert_eq!(look(&d, 8, 48), [1000.0, 0.0, 0.0, 1000.0]);
+        // One layer made of the group keeps the mask.
+        d.merge_down();
+        assert!(d.active_layer().mask.is_some() && d.active_layer().group.is_none());
+        assert_eq!(
+            [(8, 8), (8, 48), (48, 8)].map(|(x, y)| look(&d, x, y)),
+            [[0.0, 0.0, 0.0, 1000.0], [1000.0, 0.0, 0.0, 1000.0], [1000.0; 4]]
+        );
+        // Merged into the layer below, what the mask hid is gone for good.
+        assert!(d.can_merge_down());
+        d.merge_down();
+        assert_eq!((d.state.layers.len(), d.active_layer().mask.is_none()), (1, true));
+        assert_eq!(
+            [(8, 8), (8, 48), (48, 8)].map(|(x, y)| look(&d, x, y)),
+            [[0.0, 0.0, 0.0, 1000.0], [1000.0, 0.0, 0.0, 1000.0], [1000.0; 4]]
+        );
     }
 
     #[test]

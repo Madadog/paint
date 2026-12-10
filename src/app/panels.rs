@@ -9,6 +9,7 @@ use crate::brush::{Brush, EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, Rotation, 
 use crate::color::Rgba;
 use crate::colorspace::ColorSpace;
 use crate::composite::flatten_rgba8;
+use crate::document::{Document, LayerMask, mask_cover};
 use crate::filters::EffectKind;
 use crate::gradient::{self, Fade, Mix, Ramp, Stop};
 use crate::keymap::Action;
@@ -16,7 +17,7 @@ use crate::palette::Palette;
 use crate::selection::SelectOp;
 use crate::symmetry::{MAX_COUNT, SymmetryKind};
 use crate::tools::Tool;
-use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Vec2, vec2};
+use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Stroke, Vec2, vec2};
 
 /// Size of a preset thumbnail in points.
 const THUMB: Vec2 = vec2(124.0, 44.0);
@@ -126,6 +127,62 @@ pub(super) fn gradient_strip(ui: &mut egui::Ui, stops: &[Stop], mix: Mix, size: 
     response
 }
 
+/// What can be done with a document's active row of the layer list.
+#[derive(Clone, Copy, Default)]
+struct LayerRow {
+    group: bool,
+    /// It is a group or in one: there is something to ungroup.
+    grouped: bool,
+    can_delete: bool,
+    can_merge: bool,
+    can_up: bool,
+    can_down: bool,
+    mask: bool,
+    mask_on: bool,
+    editing_mask: bool,
+    can_apply_mask: bool,
+}
+
+impl LayerRow {
+    fn of(doc: &Document) -> Self {
+        let layer = doc.active_layer();
+        Self {
+            group: layer.group.is_some(),
+            grouped: doc.group_to_dissolve().is_some(),
+            can_delete: doc.can_delete_layer(),
+            can_merge: doc.can_merge_down(),
+            can_up: doc.can_move_layer(1),
+            can_down: doc.can_move_layer(-1),
+            mask: layer.mask.is_some(),
+            mask_on: layer.mask.as_ref().is_some_and(|m| m.on),
+            editing_mask: doc.editing_mask(),
+            can_apply_mask: doc.can_apply_mask(),
+        }
+    }
+}
+
+/// The menu entries about the active layer's mask.
+fn mask_items<'a>(ui: &mut egui::Ui, row: LayerRow, has_doc: bool, key: &dyn Fn(Action) -> &'a str, cmds: &mut Vec<Cmd>) {
+    if item(ui, has_doc && !row.mask, "Add Mask", key(Action::MaskAdd)) {
+        cmds.push(Cmd::MaskAdd);
+    }
+    if item(ui, row.mask && !row.group, if row.editing_mask { "Paint on the Layer" } else { "Paint on the Mask" }, key(Action::MaskEdit)) {
+        cmds.push(Cmd::MaskEdit(!row.editing_mask));
+    }
+    if item(ui, row.mask, if row.mask_on || !row.mask { "Switch Mask Off" } else { "Switch Mask On" }, key(Action::MaskToggle)) {
+        cmds.push(Cmd::MaskToggle);
+    }
+    if item(ui, row.mask, "Select From Mask", "") {
+        cmds.push(Cmd::MaskSelect);
+    }
+    if item(ui, row.can_apply_mask, "Apply Mask", "") {
+        cmds.push(Cmd::MaskApply);
+    }
+    if item(ui, row.mask, "Delete Mask", "") {
+        cmds.push(Cmd::MaskDelete);
+    }
+}
+
 fn item(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
     let button = egui::Button::new(text).shortcut_text(shortcut);
     let clicked = ui.add_enabled(enabled, button).clicked();
@@ -172,7 +229,7 @@ impl App {
             None => (None, None),
         };
         let layers = self.active_doc().map_or(0, |d| d.state.layers.len());
-        let active_layer = self.active_doc().map_or(0, |d| d.state.active);
+        let row = self.active_doc().map(LayerRow::of).unwrap_or_default();
         let selected = self.active_doc().is_some_and(|d| d.selection().is_some());
         let view_list: Vec<(u64, String, bool)> = self
             .views
@@ -321,19 +378,28 @@ impl App {
                     if item(ui, has_doc, "Duplicate Layer", key(Action::LayerDuplicate)) {
                         cmds.push(Cmd::LayerDuplicate);
                     }
-                    if item(ui, layers > 1, "Delete Layer", key(Action::LayerDelete)) {
+                    if item(ui, row.can_delete, "Delete Layer", key(Action::LayerDelete)) {
                         cmds.push(Cmd::LayerDelete);
                     }
                     ui.separator();
-                    if item(ui, active_layer > 0, "Merge Down", key(Action::LayerMergeDown)) {
+                    if item(ui, has_doc, "Group", key(Action::LayerGroup)) {
+                        cmds.push(Cmd::LayerGroup);
+                    }
+                    if item(ui, row.grouped, "Ungroup", key(Action::LayerUngroup)) {
+                        cmds.push(Cmd::LayerUngroup);
+                    }
+                    ui.separator();
+                    if item(ui, row.can_merge, if row.group { "Merge Group" } else { "Merge Down" }, key(Action::LayerMergeDown)) {
                         cmds.push(Cmd::LayerMergeDown);
                     }
-                    if item(ui, active_layer + 1 < layers, "Move Up", key(Action::LayerUp)) {
+                    if item(ui, row.can_up, "Move Up", key(Action::LayerUp)) {
                         cmds.push(Cmd::LayerMove(1));
                     }
-                    if item(ui, active_layer > 0, "Move Down", key(Action::LayerDown)) {
+                    if item(ui, row.can_down, "Move Down", key(Action::LayerDown)) {
                         cmds.push(Cmd::LayerMove(-1));
                     }
+                    ui.separator();
+                    mask_items(ui, row, has_doc, &key, &mut cmds);
                 });
                 ui.menu_button("Select", |ui| {
                     if item(ui, has_doc, "All", key(Action::SelectAll)) {
@@ -666,7 +732,12 @@ impl App {
                             ui.separator();
                         }
                         let layer = d.active_layer();
-                        ui.label(format!("{}{}", layer.name, if layer.alpha_lock { "  (alpha locked)" } else { "" }));
+                        let note = match (d.editing_mask(), layer.alpha_lock) {
+                            (true, _) => "  (its mask)",
+                            (false, true) => "  (alpha locked)",
+                            (false, false) => "",
+                        };
+                        ui.label(format!("{}{note}", layer.name));
                         ui.separator();
                         let space = ui
                             .add(egui::Label::new(d.state.space.name()).sense(Sense::click()))
@@ -1339,30 +1410,26 @@ impl App {
             return;
         };
         let mut cmds = Vec::new();
+        let keys = self.keymap.labels();
+        let shortcut = |a: Action| keys.get(&a).map_or("", String::as_str);
         let doc = &mut self.docs[di].doc;
         let key = doc.id.wrapping_mul(1000).wrapping_add(doc.state.active as u64);
+        let row = LayerRow::of(doc);
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Layers").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_enabled_ui(!busy, |ui| {
-                    let n = doc.state.layers.len();
-                    let a = doc.state.active;
-                    if ui.add_enabled(a > 0, egui::Button::new("Merge")).on_hover_text("Merge into the layer below  (Ctrl+E)").clicked() {
-                        cmds.push(Cmd::LayerMergeDown);
-                    }
-                    if ui.add_enabled(a > 0, egui::Button::new("▼")).on_hover_text("Move down").clicked() {
-                        cmds.push(Cmd::LayerMove(-1));
-                    }
-                    if ui.add_enabled(a + 1 < n, egui::Button::new("▲")).on_hover_text("Move up").clicked() {
-                        cmds.push(Cmd::LayerMove(1));
-                    }
-                    if ui.add_enabled(n > 1, egui::Button::new("Del")).on_hover_text("Delete the layer").clicked() {
+                    if ui.add_enabled(row.can_delete, egui::Button::new("Del")).on_hover_text("Delete the layer").clicked() {
                         cmds.push(Cmd::LayerDelete);
                     }
                     if ui.button("Dup").on_hover_text("Duplicate the layer  (Ctrl+J)").clicked() {
                         cmds.push(Cmd::LayerDuplicate);
+                    }
+                    if ui.button("Group").on_hover_text("Put the layer in a group of its own  (Ctrl+G)").clicked() {
+                        cmds.push(Cmd::LayerGroup);
                     }
                     if ui.button("New").on_hover_text("New layer above this one  (Ctrl+Shift+N)").clicked() {
                         cmds.push(Cmd::LayerAdd);
@@ -1376,16 +1443,29 @@ impl App {
         ui.add_enabled_ui(!busy, |ui| {
             ui.spacing_mut().slider_width = 120.0;
             let layer = doc.active_layer();
-            let (mut blend, mut opacity, mut lock) = (layer.blend, layer.opacity, layer.alpha_lock);
+            let (mut blend, mut opacity, mut lock, group) = (layer.blend, layer.opacity, layer.alpha_lock, layer.group);
             ui.horizontal(|ui| {
                 if blend_combo(ui, "layer-blend", &mut blend) {
                     doc.checkpoint("Layer blend mode");
                     doc.active_layer_mut().blend = blend;
                     doc.damage_all();
                 }
-                if ui.checkbox(&mut lock, "Lock alpha").on_hover_text("Paint only where the layer already has paint").clicked() {
-                    doc.checkpoint("Lock alpha");
-                    doc.active_layer_mut().alpha_lock = lock;
+                match group {
+                    None => {
+                        if ui.checkbox(&mut lock, "Lock alpha").on_hover_text("Paint only where the layer already has paint").clicked() {
+                            doc.checkpoint("Lock alpha");
+                            doc.active_layer_mut().alpha_lock = lock;
+                        }
+                    }
+                    Some(mut g) => {
+                        let hint = "Blend the group's layers among themselves only, not with what is below the group. \
+                                    A group that is partly transparent, blended other than normally or masked always is.";
+                        if ui.checkbox(&mut g.isolate, "Isolate").on_hover_text(hint).clicked() {
+                            doc.checkpoint(if g.isolate { "Isolate group" } else { "Group not isolated" });
+                            doc.active_layer_mut().group = Some(g);
+                            doc.damage_all();
+                        }
+                    }
                 }
             });
             if percent(ui, &mut opacity, "Opacity").changed() {
@@ -1393,27 +1473,91 @@ impl App {
                 doc.active_layer_mut().opacity = opacity;
                 doc.damage_all();
             }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui.add_enabled(row.can_up, egui::Button::new("▲")).on_hover_text("Move up, into and out of groups").clicked() {
+                    cmds.push(Cmd::LayerMove(1));
+                }
+                if ui.add_enabled(row.can_down, egui::Button::new("▼")).on_hover_text("Move down, into and out of groups").clicked() {
+                    cmds.push(Cmd::LayerMove(-1));
+                }
+                let merge = if row.group { "Make the group one layer  (Ctrl+E)" } else { "Merge into the layer below  (Ctrl+E)" };
+                if ui.add_enabled(row.can_merge, egui::Button::new("Merge")).on_hover_text(merge).clicked() {
+                    cmds.push(Cmd::LayerMergeDown);
+                }
+                if row.grouped && ui.button("Ungroup").on_hover_text("Take the group apart, leaving its layers  (Ctrl+Shift+G)").clicked() {
+                    cmds.push(Cmd::LayerUngroup);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("Mask", |ui| mask_items(ui, row, true, &shortcut, &mut cmds)).response.on_hover_text(
+                        "A mask hides part of a layer without removing it: paint on the mask in black to hide, in white to show",
+                    );
+                });
+            });
+            if row.mask {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label("Paint on");
+                    // A group has no paint: its mask is all there is to paint on.
+                    if !row.group && ui.selectable_label(!row.editing_mask, "Layer").clicked() {
+                        cmds.push(Cmd::MaskEdit(false));
+                    }
+                    if ui
+                        .selectable_label(row.editing_mask, "Mask")
+                        .on_hover_text("Black hides the layer, white shows it, greys in between")
+                        .clicked()
+                    {
+                        cmds.push(Cmd::MaskEdit(true));
+                    }
+                    if !row.mask_on {
+                        ui.label(RichText::new("· switched off").weak());
+                    }
+                });
+            }
         });
         ui.separator();
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
+            // Rows inside a folded group are left out: this is how deep
+            // the folded group is while its rows go by.
+            let mut folded: Option<u8> = None;
             // Top of the stack first, as it appears in the image.
             for index in (0..doc.state.layers.len()).rev() {
                 let active = index == doc.state.active;
-                let (id, visible, lock, opacity, blend) = {
+                let (id, visible, lock, opacity, blend, depth, group) = {
                     let l = &doc.state.layers[index];
-                    (l.id, l.visible, l.alpha_lock, l.opacity, l.blend)
+                    (l.id, l.visible, l.alpha_lock, l.opacity, l.blend, l.depth, l.group)
                 };
+                if folded.is_some_and(|d| depth > d) {
+                    continue;
+                }
+                folded = group.filter(|g| g.folded).map(|_| depth);
+                let shown = doc.state.shown(index);
                 let fill = if active { ui.visuals().selection.bg_fill.gamma_multiply(0.55) } else { Color32::TRANSPARENT };
                 egui::Frame::NONE.fill(fill).corner_radius(3.0).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let eye = egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(24.0, 20.0)).frame(false);
                         if ui.add_enabled(!busy, eye).on_hover_text("Show or hide the layer").clicked() {
                             doc.checkpoint("Layer visibility");
                             doc.state.layers[index].visible = !visible;
                             doc.damage_all();
+                        }
+                        ui.add_space(depth as f32 * 14.0);
+                        if let Some(g) = group {
+                            let fold = egui::Button::new(if g.folded { "▶" } else { "▼" }).small().frame(false);
+                            if ui.add(fold).on_hover_text("Show or hide what is in the group").clicked() {
+                                if let Some(g) = &mut doc.state.layers[index].group {
+                                    g.folded = !g.folded;
+                                }
+                                // A row that is folded away cannot stay the one worked on.
+                                if !g.folded && !busy && (doc.state.unit_start(index)..index).contains(&doc.state.active) {
+                                    doc.state.active = index;
+                                    doc.edit_mask = false;
+                                }
+                            }
                         }
                         let renaming = self.ui.rename.as_ref().is_some_and(|(rid, _, _)| *rid == id);
                         if renaming {
@@ -1435,7 +1579,10 @@ impl App {
                         } else {
                             let name = doc.state.layers[index].name.clone();
                             let mut text = RichText::new(&name);
-                            if !visible {
+                            if group.is_some() {
+                                text = text.strong();
+                            }
+                            if !shown {
                                 text = text.weak();
                             }
                             let resp = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click()));
@@ -1443,13 +1590,30 @@ impl App {
                                 self.ui.rename = Some((id, name, true));
                             } else if resp.clicked() && !busy {
                                 doc.state.active = index;
+                                doc.edit_mask = false;
                             }
                             resp.on_hover_text("Click to select, double-click to rename");
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(mask) = &doc.state.layers[index].mask {
+                                let edited = active && doc.editing_mask();
+                                let resp = mask_chip(ui, mask, edited);
+                                if resp.clicked() && !busy {
+                                    doc.state.active = index;
+                                    if ui.input(|i| i.modifiers.shift) {
+                                        cmds.push(Cmd::MaskToggle);
+                                    } else {
+                                        doc.edit_mask = true;
+                                    }
+                                }
+                                resp.on_hover_text("The layer's mask. Click to paint on it, Shift+click to switch it off or on.");
+                            }
                             let mut notes = Vec::new();
                             if lock {
                                 notes.push("α-lock".to_owned());
+                            }
+                            if group.is_some_and(|g| g.isolate) {
+                                notes.push("isolated".to_owned());
                             }
                             if blend != BlendMode::Normal {
                                 notes.push(blend.name().to_owned());
@@ -1466,6 +1630,7 @@ impl App {
                                 let (_, resp) = ui.allocate_exact_size(rest, Sense::click());
                                 if resp.clicked() && !busy {
                                     doc.state.active = index;
+                                    doc.edit_mask = false;
                                 }
                             }
                         });
@@ -1475,4 +1640,31 @@ impl App {
         });
         self.cmds.extend(cmds);
     }
+}
+
+/// A small picture of a layer's mask, for its row of the layer list:
+/// framed when the mask is what is being painted on, struck through
+/// when it is switched off.
+fn mask_chip(ui: &mut egui::Ui, mask: &LayerMask, edited: bool) -> egui::Response {
+    const CELLS: (i32, i32) = (8, 6);
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 18.0), Sense::click());
+    let inner = rect.shrink(2.0);
+    let painter = ui.painter();
+    let (w, h) = (mask.pixels.width(), mask.pixels.height());
+    let cell = vec2(inner.width() / CELLS.0 as f32, inner.height() / CELLS.1 as f32);
+    for j in 0..CELLS.1 {
+        for i in 0..CELLS.0 {
+            let (x, y) = ((2 * i + 1) * w / (2 * CELLS.0), (2 * j + 1) * h / (2 * CELLS.1));
+            let grey = (mask_cover(mask.pixels.get(x, y)) * 255.0) as u8;
+            let at = inner.min + vec2(i as f32 * cell.x, j as f32 * cell.y);
+            painter.rect_filled(Rect::from_min_size(at, cell).expand(0.25), 0.0, Color32::from_gray(grey));
+        }
+    }
+    let frame =
+        if edited { Stroke::new(2.0, ui.visuals().selection.stroke.color) } else { Stroke::new(1.0, ui.visuals().weak_text_color()) };
+    painter.rect_stroke(inner, 1.0, frame, egui::StrokeKind::Outside);
+    if !mask.on {
+        painter.line_segment([inner.left_bottom(), inner.right_top()], Stroke::new(2.0, Color32::from_rgb(220, 60, 50)));
+    }
+    resp
 }

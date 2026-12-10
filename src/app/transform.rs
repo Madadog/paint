@@ -9,7 +9,7 @@
 
 use super::App;
 use super::canvas::Drag;
-use crate::document::{DocId, Document};
+use crate::document::{DocId, Document, Target};
 use crate::resample::{Dense, Placement, Projection, Pyramid, Warp, proper_quad};
 use crate::selection::{self, Selection};
 use crate::tiles::{IRect, TileLayer};
@@ -269,7 +269,7 @@ fn resize_icon(dir: Vec2) -> CursorIcon {
 /// The pixels a transform would take up from a document, and the box
 /// round them.
 fn lift(doc: &Document) -> Option<(TileLayer, IRect)> {
-    let layer = &doc.active_layer().pixels;
+    let layer = doc.target();
     let pixels = match doc.selection() {
         Some(sel) => selection::extract(layer, sel),
         None => layer.clone(),
@@ -294,8 +294,8 @@ struct Grab {
 /// Pixels taken up by the transform tool and not yet put down for good.
 pub struct Session {
     pub doc: DocId,
-    /// The layer they came from, by its id.
-    layer: u64,
+    /// The picture they came from: a layer's paint, or its mask.
+    target: Target,
     /// The document's revision as the session left it: anything else
     /// changing the image shows as a different one.
     revision: u64,
@@ -324,7 +324,7 @@ impl Session {
         let (lifted, rect) = lift(d)?;
         let mask = d.selection().cloned();
         d.checkpoint(if mask.is_some() { "Transform selection" } else { "Transform layer" });
-        let original = d.active_layer().pixels.clone();
+        let original = d.target().clone();
         let rest = match &mask {
             Some(sel) => {
                 let mut rest = original.clone();
@@ -335,7 +335,7 @@ impl Session {
         };
         Some(Session {
             doc: d.id,
-            layer: d.active_layer().id,
+            target: d.active_target(),
             revision: d.revision(),
             original,
             rest,
@@ -414,7 +414,7 @@ impl Session {
 
     /// Nothing but the session has changed the image since it began.
     fn is_live(&self, doc: &Document) -> bool {
-        doc.revision() == self.revision && doc.state.layers.iter().any(|l| l.id == self.layer)
+        doc.revision() == self.revision && doc.picture(self.target).is_some()
     }
 
     /// Bring the layer up to date with the placement.
@@ -423,12 +423,12 @@ impl Session {
         if self.shown.is_some_and(|(w, h, _)| w == warp && h == hard) {
             return;
         }
-        let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.layer) else { return };
+        let Some(picture) = doc.picture_mut(self.target) else { return };
         // Left where it was, the block is the layer as it was. (Lifting a
         // soft-edged selection and laying it back would thin its edge.)
         let (pixels, touched) =
             if self.untouched() { (self.original.clone(), self.rect()) } else { self.pixels.place(warp, &self.rest, hard) };
-        layer.pixels = pixels;
+        *picture = pixels;
         let mut area = touched;
         area.add(self.rect());
         if let Some((_, _, before)) = self.shown {
@@ -441,8 +441,8 @@ impl Session {
     /// Give the layer back as it was.
     fn put_back(&self, doc: &mut Document) {
         let Some((_, _, touched)) = self.shown else { return };
-        let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.layer) else { return };
-        layer.pixels = self.original.clone();
+        let Some(picture) = doc.picture_mut(self.target) else { return };
+        *picture = self.original.clone();
         let mut area = touched;
         area.add(self.rect());
         doc.damage(area);
@@ -462,7 +462,7 @@ impl App {
         if self.transforming(d.id) {
             return None;
         }
-        let key = (d.revision(), d.active_layer().id);
+        let key = (d.revision(), d.active_target());
         if let Some((k, rect)) = self.transform_frames.get(&d.id)
             && *k == key
         {
@@ -479,8 +479,11 @@ impl App {
         // One thing at a time: what was being transformed elsewhere is kept.
         self.apply_transform();
         let d = &mut self.docs[di].doc;
-        if !d.active_layer().visible {
+        if !d.target_shown() {
             self.notify("The active layer is hidden. Show it or pick another layer to work on.");
+            return false;
+        }
+        if !d.paintable() {
             return false;
         }
         let Some(session) = Session::begin(d) else {

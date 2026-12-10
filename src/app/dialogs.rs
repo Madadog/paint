@@ -4,7 +4,7 @@
 use super::App;
 use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
-use crate::document::{DocId, Layer};
+use crate::document::{DocId, Document, Target};
 use crate::filters::{self, Effect};
 use crate::gradient::{Fade, MAX_STOPS, Stop, Stops};
 use crate::keymap::{self, Action};
@@ -158,36 +158,43 @@ impl Default for ReshapeAmounts {
 /// would do.
 pub struct EffectDialog {
     doc: DocId,
-    /// The layer's id.
-    layer: u64,
+    /// The picture being worked on: a layer's paint, or its mask.
+    target: Target,
     effect: Effect,
-    /// The layer as it was, which is what cancelling goes back to.
+    /// The picture as it was, which is what cancelling goes back to.
     original: TileLayer,
+    /// What the effect works from: a mask is filled out with white.
+    source: TileLayer,
     /// Whether the layer's transparency is locked.
     lock: bool,
-    /// The effect the layer shows at the moment, if any.
+    /// The effect the picture shows at the moment, if any.
     shown: Option<Effect>,
     preview: bool,
     /// How long working it out took last time, in seconds.
     cost: f64,
-    /// How much of the layer is at each brightness, for Levels.
+    /// How much of the picture is at each brightness, for Levels.
     histogram: Option<Vec<f32>>,
 }
 
 impl EffectDialog {
-    pub fn new(doc: DocId, layer: &Layer, effect: Effect) -> Self {
-        let histogram = matches!(effect, Effect::Levels { .. }).then(|| filters::histogram(&layer.pixels));
-        Self {
-            doc,
-            layer: layer.id,
+    /// For the picture a document is editing; none if it has none.
+    pub fn new(doc: &Document, effect: Effect) -> Option<Self> {
+        let target = doc.active_target();
+        let original = doc.picture(target)?.clone();
+        let source = doc.effect_source(target)?;
+        let histogram = matches!(effect, Effect::Levels { .. }).then(|| filters::histogram(&source));
+        Some(Self {
+            doc: doc.id,
+            target,
             effect,
-            original: layer.pixels.clone(),
-            lock: layer.alpha_lock,
+            original,
+            source,
+            lock: doc.target_lock(),
             shown: None,
             preview: true,
             cost: 0.0,
             histogram,
-        }
+        })
     }
 }
 
@@ -666,8 +673,7 @@ impl App {
 
     fn effect_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.effect.take() else { return };
-        let place = self.doc_index(d.doc).and_then(|di| Some((di, self.docs[di].doc.state.layers.iter().position(|l| l.id == d.layer)?)));
-        let Some((di, li)) = place else { return };
+        let Some(di) = self.doc_index(d.doc).filter(|&di| self.docs[di].doc.picture(d.target).is_some()) else { return };
         let mut result = None;
         // Closing the program takes precedence: the layer goes back as it was.
         if self.pending_close.is_some() {
@@ -693,21 +699,23 @@ impl App {
             });
         }
         let doc = &mut self.docs[di].doc;
-        let show = |doc: &mut crate::document::Document, pixels: TileLayer| {
-            let rect = pixels.diff_rect(&doc.state.layers[li].pixels);
-            doc.state.layers[li].pixels = pixels;
+        let target = d.target;
+        let show = |doc: &mut Document, pixels: TileLayer| {
+            let Some(picture) = doc.picture_mut(target) else { return };
+            let rect = pixels.diff_rect(picture);
+            *picture = pixels;
             doc.damage(rect);
         };
         match result {
             Some(true) => {
                 // What is on show will do if it is what was asked for.
-                let pixels = match d.shown {
-                    Some(shown) if shown == d.effect => doc.state.layers[li].pixels.clone(),
-                    _ => d.effect.apply_for(&d.original, doc.selection().map(|s| &**s), d.lock),
+                let pixels = match (d.shown, doc.picture(target)) {
+                    (Some(shown), Some(picture)) if shown == d.effect => picture.clone(),
+                    _ => d.effect.apply_for(&d.source, doc.selection().map(|s| &**s), d.lock),
                 };
-                // Undo goes back to the layer as it was before any of this.
+                // Undo goes back to the picture as it was before any of this.
                 show(doc, d.original);
-                if !doc.replace_layer_pixels(li, d.effect.name(), pixels) {
+                if !doc.replace_pixels_of(target, d.effect.name(), pixels) {
                     self.notify("That changed nothing");
                 }
                 self.effects.insert(d.effect.kind(), d.effect);
@@ -722,7 +730,7 @@ impl App {
                         match want {
                             Some(effect) => {
                                 let started = std::time::Instant::now();
-                                let pixels = effect.apply_for(&d.original, doc.selection().map(|s| &**s), d.lock);
+                                let pixels = effect.apply_for(&d.source, doc.selection().map(|s| &**s), d.lock);
                                 show(doc, pixels);
                                 d.cost = started.elapsed().as_secs_f64();
                             }

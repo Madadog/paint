@@ -191,7 +191,7 @@ pub fn bucket_fill(doc: &mut Document, x: i32, y: i32, color: Rgba, opt: FillOpt
         merged = flatten_to_layer(doc.source());
         &merged
     } else {
-        &doc.active_layer().pixels
+        doc.target()
     };
     let Some((rect, mut mask)) = fill_mask(reference, (x, y), opt.tolerance, opt.contiguous) else {
         return false;
@@ -214,9 +214,8 @@ pub fn bucket_fill(doc: &mut Document, x: i32, y: i32, color: Rgba, opt: FillOpt
         }
     }
     doc.checkpoint("Fill");
-    let layer = doc.active_layer_mut();
-    let lock = layer.alpha_lock;
-    apply_mask(&mut layer.pixels, rect, &mask, color, opt.opacity, lock);
+    let lock = doc.target_lock();
+    apply_mask(doc.target_mut(), rect, &mask, color, opt.opacity, lock);
     doc.damage(rect);
     true
 }

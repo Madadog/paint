@@ -66,7 +66,7 @@ impl Stroke {
         let id = doc.begin_stroke(mode, if direct { 1.0 } else { brush.opacity }, label);
         // Paint goes down in the numbers of the document's colour space.
         let color = doc.state.space.color_from_srgb(color);
-        let snapshot = doc.active_layer().pixels.clone();
+        let snapshot = doc.target().clone();
         if symmetry.is_empty() {
             symmetry.push(Arm::SAME);
         }
@@ -104,9 +104,9 @@ impl Stroke {
     fn with_ctx(&mut self, doc: &mut Document, mut f: impl FnMut(&mut Limb, &mut PaintCtx<'_>)) {
         let clip = doc.state.bounds();
         let Some(overlay) = doc.overlay.as_mut().filter(|o| o.serial() == self.id) else { return };
-        let Some(layer) = doc.state.layers.get_mut(overlay.layer) else { return };
+        let Some(layer) = doc.state.layers.get_mut(overlay.layer).and_then(|l| l.picture_mut(overlay.on_mask)) else { return };
         let mut cx = PaintCtx {
-            layer: &mut layer.pixels,
+            layer: &mut *layer,
             buf: &mut overlay.buf,
             snapshot: &self.snapshot,
             clip,
@@ -126,7 +126,7 @@ impl Stroke {
         if self.direct
             && let Some(mask) = &overlay.mask
         {
-            selection::restrict(&mut layer.pixels, &self.snapshot, mask, dirty);
+            selection::restrict(layer, &self.snapshot, mask, dirty);
         }
         self.dirty.add(dirty);
         doc.damage(dirty);

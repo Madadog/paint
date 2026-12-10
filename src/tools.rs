@@ -367,7 +367,7 @@ pub fn wand_area(doc: &Document, x: i32, y: i32, opt: &SelectOptions) -> Option<
         merged = flatten_to_layer(doc.source());
         &merged
     } else {
-        &doc.active_layer().pixels
+        doc.target()
     };
     let (rect, cover) = fill_mask(reference, (x, y), opt.tolerance, opt.contiguous)?;
     let w = doc.width();
