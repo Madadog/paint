@@ -40,7 +40,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 173 tests
+cargo test                       # 174 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -138,6 +138,14 @@ the window with the mouse or the keyboard.
 - Each view has its own zoom, rotation and mirror (bottom bar of the window, or
   the keys below). Rotating or mirroring a view never changes the image.
 - The tools, colours, brush and layer panel follow whichever window is in front.
+
+## History
+
+The **History** tab on the right lists every step taken on the image in
+front, oldest at the top. Click a step to go back to how the image was after
+it; the steps undone wait below, greyed, and a click on one of them goes
+forward again — until something new is done, which takes their place. Each
+image keeps its last hundred steps.
 
 ## Shapes and selections
 

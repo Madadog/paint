@@ -129,6 +129,8 @@ pub struct Document {
     saved_counter: u64,
     /// Counts every step taken, undone, redone or withdrawn.
     revision: u64,
+    /// Steps dropped off the far end of the undo history.
+    forgotten: usize,
     next_layer_id: u64,
     next_stroke: u64,
     coalesce: Option<(u64, Instant)>,
@@ -181,6 +183,7 @@ impl Document {
             change_counter: 0,
             saved_counter: 0,
             revision: 0,
+            forgotten: 0,
             next_layer_id: 1,
             next_stroke: 1,
             coalesce: None,
@@ -306,6 +309,7 @@ impl Document {
         if self.undo.len() > self.undo_limit.max(1) {
             let extra = self.undo.len() - self.undo_limit.max(1);
             self.undo.drain(..extra);
+            self.forgotten += extra;
         }
         self.withdrawn = std::mem::take(&mut self.redo);
         self.count_change(true, quiet);
@@ -329,9 +333,37 @@ impl Document {
         self.redo.last().map(|e| e.label.as_str())
     }
 
-    #[cfg(test)]
+    /// How many steps can be undone.
     pub fn undo_depth(&self) -> usize {
         self.undo.len()
+    }
+
+    /// The steps that can be undone, oldest first.
+    pub fn undo_labels(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.undo.iter().map(|e| e.label.as_str())
+    }
+
+    /// The steps that can be redone, the next one first.
+    pub fn redo_labels(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.redo.iter().rev().map(|e| e.label.as_str())
+    }
+
+    /// True if the history no longer reaches back to where the image started.
+    pub fn history_trimmed(&self) -> bool {
+        self.forgotten > 0
+    }
+
+    /// Undo or redo until `depth` steps can be undone, as far as that goes.
+    /// Returns how many steps that was: negative for undone ones.
+    pub fn go_to(&mut self, depth: usize) -> i32 {
+        let mut moved = 0;
+        while self.undo.len() > depth && self.undo() {
+            moved -= 1;
+        }
+        while self.undo.len() < depth && self.redo() {
+            moved += 1;
+        }
+        moved
     }
 
     pub fn undo(&mut self) -> bool {
@@ -940,6 +972,30 @@ mod tests {
         d.checkpoint("four");
         d.discard_checkpoint();
         assert_eq!((d.redo_label(), d.undo_label()), (None, Some("three")));
+    }
+
+    #[test]
+    fn history_lists_the_steps_and_jumps_between_them() {
+        let mut d = Document::new(1, "x", 64, 64, None);
+        d.fill_layer(red());
+        d.add_layer();
+        d.select_all();
+        d.clear_layer();
+        assert_eq!(d.undo_labels().collect::<Vec<_>>(), ["Fill layer", "Add layer", "Select all", "Clear selection"]);
+        assert_eq!(d.go_to(1), -3);
+        assert_eq!((d.undo_depth(), d.state.layers.len(), d.selection().is_none()), (1, 1, true));
+        assert_eq!(d.redo_labels().collect::<Vec<_>>(), ["Add layer", "Select all", "Clear selection"]);
+        assert_eq!(d.go_to(3), 2);
+        assert_eq!((d.state.layers.len(), d.selection().is_some()), (2, true));
+        // Asking for more than there is goes as far as there is.
+        assert_eq!(d.go_to(10), 1);
+        assert_eq!(d.go_to(0), -4);
+        assert!(d.active_layer().pixels.is_blank() && !d.history_trimmed());
+        d.undo_limit = 2;
+        d.go_to(4);
+        d.add_layer();
+        assert!(d.history_trimmed());
+        assert_eq!(d.undo_labels().collect::<Vec<_>>(), ["Clear selection", "Add layer"]);
     }
 
     #[test]

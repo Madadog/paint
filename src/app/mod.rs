@@ -76,6 +76,8 @@ pub enum Cmd {
     Quit,
     Undo,
     Redo,
+    /// Undo or redo until this many steps can be undone.
+    HistoryGoto(usize),
     NewView,
     Tile,
     Cascade,
@@ -152,7 +154,10 @@ struct UiState {
     hex: String,
     /// Layer being renamed: its id and the text so far.
     rename: Option<(u64, String, bool)>,
-    show_settings: bool,
+    /// What the upper part of the right-hand panel shows.
+    right_tab: panels::RightTab,
+    /// The image and revision the history list last scrolled to.
+    history_seen: (DocId, u64),
     show_panels: bool,
     pixel_grid: bool,
     custom_count: u32,
@@ -276,7 +281,8 @@ impl App {
                 edit_bg: false,
                 hex: tools.fg.hex(),
                 rename: None,
-                show_settings: false,
+                right_tab: panels::RightTab::Brushes,
+                history_seen: (0, 0),
                 show_panels: true,
                 pixel_grid: true,
                 custom_count: 0,
@@ -918,6 +924,15 @@ impl App {
                 {
                     doc.redo();
                     self.notify(format!("Redid {label}"));
+                }
+            }
+            Cmd::HistoryGoto(depth) => {
+                if let Some(doc) = self.active_doc_mut() {
+                    match doc.go_to(depth) {
+                        0 => {}
+                        n if n < 0 => self.notify(format!("Went back {} step{}", -n, if n == -1 { "" } else { "s" })),
+                        n => self.notify(format!("Went forward {n} step{}", if n == 1 { "" } else { "s" })),
+                    }
                 }
             }
             Cmd::NewView => {

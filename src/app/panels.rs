@@ -18,6 +18,15 @@ use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Vec2, vec2};
 const THUMB: Vec2 = vec2(124.0, 44.0);
 /// The heading saved brushes are listed under.
 pub(super) const MY_BRUSHES: &str = "My brushes";
+/// What the upper part of the right-hand panel shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RightTab {
+    #[default]
+    Brushes,
+    Settings,
+    History,
+}
+
 const PAPER: Rgba = Rgba::rgb(0.93, 0.92, 0.9);
 const INK: Rgba = Rgba::rgb(0.12, 0.12, 0.14);
 
@@ -681,18 +690,53 @@ impl App {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.ui.show_settings, false, "Brushes");
-                ui.selectable_value(&mut self.ui.show_settings, true, "Brush settings");
+                ui.selectable_value(&mut self.ui.right_tab, RightTab::Brushes, "Brushes");
+                ui.selectable_value(&mut self.ui.right_tab, RightTab::Settings, "Brush settings");
+                ui.selectable_value(&mut self.ui.right_tab, RightTab::History, "History");
             });
             ui.separator();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                if self.ui.show_settings {
-                    self.brush_settings(ui);
-                } else {
-                    self.brush_presets(ui);
-                }
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.ui.right_tab {
+                RightTab::Brushes => self.brush_presets(ui),
+                RightTab::Settings => self.brush_settings(ui),
+                RightTab::History => self.history_panel(ui),
             });
         });
+    }
+
+    /// The steps taken on the active image. Clicking one goes back (or
+    /// forward again) to how the image was after it.
+    fn history_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = self.active_doc() else {
+            ui.weak("No image is open.");
+            return;
+        };
+        let depth = d.undo_depth();
+        let start = if d.history_trimmed() { "(earlier steps forgotten)" } else { "(start)" };
+        let steps: Vec<String> = std::iter::once(start).chain(d.undo_labels()).chain(d.redo_labels()).map(str::to_owned).collect();
+        let key = (d.id, d.revision());
+        let moved = std::mem::replace(&mut self.ui.history_seen, key) != key;
+        let mut goto = None;
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            for (i, label) in steps.iter().enumerate() {
+                // Steps that have been undone wait below the current one, greyed.
+                let text = if i > depth { RichText::new(label).weak().italics() } else { RichText::new(label) };
+                let row = ui.add(egui::Button::selectable(i == depth, text).truncate());
+                if i == depth && moved {
+                    row.scroll_to_me(None);
+                }
+                if row.clicked() && i != depth {
+                    goto = Some(i);
+                }
+            }
+        });
+        if steps.len() == 1 {
+            ui.add_space(6.0);
+            ui.weak("Each change to the image is listed here. Click a step to go back to it.");
+        }
+        if let Some(i) = goto {
+            self.cmds.push(Cmd::HistoryGoto(i));
+        }
     }
 
     fn brush_presets(&mut self, ui: &mut egui::Ui) {
