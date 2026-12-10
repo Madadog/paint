@@ -341,8 +341,11 @@ Daub keeps one file, written a moment after something in it changes:
 It holds the keyboard shortcuts you changed, the brush and eraser as you left
 them, brushes saved to **My brushes**, the colours and recent colours, your
 palettes, which colour picker and sliders you use, the tool options, the tablet's pressure
-curve and button assignments, and the recently used files (**File ▸ Open
-Recent**). It is plain JSON and safe to edit or delete; a part Daub cannot
+curve and button assignments, the recently used files (**File ▸ Open
+Recent**), and how the window was left: its size, whether it was maximised,
+which panels were showing, how tall the layer list was, and whether image
+windows fill the work area. On Linux under X11 the window also comes back
+where it was; elsewhere the system places it. It is plain JSON and safe to edit or delete; a part Daub cannot
 make sense of is ignored rather than taking the rest with it.
 
 ## Colour spaces
@@ -452,7 +455,6 @@ the format.
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Perspective and free distortion; text; gradients with more than two colours.
-- Window layout and the size of the main window are not remembered.
 - Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
   display and the pickers are sRGB (see Colour spaces). No soft-proofing, and
   no grey or CMYK images.

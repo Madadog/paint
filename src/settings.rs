@@ -6,6 +6,7 @@
 //! be understood (a hand edit gone wrong, a file from a different version)
 //! is skipped with a warning instead of costing the rest.
 
+use crate::app::RightTab;
 use crate::app::colors::Selector;
 use crate::brush::Brush;
 use crate::color::Model;
@@ -37,6 +38,7 @@ pub struct Settings {
     pub tools: Tools,
     pub tablet: TabletSettings,
     pub view: ViewSettings,
+    pub window: WindowSettings,
     /// Most recent first.
     pub recent_files: Vec<PathBuf>,
 }
@@ -130,6 +132,52 @@ impl Default for ViewSettings {
     }
 }
 
+/// The smallest the main window can be made, in points.
+pub const MIN_WINDOW: [f32; 2] = [900.0, 560.0];
+
+/// How the main window and what is docked in it were left.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowSettings {
+    /// The size inside the frame, in points, when not maximised.
+    pub size: [f32; 2],
+    /// The top-left corner on the desktop, where the system says.
+    pub position: Option<[f32; 2]>,
+    pub maximized: bool,
+    /// The tool, colour, brush and layer panels are showing.
+    pub panels: bool,
+    pub right_tab: RightTab,
+    /// Height of the layer list.
+    pub layers_height: f32,
+    /// Image windows fill the work area.
+    pub maximize_images: bool,
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self {
+            size: [1400.0, 880.0],
+            position: None,
+            maximized: false,
+            panels: true,
+            right_tab: RightTab::Brushes,
+            layers_height: 300.0,
+            maximize_images: false,
+        }
+    }
+}
+
+impl WindowSettings {
+    /// The same with anything outlandish brought back into range.
+    pub fn sane(mut self) -> Self {
+        let fix = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        self.size = [fix(self.size[0], MIN_WINDOW[0], 16384.0, 1400.0), fix(self.size[1], MIN_WINDOW[1], 16384.0, 880.0)];
+        self.position = self.position.filter(|p| p.iter().all(|v| v.is_finite() && v.abs() < 100_000.0));
+        self.layers_height = fix(self.layers_height, 150.0, 4000.0, 300.0);
+        self
+    }
+}
+
 /// Where the settings live unless the command line says otherwise.
 pub fn default_path() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
@@ -184,6 +232,8 @@ impl Settings {
         take(&mut file, "tools", &mut out.tools);
         take(&mut file, "tablet", &mut out.tablet);
         take(&mut file, "view", &mut out.view);
+        take(&mut file, "window", &mut out.window);
+        out.window = out.window.sane();
         take(&mut file, "recent_files", &mut out.recent_files);
         out.recent_files.truncate(RECENT_FILES);
         for brush in out.brush.iter_mut().chain(out.eraser.iter_mut()).chain(out.brushes.iter_mut()) {
@@ -241,6 +291,15 @@ mod tests {
         s.tablet.curve.gamma = 0.7;
         s.tablet.buttons = [PenButtonAction::Nothing, PenButtonAction::Pan];
         s.view.pixel_grid = false;
+        s.window = WindowSettings {
+            size: [1000.0, 700.0],
+            position: Some([40.0, 60.0]),
+            maximized: true,
+            panels: false,
+            right_tab: RightTab::History,
+            layers_height: 222.0,
+            maximize_images: true,
+        };
         s.recent_files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.ora")];
         s
     }
@@ -279,6 +338,10 @@ mod tests {
         assert_eq!(s.brushes.len(), 2);
         assert_eq!(s.brushes[0], good.brushes[0]);
         assert_eq!(s.brushes[1], Brush { name: "Sparse".to_owned(), size: crate::brush::MAX_BRUSH_SIZE, ..Brush::default() });
+
+        // A window nobody could use is brought back to one they can.
+        let odd = Settings::parse(r#"{"window": {"size": [10, 1e9], "position": [1e12, 0], "layers_height": -5}}"#).window;
+        assert_eq!((odd.size, odd.position, odd.layers_height), ([MIN_WINDOW[0], 16384.0], None, 150.0));
 
         assert_eq!(Settings::parse("not json at all {"), Settings::default());
         assert_eq!(Settings::parse("[1, 2]"), Settings::default());

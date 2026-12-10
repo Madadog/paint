@@ -829,9 +829,11 @@ impl App {
     pub(super) fn right_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::right("daub-right").resizable(false).exact_size(292.0).show(ui, |ui| {
             // Layers take the lower part; brushes get the rest.
-            egui::Panel::bottom("daub-layers").resizable(true).default_size(300.0).min_size(150.0).show(ui, |ui| {
+            let wanted = self.ui.layers_height;
+            let layers = egui::Panel::bottom("daub-layers").resizable(true).default_size(wanted).min_size(150.0).show(ui, |ui| {
                 self.layers_panel(ui);
             });
+            self.ui.layers_height = layers.response.rect.height();
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.ui.right_tab, RightTab::Brushes, "Brushes");

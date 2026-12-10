@@ -110,19 +110,32 @@ fn brush_sheet(path: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn run(renderer: eframe::Renderer, cli: &Cli) -> eframe::Result {
-    let options = eframe::NativeOptions {
-        renderer,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Daub")
-            .with_app_id("daub")
-            .with_inner_size([1400.0, 880.0])
-            .with_min_inner_size([900.0, 560.0])
-            .with_drag_and_drop(true),
-        ..Default::default()
+fn run(renderer: eframe::Renderer, cli: &Cli, saved: &settings::Settings) -> eframe::Result {
+    // The window opens the way it was left.
+    let window = &saved.window;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Daub")
+        .with_app_id("daub")
+        .with_inner_size(window.size)
+        .with_min_inner_size(settings::MIN_WINDOW)
+        .with_maximized(window.maximized)
+        .with_drag_and_drop(true);
+    // Its place too, where that cannot strand it: on Windows and macOS a
+    // window asked back onto a screen that has since gone would be out of
+    // reach, so there the system chooses. (Wayland never says where windows are.)
+    if cfg!(all(unix, not(target_os = "macos")))
+        && let Some(position) = window.position
+    {
+        viewport = viewport.with_position(position);
+    }
+    let options = eframe::NativeOptions { renderer, viewport, ..Default::default() };
+    let app_options = app::Options {
+        tablet: cli.tablet,
+        simple_dialogs: cli.simple_dialogs,
+        settings: cli.settings.clone(),
+        saved: saved.clone(),
+        files: cli.files.clone(),
     };
-    let app_options =
-        app::Options { tablet: cli.tablet, simple_dialogs: cli.simple_dialogs, settings: cli.settings.clone(), files: cli.files.clone() };
     eframe::run_native("daub", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, app_options)))))
 }
 
@@ -143,16 +156,17 @@ fn main() {
         return;
     }
 
+    let saved = cli.settings.as_deref().map(settings::Settings::load).unwrap_or_default();
     let result = match cli.renderer {
-        Some(renderer) => run(renderer, &cli),
+        Some(renderer) => run(renderer, &cli, &saved),
         // wgpu covers Vulkan, Metal, DX12 and GL; if it cannot start at all
         // (very old or unusual drivers), plain OpenGL is worth a try.
-        None => run(eframe::Renderer::Wgpu, &cli).or_else(|e| match e {
+        None => run(eframe::Renderer::Wgpu, &cli, &saved).or_else(|e| match e {
             // The window system itself gave up; another renderer cannot help.
             eframe::Error::WinitEventLoop(_) | eframe::Error::AppCreation(_) => Err(e),
             _ => {
                 log::warn!("wgpu could not start ({e}); trying OpenGL");
-                run(eframe::Renderer::Glow, &cli)
+                run(eframe::Renderer::Glow, &cli, &saved)
             }
         }),
     };

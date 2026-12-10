@@ -4,6 +4,7 @@ mod canvas;
 pub mod colors;
 mod dialogs;
 mod panels;
+pub use panels::RightTab;
 mod transform;
 
 use crate::brush::presets::{self, Preset};
@@ -32,6 +33,8 @@ pub struct Options {
     pub simple_dialogs: bool,
     /// The settings file, or `None` to neither read nor write one.
     pub settings: Option<PathBuf>,
+    /// What that file held at start-up.
+    pub saved: Settings,
     pub files: Vec<PathBuf>,
 }
 
@@ -164,6 +167,10 @@ struct UiState {
     palette_pick: Option<usize>,
     /// The new name being typed for the palette in use.
     palette_rename: Option<(String, bool)>,
+    /// Height of the layer list, as last laid out.
+    layers_height: f32,
+    /// New image windows open filling the work area, as the one in front does.
+    maximize_images: bool,
     /// What the upper part of the right-hand panel shows.
     right_tab: panels::RightTab,
     /// The image and revision the history list last scrolled to.
@@ -238,6 +245,10 @@ pub struct App {
     file_rx: Receiver<FileResult>,
     native_dialog_open: bool,
     simple_dialogs: bool,
+    /// The main window's size, place and state, as last seen.
+    window: settings::WindowSettings,
+    /// The window was not maximised on the frame before this one either.
+    window_settled: bool,
     /// A transient message for the status bar and when it expires.
     notice: Option<(String, f64)>,
     now: f64,
@@ -295,6 +306,8 @@ impl App {
                 palette: 0,
                 palette_pick: None,
                 palette_rename: None,
+                layers_height: 300.0,
+                maximize_images: false,
                 right_tab: panels::RightTab::Brushes,
                 history_seen: (0, 0),
                 show_panels: true,
@@ -338,13 +351,14 @@ impl App {
             file_rx,
             native_dialog_open: false,
             simple_dialogs: options.simple_dialogs,
+            window: settings::WindowSettings::default(),
+            window_settled: false,
             notice: None,
             now: 0.0,
             last_title: String::new(),
         };
-        if let Some(path) = app.settings_path.clone() {
-            let saved = Settings::load(&path);
-            app.apply_settings(&saved);
+        if app.settings_path.is_some() {
+            app.apply_settings(&options.saved);
             // What was read is not necessarily what would be written (a
             // damaged part, a brush out of range): compare with the latter.
             app.saved = app.settings();
@@ -451,6 +465,13 @@ impl App {
             },
             tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
             view: settings::ViewSettings { pixel_grid: self.ui.pixel_grid },
+            window: settings::WindowSettings {
+                panels: self.ui.show_panels,
+                right_tab: self.ui.right_tab,
+                layers_height: self.ui.layers_height.round(),
+                maximize_images: self.ui.maximize_images,
+                ..self.window.clone()
+            },
             recent_files: self.recent_files.clone(),
         }
     }
@@ -494,6 +515,11 @@ impl App {
         self.tablet.curve = s.tablet.curve;
         self.tablet.buttons = s.tablet.buttons;
         self.ui.pixel_grid = s.view.pixel_grid;
+        self.window = s.window.clone();
+        self.ui.show_panels = s.window.panels;
+        self.ui.right_tab = s.window.right_tab;
+        self.ui.layers_height = s.window.layers_height;
+        self.ui.maximize_images = s.window.maximize_images;
         self.recent_files = s.recent_files.clone();
     }
 
@@ -552,7 +578,9 @@ impl App {
         let size = vec2(self.docs[di].doc.width() as f32, self.docs[di].doc.height() as f32);
         let ordinal = self.views.iter().filter(|v| v.doc == doc).map(|v| v.ordinal).max().unwrap_or(0) + 1;
         let id = self.fresh_id();
-        self.views.push(View::new(id, doc, size, ordinal));
+        let mut view = View::new(id, doc, size, ordinal);
+        view.maximized = self.ui.maximize_images;
+        self.views.push(view);
         self.active = Some(id);
         Some(id)
     }
@@ -1446,6 +1474,32 @@ impl App {
         }
     }
 
+    /// Note the main window's size and place, to open the same way next time.
+    fn watch_window(&mut self, ctx: &egui::Context) {
+        let (inner, outer, maximized, elsewhere) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.outer_rect, v.maximized.unwrap_or(false), v.minimized == Some(true) || v.fullscreen == Some(true))
+        });
+        if elsewhere {
+            return;
+        }
+        self.window.maximized = maximized;
+        // The size to come back to is the one from before maximising, and the
+        // frame on which the state flips may report either.
+        if !maximized && self.window_settled {
+            if let Some(r) = inner.filter(|r| r.width() >= 1.0 && r.height() >= 1.0) {
+                self.window.size = [r.width().round(), r.height().round()];
+            }
+            if let Some(r) = outer {
+                self.window.position = Some([r.min.x.round(), r.min.y.round()]);
+            }
+        }
+        self.window_settled = !maximized;
+        if let Some(vi) = self.active_view_index() {
+            self.ui.maximize_images = self.views[vi].maximized;
+        }
+    }
+
     fn window_title(&self) -> String {
         match self.active_doc() {
             Some(d) => format!("{}{} – Daub", d.name, if d.is_modified() { "*" } else { "" }),
@@ -1499,6 +1553,7 @@ impl eframe::App for App {
         }
 
         self.poll_file_results();
+        self.watch_window(&ctx);
         self.handle_close_request(&ctx);
         self.transform_guard();
         // Dialogs own the keyboard while they are up.
