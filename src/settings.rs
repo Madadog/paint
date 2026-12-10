@@ -16,7 +16,7 @@ use crate::gradient::{GradientOptions, Stop, Stops};
 use crate::resample::Filter;
 use crate::tablet::{PenButtonAction, PressureCurve};
 use crate::text::TextOptions;
-use crate::tools::{SelectOptions, TransformOptions};
+use crate::tools::{SelectOptions, ToolTab, TransformOptions, VectorOptions};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -124,6 +124,10 @@ pub struct Tools {
     pub select: SelectOptions,
     pub transform: TransformOptions,
     pub text: TextOptions,
+    /// How new shapes are painted.
+    pub shapes: VectorOptions,
+    /// The tab of the toolbox that is showing.
+    pub tab: ToolTab,
     pub pick_from_all_layers: bool,
     pub shapes_from_centre: bool,
     /// How Scale Image works out the new pixels.
@@ -138,6 +142,8 @@ impl Default for Tools {
             select: SelectOptions::default(),
             transform: TransformOptions::default(),
             text: TextOptions::default(),
+            shapes: VectorOptions::default(),
+            tab: ToolTab::Paint,
             pick_from_all_layers: true,
             shapes_from_centre: false,
             scale_filter: Filter::Cubic,

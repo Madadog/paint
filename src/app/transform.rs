@@ -252,7 +252,7 @@ fn dragged_frame(
 }
 
 /// The cursor for a handle that pulls in direction `dir` on the screen.
-fn resize_icon(dir: Vec2) -> CursorIcon {
+pub(super) fn resize_icon(dir: Vec2) -> CursorIcon {
     // Screen y runs downwards.
     let a = dir.y.atan2(dir.x).to_degrees().rem_euclid(180.0);
     if !(22.5..157.5).contains(&a) {

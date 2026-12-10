@@ -15,9 +15,11 @@ use crate::colorspace::{self, ColorSpace, Converter};
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
+use crate::vector::Vector;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat};
 use std::io::{BufRead, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Flat formats that can be both read and written.
 pub const FLAT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga", "tif", "tiff", "gif", "qoi"];
@@ -222,6 +224,8 @@ struct OraLayer {
     selected: bool,
     /// The mask and whether it is switched on: something only Daub writes.
     mask: Option<(OraPicture, bool)>,
+    /// Where the layer's shapes are written down: also only Daub's.
+    vector: Option<String>,
 }
 
 /// Collect the rows of a stack element, top first. Groups nested deeper
@@ -263,6 +267,7 @@ fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLay
                 let picture = OraPicture { src: src.to_owned(), x: number("daub-mask-x"), y: number("daub-mask-y") };
                 (picture, attr("daub-mask") != Some("off"))
             }),
+            vector: attr("daub-vector-src").filter(|_| !stack).map(str::to_owned),
         });
         if stack {
             collect_layers(child, depth + 1, out);
@@ -300,6 +305,23 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
     let mut space_known = false;
     // Any picture in the file has 16 bits per channel.
     let mut deep = false;
+    // The shapes each layer was painted from. If they cannot be read the
+    // layer is still there, as the paint it was saved with.
+    let mut shapes: Vec<Option<Arc<Vector>>> = layers
+        .iter()
+        .rev()
+        .map(|l| {
+            let mut text = String::new();
+            zip.by_name(l.vector.as_ref()?).ok()?.read_to_string(&mut text).ok()?;
+            match serde_json::from_str::<Vector>(&text) {
+                Ok(vector) => Some(Arc::new(vector)),
+                Err(e) => {
+                    log::warn!("the shapes of layer “{}” cannot be read ({e}); it is opened as paint", l.name);
+                    None
+                }
+            }
+        })
+        .collect();
     let mut read = |picture: &OraPicture| -> Result<(TileLayer, Tagged), String> {
         let src = &picture.src;
         let mut bytes = Vec::new();
@@ -333,6 +355,7 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
             None => None,
         };
         let layer = doc.push_layer(l.name.clone(), pixels);
+        layer.vector = shapes[index].take();
         layer.opacity = l.opacity;
         layer.visible = l.visible;
         layer.blend = l.blend;
@@ -496,6 +519,7 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         Ok(rect)
     };
 
+    let mut shapes: Vec<(String, Vec<u8>)> = Vec::new();
     let mut stack = String::new();
     stack.push_str("<?xml version='1.0' encoding='UTF-8'?>\n");
     stack.push_str(&format!("<image version=\"0.0.3\" w=\"{}\" h=\"{}\" xres=\"72\" yres=\"72\">\n  <stack>\n", st.width, st.height));
@@ -523,6 +547,13 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
             let rect = picture(&name, &layer.pixels, true)?;
             attrs.push_str(&format!(" src=\"{name}\" x=\"{}\" y=\"{}\"", rect.x0, rect.y0));
         }
+        // OpenRaster has no shapes either. Other programs get the layer
+        // as the paint it is; Daub reads the shapes back from beside it.
+        if let Some(vector) = &layer.vector {
+            let name = format!("data/layer{index}.json");
+            shapes.push((name.clone(), serde_json::to_vec(vector.as_ref()).map_err(|e| e.to_string())?));
+            attrs.push_str(&format!(" daub-vector-src=\"{name}\""));
+        }
         if layer.alpha_lock {
             attrs.push_str(" alpha-lock=\"true\"");
         }
@@ -549,6 +580,10 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     stack.push_str("  </stack>\n</image>\n");
     zip.start_file("stack.xml", SimpleFileOptions::default()).map_err(err)?;
     zip.write_all(stack.as_bytes()).map_err(io)?;
+    for (name, shapes) in &shapes {
+        zip.start_file(name.as_str(), SimpleFileOptions::default()).map_err(err)?;
+        zip.write_all(shapes).map_err(io)?;
+    }
 
     // The flattened image and a thumbnail, for viewers and file managers:
     // these are in sRGB whatever the layers are in.
@@ -678,6 +713,60 @@ mod tests {
         let px = flatten_rgba8(doc.source());
         assert_eq!(px[(4 * 8 + 3) * 4..][..4], [255, 0, 0, 128]);
         assert_eq!(px[(8 + 1) * 4..][..4], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn openraster_keeps_a_layers_shapes() {
+        use crate::vector::{Affine, Kind, Path as Outline, Style};
+        use eframe::egui::vec2;
+        let mut doc = Document::new(1, "t", 120, 80, Some(Rgba::WHITE));
+        doc.add_vector_layer();
+        let id = doc.active_layer().id;
+        doc.edit_vector(id, "draw", |v| {
+            let style = Style::new(Some(Rgba::rgb(1.0, 0.0, 0.0)), Some(Rgba::BLACK), 3.0);
+            v.add(Kind::Path(Outline::ellipse(vec2(10.0, 10.0), vec2(70.0, 50.0))), style, Affine::translate(vec2(20.0, 5.0)));
+        });
+        let path = scratch("shapes.ora");
+        save(&doc, &path).unwrap();
+        let back = load(&path, 2).unwrap();
+        let at = doc.state.active;
+        assert_eq!(at, 2);
+        let (a, b) = (&doc.state.layers[at], &back.state.layers[at]);
+        assert_eq!(a.vector, b.vector, "the shapes come back as they were");
+        assert!(b.vector.is_some() && back.state.layers[0].vector.is_none());
+        assert_eq!(flatten_rgba8(doc.source()), flatten_rgba8(back.source()));
+        // Still shapes: they can be changed, and the paint follows.
+        let mut back = back;
+        let layer = back.state.layers[at].id;
+        assert!(back.edit_vector(layer, "move", |v| v.transform(&Affine::translate(vec2(-20.0, 0.0)))));
+        assert_ne!(flatten_rgba8(doc.source()), flatten_rgba8(back.source()));
+
+        // Another program sees an ordinary layer of paint.
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        assert!(zip.by_name("data/layer2.png").is_ok() && zip.by_name("data/layer2.json").is_ok());
+        let mut xml = String::new();
+        zip.by_name("stack.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains("src=\"data/layer2.png\"") && xml.contains("daub-vector-src=\"data/layer2.json\""), "{xml}");
+
+        // Shapes that cannot be read leave the paint they were saved with.
+        let broken = scratch("shapes-broken.ora");
+        let mut out = zip::ZipWriter::new(std::fs::File::create(&broken).unwrap());
+        for i in 0..zip.len() {
+            let mut file = zip.by_index(i).unwrap();
+            let name = file.name().unwrap().to_string();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            if name.ends_with(".json") {
+                bytes = b"{ not shapes".to_vec();
+            }
+            let method = if name == "mimetype" { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
+            out.start_file(name, zip::write::SimpleFileOptions::default().compression_method(method)).unwrap();
+            out.write_all(&bytes).unwrap();
+        }
+        out.finish().unwrap();
+        let plain = load(&broken, 3).unwrap();
+        assert!(plain.state.layers[at].vector.is_none());
+        assert_eq!(flatten_rgba8(doc.source()), flatten_rgba8(plain.source()));
     }
 
     #[test]

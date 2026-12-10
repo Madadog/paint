@@ -1,6 +1,7 @@
 //! Document windows: drawing the canvas, and turning pointer, pen and touch
 //! input into painting and navigation.
 
+use super::vector::VectorDrag;
 use super::{App, Cmd};
 use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams, lay_paths};
 use crate::color::Rgba;
@@ -167,6 +168,8 @@ pub enum Drag {
         view: ViewId,
         button: PointerButton,
     },
+    /// A shape, or a part of one, in the hands of a vector tool.
+    Vector(Box<VectorDrag>),
     /// The text being written, held to move it.
     Text {
         view: ViewId,
@@ -194,6 +197,7 @@ impl Drag {
             Drag::Select(s) => Some(s.view),
             Drag::Move(m) => Some(m.view),
             Drag::Gradient(g) => Some(g.view),
+            Drag::Vector(g) => Some(g.view),
             Drag::Pan { view, .. }
             | Drag::Rotate { view, .. }
             | Drag::Zoom { view, .. }
@@ -211,6 +215,7 @@ impl Drag {
             Drag::Select(s) => Some(s.doc),
             Drag::Move(m) => Some(m.doc),
             Drag::Gradient(g) => Some(g.doc),
+            Drag::Vector(g) => Some(g.doc),
             _ => None,
         }
     }
@@ -223,6 +228,7 @@ impl Drag {
             Drag::Select(s) => Some(s.button),
             Drag::Move(m) => Some(m.button),
             Drag::Gradient(g) => Some(g.button),
+            Drag::Vector(g) => Some(g.button),
             Drag::Pan { button, .. }
             | Drag::Rotate { button, .. }
             | Drag::Zoom { button, .. }
@@ -716,6 +722,13 @@ impl App {
         if tool != Tool::Text {
             self.apply_text();
         }
+        if tool != Tool::Pen {
+            self.pen_finish();
+        }
+        // Two presses close together in time and place are a double click.
+        let double =
+            button == PointerButton::Primary && self.last_press.is_some_and(|(when, at)| now - when < 0.4 && (pos - at).length() < 5.0);
+        self.last_press = (button == PointerButton::Primary && !double).then_some((now, pos));
 
         // Navigation works the same whatever the tool.
         if space || button == PointerButton::Middle || (tool == Tool::Pan && button == PointerButton::Primary) {
@@ -919,6 +932,9 @@ impl App {
                 }
             }
             Tool::Text => self.text_press(view, di, at, button),
+            Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => {
+                self.vector_press(view, di, &t, pos, button, double);
+            }
             Tool::Pan => {}
         }
         let _ = ctx;
@@ -985,6 +1001,7 @@ impl App {
                 g.end = at;
                 g.moved_at = time;
             }
+            Drag::Vector(g) => g.pointer(at, t.zoom),
             Drag::Move(m) => {
                 let d = at - m.start;
                 let new = [d.x.round() as i32, d.y.round() as i32];
@@ -1072,6 +1089,7 @@ impl App {
                 }
             }
             Drag::Transform { .. } => self.transform_release(di, modifiers),
+            Drag::Vector(g) => self.vector_release(*g, di, modifiers),
             held @ Drag::Text { .. } => self.text_release(held),
             Drag::Gradient(mut g) => {
                 // What is on screen is the gradient, once it is up to date.
@@ -1123,6 +1141,7 @@ impl App {
                 return;
             }
             Drag::Transform { .. } => return self.transform_drag(di, modifiers),
+            Drag::Vector(_) => return self.vector_frame(di, modifiers),
             Drag::Gradient(_) => {
                 let Drag::Gradient(mut g) = std::mem::replace(&mut self.drag, Drag::None) else { return };
                 // A gradient that is slow to paint (a huge image) waits for
@@ -1227,6 +1246,7 @@ impl App {
             }
             Drag::Shape(s) => self.drop_preview(s.preview),
             Drag::Transform { .. } => self.transform_drag_cancel(),
+            Drag::Vector(g) => self.vector_drag_cancel(*g),
             held @ Drag::Text { .. } => self.text_drag_cancel(held),
             Drag::Gradient(g) => {
                 if let Some(di) = self.doc_index(g.doc) {
@@ -1373,6 +1393,9 @@ impl App {
         // Where the text being written sits.
         self.text_overlay(painter, &t, doc_id);
 
+        // The picked shape's frame or nodes, and the path the pen is on.
+        let vector_icon = self.vector_overlay(painter, &t, doc_id, pointer.filter(|_| hovered || owns));
+
         if !(hovered || owns) {
             return;
         }
@@ -1413,6 +1436,8 @@ impl App {
         } else if tool == Tool::Move || matches!(self.drag, Drag::Move(_)) {
             CursorIcon::Move
         } else if let Some(icon) = transform_icon {
+            icon
+        } else if let Some(icon) = vector_icon {
             icon
         } else if tool == Tool::Text {
             // A press begins a text, or moves the one being written.

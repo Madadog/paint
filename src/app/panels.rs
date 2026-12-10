@@ -16,7 +16,7 @@ use crate::keymap::Action;
 use crate::palette::Palette;
 use crate::selection::SelectOp;
 use crate::symmetry::{MAX_COUNT, SymmetryKind};
-use crate::tools::Tool;
+use crate::tools::{Tool, ToolTab};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Stroke, Vec2, vec2};
 
 /// Size of a preset thumbnail in points.
@@ -141,6 +141,8 @@ struct LayerRow {
     mask_on: bool,
     editing_mask: bool,
     can_apply_mask: bool,
+    /// It holds shapes rather than paint.
+    shapes: bool,
 }
 
 impl LayerRow {
@@ -157,6 +159,7 @@ impl LayerRow {
             mask_on: layer.mask.as_ref().is_some_and(|m| m.on),
             editing_mask: doc.editing_mask(),
             can_apply_mask: doc.can_apply_mask(),
+            shapes: layer.vector.is_some(),
         }
     }
 }
@@ -389,6 +392,9 @@ impl App {
                     if item(ui, has_doc, "New Layer", key(Action::LayerNew)) {
                         cmds.push(Cmd::LayerAdd);
                     }
+                    if item(ui, has_doc, "New Vector Layer", key(Action::LayerNewVector)) {
+                        cmds.push(Cmd::LayerAddVector);
+                    }
                     if item(ui, has_doc, "Duplicate Layer", key(Action::LayerDuplicate)) {
                         cmds.push(Cmd::LayerDuplicate);
                     }
@@ -411,6 +417,9 @@ impl App {
                     }
                     if item(ui, row.can_down, "Move Down", key(Action::LayerDown)) {
                         cmds.push(Cmd::LayerMove(-1));
+                    }
+                    if item(ui, row.shapes, "Rasterise Layer", key(Action::LayerRasterise)) {
+                        cmds.push(Cmd::LayerRasterise);
                     }
                     ui.separator();
                     mask_items(ui, row, has_doc, &key, &mut cmds);
@@ -648,6 +657,7 @@ impl App {
                         }
                         Tool::Transform => self.transform_options(ui),
                         Tool::Text => self.text_options(ui),
+                        Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => self.vector_options(ui),
                         Tool::Gradient => {
                             let o = &mut self.tools.gradient;
                             egui::ComboBox::from_id_salt("daub-gradient-shape").selected_text(o.shape.name()).width(84.0).show_ui(
@@ -811,8 +821,24 @@ impl App {
         egui::Panel::left("daub-tools").resizable(false).exact_size(196.0).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.add_space(4.0);
-                egui::Grid::new("daub-toolbox").num_columns(2).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
-                    for (i, tool) in Tool::ALL.into_iter().enumerate() {
+                // The tab follows the tool, however it was chosen.
+                self.ui.tool_tab = self.tools.tool.tab(self.ui.tool_tab);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for tab in ToolTab::ALL {
+                        let button = egui::Button::new(tab.name()).selected(self.ui.tool_tab == tab).min_size(vec2(88.0, 22.0));
+                        if ui.add(button).on_hover_text(tab.hint()).clicked() && self.ui.tool_tab != tab {
+                            self.ui.tool_tab = tab;
+                            // A tab opens on its first tool, unless the one in hand is on it too.
+                            if !tab.tools().contains(&self.tools.tool) {
+                                self.tools.tool = tab.tools()[0];
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                egui::Grid::new(("daub-toolbox", self.ui.tool_tab)).num_columns(2).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+                    for (i, tool) in self.ui.tool_tab.tools().iter().copied().enumerate() {
                         let button = egui::Button::new(tool.name()).selected(self.tools.tool == tool).min_size(vec2(88.0, 24.0));
                         let tip = match keys.get(&Action::Tool(tool)).filter(|k| !k.is_empty()) {
                             Some(k) => format!("{}  ({k})\n{}", tool.name(), tool.hint()),
@@ -1626,6 +1652,10 @@ impl App {
                             resp.on_hover_text("Click to select, double-click to rename");
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if doc.state.layers[index].vector.is_some() {
+                                ui.label(RichText::new("shapes").small().weak())
+                                    .on_hover_text("A layer of shapes: the Vector tab's tools draw and change them");
+                            }
                             if let Some(mask) = &doc.state.layers[index].mask {
                                 let edited = active && doc.editing_mask();
                                 let resp = mask_chip(ui, mask, edited);

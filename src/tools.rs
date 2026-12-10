@@ -10,6 +10,7 @@ use crate::resample::Filter;
 use crate::selection::{Mask, SelectOp, Selection};
 use crate::text::TextOptions;
 use crate::tiles::IRect;
+use crate::vector::Style;
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -30,10 +31,69 @@ pub enum Tool {
     Wand,
     Text,
     Pan,
+    /// Pick shapes and move, scale and turn them.
+    Arrange,
+    /// Reshape a path node by node.
+    Nodes,
+    /// Draw a path node by node.
+    Pen,
+    ShapeBox,
+    ShapeOval,
+}
+
+/// The toolbox keeps painting and drawing with shapes apart, a tab each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ToolTab {
+    #[default]
+    Paint,
+    Vector,
+}
+
+impl ToolTab {
+    pub const ALL: [ToolTab; 2] = [ToolTab::Paint, ToolTab::Vector];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ToolTab::Paint => "Paint",
+            ToolTab::Vector => "Vector",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            ToolTab::Paint => "Tools that work on pixels: brushes, fills, selections",
+            ToolTab::Vector => "Tools that work on shapes: paths, boxes, ovals and text that can be changed afterwards",
+        }
+    }
+
+    /// The tools on the tab, in the order they are laid out.
+    pub fn tools(self) -> &'static [Tool] {
+        match self {
+            ToolTab::Paint => &[
+                Tool::Brush,
+                Tool::Eraser,
+                Tool::Eyedropper,
+                Tool::Fill,
+                Tool::Gradient,
+                Tool::Line,
+                Tool::Rectangle,
+                Tool::Ellipse,
+                Tool::Move,
+                Tool::Transform,
+                Tool::SelectRect,
+                Tool::SelectEllipse,
+                Tool::Lasso,
+                Tool::Wand,
+                Tool::Text,
+                Tool::Pan,
+            ],
+            ToolTab::Vector => &[Tool::Arrange, Tool::Nodes, Tool::Pen, Tool::ShapeBox, Tool::ShapeOval, Tool::Text, Tool::Pan],
+        }
+    }
 }
 
 impl Tool {
-    pub const ALL: [Tool; 16] = [
+    pub const ALL: [Tool; 21] = [
         Tool::Brush,
         Tool::Eraser,
         Tool::Eyedropper,
@@ -50,6 +110,11 @@ impl Tool {
         Tool::Wand,
         Tool::Text,
         Tool::Pan,
+        Tool::Arrange,
+        Tool::Nodes,
+        Tool::Pen,
+        Tool::ShapeBox,
+        Tool::ShapeOval,
     ];
 
     pub fn name(self) -> &'static str {
@@ -70,6 +135,11 @@ impl Tool {
             Tool::Wand => "Magic wand",
             Tool::Text => "Text",
             Tool::Pan => "Pan",
+            Tool::Arrange => "Arrange",
+            Tool::Nodes => "Nodes",
+            Tool::Pen => "Pen",
+            Tool::ShapeBox => "Shape box",
+            Tool::ShapeOval => "Shape oval",
         }
     }
 
@@ -91,6 +161,11 @@ impl Tool {
             Tool::Wand => Key::W,
             Tool::Text => Key::A,
             Tool::Pan => Key::H,
+            Tool::Arrange => Key::Q,
+            Tool::Nodes => Key::K,
+            Tool::Pen => Key::P,
+            Tool::ShapeBox => Key::U,
+            Tool::ShapeOval => Key::Y,
         }
     }
 
@@ -120,7 +195,37 @@ impl Tool {
                 "Click where the text should start and type it in the box. Drag on the image to move it. Ctrl+Enter keeps it, Esc gives it up."
             }
             Tool::Pan => "Drag to scroll the view. Space or the middle button does this with any tool.",
+            Tool::Arrange => {
+                "Click a shape to pick it and drag to move it. Pull a handle of its frame to scale it, the knob above it to turn it. Shift keeps the proportions, or snaps; Alt scales about the middle. Del removes it."
+            }
+            Tool::Nodes => {
+                "Click a path to pick it, then drag its nodes and their control points. Double-click the line to add a node, a node to make it smooth or a corner. Del removes the node."
+            }
+            Tool::Pen => {
+                "Click to place the corners of a path; press and drag for a curve. Click the first node to close it, the last or Enter to finish. Backspace takes a node back, Esc the whole path."
+            }
+            Tool::ShapeBox => "Drag to draw a box that stays a shape. Shift makes it square; Alt draws from the middle.",
+            Tool::ShapeOval => "Drag to draw an oval that stays a shape. Shift makes it a circle; Alt draws from the middle.",
         }
+    }
+
+    /// The tab of the toolbox the tool is on: the one already showing, if
+    /// it is on that.
+    pub fn tab(self, showing: ToolTab) -> ToolTab {
+        if showing.tools().contains(&self) {
+            return showing;
+        }
+        ToolTab::ALL.into_iter().find(|tab| tab.tools().contains(&self)).unwrap_or(showing)
+    }
+
+    /// Tools that make and change shapes rather than paint.
+    pub fn is_vector(self) -> bool {
+        matches!(self, Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval)
+    }
+
+    /// Tools that draw a new shape.
+    pub fn draws_shape(self) -> bool {
+        matches!(self, Tool::Pen | Tool::ShapeBox | Tool::ShapeOval)
     }
 
     /// Tools that lay down paint with a brush.
@@ -153,6 +258,37 @@ pub struct TransformOptions {
 impl Default for TransformOptions {
     fn default() -> Self {
         Self { hard: false, linked: true, distort: false }
+    }
+}
+
+/// How new shapes are painted.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VectorOptions {
+    pub fill: bool,
+    pub outline: bool,
+    /// The outline's width, in pixels.
+    pub width: f32,
+}
+
+impl Default for VectorOptions {
+    fn default() -> Self {
+        Self { fill: true, outline: false, width: 4.0 }
+    }
+}
+
+/// The widest and narrowest outlines.
+pub const OUTLINE_WIDTHS: std::ops::RangeInclusive<f32> = 0.5..=500.0;
+
+impl VectorOptions {
+    /// The colours a new shape gets. The foreground colour is the
+    /// shape's own: its fill, or its outline if it has no fill. An outline
+    /// round a fill takes the background colour, to stand out from it.
+    /// A shape with neither would be nothing, so it is given an outline.
+    pub fn style(&self, fg: Rgba, bg: Rgba) -> Style {
+        let outline = self.outline || !self.fill;
+        let width = self.width.clamp(*OUTLINE_WIDTHS.start(), *OUTLINE_WIDTHS.end());
+        Style::new(self.fill.then_some(fg), outline.then_some(if self.fill { bg } else { fg }), width)
     }
 }
 
@@ -211,6 +347,8 @@ pub struct ToolState {
     pub transform: TransformOptions,
     /// How the text tool sets its text.
     pub text: TextOptions,
+    /// How new shapes are painted.
+    pub vector: VectorOptions,
     /// How Scale Image works out the new pixels.
     pub scale_filter: Filter,
     /// Where the clone brush copies from: set with Ctrl+click.
@@ -234,6 +372,7 @@ impl Default for ToolState {
             shape_from_center: false,
             transform: TransformOptions::default(),
             text: TextOptions::default(),
+            vector: VectorOptions::default(),
             scale_filter: Filter::Cubic,
             clone_source: None,
             recent: Vec::new(),
@@ -435,6 +574,30 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), Tool::ALL.len());
+    }
+
+    #[test]
+    fn every_tool_is_on_a_tab() {
+        for tool in Tool::ALL {
+            assert!(ToolTab::ALL.iter().any(|tab| tab.tools().contains(&tool)), "{tool:?}");
+        }
+        // The tab stays where it is for a tool that is on both.
+        assert_eq!(Tool::Text.tab(ToolTab::Vector), ToolTab::Vector);
+        assert_eq!(Tool::Text.tab(ToolTab::Paint), ToolTab::Paint);
+        assert_eq!(Tool::Pen.tab(ToolTab::Paint), ToolTab::Vector);
+        assert_eq!(Tool::Brush.tab(ToolTab::Vector), ToolTab::Paint);
+        assert!(ToolTab::Paint.tools().iter().all(|t| !t.is_vector()));
+    }
+
+    #[test]
+    fn a_new_shape_takes_the_foreground_colour() {
+        let (fg, bg) = (Rgba::rgb(1.0, 0.0, 0.0), Rgba::WHITE);
+        let style = |fill, outline| VectorOptions { fill, outline, width: 3.0 }.style(fg, bg);
+        assert_eq!((style(true, false).fill(), style(true, false).stroke()), (Some(fg), None));
+        assert_eq!((style(false, true).fill(), style(false, true).stroke()), (None, Some(fg)));
+        assert_eq!((style(true, true).fill(), style(true, true).stroke()), (Some(fg), Some(bg)));
+        // Neither would be nothing at all.
+        assert_eq!((style(false, false).fill(), style(false, false).stroke()), (None, Some(fg)));
     }
 
     #[test]

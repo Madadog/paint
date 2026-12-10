@@ -25,6 +25,7 @@ mod tablet;
 mod text;
 mod tiles;
 mod tools;
+mod vector;
 mod view;
 
 use eframe::egui;

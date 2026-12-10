@@ -27,6 +27,10 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   flips the selection or a whole layer, or pulls it into perspective by
   its corners, shown live; **Image ▸ Scale Image**
   resamples everything with a choice of methods.
+- **Shapes that stay shapes** — a **Vector** tab in the toolbox, apart from
+  the painting tools, draws paths, boxes and ovals that can be picked up
+  again at any time: moved, scaled, turned, recoloured, and reshaped node by
+  node.
 - **Text** — in any font on the computer, typed in a box and shown on the
   image as you type, on a layer of its own or straight onto the paint.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
@@ -53,7 +57,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 217 tests
+cargo test                       # 235 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -360,6 +364,76 @@ and the selection — to a new size in pixels or per cent, by bicubic, Lanczos,
 linear or nearest-pixel resampling. **Image ▸ Canvas Size…** changes the size
 without scaling anything.
 
+## Vector shapes
+
+The toolbox has two tabs. **Paint** holds the tools that work on pixels;
+**Vector** holds the ones that draw *shapes*: paths, boxes and ovals that are
+kept as geometry and painted afresh whenever they change, so they stay sharp
+however often they are moved, scaled or turned. Choosing a tool by its key
+turns to its tab.
+
+Shapes live on **layers of shapes**, marked *shapes* in the layer list. The
+drawing tools use the active layer if it is one, and otherwise make one
+(**Layer ▸ New Vector Layer** does so by hand). Such a layer has opacity, a
+blend mode, a mask and a place in groups like any other, and follows the
+image when it is flipped, rotated, scaled, resized or cropped — by moving
+its shapes, not by resampling its pixels.
+
+| Tool | Key | Does |
+|---|---|---|
+| Arrange | `Q` | Click a shape to pick it; drag to move it. Its frame has handles to scale it and a knob to turn it |
+| Nodes | `K` | Reshape a path: drag its nodes and their control points |
+| Pen | `P` | Draw a path node by node |
+| Shape box | `U` | Drag out a box |
+| Shape oval | `Y` | Drag out an oval |
+
+**Colours.** A new shape takes the foreground colour: as its **fill**, or as
+its **outline** if *Fill* is unticked in the tool bar. With both ticked, the
+outline is in the background colour, so that it stands out from the fill; the
+little squares in the tool bar show what the next shape will get. For a
+shape that is picked, the same tool bar shows what it has: tick or untick the
+fill and the outline, click a square to give that part the foreground
+colour, and set the outline's width. Outlines have round joins and ends.
+
+**Arrange.** A click picks the shape under the pointer — the active layer's
+if there is one there, else the topmost — and makes its layer the active
+one. Then:
+
+| Drag | Does |
+|---|---|
+| the shape | moves it; **Shift** keeps to one direction |
+| a corner of the frame | scales both ways; **Shift** keeps the proportions |
+| the middle of a side | scales one way |
+| the knob above the frame | turns it about its middle; **Shift** snaps to 15° |
+
+**Alt** scales about the middle instead of from the far side. The frame
+turns with the shape, so a turned box still scales along its own sides. The
+arrow keys nudge by a pixel (ten with **Shift**), **Del** removes the shape,
+and the tool bar has **Raise**, **Lower** and **Duplicate**. **Esc** lets go
+of the shape.
+
+**Nodes.** Click a path to see its nodes: squares where it turns a corner,
+dots where it runs through smoothly. Drag a node to move it. The picked
+node shows its two control points, which set how the curve leaves it;
+drag one and the other stays in line with it (**Shift** makes them the same
+length too, **Alt** moves the one alone and makes a corner of the node).
+Double-click the line to put a node there without changing the shape;
+double-click a node to switch it between corner and smooth. **Del** removes
+the node, and the tool bar opens or closes the path. Boxes and ovals are
+paths too: an oval is four smooth nodes.
+
+**Pen.** Click to put down corners; press and drag to pull a curve out of
+the node instead. The line from the last node follows the pointer to show
+what the next click would add. Click the first node to close the path, or
+click the last one again (or press **Enter**) to leave it open.
+**Backspace** or **Ctrl+Z** takes the last node back, **Esc** gives the whole
+path up. A path is one step to undo however many nodes it has.
+
+Brushes, the eraser, fill, filters and the transform tool work on pixels and
+leave a layer of shapes alone, saying why. **Layer ▸ Rasterise Layer** turns
+the shapes into ordinary paint for good; merging the layer down or applying
+its mask does the same.
+
 ## Text
 
 With the **Text** tool (`A`), click where the text should start. A small box
@@ -468,6 +542,9 @@ and mouse and pen gestures are fixed.
 | `S` `C` `F` `W` | Select box, oval, lasso, magic wand |
 | `V` `T` `H` | Move the selection (or the whole layer), transform it, pan |
 | `A` | Text |
+| `Q` `K` `P` `U` `Y` | The Vector tab: arrange shapes, edit nodes, pen, shape box, shape oval |
+| `Enter`, Backspace, `Esc` | Finish the path the pen is drawing, take its last node back, give it up |
+| Arrow keys | Nudge the picked shape or node; ten pixels with Shift |
 | `[` `]` | Smaller, larger brush |
 | `X` `D` | Swap colours, black and white |
 | Alt+click | Pick a colour while painting |
@@ -625,6 +702,10 @@ keeps them in the file in a way only Daub reads, so another program shows
 those layers unmasked — though the flattened picture every `.ora` carries
 is right.
 
+OpenRaster has no shapes either. A layer of shapes is saved as the paint it
+shows, which is what other programs open, with the shapes beside it for Daub
+to read back; saved as anything else, shapes are flattened with the rest.
+
 ## How the code is laid out
 
 ```
@@ -642,6 +723,7 @@ src/
   gradient.rs      gradient fills
   symmetry.rs      mirror lines and turns for painting in several places at once
   text.rs          the system's fonts, setting lines of text, painting them
+  vector.rs        shapes that stay shapes: paths, matrices, outlines, the rasteriser
   filters.rs       filters and colour adjustments
   resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas
@@ -655,7 +737,7 @@ src/
                    macos.rs (AppKit);
                    wayland_tests.rs (the mock compositor), sim.rs (a scripted pen)
   app/             the egui application: canvas windows, panels, colour pickers,
-                   dialogs, the transform and text tools
+                   dialogs, the transform, text and vector tools
 vendor/octotablet/ the pen library for Wayland and Windows, with fixes (see VENDORED.md there)
 ```
 
@@ -675,6 +757,8 @@ the format.
 - Text that stays text: once kept it is paint, and cannot be typed in again.
   No shaping either: no ligatures, joined scripts or right-to-left lines,
   and no text along a path or in a box that wraps it.
+- More for shapes: picking several at once, joining and cutting paths,
+  gradients and brushes on outlines, and reading or writing SVG.
 - Adjustment layers and clipping one layer to another; moving a layer and its
   mask together; dragging rows of the layer list.
 - Finding out the screen's colour profile by itself, or telling the system

@@ -14,6 +14,8 @@ use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
 use crate::symmetry::{Arm, Symmetry};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
+use crate::vector::{Affine, Vector};
+use eframe::egui::vec2;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -61,6 +63,10 @@ pub struct Layer {
     pub group: Option<Group>,
     /// How many groups the row is inside.
     pub depth: u8,
+    /// Shapes the layer's paint is made from. While it has them, the
+    /// paint is theirs: it is painted afresh whenever they change, and
+    /// nothing else may paint on it.
+    pub vector: Option<Arc<Vector>>,
 }
 
 impl Layer {
@@ -390,6 +396,7 @@ impl Document {
             mask: None,
             group: None,
             depth: 0,
+            vector: None,
         });
         self.state.active = self.state.layers.len() - 1;
         self.damage_all();
@@ -431,9 +438,22 @@ impl Document {
         layer.mask.is_some() && (self.edit_mask || layer.group.is_some())
     }
 
-    /// Whether there is a picture to edit: a group has only its mask.
+    /// Whether there is a picture to paint on: a group has only its
+    /// mask, and so has a layer of shapes, whose paint is theirs.
     pub fn paintable(&self) -> bool {
+        let layer = self.active_layer();
+        (layer.group.is_none() && layer.vector.is_none()) || self.editing_mask()
+    }
+
+    /// Whether there is a picture to read from: a group has only its mask.
+    pub fn has_picture(&self) -> bool {
         self.active_layer().group.is_none() || self.editing_mask()
+    }
+
+    /// The shapes of the active layer, if it is one of shapes and they
+    /// are what is being worked on.
+    pub fn active_vector(&self) -> Option<&Arc<Vector>> {
+        self.active_layer().vector.as_ref().filter(|_| !self.editing_mask())
     }
 
     /// Whether what is edited shows in the image.
@@ -803,6 +823,7 @@ impl Document {
             mask: None,
             group: None,
             depth: 0,
+            vector: None,
         }
     }
 
@@ -844,6 +865,76 @@ impl Document {
     pub fn add_layer_in_step(&mut self, name: &str) {
         let layer = self.fresh_layer(self.free_name(name));
         self.insert_layer(layer);
+    }
+
+    /// Add a layer for shapes as part of a step already begun, and say
+    /// what it is known by.
+    pub fn add_vector_layer_in_step(&mut self, name: &str) -> u64 {
+        let mut layer = self.fresh_layer(self.free_name(name));
+        layer.vector = Some(Arc::default());
+        let id = layer.id;
+        self.insert_layer(layer);
+        id
+    }
+
+    pub fn add_vector_layer(&mut self) {
+        self.checkpoint("Add vector layer");
+        self.add_vector_layer_in_step("Shapes");
+    }
+
+    /// The shapes of a layer, if it has any to its name.
+    pub fn vector_of(&self, layer: u64) -> Option<&Arc<Vector>> {
+        self.state.layers.iter().find(|l| l.id == layer)?.vector.as_ref()
+    }
+
+    /// Give a layer of shapes new ones and paint it afresh, as part of a
+    /// step already begun. False if it is no layer of shapes.
+    pub fn set_vector(&mut self, layer: u64, vector: Vector) -> bool {
+        let (w, h) = (self.state.width, self.state.height);
+        let pixels = vector.render(w, h, &self.state.space);
+        let Some(layer) = self.state.layers.iter_mut().find(|l| l.id == layer && l.vector.is_some()) else { return false };
+        let changed = pixels.diff_rect(&layer.pixels);
+        layer.pixels = pixels;
+        layer.vector = Some(Arc::new(vector));
+        self.damage(changed);
+        true
+    }
+
+    /// Change a layer's shapes as one undo step. False, and no step, if
+    /// nothing came of it.
+    pub fn edit_vector(&mut self, layer: u64, label: &str, change: impl FnOnce(&mut Vector)) -> bool {
+        let Some(mut vector) = self.vector_of(layer).map(|v| (**v).clone()) else { return false };
+        let before = vector.clone();
+        change(&mut vector);
+        if vector == before {
+            return false;
+        }
+        self.checkpoint(label);
+        self.set_vector(layer, vector)
+    }
+
+    /// The same, but changes made one after another with the same `key`
+    /// (a number being dragged) are one step between them.
+    pub fn edit_vector_coalesced(&mut self, layer: u64, label: &str, key: u64, change: impl FnOnce(&mut Vector)) -> bool {
+        let Some(mut vector) = self.vector_of(layer).map(|v| (**v).clone()) else { return false };
+        let before = vector.clone();
+        change(&mut vector);
+        if vector == before {
+            return false;
+        }
+        self.checkpoint_coalesced(label, key);
+        self.set_vector(layer, vector)
+    }
+
+    /// Make plain paint of the active layer's shapes: they can then be
+    /// painted on, and no longer reshaped.
+    pub fn rasterise_layer(&mut self) -> bool {
+        if self.active_layer().vector.is_none() {
+            return false;
+        }
+        self.checkpoint("Rasterise layer");
+        self.active_layer_mut().vector = None;
+        true
     }
 
     /// Put the active layer, or group, in a new group of its own.
@@ -1023,6 +1114,8 @@ impl Document {
         self.checkpoint("Merge down");
         let upper = self.state.layers.remove(top);
         let lower = &mut self.state.layers[top - 1];
+        // Paint from another layer cannot become part of a shape.
+        lower.vector = None;
         // Masks are worked into the paint first: the two layers' paint
         // becomes one, which neither mask would suit.
         if let Some(mask) = lower.mask.take().filter(|m| m.on) {
@@ -1099,6 +1192,8 @@ impl Document {
         let layer = self.active_layer_mut();
         if let Some(mask) = layer.mask.take() {
             layer.pixels = masked(&layer.pixels, &mask.pixels);
+            // What is left of a shape with a piece hidden is paint.
+            layer.vector = None;
         }
         self.edit_mask = false;
         self.damage_all();
@@ -1297,7 +1392,7 @@ impl Document {
     /// The selected pixels of the picture being edited (all of it without
     /// a selection), cut down to what is actually painted.
     pub fn copy(&self) -> Option<Clip> {
-        if !self.paintable() {
+        if !self.has_picture() {
             return None;
         }
         let layer = self.target();
@@ -1314,6 +1409,9 @@ impl Document {
 
     /// Like [`Self::copy`], and remove the pixels from the picture.
     pub fn cut(&mut self) -> Option<Clip> {
+        if !self.paintable() {
+            return None;
+        }
         let clip = self.copy()?;
         self.checkpoint("Cut");
         match self.state.selection.clone() {
@@ -1359,9 +1457,17 @@ impl Document {
 
     /// Rebuild every layer, and the selection with them, for a canvas of
     /// `w`×`h`.
-    fn replace_pixels(&mut self, w: i32, h: i32, f: impl Fn(&TileLayer) -> TileLayer, g: impl Fn(&Selection) -> Selection) {
+    /// `m` is what the change does to places on the image: shapes are
+    /// moved by it and painted afresh, not resampled.
+    fn replace_pixels(&mut self, w: i32, h: i32, m: Affine, f: impl Fn(&TileLayer) -> TileLayer, g: impl Fn(&Selection) -> Selection) {
         for layer in &mut self.state.layers {
-            layer.pixels = f(&layer.pixels);
+            match &mut layer.vector {
+                Some(vector) => {
+                    Arc::make_mut(vector).transform(&m);
+                    layer.pixels = vector.render(w, h, &self.state.space);
+                }
+                None => layer.pixels = f(&layer.pixels),
+            }
             if let Some(mask) = &mut layer.mask {
                 mask.pixels = f(&mask.pixels);
             }
@@ -1383,19 +1489,22 @@ impl Document {
     fn reframe(&mut self, label: &str, w: i32, h: i32, dx: i32, dy: i32) {
         let (w, h) = (w.max(1), h.max(1));
         self.checkpoint(label);
-        self.replace_pixels(w, h, |p| p.shifted(w, h, dx, dy), |s| s.shifted(w, h, dx, dy));
+        let m = Affine::translate(vec2(dx as f32, dy as f32));
+        self.replace_pixels(w, h, m, |p| p.shifted(w, h, dx, dy), |s| s.shifted(w, h, dx, dy));
     }
 
     pub fn flip_horizontal(&mut self) {
         self.checkpoint("Flip horizontal");
         let (w, h) = (self.state.width, self.state.height);
-        self.replace_pixels(w, h, |p| p.remapped(w, h, |x, y| (w - 1 - x, y)), |s| s.remapped(w, h, |x, y| (w - 1 - x, y)));
+        let m = Affine([-1.0, 0.0, 0.0, 1.0, w as f32, 0.0]);
+        self.replace_pixels(w, h, m, |p| p.remapped(w, h, |x, y| (w - 1 - x, y)), |s| s.remapped(w, h, |x, y| (w - 1 - x, y)));
     }
 
     pub fn flip_vertical(&mut self) {
         self.checkpoint("Flip vertical");
         let (w, h) = (self.state.width, self.state.height);
-        self.replace_pixels(w, h, |p| p.remapped(w, h, |x, y| (x, h - 1 - y)), |s| s.remapped(w, h, |x, y| (x, h - 1 - y)));
+        let m = Affine([1.0, 0.0, 0.0, -1.0, 0.0, h as f32]);
+        self.replace_pixels(w, h, m, |p| p.remapped(w, h, |x, y| (x, h - 1 - y)), |s| s.remapped(w, h, |x, y| (x, h - 1 - y)));
     }
 
     /// Rotate a quarter turn, clockwise or anticlockwise.
@@ -1403,7 +1512,8 @@ impl Document {
         self.checkpoint(if clockwise { "Rotate 90° clockwise" } else { "Rotate 90° anticlockwise" });
         let (w, h) = (self.state.width, self.state.height);
         let from = move |x: i32, y: i32| if clockwise { (y, h - 1 - x) } else { (w - 1 - y, x) };
-        self.replace_pixels(h, w, |p| p.remapped(h, w, from), |s| s.remapped(h, w, from));
+        let m = if clockwise { Affine([0.0, 1.0, -1.0, 0.0, h as f32, 0.0]) } else { Affine([0.0, -1.0, 1.0, 0.0, 0.0, w as f32]) };
+        self.replace_pixels(h, w, m, |p| p.remapped(h, w, from), |s| s.remapped(h, w, from));
     }
 
     /// Stretch or shrink the whole image, every layer and the selection
@@ -1414,7 +1524,8 @@ impl Document {
             return false;
         }
         self.checkpoint("Scale image");
-        self.replace_pixels(w, h, |p| resample::scale_layer(p, w, h, filter), |s| resample::scale_selection(s, w, h, filter));
+        let m = Affine::scale(w as f32 / self.state.width as f32, h as f32 / self.state.height as f32);
+        self.replace_pixels(w, h, m, |p| resample::scale_layer(p, w, h, filter), |s| resample::scale_selection(s, w, h, filter));
         true
     }
 
@@ -1450,6 +1561,21 @@ impl Document {
             return false;
         }
         self.checkpoint(format!("Assign {}", space.name()));
+        // Shapes hold colours, not numbers: theirs are changed to the
+        // colours their numbers now stand for, as the paint's are.
+        let old = self.state.space.clone();
+        let reread = |c: &mut Option<[f32; 4]>| {
+            if let Some([r, g, b, a]) = *c {
+                let now = space.color_to_srgb(old.color_from_srgb(Rgba { r, g, b, a }));
+                *c = Some([now.r, now.g, now.b, a]);
+            }
+        };
+        for vector in self.state.layers.iter_mut().filter_map(|l| l.vector.as_mut()) {
+            for object in &mut Arc::make_mut(vector).objects {
+                reread(&mut object.style.fill);
+                reread(&mut object.style.stroke);
+            }
+        }
         self.state.space = space;
         self.damage_all();
         true
@@ -1463,8 +1589,12 @@ impl Document {
     pub fn convert_space(&mut self, space: ColorSpace) -> bool {
         let Some(convert) = self.state.space.converter_to(&space) else { return false };
         self.checkpoint(format!("Convert to {}", space.name()));
+        let (w, h) = (self.state.width, self.state.height);
         for layer in &mut self.state.layers {
-            layer.pixels = convert.layer(&layer.pixels);
+            layer.pixels = match &layer.vector {
+                Some(vector) => vector.render(w, h, &space),
+                None => convert.layer(&layer.pixels),
+            };
         }
         self.state.space = space;
         self.damage_all();
@@ -2122,6 +2252,81 @@ mod tests {
         while d.undo() {}
         assert_eq!((d.width(), d.height()), (100, 60));
         assert_eq!(d.active_layer().pixels.get(10, 20), red().to_px());
+    }
+
+    #[test]
+    fn a_layer_of_shapes_keeps_its_shapes_and_its_paint_in_step() {
+        use crate::colorspace::Standard;
+        use crate::vector::{Kind, Path, Style};
+        let mut d = Document::new(1, "t", 200, 100, Some(Rgba::WHITE));
+        d.checkpoint("Shape");
+        let id = d.add_vector_layer_in_step("Shapes");
+        let mut vector = Vector::default();
+        let shape =
+            vector.add(Kind::Path(Path::rect(vec2(20.0, 10.0), vec2(60.0, 40.0))), Style::new(Some(red()), None, 0.0), Affine::IDENTITY);
+        assert!(d.set_vector(id, vector));
+        assert_eq!((d.state.layers.len(), d.active_layer().name.as_str(), d.undo_depth()), (3, "Shapes 1", 1));
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(20, 10, 60, 40));
+        assert_eq!(d.active_layer().pixels.get(30, 20), red().to_px());
+        // Nothing paints on it but its shapes; it can still be read.
+        assert!(!d.paintable() && d.has_picture() && d.active_vector().is_some());
+        d.clear_layer();
+        d.fill_layer(Rgba::BLACK);
+        assert!(d.cut().is_none() && d.copy().is_some() && d.undo_depth() == 1);
+        assert_eq!(d.active_layer().pixels.get(30, 20), red().to_px());
+        // A change to the shapes is a step, and one that changes nothing is none.
+        assert!(d.edit_vector(id, "Move object", |v| v.get_mut(shape).unwrap().matrix = Affine::translate(vec2(100.0, 50.0))));
+        assert!(!d.edit_vector(id, "Nothing", |_| {}));
+        assert_eq!((d.undo_depth(), d.active_layer().pixels.content_bounds()), (2, IRect::new(120, 60, 160, 90)));
+        d.undo();
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(20, 10, 60, 40));
+        assert_eq!(d.vector_of(id).unwrap().objects[0].matrix, Affine::IDENTITY);
+
+        // The canvas turned, mirrored, cropped and scaled takes the shapes
+        // with it: they are painted afresh where they now are.
+        d.flip_horizontal();
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(140, 10, 180, 40));
+        d.flip_vertical();
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(140, 60, 180, 90));
+        d.rotate_quarter(true);
+        assert_eq!((d.width(), d.height()), (100, 200));
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(10, 140, 40, 180));
+        d.rotate_quarter(false);
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(140, 60, 180, 90));
+        d.resize_canvas(100, 60, -100, -40);
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(40, 20, 80, 50));
+        assert!(d.scale_image(300, 180, Filter::Cubic));
+        // Scaled paint would have soft edges; scaled shapes have crisp ones.
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(120, 60, 240, 150));
+        assert_eq!((d.active_layer().pixels.get(120, 60), d.active_layer().pixels.get(239, 149)), (red().to_px(), red().to_px()));
+
+        // Another colour space keeps the colour, in its own numbers.
+        assert!(d.convert_space(ColorSpace::standard(Standard::DisplayP3)));
+        let p3 = d.active_layer().pixels.get(130, 70);
+        assert!(p3[1] > 10_000 && p3[0] < 65_000, "{p3:?}");
+        assert!(d.assign_space(ColorSpace::srgb()));
+        // Told the numbers mean sRGB after all, the shape is the colour they are there.
+        let now = d.vector_of(id).unwrap().objects[0].style.fill().unwrap();
+        assert!(now.r > 0.9 && now.g > 0.15, "{now:?}");
+        d.undo();
+        d.undo();
+        assert_eq!(d.active_layer().pixels.get(130, 70), red().to_px());
+
+        // A copy has shapes of its own; made paint of, it can be painted on.
+        d.duplicate_layer();
+        assert!(d.active_layer().vector.is_some() && d.active_layer().name == "Shapes 1 copy");
+        assert!(d.rasterise_layer() && !d.rasterise_layer() && d.paintable());
+        assert_eq!(d.active_layer().pixels.get(130, 70), red().to_px());
+        // Paint merged into shapes makes paint of the two.
+        assert!(d.can_merge_down());
+        d.merge_down();
+        assert!(d.active_layer().vector.is_none() && d.active_layer().name == "Shapes 1");
+        d.undo();
+        d.state.active = d.state.layers.len() - 2;
+        assert!(d.active_layer().vector.is_some());
+        // So does working a mask into them.
+        assert!(d.add_mask() && d.paintable());
+        assert!(d.apply_mask() && d.active_layer().vector.is_none());
     }
 
     #[test]

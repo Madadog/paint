@@ -5,6 +5,7 @@ pub mod colors;
 mod dialogs;
 mod panels;
 mod text;
+mod vector;
 pub use panels::RightTab;
 mod transform;
 
@@ -104,6 +105,10 @@ pub enum Cmd {
     LayerMove(i32),
     LayerGroup,
     LayerUngroup,
+    /// A new layer for shapes.
+    LayerAddVector,
+    /// Make plain paint of the active layer's shapes.
+    LayerRasterise,
     /// Give the active layer a mask, or take it away for good.
     MaskAdd,
     MaskDelete,
@@ -200,6 +205,8 @@ struct UiState {
     maximize_images: bool,
     /// What the upper part of the right-hand panel shows.
     right_tab: panels::RightTab,
+    /// The tab of the toolbox that is showing.
+    tool_tab: crate::tools::ToolTab,
     /// The image and revision the history list last scrolled to.
     history_seen: (DocId, u64),
     show_panels: bool,
@@ -230,6 +237,13 @@ pub struct App {
     screen_choice: settings::ScreenSettings,
     /// A text being written with the text tool.
     text: Option<Box<text::Session>>,
+    /// The shape the vector tools have picked, and the path the pen is
+    /// in the middle of drawing.
+    picked: Option<vector::Picked>,
+    pen: Option<vector::PenPath>,
+    /// When and where the pointer last went down on a canvas, to tell a
+    /// double click.
+    last_press: Option<(f64, egui::Pos2)>,
     /// The fonts there are: looked up when the text tool first wants them.
     fonts: Option<crate::text::Library>,
     /// Where that tool's frame would start out in each image, and the
@@ -353,6 +367,7 @@ impl App {
                 layers_height: 300.0,
                 maximize_images: false,
                 right_tab: panels::RightTab::Brushes,
+                tool_tab: crate::tools::ToolTab::Paint,
                 history_seen: (0, 0),
                 show_panels: true,
                 pixel_grid: true,
@@ -369,6 +384,9 @@ impl App {
             screen: ColorSpace::srgb(),
             screen_choice: settings::ScreenSettings::default(),
             text: None,
+            picked: None,
+            pen: None,
+            last_press: None,
             fonts: None,
             transform_frames: HashMap::new(),
             pen_backlog: Vec::new(),
@@ -552,6 +570,8 @@ impl App {
                 select: self.tools.select,
                 transform: self.tools.transform,
                 text: self.tools.text.clone(),
+                shapes: self.tools.vector,
+                tab: self.ui.tool_tab,
                 pick_from_all_layers: self.tools.pick_merged,
                 shapes_from_centre: self.tools.shape_from_center,
                 scale_filter: self.tools.scale_filter,
@@ -606,6 +626,8 @@ impl App {
         self.tools.select = s.tools.select;
         self.tools.transform = s.tools.transform;
         self.tools.text = s.tools.text.clone();
+        self.tools.vector = s.tools.shapes;
+        self.ui.tool_tab = s.tools.tab;
         self.tools.pick_merged = s.tools.pick_from_all_layers;
         self.tools.shape_from_center = s.tools.shapes_from_centre;
         self.tools.scale_filter = s.tools.scale_filter;
@@ -1115,6 +1137,20 @@ impl App {
                 _ => {}
             }
         }
+        // A path the pen is drawing: undoing takes its last node back, any
+        // other edit finishes it.
+        if self.pen.is_some() {
+            match cmd {
+                Cmd::Undo => return self.pen_back(),
+                Cmd::CancelDrag if !busy => {
+                    self.pen_cancel();
+                    self.notify("Path cancelled");
+                    return;
+                }
+                _ if edits => self.pen_finish(),
+                _ => {}
+            }
+        }
         // The same for a text that is being written.
         if self.text_pending() {
             match cmd {
@@ -1257,6 +1293,19 @@ impl App {
                     self.notify("This layer is not in a group");
                 }
             }
+            Cmd::LayerAddVector => {
+                self.edit_doc(|d| d.add_vector_layer());
+                self.notify("A layer for shapes. The Vector tab's tools draw on it.");
+            }
+            Cmd::LayerRasterise => {
+                let mut done = false;
+                self.edit_doc(|d| done = d.rasterise_layer());
+                self.notify(if done {
+                    "The layer's shapes are paint now"
+                } else {
+                    "The layer is paint already: there are no shapes on it"
+                });
+            }
             Cmd::MaskAdd => {
                 let mut selected = false;
                 let mut done = false;
@@ -1300,7 +1349,8 @@ impl App {
                 }
             }
             Cmd::LayerClear => {
-                if self.can_edit() {
+                // With a shape picked, it is the shape that goes.
+                if !self.vector_delete() && self.can_edit() {
                     self.edit_doc(|d| d.clear_layer());
                 }
             }
@@ -1395,17 +1445,29 @@ impl App {
                 self.set_fg(Rgba::BLACK);
                 self.set_bg(Rgba::WHITE);
             }
-            Cmd::CancelDrag => self.cancel_drag(),
+            Cmd::CancelDrag => {
+                // With nothing in hand, Esc lets go of the picked shape.
+                if busy {
+                    self.cancel_drag();
+                } else if self.tools.tool.is_vector() {
+                    self.picked = None;
+                }
+            }
         }
     }
 
     /// Whether the active image has a picture to edit. A group has none
     /// but its mask; say so if that is what stands in the way.
     pub(super) fn can_edit(&mut self) -> bool {
-        if self.active_doc().is_none_or(|d| d.paintable()) {
+        let Some(d) = self.active_doc() else { return true };
+        if d.paintable() {
             return true;
         }
-        self.notify("A group has no paint of its own. Pick one of its layers, or give the group a mask and work on that.");
+        self.notify(if d.active_layer().vector.is_some() {
+            "A layer of shapes: use the Vector tab's tools, or Layer ▸ Rasterise Layer to paint on it."
+        } else {
+            "A group has no paint of its own. Pick one of its layers, or give the group a mask and work on that."
+        });
         false
     }
 
@@ -1539,6 +1601,11 @@ impl App {
         {
             self.apply_transform();
         }
+        // Enter ends the path the pen is drawing, Backspace takes its last
+        // node back; the arrow keys nudge a picked shape.
+        if !ctx.text_edit_focused() && self.drag.is_none() {
+            self.vector_keys(ctx);
+        }
         // And keeps a text, when it is not the box it is typed in that
         // has the keyboard.
         if self.text_pending()
@@ -1660,6 +1727,8 @@ impl App {
             Action::LayerDown => Cmd::LayerMove(-1),
             Action::LayerGroup => Cmd::LayerGroup,
             Action::LayerUngroup => Cmd::LayerUngroup,
+            Action::LayerNewVector => Cmd::LayerAddVector,
+            Action::LayerRasterise => Cmd::LayerRasterise,
             Action::MaskAdd => Cmd::MaskAdd,
             Action::MaskToggle => Cmd::MaskToggle,
             Action::MaskEdit => Cmd::MaskEdit(!self.active_doc().is_some_and(|d| d.editing_mask())),
@@ -1688,6 +1757,7 @@ impl App {
             Action::Cancel => Cmd::CancelDrag,
             Action::Tool(tool) => {
                 self.tools.tool = tool;
+                self.ui.tool_tab = tool.tab(self.ui.tool_tab);
                 return;
             }
             Action::ToggleSymmetry => {
@@ -1829,6 +1899,7 @@ impl eframe::App for App {
         self.handle_close_request(&ctx);
         self.transform_guard();
         self.text_guard();
+        self.vector_guard();
         self.follow_picker_space();
         // Dialogs own the keyboard while they are up.
         if !self.dialogs.any_open() && self.pending_close.is_none() {
@@ -1858,6 +1929,7 @@ impl eframe::App for App {
         // The panels may have changed the tool, the layer or the numbers.
         self.transform_guard();
         self.text_guard();
+        self.vector_guard();
         self.show_views(&ctx, area);
         self.text_window(&ctx);
         self.show_dialogs(&ctx);
