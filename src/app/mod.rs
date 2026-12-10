@@ -11,6 +11,7 @@ use crate::brush::presets::{self, Preset};
 use crate::color::{ColorState, Rgba};
 use crate::colorspace::ColorSpace;
 use crate::document::{Clip, DocId, Document};
+use crate::filters::{Effect, EffectKind};
 use crate::io;
 use crate::keymap::{Action, Keymap, Shortcut};
 use crate::palette::Palette;
@@ -116,6 +117,9 @@ pub enum Cmd {
     SelectLayer,
     /// Ask by how much to grow, shrink, feather or border the selection.
     ReshapeDialog(dialogs::ReshapeKind),
+    /// Set up an adjustment or filter (or just do it, if it has nothing to set).
+    EffectDialog(EffectKind),
+    RepeatEffect,
     Cut,
     Copy,
     /// Paste what Daub copied, or failing that ask the system clipboard.
@@ -189,6 +193,9 @@ pub struct App {
     tools: ToolState,
     tablet: Tablet,
     drag: Drag,
+    /// Each adjustment and filter as it was last set, and the last one used.
+    effects: HashMap<EffectKind, Effect>,
+    last_effect: Option<Effect>,
     /// Pixels the transform tool has taken up and not yet put down.
     transform: Option<Box<transform::Session>>,
     /// Where that tool's frame would start out in each image, and the
@@ -317,6 +324,8 @@ impl App {
             tools,
             tablet,
             drag: Drag::None,
+            effects: HashMap::new(),
+            last_effect: None,
             transform: None,
             transform_frames: HashMap::new(),
             pen_backlog: Vec::new(),
@@ -1171,6 +1180,11 @@ impl App {
                 Some(_) => self.notify("Nothing is selected"),
                 None => {}
             },
+            Cmd::EffectDialog(kind) => self.open_effect(kind),
+            Cmd::RepeatEffect => match self.last_effect {
+                Some(effect) => self.run_effect(effect),
+                None => self.notify("No filter has been used yet"),
+            },
             Cmd::Copy | Cmd::Cut => self.copy(ctx, cmd == Cmd::Cut),
             Cmd::Paste | Cmd::Pasted => self.paste(ctx, cmd == Cmd::Paste),
             Cmd::CanvasSizeDialog => {
@@ -1199,6 +1213,30 @@ impl App {
                 self.set_bg(Rgba::WHITE);
             }
             Cmd::CancelDrag => self.cancel_drag(),
+        }
+    }
+
+    /// Work an effect on the active layer right away.
+    fn run_effect(&mut self, effect: Effect) {
+        let Some(doc) = self.active_doc_mut() else { return };
+        let selected = doc.selection().is_some();
+        if doc.apply_effect(&effect) {
+            self.last_effect = Some(effect);
+        } else {
+            self.notify(if selected { "There is nothing on the layer where it is selected" } else { "The layer is empty" });
+        }
+    }
+
+    /// Show the settings of an effect, with the image changing as they
+    /// are moved; one without settings is simply done.
+    fn open_effect(&mut self, kind: EffectKind) {
+        if !kind.has_options() {
+            self.run_effect(kind.start());
+            return;
+        }
+        let effect = self.effects.get(&kind).copied().unwrap_or_else(|| kind.start());
+        if let Some(d) = self.active_doc() {
+            self.dialogs.effect = Some(dialogs::EffectDialog::new(d.id, d.active_layer(), effect));
         }
     }
 
@@ -1417,6 +1455,8 @@ impl App {
             Action::SelectShrink => Cmd::ReshapeDialog(dialogs::ReshapeKind::Shrink),
             Action::SelectFeather => Cmd::ReshapeDialog(dialogs::ReshapeKind::Feather),
             Action::SelectBorder => Cmd::ReshapeDialog(dialogs::ReshapeKind::Border),
+            Action::RepeatEffect => Cmd::RepeatEffect,
+            Action::Effect(kind) => Cmd::EffectDialog(kind),
             Action::ZoomIn => Cmd::ZoomIn,
             Action::ZoomOut => Cmd::ZoomOut,
             Action::ZoomActual => Cmd::ZoomActual,

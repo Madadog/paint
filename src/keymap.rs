@@ -5,6 +5,7 @@
 //! version that adds a command or changes a default does not find an old
 //! settings file in its way.
 
+use crate::filters::EffectKind;
 use crate::tools::Tool;
 use eframe::egui::{Key, Modifiers};
 use std::collections::{BTreeMap, HashMap};
@@ -170,6 +171,8 @@ pub enum Action {
     SelectShrink,
     SelectFeather,
     SelectBorder,
+    RepeatEffect,
+    Effect(EffectKind),
     ZoomIn,
     ZoomOut,
     ZoomActual,
@@ -191,7 +194,7 @@ pub enum Action {
 }
 
 /// The headings actions are listed under, in order.
-pub const GROUPS: [&str; 10] = ["File", "Edit", "Image", "Layer", "Select", "View", "Window", "Tools", "Brush", "Other"];
+pub const GROUPS: [&str; 11] = ["File", "Edit", "Image", "Layer", "Select", "Filter", "View", "Window", "Tools", "Brush", "Other"];
 
 impl Action {
     /// Every action, in the order the shortcut editor lists them.
@@ -240,6 +243,10 @@ impl Action {
             SelectShrink,
             SelectFeather,
             SelectBorder,
+            RepeatEffect,
+        ];
+        out.extend(EffectKind::ALL.map(Effect));
+        out.extend([
             ZoomIn,
             ZoomOut,
             ZoomActual,
@@ -254,7 +261,7 @@ impl Action {
             Tile,
             Cascade,
             Maximize,
-        ];
+        ]);
         out.extend(crate::tools::Tool::ALL.map(Tool));
         out.extend([BrushSmaller, BrushLarger, Cancel]);
         out
@@ -306,6 +313,20 @@ impl Action {
             SelectShrink => "select.shrink",
             SelectFeather => "select.feather",
             SelectBorder => "select.border",
+            RepeatEffect => "filter.repeat",
+            Effect(kind) => match kind {
+                EffectKind::BrightnessContrast => "filter.brightness_contrast",
+                EffectKind::HueSaturation => "filter.hue_saturation",
+                EffectKind::Levels => "filter.levels",
+                EffectKind::Invert => "filter.invert",
+                EffectKind::Desaturate => "filter.desaturate",
+                EffectKind::Posterize => "filter.posterise",
+                EffectKind::Threshold => "filter.threshold",
+                EffectKind::Blur => "filter.blur",
+                EffectKind::Sharpen => "filter.sharpen",
+                EffectKind::Pixelate => "filter.pixelate",
+                EffectKind::Noise => "filter.noise",
+            },
             ZoomIn => "view.zoom_in",
             ZoomOut => "view.zoom_out",
             ZoomActual => "view.actual_pixels",
@@ -388,6 +409,8 @@ impl Action {
             SelectShrink => "Shrink the selection",
             SelectFeather => "Feather the selection",
             SelectBorder => "Border the selection",
+            RepeatEffect => "Repeat the last filter",
+            Effect(kind) => kind.name(),
             ZoomIn => "Zoom in",
             ZoomOut => "Zoom out",
             ZoomActual => "Actual pixels",
@@ -416,6 +439,7 @@ impl Action {
             "image" => "Image",
             "layer" => "Layer",
             "select" => "Select",
+            "filter" => "Filter",
             "view" => "View",
             "window" => "Window",
             "tool" => "Tools",
@@ -450,6 +474,10 @@ impl Action {
             SelectAll => vec![cmd(Key::A)],
             Deselect => vec![cmd(Key::D), cmd_shift(Key::A)],
             InvertSelection => vec![cmd(Key::I)],
+            RepeatEffect => vec![cmd(Key::F)],
+            Effect(EffectKind::HueSaturation) => vec![cmd(Key::U)],
+            Effect(EffectKind::Levels) => vec![cmd(Key::L)],
+            Effect(EffectKind::Invert) => vec![cmd_shift(Key::I)],
             ZoomIn => vec![plain(Key::Plus), plain(Key::Equals)],
             ZoomOut => vec![plain(Key::Minus)],
             ZoomActual => vec![plain(Key::Num1)],

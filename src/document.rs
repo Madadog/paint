@@ -9,6 +9,7 @@ use crate::blend::{BlendMode, blend};
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
+use crate::filters::Effect;
 use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
@@ -633,6 +634,29 @@ impl Document {
         self.damage_all();
     }
 
+    /// Give a layer new pixels as one undo step. False, and no step, if
+    /// they are the ones it has.
+    pub fn replace_layer_pixels(&mut self, index: usize, label: &str, pixels: TileLayer) -> bool {
+        let Some(layer) = self.state.layers.get(index) else { return false };
+        let changed = pixels.diff_rect(&layer.pixels);
+        if changed.is_empty() {
+            return false;
+        }
+        self.checkpoint(label);
+        self.state.layers[index].pixels = pixels;
+        self.damage(changed);
+        true
+    }
+
+    /// Work an adjustment or filter on the active layer, or the selected
+    /// part of it. False if there was nothing there to change.
+    pub fn apply_effect(&mut self, effect: &Effect) -> bool {
+        let index = self.state.active.min(self.state.layers.len() - 1);
+        let layer = &self.state.layers[index];
+        let pixels = effect.apply_for(&layer.pixels, self.state.selection.as_deref(), layer.alpha_lock);
+        self.replace_layer_pixels(index, effect.name(), pixels)
+    }
+
     pub fn flatten(&mut self) {
         self.checkpoint("Flatten image");
         let pixels = composite::flatten_to_layer(Source { state: &self.state, overlay: None });
@@ -996,6 +1020,23 @@ mod tests {
         d.add_layer();
         assert!(d.history_trimmed());
         assert_eq!(d.undo_labels().collect::<Vec<_>>(), ["Clear selection", "Add layer"]);
+    }
+
+    #[test]
+    fn effects_are_one_undo_step_on_the_active_layer() {
+        let mut d = Document::new(1, "x", 100, 80, Some(Rgba::WHITE));
+        let depth = d.undo_depth();
+        assert!(!d.apply_effect(&Effect::Invert), "the paint layer is empty");
+        assert_eq!(d.undo_depth(), depth);
+        d.state.active = 0;
+        d.set_selection(Some(Selection::from_rect(100, 80, IRect::new(10, 10, 50, 40))), "Select");
+        d.take_damage();
+        assert!(d.apply_effect(&Effect::Invert));
+        assert_eq!(d.undo_label(), Some("Invert colours"));
+        assert_eq!((d.active_layer().pixels.get(20, 20), d.active_layer().pixels.get(60, 20)), (Rgba::BLACK.to_px(), Rgba::WHITE.to_px()));
+        assert!(!d.take_damage().rect.is_empty());
+        d.undo();
+        assert_eq!(d.active_layer().pixels.get(20, 20), Rgba::WHITE.to_px());
     }
 
     #[test]

@@ -18,6 +18,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   selection; move, cut, copy and paste (to and from other programs too).
 - **Gradients** — linear or radial, into the background colour or into
   nothing, mixed perceptually, and shown as you drag.
+- **Filters and adjustments** — brightness, hue, levels, blur, sharpen and
+  more, shown on the image while you move the sliders.
 - **Transform and scale** — a frame with handles moves, scales, turns and
   flips the selection or a whole layer, shown live; **Image ▸ Scale Image**
   resamples everything with a choice of methods.
@@ -40,7 +42,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 176 tests
+cargo test                       # 183 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -200,6 +202,30 @@ image as you drag, and **Shift** keeps the line to 15° steps.
 - **Opacity** and **Mode** work as they do for brushes, and like all paint a
   gradient respects the selection's soft edges and a layer's alpha lock.
 
+## Filters and adjustments
+
+The **Filter** menu changes the pixels of the current layer — all of it, or
+the part inside the selection, soft edges included. Each one that has
+settings opens a small box at the side so the image stays in view, and the
+image shows the result as the sliders move; untick **Preview** to see it as it
+was. **Apply** makes it one undo step, and **Filter ▸ Repeat** (Ctrl+`F`)
+does the last one again with the same settings.
+
+- **Brightness and contrast**, **Hue and saturation** (Ctrl+`U`), and
+  **Levels** (Ctrl+`L`), which shows how the layer's tones are spread and
+  lets you set the black point, white point and midtones, and how dark and
+  light the result may get.
+- **Invert colours** (Ctrl+Shift+`I`), **Desaturate**, **Posterise** and
+  **Threshold**.
+- **Gaussian blur**, **Sharpen** (an unsharp mask: amount, radius and a
+  threshold that leaves smooth areas alone), **Pixelate** and **Add noise**
+  (coloured or grey).
+
+Colour adjustments leave transparency alone. Blur, sharpen and pixelate move
+paint about, and so can carry it into the clear pixels round it — unless the
+layer has **Lock alpha** on, when the colours change and the shape stays. On
+a very large layer the slower filters wait until you let go of the slider.
+
 ## Transforming and scaling
 
 The **Transform** tool (`T`) puts a frame round what is selected on the active
@@ -326,6 +352,8 @@ and mouse and pen gestures are fixed.
 | Ctrl+Shift+`S` | Save as |
 | Ctrl+`Z`, Ctrl+Shift+`Z` | Undo, redo |
 | Ctrl+Shift+`N`, Ctrl+`J`, Ctrl+`E` | New layer, duplicate layer, merge down |
+| Ctrl+`U`, Ctrl+`L`, Ctrl+Shift+`I` | Hue and saturation, levels, invert colours |
+| Ctrl+`F` | Repeat the last filter |
 | `Del`, Shift+Backspace | Clear, fill — the selection if there is one, otherwise the layer |
 
 ## Settings
@@ -426,6 +454,7 @@ src/
   brush/           brush model, tips, stroke path smoothing, the engines, presets
   fill.rs          bucket fill
   gradient.rs      gradient fills
+  filters.rs       filters and colour adjustments
   resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas
   palette.rs       palettes and the files they come in

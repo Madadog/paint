@@ -1,0 +1,743 @@
+//! Adjustments and filters: changes worked on a whole layer at once, or on
+//! the selected part of it.
+//!
+//! Adjustments change each pixel's colour by itself and go tile by tile, so
+//! empty tiles stay empty and the shared tiles of a flat fill stay shared.
+//! Filters that look at a pixel's neighbours (blur, sharpen, pixelate) work
+//! on a dense copy of just the area they can change.
+//!
+//! Colours are worked on as the image stores them — the encoded numbers of
+//! its colour space — which is what the sliders of every paint program mean.
+
+use crate::color::{PX_ZERO, Px, hsl_to_rgb, rgb_to_hsl};
+use crate::resample::Dense;
+use crate::selection::{MaskTile, Selection};
+use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// What a colour-by-colour effect makes of one straight (not premultiplied) colour.
+type Recolour = Box<dyn Fn([f32; 3]) -> [f32; 3] + Sync>;
+/// A tile's column and row.
+type Place = (i32, i32);
+
+/// The kinds of change on offer, in menu order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EffectKind {
+    BrightnessContrast,
+    HueSaturation,
+    Levels,
+    Invert,
+    Desaturate,
+    Posterize,
+    Threshold,
+    Blur,
+    Sharpen,
+    Pixelate,
+    Noise,
+}
+
+impl EffectKind {
+    pub const ALL: [EffectKind; 11] = [
+        EffectKind::BrightnessContrast,
+        EffectKind::HueSaturation,
+        EffectKind::Levels,
+        EffectKind::Invert,
+        EffectKind::Desaturate,
+        EffectKind::Posterize,
+        EffectKind::Threshold,
+        EffectKind::Blur,
+        EffectKind::Sharpen,
+        EffectKind::Pixelate,
+        EffectKind::Noise,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EffectKind::BrightnessContrast => "Brightness and contrast",
+            EffectKind::HueSaturation => "Hue and saturation",
+            EffectKind::Levels => "Levels",
+            EffectKind::Invert => "Invert colours",
+            EffectKind::Desaturate => "Desaturate",
+            EffectKind::Posterize => "Posterise",
+            EffectKind::Threshold => "Threshold",
+            EffectKind::Blur => "Gaussian blur",
+            EffectKind::Sharpen => "Sharpen",
+            EffectKind::Pixelate => "Pixelate",
+            EffectKind::Noise => "Add noise",
+        }
+    }
+
+    /// True if there is anything to set before it is applied.
+    pub fn has_options(self) -> bool {
+        !matches!(self, EffectKind::Invert | EffectKind::Desaturate)
+    }
+
+    /// The effect as its dialog first shows it.
+    pub fn start(self) -> Effect {
+        match self {
+            EffectKind::BrightnessContrast => Effect::BrightnessContrast { brightness: 0.0, contrast: 0.0 },
+            EffectKind::HueSaturation => Effect::HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0 },
+            EffectKind::Levels => Effect::Levels { black: 0.0, white: 1.0, gamma: 1.0, out_black: 0.0, out_white: 1.0 },
+            EffectKind::Invert => Effect::Invert,
+            EffectKind::Desaturate => Effect::Desaturate,
+            EffectKind::Posterize => Effect::Posterize { levels: 4 },
+            EffectKind::Threshold => Effect::Threshold { level: 0.5 },
+            EffectKind::Blur => Effect::Blur { radius: 4.0 },
+            EffectKind::Sharpen => Effect::Sharpen { amount: 0.6, radius: 1.5 },
+            EffectKind::Pixelate => Effect::Pixelate { size: 8 },
+            EffectKind::Noise => Effect::Noise { amount: 0.1, coloured: false, seed: 1 },
+        }
+    }
+}
+
+/// A change with its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Effect {
+    /// Both from −1 to 1.
+    BrightnessContrast {
+        brightness: f32,
+        contrast: f32,
+    },
+    /// Hue in degrees; saturation and lightness from −1 to 1.
+    HueSaturation {
+        hue: f32,
+        saturation: f32,
+        lightness: f32,
+    },
+    /// Stretch `black..white` over the whole range, bend the middle by
+    /// `gamma` (above 1 lightens), then squeeze into `out_black..out_white`.
+    Levels {
+        black: f32,
+        white: f32,
+        gamma: f32,
+        out_black: f32,
+        out_white: f32,
+    },
+    Invert,
+    Desaturate,
+    /// So many levels to each channel.
+    Posterize {
+        levels: u32,
+    },
+    /// Black below this brightness, white from it up.
+    Threshold {
+        level: f32,
+    },
+    /// A Gaussian blur of this standard deviation, in pixels.
+    Blur {
+        radius: f32,
+    },
+    /// Unsharp mask: add back `amount` of what a blur of `radius` took away.
+    Sharpen {
+        amount: f32,
+        radius: f32,
+    },
+    /// Squares of this many pixels a side.
+    Pixelate {
+        size: u32,
+    },
+    /// Grain of up to `amount` either way, the same on every run for one `seed`.
+    Noise {
+        amount: f32,
+        coloured: bool,
+        seed: u32,
+    },
+}
+
+fn luma([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+impl Effect {
+    pub fn kind(&self) -> EffectKind {
+        match self {
+            Effect::BrightnessContrast { .. } => EffectKind::BrightnessContrast,
+            Effect::HueSaturation { .. } => EffectKind::HueSaturation,
+            Effect::Levels { .. } => EffectKind::Levels,
+            Effect::Invert => EffectKind::Invert,
+            Effect::Desaturate => EffectKind::Desaturate,
+            Effect::Posterize { .. } => EffectKind::Posterize,
+            Effect::Threshold { .. } => EffectKind::Threshold,
+            Effect::Blur { .. } => EffectKind::Blur,
+            Effect::Sharpen { .. } => EffectKind::Sharpen,
+            Effect::Pixelate { .. } => EffectKind::Pixelate,
+            Effect::Noise { .. } => EffectKind::Noise,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.kind().name()
+    }
+
+    /// What the effect makes of one colour, for those that go colour by colour.
+    fn recolour(&self) -> Option<Recolour> {
+        Some(match *self {
+            Effect::BrightnessContrast { brightness, contrast } => {
+                let slant = ((contrast.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4).tan().min(1e4);
+                Box::new(move |rgb| {
+                    rgb.map(|v| {
+                        let v = if brightness < 0.0 { v * (1.0 + brightness) } else { v + (1.0 - v) * brightness };
+                        (v - 0.5) * slant + 0.5
+                    })
+                })
+            }
+            Effect::HueSaturation { hue, saturation, lightness } => Box::new(move |rgb| {
+                let [h, s, l] = rgb_to_hsl(rgb);
+                let h = (h + hue / 360.0).rem_euclid(1.0);
+                let s = (s * (1.0 + saturation)).clamp(0.0, 1.0);
+                let l = if lightness < 0.0 { l * (1.0 + lightness) } else { l + (1.0 - l) * lightness };
+                hsl_to_rgb([h, s, l.clamp(0.0, 1.0)])
+            }),
+            Effect::Levels { black, white, gamma, out_black, out_white } => {
+                let span = (white - black).max(1e-4);
+                let power = 1.0 / gamma.clamp(0.05, 20.0);
+                Box::new(move |rgb| rgb.map(|v| out_black + ((v - black) / span).clamp(0.0, 1.0).powf(power) * (out_white - out_black)))
+            }
+            Effect::Invert => Box::new(|rgb| rgb.map(|v| 1.0 - v)),
+            Effect::Desaturate => Box::new(|rgb| [luma(rgb); 3]),
+            Effect::Posterize { levels } => {
+                let steps = (levels.clamp(2, 256) - 1) as f32;
+                Box::new(move |rgb| rgb.map(|v| (v * steps).round() / steps))
+            }
+            Effect::Threshold { level } => Box::new(move |rgb| [if luma(rgb) >= level { 1.0 } else { 0.0 }; 3]),
+            _ => return None,
+        })
+    }
+
+    /// As [`Effect::apply`], for a layer that may have its transparency
+    /// locked: then paint changes colour, but none appears and none goes.
+    pub fn apply_for(&self, layer: &TileLayer, sel: Option<&Selection>, alpha_lock: bool) -> TileLayer {
+        let out = self.apply(layer, sel);
+        // Only these move paint about; the rest keep each pixel's alpha anyway.
+        if alpha_lock && matches!(self, Effect::Blur { .. } | Effect::Sharpen { .. } | Effect::Pixelate { .. }) {
+            keep_alpha(layer, out)
+        } else {
+            out
+        }
+    }
+
+    /// The layer with the effect worked on it, where `sel` allows.
+    pub fn apply(&self, layer: &TileLayer, sel: Option<&Selection>) -> TileLayer {
+        if let Some(f) = self.recolour() {
+            return map_tiles(layer, sel, true, |_, _, src, dst| {
+                for (d, s) in dst.iter_mut().zip(src.iter()) {
+                    if s[3] != 0 {
+                        let a = s[3] as f32;
+                        let rgb = f([s[0] as f32 / a, s[1] as f32 / a, s[2] as f32 / a]);
+                        *d = premultiplied(rgb, s[3]);
+                    }
+                }
+            });
+        }
+        match *self {
+            Effect::Noise { amount, coloured, seed } => map_tiles(layer, sel, false, |tx, ty, src, dst| {
+                let (ox, oy) = ((tx << TILE_SHIFT) as u32, (ty << TILE_SHIFT) as u32);
+                for (i, (d, s)) in dst.iter_mut().zip(src.iter()).enumerate() {
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    let (x, y) = (ox + (i as u32 & (TILE as u32 - 1)), oy + (i as u32 >> TILE_SHIFT));
+                    let a = s[3] as f32;
+                    let grain = |channel: u32| triangular(x, y, seed.wrapping_add(if coloured { channel } else { 0 })) * amount;
+                    *d = premultiplied([s[0] as f32 / a + grain(0), s[1] as f32 / a + grain(1), s[2] as f32 / a + grain(2)], s[3]);
+                }
+            }),
+            Effect::Blur { radius } => {
+                let reach = (radius.max(0.0) * 3.0).ceil() as i32 + 1;
+                filter_area(layer, sel, reach, reach, |block, _| gaussian(&mut block.px, block.w as usize, block.h as usize, radius))
+            }
+            Effect::Sharpen { amount, radius } => {
+                let reach = (radius.max(0.0) * 3.0).ceil() as i32 + 1;
+                filter_area(layer, sel, 0, reach, |block, _| {
+                    let mut soft = block.px.clone();
+                    gaussian(&mut soft, block.w as usize, block.h as usize, radius);
+                    block.px.par_iter_mut().zip(soft.par_iter()).for_each(|(p, b)| {
+                        let v: [f32; 4] = std::array::from_fn(|c| p[c] as f32 + amount * (p[c] as f32 - b[c] as f32));
+                        let alpha = v[3].clamp(0.0, 65535.0);
+                        *p = [v[0].clamp(0.0, alpha) as u16, v[1].clamp(0.0, alpha) as u16, v[2].clamp(0.0, alpha) as u16, alpha as u16];
+                    });
+                })
+            }
+            Effect::Pixelate { size } => {
+                let size = size.clamp(1, 4096) as i32;
+                filter_area(layer, sel, size, size, |block, origin| mosaic(block, origin, size, layer.bounds()))
+            }
+            _ => layer.clone(),
+        }
+    }
+}
+
+#[inline]
+fn premultiplied(rgb: [f32; 3], alpha: u16) -> Px {
+    let a = alpha as f32;
+    [(rgb[0].clamp(0.0, 1.0) * a + 0.5) as u16, (rgb[1].clamp(0.0, 1.0) * a + 0.5) as u16, (rgb[2].clamp(0.0, 1.0) * a + 0.5) as u16, alpha]
+}
+
+/// A number from −1 to 1 for a pixel, likelier near the middle, and always
+/// the same for the same pixel and seed.
+fn triangular(x: u32, y: u32, seed: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    ((h & 0xFFFF) as f32 + (h >> 16) as f32) / 65535.0 - 1.0
+}
+
+/// `new` where the selection covers, `old` where it does not.
+fn blend_masked(old: Option<&TileData>, new: &mut TileData, mask: &[u8; TILE_AREA]) {
+    for (i, n) in new.iter_mut().enumerate() {
+        let m = mask[i] as i32;
+        if m == 255 {
+            continue;
+        }
+        let o = old.map_or(PX_ZERO, |t| t[i]);
+        *n = std::array::from_fn(|c| (o[c] as i32 + ((n[c] as i32 - o[c] as i32) * m + 127) / 255) as u16);
+    }
+}
+
+fn boxed_tile() -> Box<TileData> {
+    Box::new([PX_ZERO; TILE_AREA])
+}
+
+/// Rebuild the layer's tiles with `f`, which fills in a blank tile from the
+/// one that was there. Tiles the selection leaves out are kept as they are,
+/// and empty ones are not visited. With `share`, tiles that were one block
+/// of memory before are one block after — right only if `f` does the same
+/// thing wherever the tile lies.
+fn map_tiles(layer: &TileLayer, sel: Option<&Selection>, share: bool, f: impl Fn(i32, i32, &TileData, &mut TileData) + Sync) -> TileLayer {
+    let mut out = layer.clone();
+    let mut whole: HashMap<usize, Vec<(i32, i32)>> = HashMap::new();
+    let mut single = Vec::new();
+    for ty in 0..layer.tiles_high() {
+        for tx in 0..layer.tiles_wide() {
+            let Some(tile) = layer.tile_arc(tx, ty) else { continue };
+            match sel.map_or(MaskTile::Full, |s| s.tile(tx, ty)) {
+                MaskTile::Empty => {}
+                MaskTile::Full if share => whole.entry(Arc::as_ptr(tile) as usize).or_default().push((tx, ty)),
+                _ => single.push((tx, ty)),
+            }
+        }
+    }
+    let done: Vec<(Vec<Place>, Box<TileData>)> = whole
+        .into_par_iter()
+        .map(|(_, places)| {
+            let (tx, ty) = places[0];
+            let mut new = boxed_tile();
+            f(tx, ty, layer.tile(tx, ty).unwrap(), &mut new);
+            (places, new)
+        })
+        .chain(single.into_par_iter().map(|(tx, ty)| {
+            let old = layer.tile(tx, ty).unwrap();
+            let mut new = boxed_tile();
+            f(tx, ty, old, &mut new);
+            if let Some(MaskTile::Partial(mask)) = sel.map(|s| s.tile(tx, ty)) {
+                blend_masked(Some(old), &mut new, mask);
+            }
+            (vec![(tx, ty)], new)
+        }))
+        .collect();
+    for (places, tile) in done {
+        let tile = (!tile.iter().all(|p| *p == PX_ZERO)).then(|| Arc::<TileData>::from(tile));
+        for (tx, ty) in places {
+            out.set_tile(tx, ty, tile.clone());
+        }
+    }
+    out
+}
+
+/// Run a filter that looks at neighbouring pixels. `spread` is how far it can
+/// carry paint into empty parts, `margin` how far away it looks. `f` gets a
+/// dense block of the layer to change in place, and where its corner lies.
+fn filter_area(layer: &TileLayer, sel: Option<&Selection>, spread: i32, margin: i32, f: impl FnOnce(&mut Dense, [i32; 2])) -> TileLayer {
+    let bounds = layer.bounds();
+    let mut target = layer.content_bounds().expand(spread).intersect(bounds);
+    if let Some(sel) = sel {
+        target = target.intersect(sel.bounds());
+    }
+    if target.is_empty() {
+        return layer.clone();
+    }
+    // The edge of the block is where the filter's reach ends: either the
+    // edge of the layer, whose pixels then stand for what lies beyond, or
+    // far enough from the target not to matter.
+    let from = target.expand(margin).intersect(bounds);
+    let mut block = Dense::from_layer(layer, from);
+    f(&mut block, [from.x0, from.y0]);
+
+    let mut out = layer.clone();
+    let places: Vec<(i32, i32)> = ((target.y0 >> TILE_SHIFT)..=((target.y1 - 1) >> TILE_SHIFT))
+        .flat_map(|ty| ((target.x0 >> TILE_SHIFT)..=((target.x1 - 1) >> TILE_SHIFT)).map(move |tx| (tx, ty)))
+        .filter(|&(tx, ty)| !matches!(sel.map(|s| s.tile(tx, ty)), Some(MaskTile::Empty)))
+        .collect();
+    let done: Vec<(Place, Option<Box<TileData>>)> = places
+        .into_par_iter()
+        .map(|(tx, ty)| {
+            let old = layer.tile(tx, ty);
+            let mut new = boxed_tile();
+            if let Some(old) = old {
+                *new = *old;
+            }
+            let part = tile_rect(tx, ty).intersect(target);
+            for y in part.y0..part.y1 {
+                let row = ((y - from.y0) * block.w - from.x0) as isize;
+                for x in part.x0..part.x1 {
+                    new[tile_index(x, y)] = block.px[(row + x as isize) as usize];
+                }
+            }
+            if let Some(MaskTile::Partial(mask)) = sel.map(|s| s.tile(tx, ty)) {
+                blend_masked(old, &mut new, mask);
+            }
+            ((tx, ty), (!new.iter().all(|p| *p == PX_ZERO)).then_some(new))
+        })
+        .collect();
+    for ((tx, ty), tile) in done {
+        out.set_tile(tx, ty, tile.map(Arc::from));
+    }
+    out
+}
+
+/// `new` with the transparency `old` had. Where both have paint the colour
+/// is the new one; where only one has, the old pixel stays.
+fn keep_alpha(old: &TileLayer, mut new: TileLayer) -> TileLayer {
+    let places: Vec<Place> = (0..old.tiles_high())
+        .flat_map(|ty| (0..old.tiles_wide()).map(move |tx| (tx, ty)))
+        .filter(|&(tx, ty)| match (old.tile_arc(tx, ty), new.tile_arc(tx, ty)) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        })
+        .collect();
+    let done: Vec<(Place, Option<Box<TileData>>)> = places
+        .into_par_iter()
+        .map(|(tx, ty)| {
+            let Some(was) = old.tile(tx, ty) else { return ((tx, ty), None) };
+            let now = new.tile(tx, ty);
+            let mut tile = boxed_tile();
+            for (i, d) in tile.iter_mut().enumerate() {
+                let (o, n) = (was[i], now.map_or(PX_ZERO, |t| t[i]));
+                *d = if o[3] == 0 || n[3] == 0 || n[3] == o[3] {
+                    if n[3] == o[3] { n } else { o }
+                } else {
+                    let k = o[3] as f32 / n[3] as f32;
+                    let c = |v: u16| (v as f32 * k).round().min(o[3] as f32) as u16;
+                    [c(n[0]), c(n[1]), c(n[2]), o[3]]
+                };
+            }
+            ((tx, ty), Some(tile))
+        })
+        .collect();
+    for ((tx, ty), tile) in done {
+        new.set_tile(tx, ty, tile.map(Arc::from));
+    }
+    new
+}
+
+/// How much of a layer is at each of 256 brightnesses, the fullest at 1.
+pub fn histogram(layer: &TileLayer) -> Vec<f32> {
+    let mut bins = vec![0f64; 256];
+    layer.for_each_tile(layer.bounds(), |tile, _| {
+        for p in tile.iter().filter(|p| p[3] != 0) {
+            let a = p[3] as f32;
+            let level = luma([p[0] as f32 / a, p[1] as f32 / a, p[2] as f32 / a]);
+            bins[(level * 255.0 + 0.5).clamp(0.0, 255.0) as usize] += a as f64;
+        }
+    });
+    let most = bins.iter().cloned().fold(0.0, f64::max).max(1.0);
+    bins.iter().map(|b| (b / most) as f32).collect()
+}
+
+// ------------------------------------------------------------------ blur
+
+/// The widths of three box blurs that together come close to a Gaussian.
+fn boxes(sigma: f32) -> [usize; 3] {
+    let ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
+    let mut lower = ideal.floor() as i64;
+    if lower % 2 == 0 {
+        lower -= 1;
+    }
+    let lower = lower.max(1);
+    let m = ((12.0 * sigma * sigma - (3 * lower * lower + 12 * lower + 9) as f32) / (-4 * lower - 4) as f32).round() as i64;
+    std::array::from_fn(|i| if (i as i64) < m { lower as usize } else { lower as usize + 2 })
+}
+
+/// Blur each row of `px` (rows are `w` long), the end pixels standing for
+/// everything beyond them.
+fn blur_rows(px: &mut [Px], w: usize, sigma: f32) {
+    if w == 0 || sigma <= 0.05 {
+        return;
+    }
+    if sigma < 2.0 {
+        // Small blurs are done exactly: three boxes cannot be made narrow enough.
+        let r = (sigma * 3.0).ceil() as isize;
+        let mut weights: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
+        let total: f32 = weights.iter().sum();
+        weights.iter_mut().for_each(|k| *k /= total);
+        px.par_chunks_mut(w).for_each_init(Vec::new, |tmp: &mut Vec<Px>, row| {
+            tmp.clear();
+            tmp.extend_from_slice(row);
+            for (x, out) in row.iter_mut().enumerate() {
+                let mut sum = [0.0f32; 4];
+                for (k, weight) in weights.iter().enumerate() {
+                    let p = tmp[(x as isize + k as isize - r).clamp(0, w as isize - 1) as usize];
+                    for c in 0..4 {
+                        sum[c] += p[c] as f32 * weight;
+                    }
+                }
+                *out = sum.map(|v| (v + 0.5) as u16);
+            }
+        });
+        return;
+    }
+    let widths = boxes(sigma);
+    px.par_chunks_mut(w).for_each_init(Vec::new, |tmp: &mut Vec<Px>, row| {
+        for width in widths {
+            let k = (width / 2) as isize;
+            if k == 0 {
+                continue;
+            }
+            tmp.clear();
+            tmp.extend_from_slice(row);
+            let at = |i: isize| tmp[i.clamp(0, w as isize - 1) as usize];
+            let mut sum = [0u32; 4];
+            for i in -k..=k {
+                let p = at(i);
+                for c in 0..4 {
+                    sum[c] += p[c] as u32;
+                }
+            }
+            let n = width as u32;
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = sum.map(|s| ((s + n / 2) / n) as u16);
+                let (add, drop) = (at(x as isize + k + 1), at(x as isize - k));
+                for c in 0..4 {
+                    sum[c] = sum[c] + add[c] as u32 - drop[c] as u32;
+                }
+            }
+        }
+    });
+}
+
+/// Rows become columns.
+fn transposed(px: &[Px], w: usize, h: usize) -> Vec<Px> {
+    let mut out = vec![PX_ZERO; px.len()];
+    if h > 0 {
+        out.par_chunks_mut(h).enumerate().for_each(|(x, column)| {
+            for (y, p) in column.iter_mut().enumerate() {
+                *p = px[y * w + x];
+            }
+        });
+    }
+    out
+}
+
+/// A Gaussian blur of a `w`×`h` block, in place.
+fn gaussian(px: &mut Vec<Px>, w: usize, h: usize, sigma: f32) {
+    blur_rows(px, w, sigma);
+    let mut turned = transposed(px, w, h);
+    blur_rows(&mut turned, h, sigma);
+    *px = transposed(&turned, h, w);
+}
+
+/// Give every `size`-pixel square of the image the mean of its pixels. The
+/// squares are counted from the image's corner, not the block's.
+fn mosaic(block: &mut Dense, origin: [i32; 2], size: i32, image: IRect) {
+    let (w, h) = (block.w, block.h);
+    let cell = |v: i32| v.div_euclid(size);
+    let (cx0, cy0) = (cell(origin[0]), cell(origin[1]));
+    let (cols, rows) = (cell(origin[0] + w - 1) - cx0 + 1, cell(origin[1] + h - 1) - cy0 + 1);
+    let mut sums = vec![[0u64; 4]; (cols * rows).max(0) as usize];
+    for y in 0..h {
+        let row = ((cell(origin[1] + y) - cy0) * cols) as usize;
+        for x in 0..w {
+            let p = block.px[(y * w + x) as usize];
+            let sum = &mut sums[row + (cell(origin[0] + x) - cx0) as usize];
+            for c in 0..4 {
+                sum[c] += p[c] as u64;
+            }
+        }
+    }
+    // A square cut off by the block's edge is not all there to be averaged;
+    // such squares lie outside what will be kept unless the image's own edge
+    // is what cut them, and then what is there is all there is.
+    let count = |cx: i32, cy: i32| {
+        let square = IRect::new(cx * size, cy * size, (cx + 1) * size, (cy + 1) * size);
+        square.intersect(image).intersect(IRect::new(origin[0], origin[1], origin[0] + w, origin[1] + h)).area().max(1) as u64
+    };
+    for y in 0..h {
+        let cy = cell(origin[1] + y);
+        for x in 0..w {
+            let cx = cell(origin[0] + x);
+            let (sum, n) = (sums[((cy - cy0) * cols + (cx - cx0)) as usize], count(cx, cy));
+            block.px[(y * w + x) as usize] = sum.map(|s| ((s + n / 2) / n) as u16);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Rgba;
+
+    fn px(r: u8, g: u8, b: u8) -> Px {
+        Rgba::from_u8(r, g, b).to_px()
+    }
+
+    fn rgb8(p: Px) -> [u8; 3] {
+        [(p[0] >> 8) as u8, (p[1] >> 8) as u8, (p[2] >> 8) as u8]
+    }
+
+    #[test]
+    fn adjustments_change_colours_and_nothing_else() {
+        let mut layer = TileLayer::new(200, 130);
+        layer.fill(px(200, 100, 50));
+        layer.fill_rect(IRect::new(20, 20, 60, 60), PX_ZERO);
+        layer.put(30, 30, [10000, 5000, 0, 20000]);
+        let tiles = layer.allocated_tiles();
+
+        let inverted = Effect::Invert.apply(&layer, None);
+        assert_eq!(rgb8(inverted.get(100, 100)), [55, 155, 205]);
+        assert_eq!(inverted.get(25, 25), PX_ZERO, "what was empty stays empty");
+        assert_eq!(inverted.get(30, 30), [10000, 15000, 20000, 20000], "see-through pixels keep their alpha");
+        assert_eq!(inverted.allocated_tiles(), tiles);
+        // The tiles of the flat fill were one block of memory and still are.
+        assert!(Arc::ptr_eq(inverted.tile_arc(2, 1).unwrap(), inverted.tile_arc(1, 1).unwrap()));
+        assert_eq!(rgb8(Effect::Invert.apply(&inverted, None).get(100, 100)), [200, 100, 50]);
+
+        assert_eq!(rgb8(Effect::Desaturate.apply(&layer, None).get(100, 100)), [118, 118, 118]);
+        let neutral = [
+            Effect::BrightnessContrast { brightness: 0.0, contrast: 0.0 },
+            Effect::HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0 },
+            EffectKind::Levels.start(),
+            Effect::Posterize { levels: 256 },
+        ];
+        for effect in neutral {
+            let same = effect.apply(&layer, None).get(100, 100);
+            assert!(same.iter().zip(px(200, 100, 50)).all(|(a, b)| a.abs_diff(b) <= 2), "{effect:?} {same:?}");
+        }
+        let turned = Effect::HueSaturation { hue: 120.0, saturation: 0.0, lightness: 0.0 }.apply(&layer, None).get(100, 100);
+        assert_eq!(rgb8(turned), [50, 200, 100], "a third of a turn moves red to green");
+        assert_eq!(rgb8(Effect::BrightnessContrast { brightness: 1.0, contrast: 0.0 }.apply(&layer, None).get(100, 100)), [255; 3]);
+        assert_eq!(rgb8(Effect::Threshold { level: 0.5 }.apply(&layer, None).get(100, 100)), [0; 3]);
+        assert_eq!(rgb8(Effect::Posterize { levels: 2 }.apply(&layer, None).get(100, 100)), [255, 0, 0]);
+        let stretched = Effect::Levels { black: 0.2, white: 0.8, gamma: 1.0, out_black: 0.0, out_white: 1.0 };
+        assert_eq!(rgb8(stretched.apply(&layer, None).get(100, 100))[2], 0);
+    }
+
+    #[test]
+    fn locked_transparency_survives_filters_that_move_paint() {
+        let mut layer = TileLayer::new(200, 130);
+        layer.fill_rect(IRect::new(40, 30, 100, 100), px(200, 100, 50));
+        layer.fill_rect(IRect::new(100, 30, 160, 100), [0, 0, 20000, 20000]);
+        for effect in [Effect::Blur { radius: 8.0 }, Effect::Pixelate { size: 16 }, Effect::Sharpen { amount: 2.0, radius: 3.0 }] {
+            let free = effect.apply(&layer, None);
+            let out = effect.apply_for(&layer, None, true);
+            for (x, y) in [(39, 60), (40, 60), (99, 60), (100, 60), (159, 60), (160, 60), (70, 29), (70, 100), (5, 5)] {
+                assert_eq!(out.get(x, y)[3], layer.get(x, y)[3], "{effect:?} at {x},{y}");
+            }
+            assert!(out.get(120, 60).iter().take(3).all(|&c| c <= 20000), "{effect:?} stays premultiplied");
+            if matches!(effect, Effect::Blur { .. }) {
+                assert!(free.get(38, 60)[3] > 0, "an unlocked blur spreads");
+                assert_ne!(out.get(99, 60), layer.get(99, 60), "the colours still run together");
+            }
+        }
+        // Nothing to hold on to: adjustments never touch alpha.
+        assert_eq!(Effect::Invert.apply_for(&layer, None, true).get(120, 60), Effect::Invert.apply(&layer, None).get(120, 60));
+    }
+
+    #[test]
+    fn effects_keep_to_the_selection() {
+        let mut layer = TileLayer::new(200, 130);
+        layer.fill(px(200, 100, 50));
+        let sel = Selection::from_fn(200, 130, IRect::new(40, 30, 140, 100), |x, _| if x < 90 { 255 } else { 128 });
+        for effect in [Effect::Invert, Effect::Blur { radius: 6.0 }, Effect::Pixelate { size: 10 }, EffectKind::Noise.start()] {
+            let out = effect.apply(&layer, Some(&sel));
+            assert_eq!(out.get(39, 60), layer.get(39, 60), "{effect:?}");
+            assert_eq!(out.get(150, 60), layer.get(150, 60), "{effect:?}");
+            assert_eq!(out.get(60, 110), layer.get(60, 110), "{effect:?}");
+            assert_eq!(out.get(199, 129)[3], 65535, "{effect:?}");
+        }
+        let out = Effect::Invert.apply(&layer, Some(&sel));
+        assert_eq!(rgb8(out.get(60, 60)), [55, 155, 205]);
+        let half = rgb8(out.get(120, 60));
+        assert!(half[0].abs_diff(127) <= 1 && half[2].abs_diff(128) <= 1, "half selected is half changed: {half:?}");
+    }
+
+    #[test]
+    fn blurring_spreads_and_keeps_the_amount_of_paint() {
+        let mut layer = TileLayer::new(300, 200);
+        layer.fill_rect(IRect::new(100, 60, 200, 140), px(255, 0, 0));
+        let total = |l: &TileLayer| -> u64 {
+            let b = l.bounds();
+            (b.y0..b.y1).flat_map(|y| (b.x0..b.x1).map(move |x| (x, y))).map(|(x, y)| l.get(x, y)[3] as u64).sum()
+        };
+        for radius in [1.0, 8.0] {
+            let soft = Effect::Blur { radius }.apply(&layer, None);
+            assert_eq!(soft.get(150, 100), px(255, 0, 0), "the middle is untouched at radius {radius}");
+            let (inside, outside) = (soft.get(100, 100)[3] as i32, soft.get(99, 100)[3] as i32);
+            assert!(inside > 32768 && outside < 32768 && (inside + outside - 65535).abs() < 700, "{inside} {outside}");
+            assert_eq!(soft.get(60, 100), PX_ZERO, "nothing reaches that far");
+            let (before, after) = (total(&layer) as f64, total(&soft) as f64);
+            assert!((after / before - 1.0).abs() < 0.002, "radius {radius}: {before} became {after}");
+            // The corner is rounder than the sides are soft.
+            assert!(soft.get(100, 60)[3] < soft.get(100, 100)[3]);
+        }
+        // A fill that reaches the image's edge is not eaten away there.
+        let mut full = TileLayer::new(300, 200);
+        full.fill(px(10, 200, 30));
+        let soft = Effect::Blur { radius: 12.0 }.apply(&full, None);
+        assert_eq!((soft.get(0, 0), soft.get(299, 100)), (px(10, 200, 30), px(10, 200, 30)));
+
+        // Sharpening leaves flat areas alone and steepens edges.
+        let crisp = Effect::Sharpen { amount: 1.0, radius: 2.0 }.apply(&Effect::Blur { radius: 3.0 }.apply(&layer, None), None);
+        let soft = Effect::Blur { radius: 3.0 }.apply(&layer, None);
+        assert_eq!(crisp.get(150, 100), px(255, 0, 0));
+        assert!(crisp.get(101, 100)[3] > soft.get(101, 100)[3] && crisp.get(97, 100)[3] < soft.get(97, 100)[3]);
+    }
+
+    #[test]
+    fn pixelating_makes_squares_counted_from_the_corner() {
+        let mut layer = TileLayer::new(100, 70);
+        for y in 0..70 {
+            for x in 0..100 {
+                layer.put(x, y, px((x * 2) as u8, (y * 3) as u8, 0));
+            }
+        }
+        let out = Effect::Pixelate { size: 8 }.apply(&layer, None);
+        assert_eq!(out.get(16, 16), out.get(23, 23));
+        assert_ne!(out.get(23, 23), out.get(24, 23));
+        // The mean of 32, 34 … 46 is 39; of 48, 51 … 69 is 58.5.
+        let p = rgb8(out.get(20, 20));
+        assert!(p[0].abs_diff(39) <= 1 && p[1].abs_diff(58) <= 1, "{p:?}");
+        // The last column of squares is cut short by the image and is the mean of what is there.
+        assert_eq!(rgb8(out.get(98, 3))[0], rgb8(out.get(99, 3))[0]);
+        assert!(rgb8(out.get(99, 3))[0].abs_diff(195) <= 1);
+        assert_eq!(out.get(99, 69)[3], 65535);
+    }
+
+    #[test]
+    fn noise_is_repeatable_and_centred() {
+        let mut layer = TileLayer::new(128, 128);
+        layer.fill(px(128, 128, 128));
+        let noisy = Effect::Noise { amount: 0.2, coloured: true, seed: 7 }.apply(&layer, None);
+        assert_eq!(noisy.get(40, 50), Effect::Noise { amount: 0.2, coloured: true, seed: 7 }.apply(&layer, None).get(40, 50));
+        assert_ne!(noisy.get(40, 50), Effect::Noise { amount: 0.2, coloured: true, seed: 8 }.apply(&layer, None).get(40, 50));
+        let (mut sum, mut differ) = (0f64, 0);
+        for y in 0..128 {
+            for x in 0..128 {
+                let p = noisy.get(x, y);
+                sum += p[0] as f64 / 65535.0;
+                differ += (p[0] != p[1]) as i32;
+                assert_eq!(p[3], 65535);
+            }
+        }
+        assert!((sum / 16384.0 - 128.0 / 255.0).abs() < 0.01, "the grain averages out: {}", sum / 16384.0);
+        assert!(differ > 15000, "coloured grain differs between channels");
+        let grey = Effect::Noise { amount: 0.2, coloured: false, seed: 7 }.apply(&layer, None).get(40, 50);
+        assert!(grey[0] == grey[1] && grey[1] == grey[2]);
+    }
+}

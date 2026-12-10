@@ -4,11 +4,13 @@
 use super::App;
 use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
-use crate::document::DocId;
+use crate::document::{DocId, Layer};
+use crate::filters::{self, Effect};
 use crate::keymap::{self, Action};
 use crate::resample::Filter;
 use crate::selection::Reshape;
 use crate::tablet::PenButtonAction;
+use crate::tiles::TileLayer;
 use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, pos2, vec2};
 use std::path::PathBuf;
 
@@ -151,6 +153,139 @@ impl Default for ReshapeAmounts {
     }
 }
 
+/// An adjustment or filter being set up, with the image showing what it
+/// would do.
+pub struct EffectDialog {
+    doc: DocId,
+    /// The layer's id.
+    layer: u64,
+    effect: Effect,
+    /// The layer as it was, which is what cancelling goes back to.
+    original: TileLayer,
+    /// Whether the layer's transparency is locked.
+    lock: bool,
+    /// The effect the layer shows at the moment, if any.
+    shown: Option<Effect>,
+    preview: bool,
+    /// How long working it out took last time, in seconds.
+    cost: f64,
+    /// How much of the layer is at each brightness, for Levels.
+    histogram: Option<Vec<f32>>,
+}
+
+impl EffectDialog {
+    pub fn new(doc: DocId, layer: &Layer, effect: Effect) -> Self {
+        let histogram = matches!(effect, Effect::Levels { .. }).then(|| filters::histogram(&layer.pixels));
+        Self {
+            doc,
+            layer: layer.id,
+            effect,
+            original: layer.pixels.clone(),
+            lock: layer.alpha_lock,
+            shown: None,
+            preview: true,
+            cost: 0.0,
+            histogram,
+        }
+    }
+}
+
+/// A slider from −100% to 100%.
+fn swing(ui: &mut egui::Ui, value: &mut f32, label: &str) {
+    ui.add(
+        Slider::new(value, -1.0..=1.0)
+            .text(label)
+            .custom_formatter(|v, _| format!("{:+.0}", v * 100.0))
+            .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
+    );
+}
+
+/// A slider over a channel's range, shown as 0 to 255.
+fn level(ui: &mut egui::Ui, value: &mut f32, label: &str) {
+    ui.add(
+        Slider::new(value, 0.0..=1.0)
+            .text(label)
+            .custom_formatter(|v, _| format!("{:.0}", v * 255.0))
+            .custom_parser(|s| s.trim().parse::<f64>().ok().map(|v| v / 255.0)),
+    );
+}
+
+/// The sliders for an effect.
+fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, histogram: Option<&[f32]>) {
+    ui.spacing_mut().slider_width = 150.0;
+    match effect {
+        Effect::BrightnessContrast { brightness, contrast } => {
+            swing(ui, brightness, "Brightness");
+            swing(ui, contrast, "Contrast");
+        }
+        Effect::HueSaturation { hue, saturation, lightness } => {
+            ui.add(Slider::new(hue, -180.0..=180.0).text("Hue").suffix("°").max_decimals(0));
+            swing(ui, saturation, "Saturation");
+            swing(ui, lightness, "Lightness");
+        }
+        Effect::Levels { black, white, gamma, out_black, out_white } => {
+            if let Some(bins) = histogram {
+                let (rect, _) = ui.allocate_exact_size(vec2(256.0, 56.0), Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 2.0, Color32::from_gray(18));
+                for (i, bin) in bins.iter().enumerate() {
+                    // The square root keeps the small bins visible beside a big one.
+                    let x = rect.left() + i as f32 + 0.5;
+                    let top = rect.bottom() - bin.sqrt() * rect.height();
+                    painter.line_segment([pos2(x, rect.bottom()), pos2(x, top)], egui::Stroke::new(1.0, Color32::from_gray(170)));
+                }
+                for (at, colour) in [(*black, Color32::from_rgb(90, 160, 255)), (*white, Color32::from_rgb(255, 200, 90))] {
+                    let x = rect.left() + at * 255.0 + 0.5;
+                    painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], egui::Stroke::new(1.0, colour));
+                }
+            }
+            level(ui, black, "Black point");
+            level(ui, white, "White point");
+            ui.add(Slider::new(gamma, 0.1..=10.0).logarithmic(true).text("Midtones").max_decimals(2));
+            ui.add_space(4.0);
+            level(ui, out_black, "Darkest out");
+            level(ui, out_white, "Lightest out");
+            // The two points cannot cross.
+            *white = white.max(*black + 1.0 / 255.0).min(1.0);
+            *black = black.min(*white - 1.0 / 255.0).max(0.0);
+        }
+        Effect::Posterize { levels } => {
+            ui.add(Slider::new(levels, 2..=32).text("Levels"));
+        }
+        Effect::Threshold { level: at } => level(ui, at, "Level"),
+        Effect::Blur { radius } => {
+            ui.add(Slider::new(radius, 0.2..=250.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
+        }
+        Effect::Sharpen { amount, radius } => {
+            ui.add(
+                Slider::new(amount, 0.0..=4.0)
+                    .text("Amount")
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
+            );
+            ui.add(Slider::new(radius, 0.3..=30.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
+        }
+        Effect::Pixelate { size } => {
+            ui.add(Slider::new(size, 2..=256).logarithmic(true).text("Square").suffix(" px"));
+        }
+        Effect::Noise { amount, coloured, seed } => {
+            ui.add(
+                Slider::new(amount, 0.0..=1.0)
+                    .text("Amount")
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
+            );
+            ui.horizontal(|ui| {
+                ui.checkbox(coloured, "Coloured");
+                if ui.button("Different grain").clicked() {
+                    *seed = seed.wrapping_add(1);
+                }
+            });
+        }
+        Effect::Invert | Effect::Desaturate => {}
+    }
+}
+
 /// What a file is being asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathPurpose {
@@ -197,6 +332,7 @@ pub struct Dialogs {
     pub scale_image: Option<ScaleImage>,
     pub color_space: Option<SpaceDialog>,
     pub reshape: Option<ReshapeDialog>,
+    pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
     pub path: Option<PathDialog>,
     pub error: Option<String>,
@@ -214,6 +350,7 @@ impl Dialogs {
             || self.scale_image.is_some()
             || self.color_space.is_some()
             || self.reshape.is_some()
+            || self.effect.is_some()
             || self.path.is_some()
             || self.error.is_some()
     }
@@ -262,6 +399,7 @@ impl App {
         self.scale_image_dialog(ctx);
         self.color_space_dialog(ctx);
         self.reshape_dialog(ctx);
+        self.effect_dialog(ctx);
         self.path_dialog(ctx);
         self.unsaved_dialog(ctx);
         self.error_dialog(ctx);
@@ -455,6 +593,79 @@ impl App {
             }
             Some(false) => {}
             None => self.dialogs.scale_image = Some(d),
+        }
+    }
+
+    fn effect_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.dialogs.effect.take() else { return };
+        let place = self.doc_index(d.doc).and_then(|di| Some((di, self.docs[di].doc.state.layers.iter().position(|l| l.id == d.layer)?)));
+        let Some((di, li)) = place else { return };
+        let mut result = None;
+        // Closing the program takes precedence: the layer goes back as it was.
+        if self.pending_close.is_some() {
+            result = Some(false);
+        } else {
+            // Off to the side and without the usual dimming: the image is
+            // what there is to look at.
+            let id = egui::Id::unique("daub-effect");
+            let area = egui::Modal::default_area(id).anchor(egui::Align2::RIGHT_TOP, vec2(-8.0, 62.0));
+            egui::Modal::new(id).area(area).backdrop_color(Color32::TRANSPARENT).show(ctx, |ui| {
+                ui.set_width(276.0);
+                ui.heading(d.effect.name());
+                ui.add_space(4.0);
+                effect_controls(ui, &mut d.effect, d.histogram.as_deref());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut d.preview, "Preview");
+                    if ui.button("Reset").clicked() {
+                        d.effect = d.effect.kind().start();
+                    }
+                });
+                result = confirm_row(ui, "Apply");
+            });
+        }
+        let doc = &mut self.docs[di].doc;
+        let show = |doc: &mut crate::document::Document, pixels: TileLayer| {
+            let rect = pixels.diff_rect(&doc.state.layers[li].pixels);
+            doc.state.layers[li].pixels = pixels;
+            doc.damage(rect);
+        };
+        match result {
+            Some(true) => {
+                // What is on show will do if it is what was asked for.
+                let pixels = match d.shown {
+                    Some(shown) if shown == d.effect => doc.state.layers[li].pixels.clone(),
+                    _ => d.effect.apply_for(&d.original, doc.selection().map(|s| &**s), d.lock),
+                };
+                // Undo goes back to the layer as it was before any of this.
+                show(doc, d.original);
+                if !doc.replace_layer_pixels(li, d.effect.name(), pixels) {
+                    self.notify("That changed nothing");
+                }
+                self.effects.insert(d.effect.kind(), d.effect);
+                self.last_effect = Some(d.effect);
+            }
+            Some(false) => show(doc, d.original),
+            None => {
+                let want = d.preview.then_some(d.effect);
+                if want != d.shown {
+                    // A slow effect waits for the slider to be let go.
+                    if d.cost < 0.08 || !ctx.input(|i| i.pointer.any_down()) {
+                        match want {
+                            Some(effect) => {
+                                let started = std::time::Instant::now();
+                                let pixels = effect.apply_for(&d.original, doc.selection().map(|s| &**s), d.lock);
+                                show(doc, pixels);
+                                d.cost = started.elapsed().as_secs_f64();
+                            }
+                            None => show(doc, d.original.clone()),
+                        }
+                        d.shown = want;
+                    }
+                    ctx.request_repaint();
+                }
+                self.dialogs.effect = Some(d);
+            }
         }
     }
 

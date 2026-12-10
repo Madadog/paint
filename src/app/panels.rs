@@ -8,6 +8,7 @@ use crate::brush::preview::render_preview;
 use crate::brush::{Brush, EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, Rotation, SketchMode, Tip};
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
+use crate::filters::EffectKind;
 use crate::gradient;
 use crate::keymap::Action;
 use crate::palette::Palette;
@@ -312,6 +313,22 @@ impl App {
                     ] {
                         if item(ui, selected, text, key(action)) {
                             cmds.push(Cmd::ReshapeDialog(kind));
+                        }
+                    }
+                });
+                ui.menu_button("Filter", |ui| {
+                    let repeat = self.last_effect.map_or("Repeat Last".to_owned(), |e| format!("Repeat {}", e.name()));
+                    if item(ui, has_doc && self.last_effect.is_some(), &repeat, key(Action::RepeatEffect)) {
+                        cmds.push(Cmd::RepeatEffect);
+                    }
+                    ui.separator();
+                    for kind in EffectKind::ALL {
+                        if kind == EffectKind::Blur {
+                            ui.separator();
+                        }
+                        let text = if kind.has_options() { format!("{}…", kind.name()) } else { kind.name().to_owned() };
+                        if item(ui, has_doc, &text, key(Action::Effect(kind))) {
+                            cmds.push(Cmd::EffectDialog(kind));
                         }
                     }
                 });
