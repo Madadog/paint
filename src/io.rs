@@ -105,6 +105,12 @@ fn layer_rgba16(layer: &TileLayer, rect: IRect) -> Vec<u8> {
     out
 }
 
+/// A picture as decoded has more than 8 bits to each channel.
+fn is_deep(img: &DynamicImage) -> bool {
+    let color = img.color();
+    color.bytes_per_pixel() > color.channel_count()
+}
+
 /// Encode a PNG of 8- or 16-bit RGBA, with a colour profile if one is given.
 fn encode_png(pixels: &[u8], w: u32, h: u32, color: ExtendedColorType, icc: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
@@ -181,12 +187,15 @@ fn load_flat(path: &Path, id: DocId) -> Result<(Document, Option<String>), Strin
         return Err("the image is empty".to_owned());
     }
     let tagged = read_profile(icc.as_deref());
+    let deep = is_deep(&img);
     let mut pixels = layer_from_image(img, w, h, 0, 0);
     if let Some(convert) = &tagged.import {
         pixels = convert.layer(&pixels);
     }
     let mut doc = Document::empty(id, file_stem(path), w, h);
     doc.state.space = tagged.space;
+    // A file that came with 16 bits per channel goes back out with them.
+    doc.state.deep = deep;
     doc.push_layer("Layer 1", pixels);
     Ok((doc, tagged.note))
 }
@@ -289,11 +298,14 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
     let mut active = None;
     let mut note = None;
     let mut space_known = false;
+    // Any picture in the file has 16 bits per channel.
+    let mut deep = false;
     let mut read = |picture: &OraPicture| -> Result<(TileLayer, Tagged), String> {
         let src = &picture.src;
         let mut bytes = Vec::new();
         zip.by_name(src).map_err(|_| format!("layer image {src} is missing"))?.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         let (img, icc) = decode(image::ImageReader::new(std::io::Cursor::new(&bytes))).map_err(|e| format!("{src}: {e}"))?;
+        deep |= is_deep(&img);
         Ok((layer_from_image(img, w, h, picture.x, picture.y), read_profile(icc.as_deref())))
     };
     // The file lists layers top first; documents store them bottom first.
@@ -333,6 +345,7 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         }
     }
     doc.state.active = active.unwrap_or(doc.state.layers.len() - 1);
+    doc.state.deep = deep;
     doc.state.tidy();
     Ok((doc, note))
 }
@@ -344,10 +357,15 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
 enum Colours {
     /// sRGB at 8 bits with no profile: what every program takes a file to be.
     Plain,
-    /// As they are, with the document's profile, at 8 or 16 bits.
-    Tagged { deep: bool },
+    /// As they are, with the document's profile.
+    Tagged,
     /// Converted to sRGB first.
     Converted,
+}
+
+/// File types that can hold 16 bits to a channel. The others hold 8.
+fn holds_deep(format: ImageFormat) -> bool {
+    matches!(format, ImageFormat::Png | ImageFormat::Tiff)
 }
 
 fn colours_for(space: &ColorSpace, format: ImageFormat) -> Colours {
@@ -355,15 +373,16 @@ fn colours_for(space: &ColorSpace, format: ImageFormat) -> Colours {
         return Colours::Plain;
     }
     match format {
-        ImageFormat::Png | ImageFormat::Tiff => Colours::Tagged { deep: true },
+        _ if holds_deep(format) => Colours::Tagged,
         // Light in equal steps needs more than 8 bits, or the shadows band.
-        ImageFormat::Jpeg | ImageFormat::WebP if !space.is_linear() => Colours::Tagged { deep: false },
+        ImageFormat::Jpeg | ImageFormat::WebP if !space.is_linear() => Colours::Tagged,
         _ => Colours::Converted,
     }
 }
 
 /// Write the document. `.ora` keeps layers; everything else is flattened.
-/// Returns what was done about the colour space, when that is worth telling.
+/// Returns what was done about the colour space and the bits per channel,
+/// when that is worth telling.
 pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
     if keeps_layers(path) {
         return save_ora(doc, path).map(|()| None);
@@ -378,8 +397,8 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
     {
         flat = convert.layer(&flat);
     }
-    let deep = colours == Colours::Tagged { deep: true };
-    let icc = matches!(colours, Colours::Tagged { .. }).then(|| space.icc().to_vec());
+    let deep = doc.saves_deep() && holds_deep(format);
+    let icc = (colours == Colours::Tagged).then(|| space.icc().to_vec());
     let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
     let (pixels, color) = if deep {
         (layer_rgba16(&flat, doc.bounds()), ExtendedColorType::Rgba16)
@@ -422,11 +441,17 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
             image::save_buffer_with_format(path, &pixels, w, h, color, format).map_err(|e| e.to_string())?;
         }
     }
-    Ok(match colours {
-        Colours::Plain => None,
-        Colours::Tagged { .. } => Some(format!("in {}, with its profile", space.name())),
-        Colours::Converted => Some(format!("converted from {} to sRGB", space.name())),
-    })
+    let mut notes = Vec::new();
+    match colours {
+        Colours::Plain => {}
+        Colours::Tagged => notes.push(format!("in {}, with its profile", space.name())),
+        Colours::Converted => notes.push(format!("converted from {} to sRGB", space.name())),
+    }
+    // Sixteen bits were asked for and this is not a file that holds them.
+    if doc.state.deep && !deep {
+        notes.push(format!("at 8 bits per channel, all a .{} file holds", extension(path)));
+    }
+    Ok((!notes.is_empty()).then(|| notes.join(", ")))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -449,18 +474,21 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     zip.start_file("mimetype", stored).map_err(err)?;
     zip.write_all(b"image/openraster").map_err(io)?;
 
-    // A picture goes in as a PNG of the part that has anything on it:
-    // outside sRGB at full depth, and colours with the profile.
+    // A picture goes in as a PNG of the part that has anything on it: at
+    // 16 bits per channel if the image keeps them, and colours outside
+    // sRGB with their profile.
+    let deep = doc.saves_deep();
     let mut picture = |name: &str, pixels: &TileLayer, colours: bool| -> Result<IRect, String> {
         let mut rect = pixels.content_bounds();
         if rect.is_empty() {
             rect = IRect::new(0, 0, 1, 1);
         }
         let (lw, lh) = (rect.width() as u32, rect.height() as u32);
-        let png = if st.space.is_srgb() {
-            encode_png(&layer_rgba8(pixels, rect), lw, lh, ExtendedColorType::Rgba8, None)?
+        let icc = (colours && !st.space.is_srgb()).then(|| st.space.icc());
+        let png = if deep {
+            encode_png(&layer_rgba16(pixels, rect), lw, lh, ExtendedColorType::Rgba16, icc)?
         } else {
-            encode_png(&layer_rgba16(pixels, rect), lw, lh, ExtendedColorType::Rgba16, colours.then(|| st.space.icc()))?
+            encode_png(&layer_rgba8(pixels, rect), lw, lh, ExtendedColorType::Rgba8, icc)?
         };
         // PNG data is already compressed.
         zip.start_file(name, stored).map_err(err)?;
@@ -728,9 +756,41 @@ mod tests {
         img.put_pixel(0, 0, image::Rgba([1000, 2000, 3000, 65535]));
         img.put_pixel(1, 0, image::Rgba([65535, 65535, 65535, 32768]));
         img.save(&path).unwrap();
-        let doc = load(&path, 1).unwrap();
+        let mut doc = load(&path, 1).unwrap();
         assert_eq!(doc.state.layers[0].pixels.get(0, 0), [1000, 2000, 3000, 65535]);
         assert_eq!(doc.state.layers[0].pixels.get(1, 0), [32768, 32768, 32768, 32768]);
+
+        // What came with 16 bits per channel goes back out with them,
+        // into every type of file that has the room.
+        assert!(doc.state.deep && doc.saves_deep());
+        for ext in ["png", "tiff", "ora"] {
+            let path = scratch(&format!("deep-again.{ext}"));
+            assert_eq!(save(&doc, &path).unwrap(), None, "{ext}");
+            let back = load(&path, 2).unwrap();
+            assert!(back.state.deep && back.state.space.is_srgb(), "{ext}");
+            assert_eq!(back.state.layers[0].pixels.get(0, 0), [1000, 2000, 3000, 65535], "{ext}");
+            assert_eq!(back.state.layers[0].pixels.get(1, 0), [32768, 32768, 32768, 32768], "{ext}");
+        }
+        // The other types hold 8, and saving says so.
+        let path = scratch("deep-again.webp");
+        assert_eq!(save(&doc, &path).unwrap().as_deref(), Some("at 8 bits per channel, all a .webp file holds"));
+        assert!(!load(&path, 2).unwrap().state.deep);
+
+        // At 8 bits the same files are as every program expects them, and
+        // the choice is a step that can be taken back.
+        assert!(doc.set_deep(false) && !doc.set_deep(false));
+        for ext in ["png", "tiff", "ora"] {
+            let path = scratch(&format!("shallow.{ext}"));
+            assert_eq!(save(&doc, &path).unwrap(), None, "{ext}");
+            let back = load(&path, 2).unwrap();
+            assert!(!back.state.deep, "{ext}");
+            assert_eq!(back.state.layers[0].pixels.get(0, 0), [4 * 257, 8 * 257, 12 * 257, 65535], "{ext}");
+        }
+        assert_eq!(doc.undo_label(), Some("8 bits per channel in files"));
+        assert!(doc.undo() && doc.state.deep);
+        // An image starts out at 8 bits, and can be given 16.
+        let mut fresh = Document::new(3, "fresh", 8, 8, Some(Rgba::WHITE));
+        assert!(!fresh.saves_deep() && fresh.set_deep(true) && fresh.saves_deep());
     }
 
     #[test]
@@ -774,7 +834,7 @@ mod tests {
         let mut dim = Document::new_in(1, "linear", 16, 16, Some(Rgba::rgb(0.1, 0.1, 0.1)), linear.clone());
         dim.flatten();
         assert_eq!(colours_for(&linear, ImageFormat::Jpeg), Colours::Converted);
-        assert_eq!(colours_for(&linear, ImageFormat::Png), Colours::Tagged { deep: true });
+        assert_eq!(colours_for(&linear, ImageFormat::Png), Colours::Tagged);
         assert_eq!(colours_for(&ColorSpace::srgb(), ImageFormat::Png), Colours::Plain);
         let path = scratch("linear.webp");
         save(&dim, &path).unwrap();

@@ -30,13 +30,18 @@ pub struct NewImage {
     height: i32,
     background: Background,
     space: Standard,
+    /// Its files keep 16 bits per channel.
+    deep: bool,
 }
 
-impl Default for NewImage {
-    fn default() -> Self {
-        Self { width: 1920, height: 1080, background: Background::White, space: Standard::Srgb }
+impl NewImage {
+    pub fn new(deep: bool) -> Self {
+        Self { width: 1920, height: 1080, background: Background::White, space: Standard::Srgb, deep }
     }
 }
+
+/// What keeping 16 bits per channel in files means, for tool tips.
+pub const DEEP_HINT: &str = "Daub always paints with 16 bits to each channel. Ticked, PNG, TIFF and OpenRaster files of the image keep them all, for smooth gradients and for work that will be adjusted further; unticked they get 8, which is smaller and what every program reads. Other types of file hold 8 either way.";
 
 /// Changing an image's colour space.
 pub struct SpaceDialog {
@@ -530,6 +535,15 @@ impl App {
             if d.space != Standard::Srgb {
                 ui.label(RichText::new(d.space.description()).weak().small());
             }
+            // Outside sRGB there is no choice: 8 bits are too coarse there.
+            let mut deep = d.deep || d.space != Standard::Srgb;
+            if ui
+                .add_enabled(d.space == Standard::Srgb, egui::Checkbox::new(&mut deep, "16 bits per channel in files"))
+                .on_hover_text(DEEP_HINT)
+                .changed()
+            {
+                d.deep = deep;
+            }
             result = confirm_row(ui, "Create");
         });
         match result {
@@ -540,6 +554,8 @@ impl App {
                     Background::ToolColor => Some(self.tools.bg),
                     Background::Black => Some(Rgba::BLACK),
                 };
+                // The next new image starts out the same way.
+                self.ui.deep_new = d.deep;
                 self.new_document_in(d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE), background, ColorSpace::standard(d.space));
             }
             Some(false) => {}

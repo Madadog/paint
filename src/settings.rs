@@ -39,6 +39,7 @@ pub struct Settings {
     pub tools: Tools,
     pub tablet: TabletSettings,
     pub view: ViewSettings,
+    pub files: FileSettings,
     pub window: WindowSettings,
     /// Most recent first.
     pub recent_files: Vec<PathBuf>,
@@ -166,6 +167,13 @@ impl Default for ViewSettings {
     fn default() -> Self {
         Self { pixel_grid: true }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileSettings {
+    /// New images keep 16 bits per channel in their files.
+    pub sixteen_bits: bool,
 }
 
 /// The smallest the main window can be made, in points.

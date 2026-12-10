@@ -126,6 +126,8 @@ pub enum Cmd {
     CanvasSizeDialog,
     ScaleImageDialog,
     ColorSpaceDialog,
+    /// Files of the image keep 16 bits per channel, or 8.
+    SetDeep(bool),
     SelectAll,
     Deselect,
     InvertSelection,
@@ -202,6 +204,8 @@ struct UiState {
     history_seen: (DocId, u64),
     show_panels: bool,
     pixel_grid: bool,
+    /// New images keep 16 bits per channel in their files.
+    deep_new: bool,
     custom_count: u32,
 }
 
@@ -347,6 +351,7 @@ impl App {
                 history_seen: (0, 0),
                 show_panels: true,
                 pixel_grid: true,
+                deep_new: false,
                 custom_count: 0,
             },
             tools,
@@ -507,6 +512,7 @@ impl App {
             },
             tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
             view: settings::ViewSettings { pixel_grid: self.ui.pixel_grid },
+            files: settings::FileSettings { sixteen_bits: self.ui.deep_new },
             window: settings::WindowSettings {
                 panels: self.ui.show_panels,
                 right_tab: self.ui.right_tab,
@@ -560,6 +566,7 @@ impl App {
         self.tablet.curve = s.tablet.curve;
         self.tablet.buttons = s.tablet.buttons;
         self.ui.pixel_grid = s.view.pixel_grid;
+        self.ui.deep_new = s.files.sixteen_bits;
         self.window = s.window.clone();
         self.ui.show_panels = s.window.panels;
         self.ui.right_tab = s.window.right_tab;
@@ -614,7 +621,8 @@ impl App {
 
     fn new_document_in(&mut self, w: i32, h: i32, background: Option<Rgba>, space: ColorSpace) -> DocId {
         self.untitled += 1;
-        let doc = Document::new_in(0, format!("Untitled-{}", self.untitled), w, h, background, space);
+        let mut doc = Document::new_in(0, format!("Untitled-{}", self.untitled), w, h, background, space);
+        doc.state.deep = self.ui.deep_new;
         self.add_document(doc)
     }
 
@@ -1076,7 +1084,7 @@ impl App {
             }
         }
         match cmd {
-            Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::default()),
+            Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::new(self.ui.deep_new)),
             Cmd::Open => self.ask_open(ctx),
             Cmd::OpenPaths(paths) => self.open_paths(&paths),
             Cmd::Save | Cmd::SaveAs => {
@@ -1315,6 +1323,17 @@ impl App {
             Cmd::ColorSpaceDialog => {
                 if let Some(d) = self.active_doc() {
                     self.dialogs.color_space = Some(dialogs::SpaceDialog::new(d.id, &d.state.space));
+                }
+            }
+            Cmd::SetDeep(deep) => {
+                if let Some(d) = self.active_doc_mut()
+                    && d.set_deep(deep)
+                {
+                    self.notify(if deep {
+                        "PNG, TIFF and OpenRaster files of this image will keep 16 bits per channel"
+                    } else {
+                        "Files of this image will have 8 bits per channel"
+                    });
                 }
             }
             Cmd::SwapColors => {

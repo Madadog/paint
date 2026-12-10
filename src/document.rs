@@ -122,6 +122,9 @@ pub struct DocState {
     pub selection: Option<Arc<Selection>>,
     /// What the numbers in the pixels mean.
     pub space: ColorSpace,
+    /// Files of the image keep all 16 bits of each channel, where their
+    /// type can hold them, instead of 8.
+    pub deep: bool,
 }
 
 impl DocState {
@@ -350,6 +353,7 @@ impl Document {
                 active: 0,
                 selection: None,
                 space: ColorSpace::srgb(),
+                deep: false,
             },
             overlay: None,
             symmetry: Symmetry::default(),
@@ -1465,6 +1469,23 @@ impl Document {
         self.state.space = space;
         self.damage_all();
         true
+    }
+
+    /// Have files of the image keep 16 bits per channel, or only 8.
+    pub fn set_deep(&mut self, deep: bool) -> bool {
+        if deep == self.state.deep {
+            return false;
+        }
+        self.checkpoint(if deep { "16 bits per channel in files" } else { "8 bits per channel in files" });
+        self.state.deep = deep;
+        true
+    }
+
+    /// Files of the image are written at 16 bits per channel where they
+    /// can be: because that was asked for, or because the colour space is
+    /// one that 8 bits are too coarse for.
+    pub fn saves_deep(&self) -> bool {
+        self.state.deep || !self.state.space.is_srgb()
     }
 
     /// Approximate pixel memory held by the current state, in bytes.

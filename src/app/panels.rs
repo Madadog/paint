@@ -353,6 +353,20 @@ impl App {
                     if item(ui, has_doc, "Colour Space…", key(Action::ColorSpace)) {
                         cmds.push(Cmd::ColorSpaceDialog);
                     }
+                    // Outside sRGB files keep 16 bits whatever is ticked.
+                    let (mut deep, free) = self.active_doc().map_or((false, false), |d| (d.saves_deep(), d.state.space.is_srgb()));
+                    let depth = ui
+                        .add_enabled(free, egui::Checkbox::new(&mut deep, "16 Bits per Channel in Files"))
+                        .on_hover_text(super::dialogs::DEEP_HINT)
+                        .on_disabled_hover_text(if has_doc {
+                            "Outside sRGB, files that can hold 16 bits per channel always get them: 8 are too coarse there."
+                        } else {
+                            super::dialogs::DEEP_HINT
+                        });
+                    if depth.changed() {
+                        cmds.push(Cmd::SetDeep(deep));
+                        ui.close();
+                    }
                     ui.separator();
                     if item(ui, has_doc, "Flip Horizontally", key(Action::FlipH)) {
                         cmds.push(Cmd::FlipH);
@@ -745,6 +759,9 @@ impl App {
                             .on_hover_text("The colour space this image is in. Click to change it.");
                         if space.clicked() {
                             self.cmds.push(Cmd::ColorSpaceDialog);
+                        }
+                        if d.saves_deep() {
+                            ui.label("16-bit").on_hover_text("PNG, TIFF and OpenRaster files of this image keep 16 bits per channel");
                         }
                         ui.separator();
                         ui.label(format!("{:.0} MB", d.memory_bytes() as f64 / (1024.0 * 1024.0)))

@@ -39,7 +39,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - Layers with 18 blend modes, opacity and alpha lock, in **groups** that fade,
   blend and hide as one, with **masks** that hide part of a layer or group
   without rubbing it out; unlimited-feeling undo (100 steps, copy-on-write so
-  it stays cheap); 16-bit-per-channel pixels.
+  it stays cheap); 16-bit-per-channel pixels, kept in PNG, TIFF and
+  OpenRaster files when you ask for them.
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI and layered
   OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint).
 
@@ -547,7 +548,8 @@ it was written). Saving puts the profile back:
 | OpenRaster | every layer at 16 bits with the profile; the merged preview inside is sRGB |
 | BMP, TGA, GIF, QOI | converted to sRGB, as these have no place for a profile |
 
-sRGB images are written exactly as before, 8 bits and no profile.
+sRGB images are written with no profile, at 8 bits per channel unless they
+are set to keep 16 (see Files).
 
 What to know about it:
 
@@ -570,6 +572,16 @@ Saving picks the format from the file name. Only `.ora` keeps layers; the
 other formats save the flattened picture (JPEG on a white background), and Daub
 says so when layers were dropped. Closing an image or quitting with unsaved
 changes asks first.
+
+Daub paints with 16 bits to each channel, and files get 8 unless the image
+says otherwise: tick **Image ▸ 16 Bits per Channel in Files** and its PNG,
+TIFF and OpenRaster files keep all 16 — for gradients that must not band,
+and for pictures that will be adjusted further elsewhere. The other formats
+hold 8 either way, and saving says so. A file that arrives with 16 bits is
+set to keep them; a new image starts the way the **New Image** window was
+last set; the status bar shows *16-bit* when it is on. It is a step like
+any other, so it can be undone. Images outside sRGB always keep 16 bits
+where the file can hold them (see Colour spaces).
 
 Groups are OpenRaster's own stacks, so they open as groups in other
 programs and theirs open as groups here. OpenRaster has no masks: Daub
@@ -632,7 +644,6 @@ the format.
 - Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
   display and the pickers are sRGB (see Colour spaces). No soft-proofing, and
   no grey or CMYK images.
-- Files are saved at 8 bits per channel unless the image is outside sRGB.
 
 ## Licence
 
