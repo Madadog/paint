@@ -12,6 +12,7 @@ use crate::color::{ColorState, Rgba};
 use crate::colorspace::ColorSpace;
 use crate::document::{Clip, DocId, Document};
 use crate::filters::{Effect, EffectKind};
+use crate::gradient::Stops;
 use crate::io;
 use crate::keymap::{Action, Keymap, Shortcut};
 use crate::palette::Palette;
@@ -169,6 +170,10 @@ struct UiState {
     palettes: Vec<Palette>,
     palette: usize,
     palette_pick: Option<usize>,
+    /// The saved gradients, and the one the gradient tool uses when it is
+    /// set to use one.
+    gradients: Vec<Stops>,
+    gradient: usize,
     /// The new name being typed for the palette in use.
     palette_rename: Option<(String, bool)>,
     /// Height of the layer list, as last laid out.
@@ -312,6 +317,8 @@ impl App {
                 palettes: Vec::new(),
                 palette: 0,
                 palette_pick: None,
+                gradients: Stops::builtin(),
+                gradient: 0,
                 palette_rename: None,
                 layers_height: 300.0,
                 maximize_images: false,
@@ -462,6 +469,8 @@ impl App {
                     .map(|p| settings::SavedPalette { name: p.name.clone(), colors: p.colors.iter().map(|c| c.hex()).collect() })
                     .collect(),
                 palette: self.ui.palette.checked_sub(1).and_then(|i| self.ui.palettes.get(i)).map_or(String::new(), |p| p.name.clone()),
+                gradients: self.ui.gradients.iter().map(settings::SavedGradient::of).collect(),
+                gradient: self.ui.gradients.get(self.ui.gradient).map_or(String::new(), |g| g.name.clone()),
             },
             tools: settings::Tools {
                 fill: self.tools.fill,
@@ -514,6 +523,8 @@ impl App {
             .map(|p| Palette { name: p.name.clone(), colors: p.colors.iter().filter_map(|c| Rgba::parse_hex(c)).collect() })
             .collect();
         self.ui.palette = self.ui.palettes.iter().position(|p| p.name == s.colors.palette && !p.name.is_empty()).map_or(0, |i| i + 1);
+        self.ui.gradients = s.colors.gradients.iter().map(|g| g.gradient()).collect();
+        self.ui.gradient = self.ui.gradients.iter().position(|g| g.name == s.colors.gradient).unwrap_or(0);
         self.tools.fill = s.tools.fill;
         self.tools.gradient = s.tools.gradient;
         self.tools.select = s.tools.select;

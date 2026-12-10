@@ -1167,8 +1167,9 @@ impl App {
         let started = Instant::now();
         let d = &mut self.docs[di].doc;
         let options = key.options;
-        let (first, second) = options.ends(key.fg, key.bg);
-        let gradient = Gradient { shape: options.shape, from, to, ramp: Ramp::new(first, second, options.mix, &d.state.space) };
+        let stops = options.stops(key.fg, key.bg, self.ui.gradients.get(self.ui.gradient));
+        let ramp = Ramp::from_stops(&stops, options.mix, &d.state.space);
+        let gradient = Gradient { shape: options.shape, from, to, repeat: options.repeat, ramp };
         // An unfinished stroke: it keeps to the selection, blends as the
         // tool says, and can be withdrawn without a trace.
         let serial = d.begin_stroke(StrokeMode::Paint(options.blend), options.opacity, "Gradient");

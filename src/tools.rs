@@ -95,7 +95,7 @@ impl Tool {
             Tool::Eraser => "Erase with the eraser's own brush. Turning a pen over does this automatically.",
             Tool::Eyedropper => "Click or drag to pick the foreground colour from the image.",
             Tool::Fill => "Fill the area under the cursor with the foreground colour.",
-            Tool::Gradient => "Drag from where the foreground colour should start to where it should have faded. Shift snaps to 15° steps.",
+            Tool::Gradient => "Drag from where the gradient should start to where it should have run its course. Shift snaps to 15° steps.",
             Tool::Line => "Drag to draw a line with the current brush. Shift snaps to 15° steps.",
             Tool::Rectangle => "Drag to draw a rectangle with the current brush. Shift makes it square.",
             Tool::Ellipse => "Drag to draw an ellipse with the current brush. Shift makes it a circle.",

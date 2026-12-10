@@ -18,7 +18,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
   selection; move, cut, copy and paste (to and from other programs too).
-- **Gradients** — linear or radial, into the background colour or into
+- **Gradients** — linear, radial, conical or mirrored, of any number of
+  colours you can edit and keep, or just into the background colour or into
   nothing, mixed perceptually, and shown as you drag.
 - **Filters and adjustments** — brightness, hue, levels, blur, sharpen and
   more, shown on the image while you move the sliders.
@@ -44,7 +45,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 187 tests
+cargo test                       # 190 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -209,15 +210,26 @@ Shortcuts…** can give turning it on and off a key.
 ## Gradients
 
 The **Gradient** tool (`N`) fills the selection — or the whole layer — with
-the foreground colour running into something else. Press where it should
-start and drag to where it should have run its course; the gradient is on the
-image as you drag, and **Shift** keeps the line to 15° steps.
+colours running into one another. Press where it should start and drag to
+where it should have run its course; the gradient is on the image as you
+drag, and **Shift** keeps the line to 15° steps.
 
 - **Linear** lays the colours in bands across the line; **Radial** in rings
-  round the point where the drag began.
-- It runs from the **foreground to the background** colour, or from the
+  round the point where the drag began; **Conical** sweeps them round that
+  point like the hand of a clock, starting along the line; **Mirrored** is
+  linear, and the same again behind the starting point.
+- It runs from the **foreground to the background** colour, from the
   **foreground to transparent**, which leaves what is underneath showing
-  through. **Reverse** turns it round.
+  through, or through the colours of a **saved gradient** — Rainbow, Sunset,
+  Fire and a few more come ready-made. **Reverse** turns it round.
+- Past the end of the line the last colour carries on, unless it is set to
+  **Repeat** from the beginning or to run **Back and forth**.
+- **Edit…** opens the gradient editor, which stays open while you work.
+  Each colour is a marker under the bar: click between markers for another
+  colour, drag one to move it, and give the one picked a colour (the
+  foreground or background colour, or one of its own) and an opacity. Two
+  markers at the same place make a hard edge. **New**, **Duplicate** and
+  **Delete** look after the list, which is kept in the settings file.
 - **Blend** chooses how the colours in between are found. **Perceptual** (the
   default) mixes in OKLab, so the steps look even and blue-to-yellow passes
   through colours rather than grey. **Plain** mixes the image's own numbers,
@@ -507,7 +519,7 @@ the format.
   the interface by themselves, so Daub looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
-- Perspective and free distortion; text; gradients with more than two colours.
+- Perspective and free distortion; text.
 - Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
   display and the pickers are sRGB (see Colour spaces). No soft-proofing, and
   no grey or CMYK images.

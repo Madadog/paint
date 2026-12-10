@@ -9,9 +9,9 @@
 use crate::app::RightTab;
 use crate::app::colors::Selector;
 use crate::brush::Brush;
-use crate::color::Model;
+use crate::color::{Model, Rgba};
 use crate::fill::FillOptions;
-use crate::gradient::GradientOptions;
+use crate::gradient::{GradientOptions, Stop, Stops};
 use crate::resample::Filter;
 use crate::tablet::{PenButtonAction, PressureCurve};
 use crate::tools::{SelectOptions, TransformOptions};
@@ -56,6 +56,37 @@ pub struct Colors {
     /// the built-in one).
     pub palettes: Vec<SavedPalette>,
     pub palette: String,
+    /// The saved gradients, and the name of the one the gradient tool
+    /// last used.
+    pub gradients: Vec<SavedGradient>,
+    pub gradient: String,
+}
+
+/// A gradient as the file holds it: each stop's place along it, and its
+/// colour as `#rrggbbaa`.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedGradient {
+    pub name: String,
+    pub stops: Vec<(f32, String)>,
+}
+
+impl SavedGradient {
+    pub fn of(gradient: &Stops) -> Self {
+        let hex = |c: Rgba| format!("{}{:02x}", c.hex(), (c.a.clamp(0.0, 1.0) * 255.0).round() as u8);
+        Self { name: gradient.name.clone(), stops: gradient.stops.iter().map(|s| (s.at, hex(s.colour))).collect() }
+    }
+
+    /// The gradient, leaving out stops whose colour cannot be read.
+    pub fn gradient(&self) -> Stops {
+        let colour = |text: &str| {
+            let hex = text.trim().trim_start_matches('#');
+            let (rgb, alpha) = if hex.len() == 8 && hex.is_ascii() { hex.split_at(6) } else { (hex, "ff") };
+            Some(Rgba { a: u8::from_str_radix(alpha, 16).ok()? as f32 / 255.0, ..Rgba::parse_hex(rgb)? })
+        };
+        let stops = self.stops.iter().filter_map(|(at, text)| Some(Stop { at: *at, colour: colour(text)? })).collect();
+        Stops { name: self.name.clone(), stops }
+    }
 }
 
 /// A palette as the file holds it: colours as `#rrggbb`.
@@ -76,6 +107,8 @@ impl Default for Colors {
             sliders: Model::Hsv,
             palettes: Vec::new(),
             palette: String::new(),
+            gradients: Stops::builtin().iter().map(SavedGradient::of).collect(),
+            gradient: String::new(),
         }
     }
 }
@@ -286,6 +319,9 @@ mod tests {
         s.colors.sliders = Model::Cmyk;
         s.colors.palettes = vec![SavedPalette { name: "Mine".to_owned(), colors: vec!["#102030".to_owned(), "#ffffff".to_owned()] }];
         s.colors.palette = "Mine".to_owned();
+        s.colors.gradients =
+            vec![SavedGradient { name: "Dusk".to_owned(), stops: vec![(0.0, "#10203040".to_owned()), (1.0, "#ffffffff".to_owned())] }];
+        s.colors.gradient = "Dusk".to_owned();
         s.tools.fill.tolerance = 0.4;
         s.tools.select.feather = 12.0;
         s.tablet.curve.gamma = 0.7;
@@ -317,6 +353,30 @@ mod tests {
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(Settings::load(&path), Settings::default(), "no file means the defaults");
+    }
+
+    #[test]
+    fn gradients_are_kept_with_their_transparency() {
+        let glow = Stops::new("Glow", &[(0.0, 0xff_80_00_ff), (0.4, 0x10_20_30_80), (1.0, 0x00_00_00_00)]);
+        let saved = SavedGradient::of(&glow);
+        assert_eq!(saved.stops, [(0.0, "#ff8000ff".to_owned()), (0.4, "#10203080".to_owned()), (1.0, "#00000000".to_owned())]);
+        assert_eq!(saved.gradient(), glow);
+        // Colours without an alpha are solid; ones that make no sense are left out.
+        let odd = SavedGradient {
+            name: "x".to_owned(),
+            stops: vec![(0.0, "#fff".to_owned()), (0.5, "what".to_owned()), (1.0, "00ff00".to_owned())],
+        };
+        let read = odd.gradient();
+        assert_eq!(read.stops.len(), 2);
+        assert_eq!((read.stops[0].colour, read.stops[1].colour), (Rgba::WHITE, Rgba::rgb(0.0, 1.0, 0.0)));
+        // A new set-up has the ready-made gradients; an emptied list stays empty.
+        assert_eq!(Settings::default().colors.gradients.len(), Stops::builtin().len());
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        value["colors"]["gradients"] = serde_json::json!([]);
+        assert!(Settings::parse(&value.to_string()).colors.gradients.is_empty());
+        // A file from before there were any gets the ready-made ones.
+        value["colors"].as_object_mut().unwrap().remove("gradients");
+        assert_eq!(Settings::parse(&value.to_string()).colors.gradients.len(), Stops::builtin().len());
     }
 
     #[test]

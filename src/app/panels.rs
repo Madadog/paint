@@ -7,9 +7,10 @@ use crate::brush::presets::Preset;
 use crate::brush::preview::render_preview;
 use crate::brush::{Brush, EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, Rotation, SketchMode, Tip};
 use crate::color::Rgba;
+use crate::colorspace::ColorSpace;
 use crate::composite::flatten_rgba8;
 use crate::filters::EffectKind;
-use crate::gradient;
+use crate::gradient::{self, Fade, Mix, Ramp, Stop};
 use crate::keymap::Action;
 use crate::palette::Palette;
 use crate::selection::SelectOp;
@@ -79,6 +80,50 @@ fn bar_percent(ui: &mut egui::Ui, label: &str, value: &mut f32) {
 fn color32(c: Rgba) -> Color32 {
     let [r, g, b] = c.to_rgb8();
     Color32::from_rgb(r, g, b)
+}
+
+/// Paint a gradient's colours across a rectangle, over a chequered ground
+/// where they can be seen through.
+pub(super) fn paint_gradient(painter: &egui::Painter, rect: Rect, stops: &[Stop], mix: Mix) {
+    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    if stops.iter().any(|s| s.colour.a < 1.0) {
+        painter.rect_filled(rect, 0.0, Color32::from_gray(200));
+        let cell = (rect.height() / 2.0).clamp(4.0, 8.0);
+        let columns = (rect.width() / cell).ceil() as usize;
+        for i in 0..columns {
+            for j in 0..(rect.height() / cell).ceil() as usize {
+                if (i + j) % 2 == 1 {
+                    let corner = rect.min + vec2(i as f32 * cell, j as f32 * cell);
+                    painter.rect_filled(Rect::from_min_size(corner, Vec2::splat(cell)), 0.0, Color32::from_gray(140));
+                }
+            }
+        }
+    }
+    let ramp = Ramp::from_stops(stops, mix, &ColorSpace::srgb());
+    let columns = (rect.width() / 2.0).ceil().max(2.0) as u32;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=columns {
+        let t = i as f32 / columns as f32;
+        let [r, g, b, a] = ramp.at(t).map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let colour = Color32::from_rgba_premultiplied(r, g, b, a);
+        let x = rect.left() + rect.width() * t;
+        mesh.colored_vertex(egui::pos2(x, rect.top()), colour);
+        mesh.colored_vertex(egui::pos2(x, rect.bottom()), colour);
+        if i > 0 {
+            let k = i * 2;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k, k + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// A small picture of a gradient.
+pub(super) fn gradient_strip(ui: &mut egui::Ui, stops: &[Stop], mix: Mix, size: Vec2) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    paint_gradient(ui.painter(), rect, stops, mix);
+    ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0, Color32::from_black_alpha(120)), egui::StrokeKind::Inside);
+    response
 }
 
 fn item(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
@@ -521,16 +566,57 @@ impl App {
                         Tool::Transform => self.transform_options(ui),
                         Tool::Gradient => {
                             let o = &mut self.tools.gradient;
-                            for shape in gradient::Shape::ALL {
-                                ui.selectable_value(&mut o.shape, shape, shape.name());
-                            }
+                            egui::ComboBox::from_id_salt("daub-gradient-shape").selected_text(o.shape.name()).width(84.0).show_ui(
+                                ui,
+                                |ui| {
+                                    for shape in gradient::Shape::ALL {
+                                        ui.selectable_value(&mut o.shape, shape, shape.name()).on_hover_text(shape.description());
+                                    }
+                                },
+                            );
                             ui.separator();
-                            egui::ComboBox::from_id_salt("daub-gradient-fade").selected_text(o.fade.name()).show_ui(ui, |ui| {
-                                for fade in gradient::Fade::ALL {
+                            if o.fade == Fade::Saved && self.ui.gradient >= self.ui.gradients.len() {
+                                o.fade = Fade::ToBackground;
+                            }
+                            let name = match o.fade {
+                                Fade::Saved => self.ui.gradients[self.ui.gradient].name.as_str(),
+                                fade => fade.name(),
+                            };
+                            egui::ComboBox::from_id_salt("daub-gradient-fade").selected_text(name).width(170.0).show_ui(ui, |ui| {
+                                for fade in [Fade::ToBackground, Fade::ToTransparent] {
                                     ui.selectable_value(&mut o.fade, fade, fade.name());
                                 }
+                                if !self.ui.gradients.is_empty() {
+                                    ui.separator();
+                                }
+                                for (i, saved) in self.ui.gradients.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        gradient_strip(ui, &saved.in_order(), o.mix, vec2(44.0, 12.0));
+                                        if ui.selectable_label(o.fade == Fade::Saved && self.ui.gradient == i, &saved.name).clicked() {
+                                            o.fade = Fade::Saved;
+                                            self.ui.gradient = i;
+                                        }
+                                    });
+                                }
                             });
+                            let stops = o.stops(self.tools.fg, self.tools.bg, self.ui.gradients.get(self.ui.gradient));
+                            gradient_strip(ui, &stops, o.mix, vec2(64.0, 16.0))
+                                .on_hover_text("The gradient as it will be laid, start to end");
+                            if ui.button("Edit…").on_hover_text("Make and change gradients of several colours").clicked() {
+                                self.dialogs.gradients.open = true;
+                                if !self.ui.gradients.is_empty() {
+                                    o.fade = Fade::Saved;
+                                }
+                            }
                             ui.checkbox(&mut o.reverse, "Reverse").on_hover_text("Start with what the gradient would otherwise end in");
+                            egui::ComboBox::from_id_salt("daub-gradient-repeat").selected_text(o.repeat.name()).width(96.0).show_ui(
+                                ui,
+                                |ui| {
+                                    for repeat in gradient::Repeat::ALL {
+                                        ui.selectable_value(&mut o.repeat, repeat, repeat.name());
+                                    }
+                                },
+                            );
                             ui.separator();
                             ui.label("Blend");
                             egui::ComboBox::from_id_salt("daub-gradient-mix").selected_text(o.mix.name()).show_ui(ui, |ui| {

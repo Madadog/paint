@@ -6,6 +6,7 @@ use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
 use crate::document::{DocId, Layer};
 use crate::filters::{self, Effect};
+use crate::gradient::{Fade, MAX_STOPS, Stop, Stops};
 use crate::keymap::{self, Action};
 use crate::resample::Filter;
 use crate::selection::Reshape;
@@ -339,7 +340,20 @@ pub struct Dialogs {
     pub tablet: bool,
     pub shortcuts: bool,
     pub keys: KeyEditor,
+    pub gradients: GradientEditor,
     pub about: bool,
+}
+
+/// Where the program's own windows go, so that clicking on an image does
+/// not bury them under it.
+const ABOVE_IMAGES: egui::Order = egui::Order::Foreground;
+
+/// The window that gradients are made and changed in.
+#[derive(Default)]
+pub struct GradientEditor {
+    pub open: bool,
+    /// Which of the gradient's colours is being worked on.
+    stop: usize,
 }
 
 impl Dialogs {
@@ -353,6 +367,59 @@ impl Dialogs {
             || self.effect.is_some()
             || self.path.is_some()
             || self.error.is_some()
+    }
+}
+
+/// A gradient drawn as a bar, with a marker under it for each of its
+/// colours: click a marker to pick it, drag it to move it, click between
+/// them for a new one.
+fn stops_bar(ui: &mut egui::Ui, gradient: &mut Stops, picked: &mut usize, mix: crate::gradient::Mix) {
+    let (width, bar_height, marker) = (360.0, 30.0, 14.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width + marker, bar_height + marker + 4.0), Sense::click_and_drag());
+    let bar = egui::Rect::from_min_size(rect.min + vec2(marker / 2.0, 0.0), vec2(width, bar_height));
+    super::panels::paint_gradient(ui.painter(), bar, &gradient.in_order(), mix);
+    ui.painter().rect_stroke(bar, 0.0, egui::Stroke::new(1.0, Color32::from_black_alpha(140)), egui::StrokeKind::Outside);
+    let x_of = |at: f32| bar.left() + at.clamp(0.0, 1.0) * bar.width();
+    let at_of = |x: f32| ((x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+    let nearest = |stops: &[Stop], x: f32| {
+        let by_distance = |(_, s): &(usize, &Stop)| (x_of(s.at) - x).abs();
+        stops
+            .iter()
+            .enumerate()
+            .min_by(|a, b| by_distance(a).total_cmp(&by_distance(b)))
+            .filter(|hit| by_distance(hit) <= marker * 0.6)
+            .map(|(i, _)| i)
+    };
+    let drag_id = response.id.with("stop");
+    if let Some(pos) = response.interact_pointer_pos() {
+        if response.drag_started() || response.clicked() {
+            match nearest(&gradient.stops, pos.x) {
+                Some(i) => *picked = i,
+                None if gradient.stops.len() < MAX_STOPS => {
+                    let at = at_of(pos.x);
+                    gradient.stops.push(Stop { at, colour: gradient.colour_at(at, mix) });
+                    *picked = gradient.stops.len() - 1;
+                }
+                None => {}
+            }
+            ui.data_mut(|d| d.insert_temp(drag_id, *picked));
+        }
+        if response.dragged()
+            && let Some(i) = ui.data(|d| d.get_temp::<usize>(drag_id))
+            && let Some(stop) = gradient.stops.get_mut(i)
+        {
+            stop.at = at_of(pos.x);
+        }
+    }
+    for (i, stop) in gradient.stops.iter().enumerate() {
+        let tip = pos2(x_of(stop.at), bar.bottom() + 2.0);
+        let half = marker / 2.0;
+        let shape =
+            vec![tip, tip + vec2(half, half * 0.9), tip + vec2(half, marker), tip + vec2(-half, marker), tip + vec2(-half, half * 0.9)];
+        let [r, g, b] = stop.colour.to_rgb8();
+        let outline = if i == *picked { egui::Stroke::new(2.0, Color32::WHITE) } else { egui::Stroke::new(1.0, Color32::from_gray(150)) };
+        ui.painter().add(egui::Shape::convex_polygon(shape.clone(), Color32::from_rgb(r, g, b), egui::Stroke::new(1.0, Color32::BLACK)));
+        ui.painter().add(egui::Shape::closed_line(shape.iter().map(|p| *p + (tip - *p).normalized() * 1.0).collect(), outline));
     }
 }
 
@@ -405,6 +472,7 @@ impl App {
         self.error_dialog(ctx);
         self.tablet_window(ctx);
         self.shortcuts_window(ctx);
+        self.gradients_window(ctx);
         self.about_window(ctx);
         self.paint_pen_cursor(ctx);
     }
@@ -939,121 +1007,124 @@ impl App {
             return;
         }
         let at = self.mdi_rect.center() - vec2(170.0, 210.0);
-        egui::Window::new("Tablet").open(&mut open).resizable(false).default_width(320.0).default_pos(at).show(ctx, |ui| {
-            let tablet = &mut self.tablet;
-            match tablet.backend_name() {
-                Some(name) => {
-                    ui.label(format!("Pen input: {name}"));
-                }
-                None => {
-                    ui.label(RichText::new("No pen back-end is running.").strong());
-                    if !tablet.status.is_empty() {
-                        ui.label(RichText::new(&tablet.status).weak());
+        egui::Window::new("Tablet").order(ABOVE_IMAGES).open(&mut open).resizable(false).default_width(320.0).default_pos(at).show(
+            ctx,
+            |ui| {
+                let tablet = &mut self.tablet;
+                match tablet.backend_name() {
+                    Some(name) => {
+                        ui.label(format!("Pen input: {name}"));
                     }
-                    ui.label("A pen still works as a mouse, without pressure.");
+                    None => {
+                        ui.label(RichText::new("No pen back-end is running.").strong());
+                        if !tablet.status.is_empty() {
+                            ui.label(RichText::new(&tablet.status).weak());
+                        }
+                        ui.label("A pen still works as a mouse, without pressure.");
+                    }
                 }
-            }
-            let devices = tablet.devices();
-            if !devices.is_empty() {
-                ui.add_space(4.0);
-                ui.label(RichText::new("Devices").strong());
-                for d in devices {
-                    ui.label(RichText::new(d).monospace().small());
+                let devices = tablet.devices();
+                if !devices.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Devices").strong());
+                    for d in devices {
+                        ui.label(RichText::new(d).monospace().small());
+                    }
+                } else if tablet.backend_name().is_some() {
+                    ui.label(RichText::new("No tablet detected yet. It will be picked up when plugged in.").weak());
                 }
-            } else if tablet.backend_name().is_some() {
-                ui.label(RichText::new("No tablet detected yet. It will be picked up when plugged in.").weak());
-            }
 
-            ui.add_space(6.0);
-            ui.label(RichText::new("Live").strong());
-            let pen = &tablet.pen;
-            let state = if !tablet.pen_in_use(self.now) {
-                "pen away".to_owned()
-            } else {
-                format!(
-                    "{}{}{}",
-                    if pen.eraser { "eraser end" } else { "tip" },
-                    if pen.down { ", touching" } else { ", hovering" },
-                    if pen.tool.is_empty() { String::new() } else { format!(" ({})", pen.tool) }
-                )
-            };
-            ui.label(state);
-            let curve = tablet.curve;
-            let shaped = curve.apply(pen.raw_pressure);
-            ui.add(egui::ProgressBar::new(pen.raw_pressure).text(format!("raw pressure {:.0}%", pen.raw_pressure * 100.0)));
-            ui.add(egui::ProgressBar::new(shaped).text(format!("after curve {:.0}%", shaped * 100.0)));
-            if pen.has_tilt {
-                ui.label(format!(
-                    "tilt {:.0}° towards ({:+.2}, {:+.2})",
-                    pen.tilt.length().min(1.0).asin().to_degrees(),
-                    pen.tilt.x,
-                    pen.tilt.y
-                ));
-            }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Live").strong());
+                let pen = &tablet.pen;
+                let state = if !tablet.pen_in_use(self.now) {
+                    "pen away".to_owned()
+                } else {
+                    format!(
+                        "{}{}{}",
+                        if pen.eraser { "eraser end" } else { "tip" },
+                        if pen.down { ", touching" } else { ", hovering" },
+                        if pen.tool.is_empty() { String::new() } else { format!(" ({})", pen.tool) }
+                    )
+                };
+                ui.label(state);
+                let curve = tablet.curve;
+                let shaped = curve.apply(pen.raw_pressure);
+                ui.add(egui::ProgressBar::new(pen.raw_pressure).text(format!("raw pressure {:.0}%", pen.raw_pressure * 100.0)));
+                ui.add(egui::ProgressBar::new(shaped).text(format!("after curve {:.0}%", shaped * 100.0)));
+                if pen.has_tilt {
+                    ui.label(format!(
+                        "tilt {:.0}° towards ({:+.2}, {:+.2})",
+                        pen.tilt.length().min(1.0).asin().to_degrees(),
+                        pen.tilt.x,
+                        pen.tilt.y
+                    ));
+                }
 
-            // Recent pressure, so a scribble shows the pen's range.
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 3.0, Color32::from_gray(20));
-            let n = tablet.history.len();
-            if n > 1 {
-                let points: Vec<egui::Pos2> = tablet
-                    .history
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        pos2(rect.left() + rect.width() * i as f32 / (n - 1) as f32, rect.bottom() - 2.0 - (rect.height() - 4.0) * p)
-                    })
-                    .collect();
-                painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, ui.visuals().selection.bg_fill)));
-            }
-
-            ui.add_space(6.0);
-            ui.label(RichText::new("Pressure curve").strong());
-            ui.horizontal(|ui| {
-                // The curve itself, with the pen's current reading on it.
-                let (rect, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
+                // Recent pressure, so a scribble shows the pen's range.
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 3.0, Color32::from_gray(20));
-                let at = |x: f32, y: f32| pos2(rect.left() + x * rect.width(), rect.bottom() - y * rect.height());
-                let line: Vec<egui::Pos2> = (0..=48).map(|i| i as f32 / 48.0).map(|x| at(x, curve.apply(x))).collect();
-                painter.add(egui::Shape::line(line, egui::Stroke::new(1.5, Color32::from_gray(210))));
-                if pen.down {
-                    painter.circle_filled(at(pen.raw_pressure, shaped), 3.5, ui.visuals().selection.bg_fill);
+                let n = tablet.history.len();
+                if n > 1 {
+                    let points: Vec<egui::Pos2> = tablet
+                        .history
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            pos2(rect.left() + rect.width() * i as f32 / (n - 1) as f32, rect.bottom() - 2.0 - (rect.height() - 4.0) * p)
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, ui.visuals().selection.bg_fill)));
                 }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().slider_width = 100.0;
-                    let c = &mut tablet.curve;
-                    ui.add(Slider::new(&mut c.gamma, 0.25..=4.0).logarithmic(true).text("Firmness"))
-                        .on_hover_text("Below 1: light touches count for more. Above 1: press harder for the same result.");
-                    ui.add(Slider::new(&mut c.min, 0.0..=0.5).text("Ignore below")).on_hover_text("Raw pressure treated as none");
-                    ui.add(Slider::new(&mut c.max, 0.5..=1.0).text("Full at")).on_hover_text("Raw pressure treated as full");
-                    if ui.small_button("Reset").clicked() {
-                        *c = Default::default();
-                    }
-                });
-            });
 
-            if tablet.drives_pointer() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Pen buttons").strong());
-                for (i, label) in ["Lower button", "Upper button"].into_iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt(("pen-button", i)).selected_text(tablet.buttons[i].name()).width(170.0).show_ui(
-                            ui,
-                            |ui| {
-                                for action in PenButtonAction::ALL {
-                                    ui.selectable_value(&mut tablet.buttons[i], action, action.name());
-                                }
-                            },
-                        );
-                        ui.label(label);
+                ui.label(RichText::new("Pressure curve").strong());
+                ui.horizontal(|ui| {
+                    // The curve itself, with the pen's current reading on it.
+                    let (rect, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 3.0, Color32::from_gray(20));
+                    let at = |x: f32, y: f32| pos2(rect.left() + x * rect.width(), rect.bottom() - y * rect.height());
+                    let line: Vec<egui::Pos2> = (0..=48).map(|i| i as f32 / 48.0).map(|x| at(x, curve.apply(x))).collect();
+                    painter.add(egui::Shape::line(line, egui::Stroke::new(1.5, Color32::from_gray(210))));
+                    if pen.down {
+                        painter.circle_filled(at(pen.raw_pressure, shaped), 3.5, ui.visuals().selection.bg_fill);
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().slider_width = 100.0;
+                        let c = &mut tablet.curve;
+                        ui.add(Slider::new(&mut c.gamma, 0.25..=4.0).logarithmic(true).text("Firmness"))
+                            .on_hover_text("Below 1: light touches count for more. Above 1: press harder for the same result.");
+                        ui.add(Slider::new(&mut c.min, 0.0..=0.5).text("Ignore below")).on_hover_text("Raw pressure treated as none");
+                        ui.add(Slider::new(&mut c.max, 0.5..=1.0).text("Full at")).on_hover_text("Raw pressure treated as full");
+                        if ui.small_button("Reset").clicked() {
+                            *c = Default::default();
+                        }
                     });
+                });
+
+                if tablet.drives_pointer() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Pen buttons").strong());
+                    for (i, label) in ["Lower button", "Upper button"].into_iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("pen-button", i)).selected_text(tablet.buttons[i].name()).width(170.0).show_ui(
+                                ui,
+                                |ui| {
+                                    for action in PenButtonAction::ALL {
+                                        ui.selectable_value(&mut tablet.buttons[i], action, action.name());
+                                    }
+                                },
+                            );
+                            ui.label(label);
+                        });
+                    }
                 }
-            }
-            ui.add_space(4.0);
-            ui.label(RichText::new(format!("{} pen events received", tablet.event_count)).weak().small());
-        });
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("{} pen events received", tablet.event_count)).weak().small());
+            },
+        );
         self.dialogs.tablet = open;
     }
 
@@ -1108,102 +1179,109 @@ impl App {
         let mut change: Option<KeyChange> = None;
         let editor = &mut self.dialogs.keys;
         let keymap = &self.keymap;
-        egui::Window::new("Keyboard Shortcuts").open(&mut open).resizable(false).default_width(540.0).default_pos(at).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Find");
-                ui.add(egui::TextEdit::singleline(&mut editor.filter).desired_width(180.0).hint_text("an action or a key"));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!keymap.all_default(), egui::Button::new("Reset All"))
-                        .on_hover_text("Put every key back where it started")
-                        .clicked()
-                    {
-                        change = Some(KeyChange::ResetAll);
+        egui::Window::new("Keyboard Shortcuts")
+            .order(ABOVE_IMAGES)
+            .open(&mut open)
+            .resizable(false)
+            .default_width(540.0)
+            .default_pos(at)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Find");
+                    ui.add(egui::TextEdit::singleline(&mut editor.filter).desired_width(180.0).hint_text("an action or a key"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!keymap.all_default(), egui::Button::new("Reset All"))
+                            .on_hover_text("Put every key back where it started")
+                            .clicked()
+                        {
+                            change = Some(KeyChange::ResetAll);
+                        }
+                    });
+                });
+                let help = "Click a key and press the new one. Right-click a key to remove it; + adds another.";
+                let waiting = editor.capture.map(|(action, _)| format!("Press the key for “{}”…", action.name()));
+                let line = waiting.as_deref().unwrap_or(if editor.message.is_empty() { help } else { &editor.message });
+                ui.label(RichText::new(line).weak());
+                ui.separator();
+
+                let filter = editor.filter.trim().to_lowercase();
+                let wanted = |action: Action| {
+                    filter.is_empty()
+                        || action.name().to_lowercase().contains(&filter)
+                        || action.group().to_lowercase().contains(&filter)
+                        || keymap.keys(action).iter().any(|k| k.label().to_lowercase().contains(&filter))
+                };
+                let all = Action::all();
+                egui::ScrollArea::vertical().max_height(520.0).min_scrolled_height(460.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for group in keymap::GROUPS {
+                        let actions: Vec<Action> = all.iter().copied().filter(|a| a.group() == group && wanted(*a)).collect();
+                        if actions.is_empty() {
+                            continue;
+                        }
+                        ui.label(RichText::new(group).strong());
+                        egui::Grid::new(("keys", group)).num_columns(2).spacing(vec2(16.0, 3.0)).min_col_width(230.0).show(ui, |ui| {
+                            for action in actions {
+                                ui.label(action.name());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (slot, key) in keymap.keys(action).into_iter().enumerate() {
+                                        let capturing = editor.capture == Some((action, Some(slot)));
+                                        let text = if capturing { "press a key…".to_owned() } else { key.label() };
+                                        if action.fixed() == Some(key) {
+                                            ui.add_enabled(false, egui::Button::new(RichText::new(text).monospace()))
+                                                .on_disabled_hover_text(
+                                                    "The system's own clipboard key: it cannot be moved, but others can be added",
+                                                );
+                                            continue;
+                                        }
+                                        let button = ui.add(egui::Button::new(RichText::new(text).monospace()).selected(capturing));
+                                        if button.clicked() {
+                                            editor.capture = Some((action, Some(slot)));
+                                        }
+                                        button.context_menu(|ui| {
+                                            if ui.button("Remove this key").clicked() {
+                                                change = Some(KeyChange::Remove(action, slot));
+                                                ui.close();
+                                            }
+                                        });
+                                    }
+                                    let adding = editor.capture == Some((action, None));
+                                    let plus = if adding { "press a key…" } else { "+" };
+                                    if ui.add(egui::Button::new(plus).selected(adding)).on_hover_text("Add a key").clicked() {
+                                        editor.capture = Some((action, None));
+                                    }
+                                    if !keymap.is_default(action) && ui.small_button("⟲").on_hover_text("Back to the default").clicked() {
+                                        change = Some(KeyChange::Reset(action));
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                    for (title, items) in FIXED {
+                        let items: Vec<_> = items
+                            .iter()
+                            .filter(|(keys, what)| {
+                                filter.is_empty() || keys.to_lowercase().contains(&filter) || what.to_lowercase().contains(&filter)
+                            })
+                            .collect();
+                        if items.is_empty() {
+                            continue;
+                        }
+                        ui.label(RichText::new(*title).strong()).on_hover_text("Mouse and pen gestures are fixed");
+                        egui::Grid::new(*title).num_columns(2).spacing(vec2(16.0, 3.0)).min_col_width(230.0).show(ui, |ui| {
+                            for (keys, what) in items {
+                                ui.label(*what);
+                                ui.label(RichText::new(*keys).monospace());
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(6.0);
                     }
                 });
             });
-            let help = "Click a key and press the new one. Right-click a key to remove it; + adds another.";
-            let waiting = editor.capture.map(|(action, _)| format!("Press the key for “{}”…", action.name()));
-            let line = waiting.as_deref().unwrap_or(if editor.message.is_empty() { help } else { &editor.message });
-            ui.label(RichText::new(line).weak());
-            ui.separator();
-
-            let filter = editor.filter.trim().to_lowercase();
-            let wanted = |action: Action| {
-                filter.is_empty()
-                    || action.name().to_lowercase().contains(&filter)
-                    || action.group().to_lowercase().contains(&filter)
-                    || keymap.keys(action).iter().any(|k| k.label().to_lowercase().contains(&filter))
-            };
-            let all = Action::all();
-            egui::ScrollArea::vertical().max_height(520.0).min_scrolled_height(460.0).auto_shrink([false, true]).show(ui, |ui| {
-                for group in keymap::GROUPS {
-                    let actions: Vec<Action> = all.iter().copied().filter(|a| a.group() == group && wanted(*a)).collect();
-                    if actions.is_empty() {
-                        continue;
-                    }
-                    ui.label(RichText::new(group).strong());
-                    egui::Grid::new(("keys", group)).num_columns(2).spacing(vec2(16.0, 3.0)).min_col_width(230.0).show(ui, |ui| {
-                        for action in actions {
-                            ui.label(action.name());
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                for (slot, key) in keymap.keys(action).into_iter().enumerate() {
-                                    let capturing = editor.capture == Some((action, Some(slot)));
-                                    let text = if capturing { "press a key…".to_owned() } else { key.label() };
-                                    if action.fixed() == Some(key) {
-                                        ui.add_enabled(false, egui::Button::new(RichText::new(text).monospace())).on_disabled_hover_text(
-                                            "The system's own clipboard key: it cannot be moved, but others can be added",
-                                        );
-                                        continue;
-                                    }
-                                    let button = ui.add(egui::Button::new(RichText::new(text).monospace()).selected(capturing));
-                                    if button.clicked() {
-                                        editor.capture = Some((action, Some(slot)));
-                                    }
-                                    button.context_menu(|ui| {
-                                        if ui.button("Remove this key").clicked() {
-                                            change = Some(KeyChange::Remove(action, slot));
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                                let adding = editor.capture == Some((action, None));
-                                let plus = if adding { "press a key…" } else { "+" };
-                                if ui.add(egui::Button::new(plus).selected(adding)).on_hover_text("Add a key").clicked() {
-                                    editor.capture = Some((action, None));
-                                }
-                                if !keymap.is_default(action) && ui.small_button("⟲").on_hover_text("Back to the default").clicked() {
-                                    change = Some(KeyChange::Reset(action));
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-                for (title, items) in FIXED {
-                    let items: Vec<_> = items
-                        .iter()
-                        .filter(|(keys, what)| {
-                            filter.is_empty() || keys.to_lowercase().contains(&filter) || what.to_lowercase().contains(&filter)
-                        })
-                        .collect();
-                    if items.is_empty() {
-                        continue;
-                    }
-                    ui.label(RichText::new(*title).strong()).on_hover_text("Mouse and pen gestures are fixed");
-                    egui::Grid::new(*title).num_columns(2).spacing(vec2(16.0, 3.0)).min_col_width(230.0).show(ui, |ui| {
-                        for (keys, what) in items {
-                            ui.label(*what);
-                            ui.label(RichText::new(*keys).monospace());
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-            });
-        });
         match change {
             Some(KeyChange::Remove(action, slot)) => {
                 self.keymap.unbind(action, slot);
@@ -1230,15 +1308,150 @@ impl App {
         self.dialogs.shortcuts = open;
     }
 
+    fn gradients_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.dialogs.gradients.open;
+        if !open {
+            return;
+        }
+        let mix = self.tools.gradient.mix;
+        let (fg, bg) = (self.tools.fg, self.tools.bg);
+        let at = self.mdi_rect.center() - vec2(290.0, 190.0);
+        let mut chosen = false;
+        let window = egui::Window::new("Gradients").order(ABOVE_IMAGES).open(&mut open).resizable(false).collapsible(false).default_pos(at);
+        window.show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                // The saved gradients.
+                ui.vertical(|ui| {
+                    ui.set_width(180.0);
+                    egui::ScrollArea::vertical().max_height(230.0).auto_shrink([false, false]).show(ui, |ui| {
+                        for (i, saved) in self.ui.gradients.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                super::panels::gradient_strip(ui, &saved.in_order(), mix, vec2(44.0, 12.0));
+                                let name = if saved.name.is_empty() { "(no name)" } else { &saved.name };
+                                if ui.selectable_label(self.ui.gradient == i, name).clicked() {
+                                    self.ui.gradient = i;
+                                    self.dialogs.gradients.stop = 0;
+                                    chosen = true;
+                                }
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let current = self.ui.gradients.get(self.ui.gradient).cloned();
+                        if ui.button("New").on_hover_text("A new gradient from the foreground to the background colour").clicked() {
+                            let stops =
+                                vec![Stop { at: 0.0, colour: Rgba { a: 1.0, ..fg } }, Stop { at: 1.0, colour: Rgba { a: 1.0, ..bg } }];
+                            self.ui.gradients.push(Stops { name: "New gradient".to_owned(), stops });
+                            self.ui.gradient = self.ui.gradients.len() - 1;
+                            self.dialogs.gradients.stop = 0;
+                            chosen = true;
+                        }
+                        if ui.add_enabled(current.is_some(), egui::Button::new("Duplicate")).clicked()
+                            && let Some(copy) = current
+                        {
+                            self.ui.gradients.insert(self.ui.gradient + 1, Stops { name: format!("{} copy", copy.name), ..copy });
+                            self.ui.gradient += 1;
+                            chosen = true;
+                        }
+                        if ui.add_enabled(self.ui.gradient < self.ui.gradients.len(), egui::Button::new("Delete")).clicked() {
+                            self.ui.gradients.remove(self.ui.gradient);
+                            self.ui.gradient = self.ui.gradient.min(self.ui.gradients.len().saturating_sub(1));
+                            self.dialogs.gradients.stop = 0;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                // The one being worked on.
+                ui.vertical(|ui| {
+                    ui.set_width(380.0);
+                    let Some(gradient) = self.ui.gradients.get_mut(self.ui.gradient) else {
+                        ui.label(RichText::new("There are no saved gradients. New makes one.").weak());
+                        return;
+                    };
+                    let picked = &mut self.dialogs.gradients.stop;
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.add(egui::TextEdit::singleline(&mut gradient.name).desired_width(240.0));
+                    });
+                    ui.add_space(4.0);
+                    stops_bar(ui, gradient, picked, mix);
+                    ui.label(RichText::new("Click under the bar for another colour; drag a marker to move it.").weak().small());
+                    ui.add_space(4.0);
+                    *picked = (*picked).min(gradient.stops.len().saturating_sub(1));
+                    let count = gradient.stops.len();
+                    if let Some(stop) = gradient.stops.get_mut(*picked) {
+                        ui.horizontal(|ui| {
+                            ui.label("Colour");
+                            let [r, g, b] = stop.colour.to_rgb8();
+                            let mut rgba = [r, g, b, (stop.colour.a.clamp(0.0, 1.0) * 255.0).round() as u8];
+                            if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
+                                stop.colour = Rgba { a: rgba[3] as f32 / 255.0, ..Rgba::from_u8(rgba[0], rgba[1], rgba[2]) };
+                            }
+                            if ui.button("Foreground").on_hover_text("Use the foreground colour").clicked() {
+                                stop.colour = Rgba { a: stop.colour.a, ..fg };
+                            }
+                            if ui.button("Background").on_hover_text("Use the background colour").clicked() {
+                                stop.colour = Rgba { a: stop.colour.a, ..bg };
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Place");
+                            let mut percent = stop.at * 100.0;
+                            if ui
+                                .add(egui::DragValue::new(&mut percent).range(0.0..=100.0).suffix(" %").max_decimals(1).speed(0.2))
+                                .changed()
+                            {
+                                stop.at = percent / 100.0;
+                            }
+                            ui.label("Opacity");
+                            let mut percent = stop.colour.a * 100.0;
+                            if ui.add(Slider::new(&mut percent, 0.0..=100.0).suffix(" %").max_decimals(0)).changed() {
+                                stop.colour.a = percent / 100.0;
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(count > 2, egui::Button::new("Remove colour")).clicked() {
+                            gradient.stops.remove(*picked);
+                            *picked = picked.saturating_sub(1);
+                        }
+                        if ui.button("Space evenly").on_hover_text("Put the colours at equal distances, in the order they are in").clicked()
+                        {
+                            let mut order: Vec<usize> = (0..gradient.stops.len()).collect();
+                            order.sort_by(|a, b| gradient.stops[*a].at.total_cmp(&gradient.stops[*b].at));
+                            let last = (order.len() - 1).max(1) as f32;
+                            for (place, i) in order.into_iter().enumerate() {
+                                gradient.stops[i].at = place as f32 / last;
+                            }
+                        }
+                        if ui.button("Turn round").on_hover_text("Swap the gradient end for end").clicked() {
+                            gradient.stops.iter_mut().for_each(|s| s.at = 1.0 - s.at);
+                        }
+                    });
+                });
+            });
+        });
+        // Choosing or making one here is choosing it for the gradient tool.
+        if chosen && !self.ui.gradients.is_empty() {
+            self.tools.gradient.fade = Fade::Saved;
+        }
+        self.dialogs.gradients.open = open;
+    }
+
     fn about_window(&mut self, ctx: &egui::Context) {
         let mut open = self.dialogs.about;
         if !open {
             return;
         }
         let at = self.mdi_rect.center() - vec2(180.0, 120.0);
-        egui::Window::new("About Daub").open(&mut open).resizable(false).collapsible(false).default_width(340.0).default_pos(at).show(
-            ctx,
-            |ui| {
+        egui::Window::new("About Daub")
+            .order(ABOVE_IMAGES)
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(340.0)
+            .default_pos(at)
+            .show(ctx, |ui| {
                 ui.heading(format!("Daub {}", env!("CARGO_PKG_VERSION")));
                 ui.label("A paint program for pens and tablets.");
                 ui.add_space(6.0);
@@ -1248,8 +1461,7 @@ impl App {
                 );
                 ui.add_space(6.0);
                 ui.label(RichText::new("Built with Rust and egui.").weak());
-            },
-        );
+            });
         self.dialogs.about = open;
     }
 }
