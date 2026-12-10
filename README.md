@@ -24,7 +24,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Filters and adjustments** — brightness, hue, levels, blur, sharpen and
   more, shown on the image while you move the sliders.
 - **Transform and scale** — a frame with handles moves, scales, turns and
-  flips the selection or a whole layer, shown live; **Image ▸ Scale Image**
+  flips the selection or a whole layer, or pulls it into perspective by
+  its corners, shown live; **Image ▸ Scale Image**
   resamples everything with a choice of methods.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
@@ -45,7 +46,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 190 tests
+cargo test                       # 194 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -277,6 +278,16 @@ layer — or round everything on it, if nothing is selected.
 through the far side flips. The tool bar has the same things as numbers, plus
 quarter turns and mirroring. The image shows the result as you go, in every
 window that has it open.
+
+With **Distort** ticked the handles change the block's shape instead of its
+size: each corner goes where you drag it, and the middle of a side takes
+both its corners along. The pixels follow as a flat sheet seen at an angle
+would — in perspective, with straight lines staying straight — so a picture
+can be leant, tapered, or fitted to a wall or a screen in a photograph.
+**Shift** keeps a corner to one side of the block and brings the corner at
+that side's other end to meet it, which is how things narrow as they recede.
+Untick it and the frame is back, round the new shape, to move, scale and
+turn it as a whole. A shape that would fold the sheet over is not taken.
 
 **Enter** (or **Apply**) keeps the result and **Esc** (or **Cancel**) puts
 everything back; undo while the frame is up also puts it back. Anything else
@@ -519,7 +530,7 @@ the format.
   the interface by themselves, so Daub looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
-- Perspective and free distortion; text.
+- Text. Warping by a mesh or by brush (the transform tool keeps flat sheets flat).
 - Showing colours beyond sRGB on a wide-gamut screen, and picking them: the
   display and the pickers are sRGB (see Colour spaces). No soft-proofing, and
   no grey or CMYK images.

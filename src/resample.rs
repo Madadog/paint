@@ -1,5 +1,5 @@
 //! Resampling: scaling whole layers, and putting a block of pixels
-//! somewhere else at another size and angle.
+//! somewhere else at another size and angle, or in another shape.
 
 use crate::color::{PF_ZERO, PX_ZERO, Pf, Px, f_to_px, over_pf, px_to_f};
 use crate::selection::Selection;
@@ -465,6 +465,172 @@ impl Placement {
     }
 }
 
+impl Placement {
+    /// The same placement, described about another point of the block.
+    pub fn about(self, pivot: Vec2) -> Placement {
+        Placement { pivot, center: self.to_doc(pivot), ..self }
+    }
+}
+
+/// Whether four points, taken in order, make a proper four-sided shape:
+/// one with no corner pushed inwards or folded over, and some area.
+pub fn proper_quad(c: &[Vec2; 4]) -> bool {
+    let turn = |i: usize| {
+        let (a, b, d) = (c[i], c[(i + 1) % 4], c[(i + 3) % 4]);
+        (b.x - a.x) as f64 * (d.y - a.y) as f64 - (b.y - a.y) as f64 * (d.x - a.x) as f64
+    };
+    let turns = [turn(0), turn(1), turn(2), turn(3)];
+    turns.iter().all(|t| *t >= 0.5) || turns.iter().all(|t| *t <= -0.5)
+}
+
+/// A flat sheet seen at an angle: the one way of carrying points over that
+/// takes the corners of a rectangle to four given places and keeps
+/// straight lines straight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Projection {
+    /// From the block as it was to the document, and back; each a 3×3
+    /// matrix in rows, working on (x, y, 1).
+    forward: [f64; 9],
+    back: [f64; 9],
+}
+
+impl Projection {
+    /// The projection taking the corners of the rectangle from `from` to
+    /// `to` — top left, top right, bottom right, bottom left — to
+    /// `corners`. None unless those make a [`proper_quad`].
+    pub fn pin(from: Vec2, to: Vec2, corners: [Vec2; 4]) -> Option<Projection> {
+        let (w, h) = ((to.x - from.x) as f64, (to.y - from.y) as f64);
+        if !proper_quad(&corners) || w.abs() < 1e-6 || h.abs() < 1e-6 {
+            return None;
+        }
+        let [p0, p1, p2, p3] = corners.map(|c| (c.x as f64, c.y as f64));
+        // From the unit square (Heckbert's construction).
+        let (sx, sy) = (p0.0 - p1.0 + p2.0 - p3.0, p0.1 - p1.1 + p2.1 - p3.1);
+        let (dx1, dy1, dx2, dy2) = (p1.0 - p2.0, p1.1 - p2.1, p3.0 - p2.0, p3.1 - p2.1);
+        let det = dx1 * dy2 - dx2 * dy1;
+        let (g, k) =
+            if sx.abs() < 1e-9 && sy.abs() < 1e-9 { (0.0, 0.0) } else { ((sx * dy2 - dx2 * sy) / det, (dx1 * sy - sx * dy1) / det) };
+        if !g.is_finite() || !k.is_finite() {
+            return None;
+        }
+        let square =
+            [p1.0 - p0.0 + g * p1.0, p3.0 - p0.0 + k * p3.0, p0.0, p1.1 - p0.1 + g * p1.1, p3.1 - p0.1 + k * p3.1, p0.1, g, k, 1.0];
+        // The rectangle to the unit square first.
+        let (x0, y0) = (from.x as f64, from.y as f64);
+        let m = square;
+        let forward = [
+            m[0] / w,
+            m[1] / h,
+            m[2] - m[0] * x0 / w - m[1] * y0 / h,
+            m[3] / w,
+            m[4] / h,
+            m[5] - m[3] * x0 / w - m[4] * y0 / h,
+            m[6] / w,
+            m[7] / h,
+            m[8] - m[6] * x0 / w - m[7] * y0 / h,
+        ];
+        let f = forward;
+        let mut back = [
+            f[4] * f[8] - f[5] * f[7],
+            f[2] * f[7] - f[1] * f[8],
+            f[1] * f[5] - f[2] * f[4],
+            f[5] * f[6] - f[3] * f[8],
+            f[0] * f[8] - f[2] * f[6],
+            f[2] * f[3] - f[0] * f[5],
+            f[3] * f[7] - f[4] * f[6],
+            f[1] * f[6] - f[0] * f[7],
+            f[0] * f[4] - f[1] * f[3],
+        ];
+        // Scaled to keep the numbers moderate, and signed so that the
+        // depth of every point of the shape comes out positive.
+        let middle = ((p0.0 + p1.0 + p2.0 + p3.0) / 4.0, (p0.1 + p1.1 + p2.1 + p3.1) / 4.0);
+        let depth = back[6] * middle.0 + back[7] * middle.1 + back[8];
+        if !depth.is_finite() || depth.abs() < 1e-300 {
+            return None;
+        }
+        back.iter_mut().for_each(|v| *v /= depth);
+        Some(Projection { forward, back })
+    }
+
+    /// Where a point of the block as it was ends up. None for a point so
+    /// far outside the block that it lies beyond the horizon.
+    pub fn to_doc(self, p: Vec2) -> Option<Vec2> {
+        let f = &self.forward;
+        let (x, y) = (p.x as f64, p.y as f64);
+        let depth = f[6] * x + f[7] * y + f[8];
+        (depth > 1e-9).then(|| vec2(((f[0] * x + f[1] * y + f[2]) / depth) as f32, ((f[3] * x + f[4] * y + f[5]) / depth) as f32))
+    }
+
+    /// The three numbers a place in the document makes: the place it came
+    /// from, times its depth, and the depth.
+    #[inline]
+    fn back(&self, x: f64, y: f64) -> [f64; 3] {
+        let b = &self.back;
+        [b[0] * x + b[1] * y + b[2], b[3] * x + b[4] * y + b[5], b[6] * x + b[7] * y + b[8]]
+    }
+
+    /// One step across the document changes those three numbers by this.
+    fn step(&self) -> [f64; 3] {
+        [self.back[0], self.back[3], self.back[6]]
+    }
+
+    fn scale(&self) -> f64 {
+        let b = &self.back;
+        (b[0] * (b[4] * b[8] - b[5] * b[7]) - b[1] * (b[3] * b[8] - b[5] * b[6]) + b[2] * (b[3] * b[7] - b[4] * b[6])).abs()
+    }
+
+    /// Where the pixel now at `p` came from, and how many pixels of the
+    /// block (measured along a side) one pixel covers there. None beyond
+    /// the horizon.
+    pub fn to_source(self, p: Vec2) -> Option<(Vec2, f32)> {
+        resolve(self.back(p.x as f64, p.y as f64), self.scale())
+    }
+}
+
+/// The place and the reduction that [`Projection::back`]'s numbers stand for.
+#[inline]
+fn resolve([x, y, depth]: [f64; 3], scale: f64) -> Option<(Vec2, f32)> {
+    (depth > 1e-9).then(|| (vec2((x / depth) as f32, (y / depth) as f32), (scale / (depth * depth * depth)).sqrt() as f32))
+}
+
+/// How a block of pixels is put somewhere: scaled and turned, or with its
+/// corners each pinned to a place of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Warp {
+    Placed(Placement),
+    Projected(Projection),
+}
+
+impl From<&Placement> for Warp {
+    fn from(p: &Placement) -> Warp {
+        Warp::Placed(*p)
+    }
+}
+
+impl Warp {
+    /// The pixels `rect` can touch once it is put where this says; all of
+    /// `canvas` if part of it would lie beyond the horizon.
+    fn bounds(&self, rect: IRect, canvas: IRect) -> IRect {
+        match self {
+            Warp::Placed(p) => p.bounds(rect).intersect(canvas),
+            Warp::Projected(p) => {
+                let (x0, y0, x1, y1) = (rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32);
+                let mut area = IRect::EMPTY;
+                for corner in [vec2(x0, y0), vec2(x1, y0), vec2(x1, y1), vec2(x0, y1)] {
+                    let Some(c) = p.to_doc(corner) else { return canvas };
+                    area.add(IRect::new(
+                        (c.x - 0.5).floor() as i32,
+                        (c.y - 0.5).floor() as i32,
+                        (c.x + 0.5).ceil() as i32,
+                        (c.y + 0.5).ceil() as i32,
+                    ));
+                }
+                area.intersect(canvas)
+            }
+        }
+    }
+}
+
 /// A block of pixels with smaller copies of itself, so that it can be
 /// shown reduced without the shimmer of skipped pixels.
 pub struct Pyramid {
@@ -538,11 +704,37 @@ impl Pyramid {
     }
 
     /// One tile of the block as placed, or nothing if it leaves the tile empty.
-    fn tile(&self, placement: &Placement, tx: i32, ty: i32, within: IRect, hard: bool) -> Option<Box<TileData>> {
+    fn tile(&self, warp: &Warp, tx: i32, ty: i32, within: IRect, hard: bool) -> Option<Box<TileData>> {
         let part = tile_rect(tx, ty).intersect(within);
         if part.is_empty() {
             return None;
         }
+        let (x0, y0, x1, y1) = (self.rect.x0 as f32 - 1.0, self.rect.y0 as f32 - 1.0, self.rect.x1 as f32 + 1.0, self.rect.y1 as f32 + 1.0);
+        let placement = match warp {
+            Warp::Placed(placement) => placement,
+            Warp::Projected(projection) => {
+                let (step, scale) = (projection.step(), projection.scale());
+                let mut tile = Box::new([PX_ZERO; TILE_AREA]);
+                let mut any = false;
+                for y in part.y0..part.y1 {
+                    let mut at = projection.back(part.x0 as f64 + 0.5, y as f64 + 0.5);
+                    for x in part.x0..part.x1 {
+                        let here = resolve(at, scale);
+                        at = [at[0] + step[0], at[1] + step[1], at[2] + step[2]];
+                        let Some((p, reduction)) = here else { continue };
+                        if p.x <= x0 || p.y <= y0 || p.x >= x1 || p.y >= y1 {
+                            continue;
+                        }
+                        let px = f_to_px(self.sample(p, reduction, hard));
+                        if px[3] != 0 {
+                            tile[tile_index(x, y)] = px;
+                            any = true;
+                        }
+                    }
+                }
+                return any.then_some(tile);
+            }
+        };
         let s = placement.safe_scale();
         let reduction = 1.0 / (s.x.abs() * s.y.abs()).sqrt();
         // Stepping one pixel across or down the document moves this far
@@ -550,7 +742,6 @@ impl Pyramid {
         let origin = placement.to_source(vec2(part.x0 as f32 + 0.5, part.y0 as f32 + 0.5));
         let dx = placement.to_source(vec2(part.x0 as f32 + 1.5, part.y0 as f32 + 0.5)) - origin;
         let dy = placement.to_source(vec2(part.x0 as f32 + 0.5, part.y0 as f32 + 1.5)) - origin;
-        let (x0, y0, x1, y1) = (self.rect.x0 as f32 - 1.0, self.rect.y0 as f32 - 1.0, self.rect.x1 as f32 + 1.0, self.rect.y1 as f32 + 1.0);
         let mut tile = Box::new([PX_ZERO; TILE_AREA]);
         let mut any = false;
         for y in part.y0..part.y1 {
@@ -572,8 +763,9 @@ impl Pyramid {
 
     /// The block as placed, laid over `rest`. Returns the new layer and
     /// the rectangle the block can have touched.
-    pub fn place(&self, placement: &Placement, rest: &TileLayer, hard: bool) -> (TileLayer, IRect) {
-        let within = placement.bounds(self.rect).intersect(rest.bounds());
+    pub fn place(&self, warp: impl Into<Warp>, rest: &TileLayer, hard: bool) -> (TileLayer, IRect) {
+        let warp = &warp.into();
+        let within = warp.bounds(self.rect, rest.bounds());
         let mut out = rest.clone();
         if within.is_empty() {
             return (out, within);
@@ -584,7 +776,7 @@ impl Pyramid {
         let tiles: Vec<Option<Box<TileData>>> = coords
             .par_iter()
             .map(|&(tx, ty)| {
-                let mut tile = self.tile(placement, tx, ty, within, hard)?;
+                let mut tile = self.tile(warp, tx, ty, within, hard)?;
                 // Over whatever the layer keeps underneath.
                 if let Some(under) = rest.tile(tx, ty) {
                     for (t, u) in tile.iter_mut().zip(under.iter()) {
@@ -607,14 +799,26 @@ impl Pyramid {
     }
 
     /// The block's opacity as placed, as a selection of a `w`×`h` canvas.
-    pub fn place_selection(&self, placement: &Placement, w: i32, h: i32, hard: bool) -> Selection {
-        let within = placement.bounds(self.rect).intersect(IRect::from_size(w, h));
-        let s = placement.safe_scale();
-        let reduction = 1.0 / (s.x.abs() * s.y.abs()).sqrt();
-        Selection::from_fn(w, h, within, |x, y| {
-            let p = placement.to_source(vec2(x as f32 + 0.5, y as f32 + 0.5));
+    pub fn place_selection(&self, warp: impl Into<Warp>, w: i32, h: i32, hard: bool) -> Selection {
+        let warp = warp.into();
+        let within = warp.bounds(self.rect, IRect::from_size(w, h));
+        let (x0, y0, x1, y1) = (self.rect.x0 as f32 - 1.0, self.rect.y0 as f32 - 1.0, self.rect.x1 as f32 + 1.0, self.rect.y1 as f32 + 1.0);
+        let cover = |p: Vec2, reduction: f32| {
+            if p.x <= x0 || p.y <= y0 || p.x >= x1 || p.y >= y1 {
+                return 0;
+            }
             (self.sample(p, reduction, hard)[3] * 255.0 + 0.5) as u8
-        })
+        };
+        match warp {
+            Warp::Placed(placement) => {
+                let s = placement.safe_scale();
+                let reduction = 1.0 / (s.x.abs() * s.y.abs()).sqrt();
+                Selection::from_fn(w, h, within, |x, y| cover(placement.to_source(vec2(x as f32 + 0.5, y as f32 + 0.5)), reduction))
+            }
+            Warp::Projected(projection) => Selection::from_fn(w, h, within, |x, y| {
+                projection.to_source(vec2(x as f32 + 0.5, y as f32 + 0.5)).map_or(0, |(p, reduction)| cover(p, reduction))
+            }),
+        }
     }
 }
 
@@ -848,5 +1052,93 @@ mod tests {
         // Stretched edges are soft for half an old pixel either side.
         assert_eq!(placed.bounds(), IRect::new(225, 159, 275, 241));
         assert_eq!((placed.get(250, 159), placed.get(250, 160)), (64, 191));
+    }
+    #[test]
+    fn a_projection_takes_corners_to_corners_and_keeps_lines_straight() {
+        let near = |a: Vec2, b: Vec2| (a - b).length() < 0.01;
+        let (from, to) = (vec2(100.0, 100.0), vec2(200.0, 140.0));
+        let c = [vec2(50.0, 40.0), vec2(300.0, 60.0), vec2(280.0, 200.0), vec2(80.0, 180.0)];
+        let p = Projection::pin(from, to, c).unwrap();
+        let block = [vec2(100.0, 100.0), vec2(200.0, 100.0), vec2(200.0, 140.0), vec2(100.0, 140.0)];
+        for (src, want) in block.into_iter().zip(c) {
+            assert!(near(p.to_doc(src).unwrap(), want), "{src:?} goes to {:?}", p.to_doc(src));
+            assert!(near(p.to_source(want).unwrap().0, src), "{want:?} came from {:?}", p.to_source(want));
+        }
+        // The middle of the top edge is still on the top edge, and the
+        // middle of the block is where the diagonals cross.
+        let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+        let top = p.to_doc(vec2(150.0, 100.0)).unwrap();
+        assert!(cross(c[1] - c[0], top - c[0]).abs() < 0.5);
+        let middle = p.to_doc(vec2(150.0, 120.0)).unwrap();
+        assert!(cross(c[2] - c[0], middle - c[0]).abs() < 0.5 && cross(c[3] - c[1], middle - c[1]).abs() < 0.5, "{middle:?}");
+        // There and back again, anywhere inside.
+        let inside = vec2(131.0, 127.5);
+        assert!(near(p.to_source(p.to_doc(inside).unwrap()).unwrap().0, inside));
+
+        // Pinned to a rectangle half the size it is plain scaling: every
+        // pixel stands for two of the block's each way.
+        let plain = Projection::pin(from, to, [vec2(0.0, 0.0), vec2(50.0, 0.0), vec2(50.0, 20.0), vec2(0.0, 20.0)]).unwrap();
+        let (src, reduction) = plain.to_source(vec2(25.0, 10.0)).unwrap();
+        assert!(near(src, vec2(150.0, 120.0)) && (reduction - 2.0).abs() < 1e-3, "{src:?} {reduction}");
+        // Seen receding, the far end is reduced more than the near end.
+        let receding = Projection::pin(from, to, [vec2(40.0, 0.0), vec2(60.0, 0.0), vec2(100.0, 40.0), vec2(0.0, 40.0)]).unwrap();
+        let (far, near_by) = (receding.to_source(vec2(50.0, 2.0)).unwrap().1, receding.to_source(vec2(50.0, 38.0)).unwrap().1);
+        assert!(far > near_by * 2.0, "{far} against {near_by}");
+
+        // Mirrored is a shape like any other; crossed over, dented or flat is none.
+        assert!(Projection::pin(from, to, [c[1], c[0], c[3], c[2]]).is_some());
+        assert!(Projection::pin(from, to, [c[0], c[2], c[1], c[3]]).is_none());
+        assert!(Projection::pin(from, to, [vec2(0.0, 0.0), vec2(100.0, 0.0), vec2(30.0, 30.0), vec2(0.0, 100.0)]).is_none());
+        assert!(Projection::pin(from, to, [vec2(0.0, 0.0), vec2(10.0, 0.0), vec2(20.0, 0.0), vec2(30.0, 0.0)]).is_none());
+        assert!(proper_quad(&c) && !proper_quad(&[c[0], c[0], c[2], c[3]]));
+    }
+
+    #[test]
+    fn pinned_pixels_fill_the_shape_they_are_given() {
+        let rect = IRect::new(100, 100, 200, 140);
+        let blue = Rgba::rgb(0.0, 0.0, 1.0).to_px();
+        let mut layer = TileLayer::new(400, 300);
+        layer.fill_rect(rect, red());
+        layer.fill_rect(IRect::new(180, 104, 190, 114), blue);
+        let pyramid = block(&layer, rect);
+        let blank = TileLayer::new(400, 300);
+        // Wide at the top, narrow at the bottom.
+        let corners = [vec2(60.0, 50.0), vec2(340.0, 50.0), vec2(260.0, 250.0), vec2(140.0, 250.0)];
+        let projection = Projection::pin(vec2(100.0, 100.0), vec2(200.0, 140.0), corners).unwrap();
+        let warp = Warp::Projected(projection);
+        for hard in [false, true] {
+            let (out, touched) = pyramid.place(warp, &blank, hard);
+            assert_eq!(touched, IRect::new(59, 49, 341, 251));
+            assert_eq!((out.get(200, 150), out.get(100, 60), out.get(255, 245)), (red(), red(), red()), "hard: {hard}");
+            assert_eq!((out.get(120, 240), out.get(50, 60), out.get(200, 252), out.get(290, 200)), (PX_ZERO, PX_ZERO, PX_ZERO, PX_ZERO));
+            // The mark in the block is where the projection puts it.
+            let mark = projection.to_doc(vec2(185.0, 109.0)).unwrap();
+            assert_eq!(out.get(mark.x as i32, mark.y as i32), blue, "hard: {hard}, at {mark:?}");
+            assert_eq!(out.content_bounds().intersect(touched), out.content_bounds());
+        }
+        // Smoothly placed, the slanted sides are softened rather than stepped.
+        let (out, _) = pyramid.place(warp, &blank, false);
+        let soft = (60..140).filter(|x| !matches!(out.get(*x, 150)[3], 0 | 65535)).count();
+        assert!((1..=3).contains(&soft), "{soft}");
+        // Over what the layer keeps, and only inside the canvas.
+        let mut rest = TileLayer::new(400, 300);
+        rest.fill(blue);
+        let (out, _) = pyramid.place(warp, &rest, false);
+        assert_eq!((out.get(200, 150), out.get(120, 240), out.get(399, 299)), (red(), blue, blue));
+        let off = Projection::pin(vec2(100.0, 100.0), vec2(200.0, 140.0), corners.map(|c| c + vec2(250.0, 200.0))).unwrap();
+        let (out, touched) = pyramid.place(Warp::Projected(off), &blank, false);
+        assert_eq!(touched, IRect::new(309, 249, 400, 300));
+        assert_eq!(out.get(399, 299), red());
+
+        // A selection taken along ends up the same shape.
+        let sel = Selection::from_rect(400, 300, rect);
+        let placed = Pyramid::new(rect, Dense::from_selection(&sel, rect)).place_selection(warp, 400, 300, false);
+        assert_eq!((placed.get(200, 150), placed.get(100, 60), placed.get(120, 240), placed.get(50, 60)), (255, 255, 0, 0));
+        assert_eq!(placed.bounds().intersect(IRect::new(59, 49, 341, 251)), placed.bounds());
+        // One that reached further than the pixels did is carried by the same projection.
+        let wide = IRect::new(80, 90, 220, 150);
+        let sel = Selection::from_rect(400, 300, wide);
+        let placed = Pyramid::new(wide, Dense::from_selection(&sel, wide)).place_selection(warp, 400, 300, false);
+        assert_eq!((placed.get(200, 150), placed.get(30, 20), placed.get(45, 10)), (255, 255, 255));
     }
 }

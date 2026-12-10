@@ -1,5 +1,6 @@
 //! The transform tool: the selected pixels, or all of a layer, moved,
-//! scaled and turned by a frame with handles.
+//! scaled and turned by a frame with handles, or pulled out of shape by
+//! their corners.
 //!
 //! The first press takes the pixels up out of their layer; from then
 //! until Enter or Esc a *session* holds them, and the layer shows them
@@ -9,7 +10,7 @@
 use super::App;
 use super::canvas::Drag;
 use crate::document::{DocId, Document};
-use crate::resample::{Dense, Placement, Pyramid};
+use crate::resample::{Dense, Placement, Projection, Pyramid, Warp, proper_quad};
 use crate::selection::{self, Selection};
 use crate::tiles::{IRect, TileLayer};
 use crate::tools::Tool;
@@ -31,14 +32,44 @@ pub enum Handle {
         x: i8,
         y: i8,
     },
+    /// The same places, taken hold of to pull the block out of shape:
+    /// a corner by itself, or a side with both of its corners.
+    Pin {
+        x: i8,
+        y: i8,
+    },
 }
 
 const CORNERS: [(i8, i8); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
 const EDGES: [(i8, i8); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
-/// Where a handle is in the document.
-fn handle_point(p: &Placement, rect: IRect, x: i8, y: i8) -> Vec2 {
-    p.to_doc(p.pivot + vec2(x as f32 * rect.width() as f32, y as f32 * rect.height() as f32) * 0.5)
+/// The size of a block's frame, in its own pixels.
+fn size_of(rect: IRect) -> Vec2 {
+    vec2(rect.width().max(1) as f32, rect.height().max(1) as f32)
+}
+
+/// The corners of a block as it was, in the order of [`CORNERS`].
+fn corners_of(rect: IRect) -> [Vec2; 4] {
+    let (x0, y0, x1, y1) = (rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32);
+    [vec2(x0, y0), vec2(x1, y0), vec2(x1, y1), vec2(x0, y1)]
+}
+
+/// The box round four points: its middle and its size.
+fn box_round(q: &[Vec2; 4]) -> (Vec2, Vec2) {
+    let (min, max) = q.iter().fold((q[0], q[0]), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+    ((min + max) * 0.5, (max - min).max(Vec2::splat(1.0)))
+}
+
+/// Where a handle of a frame of `size`, centred on the pivot, is in the document.
+fn handle_point(p: &Placement, size: Vec2, x: i8, y: i8) -> Vec2 {
+    p.to_doc(p.pivot + vec2(x as f32 * size.x, y as f32 * size.y) * 0.5)
+}
+
+/// Where the handle that pulls a block out of shape is: a corner, or the
+/// middle of a side. `quad` is in the block's own coordinates.
+fn pin_point(p: &Placement, quad: &[Vec2; 4], x: i8, y: i8) -> Vec2 {
+    let held: Vec<Vec2> = CORNERS.iter().zip(quad).filter(|(c, _)| (x == 0 || c.0 == x) && (y == 0 || c.1 == y)).map(|(_, q)| *q).collect();
+    p.to_doc(held.iter().fold(Vec2::ZERO, |sum, q| sum + *q) / held.len().max(1) as f32)
 }
 
 fn inside(quad: &[Pos2; 4], p: Pos2) -> bool {
@@ -63,11 +94,27 @@ fn edge_shown(side: (i8, i8), across: f32, down: f32) -> bool {
     (if side.0 == 0 { across } else { down }) >= GRIP * 4.0
 }
 
-/// What a press at `at` on the screen takes hold of.
+/// What a press at `at` on the screen takes hold of, for a block that
+/// has kept its shape.
+#[cfg(test)]
 pub fn hit(p: &Placement, rect: IRect, t: &ViewTransform, at: Pos2) -> Handle {
-    let screen = |(x, y): (i8, i8)| t.doc_to_screen(handle_point(p, rect, x, y));
+    hit_frame(p, size_of(rect), None, t, at)
+}
+
+/// What a press at `at` on the screen takes hold of. The frame is `size`
+/// in the block's own pixels; with `pins`, the block's corners in its own
+/// coordinates, it is those that the handles are on and move.
+fn hit_frame(p: &Placement, size: Vec2, pins: Option<&[Vec2; 4]>, t: &ViewTransform, at: Pos2) -> Handle {
+    let screen = |(x, y): (i8, i8)| {
+        t.doc_to_screen(match pins {
+            Some(quad) => pin_point(p, quad, x, y),
+            None => handle_point(p, size, x, y),
+        })
+    };
+    let handle = |(x, y): (i8, i8)| if pins.is_some() { Handle::Pin { x, y } } else { Handle::Scale { x, y } };
     let quad = CORNERS.map(screen);
-    let (across, down) = ((quad[1] - quad[0]).length(), (quad[3] - quad[0]).length());
+    let (across, down) =
+        ((quad[1] - quad[0]).length().max((quad[2] - quad[3]).length()), (quad[3] - quad[0]).length().max((quad[2] - quad[1]).length()));
     let within = inside(&quad, at);
     // A frame too small to hold its handles is simply moved; zooming in
     // brings them back.
@@ -77,22 +124,62 @@ pub fn hit(p: &Placement, rect: IRect, t: &ViewTransform, at: Pos2) -> Handle {
     let near = |point: Pos2| (point - at).length() <= GRIP;
     for side in CORNERS {
         if near(screen(side)) {
-            return Handle::Scale { x: side.0, y: side.1 };
+            return handle(side);
         }
     }
     for side in EDGES {
         if edge_shown(side, across, down) && near(screen(side)) {
-            return Handle::Scale { x: side.0, y: side.1 };
+            return handle(side);
         }
     }
     if within { Handle::Move } else { Handle::Rotate }
 }
 
+/// The corners that dragging a pin from `from` to `to` (places in the
+/// document) makes of the ones it started with; all in the block's own
+/// coordinates. With Shift a corner keeps to one side of the block and
+/// the corner at that side's other end comes to meet it, as things do
+/// that recede into the distance; a side keeps to one direction.
+pub fn pinned(x: i8, y: i8, start: &[Vec2; 4], placement: &Placement, from: Vec2, to: Vec2, modifiers: Modifiers) -> [Vec2; 4] {
+    let mut d = placement.to_source(to) - placement.to_source(from);
+    let along_x = d.x.abs() >= d.y.abs();
+    if modifiers.shift {
+        d = if along_x { vec2(d.x, 0.0) } else { vec2(0.0, d.y) };
+    }
+    let mut quad = *start;
+    for (corner, q) in CORNERS.iter().zip(quad.iter_mut()) {
+        if (x == 0 || corner.0 == x) && (y == 0 || corner.1 == y) {
+            *q += d;
+        } else if modifiers.shift && x != 0 && y != 0 && *corner == if along_x { (-x, y) } else { (x, -y) } {
+            *q -= d;
+        }
+    }
+    quad
+}
+
 /// The placement that dragging `handle` from `from` to `to` (places in
-/// the document) makes of the one it started with.
+/// the document) makes of the one it started with, for a block that has
+/// kept its shape.
+#[cfg(test)]
 pub fn dragged(handle: Handle, start: &Placement, rect: IRect, from: Vec2, to: Vec2, modifiers: Modifiers) -> Placement {
+    dragged_frame(handle, start, size_of(rect), Some(rect), from, to, modifiers)
+}
+
+/// The placement that dragging `handle` from `from` to `to` makes of the
+/// one it started with. The frame is `size` in the block's own pixels;
+/// `snap` is the block's rectangle if it should land on whole pixels
+/// where it can.
+fn dragged_frame(
+    handle: Handle,
+    start: &Placement,
+    size: Vec2,
+    snap: Option<IRect>,
+    from: Vec2,
+    to: Vec2,
+    modifiers: Modifiers,
+) -> Placement {
     let mut p = *start;
-    let (w, h) = (rect.width().max(1) as f32, rect.height().max(1) as f32);
+    let (w, h) = (size.x, size.y);
     match handle {
         Handle::Move => {
             let mut d = to - from;
@@ -119,9 +206,9 @@ pub fn dragged(handle: Handle, start: &Placement, rect: IRect, from: Vec2, to: V
         Handle::Scale { x, y } => {
             let (ex, ey) = start.axes();
             let s0 = start.scale;
-            let wanted = handle_point(start, rect, x, y) + (to - from);
+            let wanted = handle_point(start, size, x, y) + (to - from);
             // The far side stays where it is; with Alt the middle does.
-            let (fixed, reach) = if modifiers.alt { (start.center, 0.5) } else { (handle_point(start, rect, -x, -y), 1.0) };
+            let (fixed, reach) = if modifiers.alt { (start.center, 0.5) } else { (handle_point(start, size, -x, -y), 1.0) };
             let d = wanted - fixed;
             let mut s = s0;
             if x != 0 {
@@ -155,8 +242,13 @@ pub fn dragged(handle: Handle, start: &Placement, rect: IRect, from: Vec2, to: V
                 p.center = fixed + ex * (x as f32 * w * s.x * 0.5) + ey * (y as f32 * h * s.y * 0.5);
             }
         }
+        // Pins change the block's shape, not where it is put.
+        Handle::Pin { .. } => {}
     }
-    p.snapped(rect)
+    match snap {
+        Some(rect) => p.snapped(rect),
+        None => p,
+    }
 }
 
 /// The cursor for a handle that pulls in direction `dir` on the screen.
@@ -189,9 +281,10 @@ fn lift(doc: &Document) -> Option<(TileLayer, IRect)> {
 /// A handle being dragged.
 struct Grab {
     handle: Handle,
-    /// The placement when the handle was taken: what the drag works from,
-    /// and goes back to if it is given up.
+    /// The placement and the shape when the handle was taken: what the
+    /// drag works from, and goes back to if it is given up.
     start: Placement,
+    start_quad: Option<[Vec2; 4]>,
     from: Vec2,
     to: Vec2,
     /// The press that took the handle also began the session.
@@ -213,10 +306,14 @@ pub struct Session {
     pixels: Pyramid,
     /// The selection that was taken up with them, if it was one.
     mask: Option<Arc<Selection>>,
+    /// Where the block is put. Its pivot is the middle of the frame.
     placement: Placement,
-    /// What the layer shows now: the placement, whether in hard pixels,
-    /// and the area it touched.
-    shown: Option<(Placement, bool, IRect)>,
+    /// The block's corners, in its own coordinates, once they have been
+    /// pulled out of square; the placement then puts that shape somewhere.
+    quad: Option<[Vec2; 4]>,
+    /// What the layer shows now: how the block is put, whether in hard
+    /// pixels, and the area it touched.
+    shown: Option<(Warp, bool, IRect)>,
     grab: Option<Grab>,
 }
 
@@ -245,9 +342,44 @@ impl Session {
             pixels: Pyramid::new(rect, Dense::from_layer(&lifted, rect)),
             mask,
             placement: Placement::identity(rect),
+            quad: None,
             shown: None,
             grab: None,
         })
+    }
+
+    /// The block is exactly where and as it was.
+    fn untouched(&self) -> bool {
+        self.quad.is_none() && self.placement.is_identity()
+    }
+
+    /// The block's corners in its own coordinates.
+    fn corners(&self) -> [Vec2; 4] {
+        self.quad.unwrap_or_else(|| corners_of(self.rect()))
+    }
+
+    /// The size of the frame the scaling handles sit on.
+    fn frame(&self) -> Vec2 {
+        self.quad.map_or_else(|| size_of(self.rect()), |q| box_round(&q).1)
+    }
+
+    /// How the block is put into the document.
+    fn warp(&self) -> Warp {
+        let rect = corners_of(self.rect());
+        self.quad
+            .and_then(|q| Projection::pin(rect[0], rect[2], q.map(|c| self.placement.to_doc(c))))
+            .map_or(Warp::Placed(self.placement), Warp::Projected)
+    }
+
+    /// Give the block a new shape, if it is one a flat sheet can take.
+    /// The placement is then described about the new shape's middle,
+    /// which is where the frame's handles expect it.
+    fn reshape(&mut self, from: &Placement, quad: [Vec2; 4]) {
+        let rect = corners_of(self.rect());
+        if proper_quad(&quad) && Projection::pin(rect[0], rect[2], quad.map(|c| from.to_doc(c))).is_some() {
+            self.quad = Some(quad);
+            self.placement = from.about(box_round(&quad).0);
+        }
     }
 
     /// Put the pixels down for good where the placement has them.
@@ -256,14 +388,14 @@ impl Session {
         if !self.is_live(d) {
             return;
         }
-        if self.placement.is_identity() {
+        if self.untouched() {
             return self.cancel(d);
         }
         self.show(d, hard);
         // The selection goes where its pixels went.
         if let Some(mask) = &self.mask {
             let b = mask.bounds();
-            let moved = Pyramid::new(b, Dense::from_selection(mask, b)).place_selection(&self.placement, d.width(), d.height(), hard);
+            let moved = Pyramid::new(b, Dense::from_selection(mask, b)).place_selection(self.warp(), d.width(), d.height(), hard);
             d.state.selection = (!moved.is_empty()).then(|| Arc::new(moved));
         }
     }
@@ -287,24 +419,22 @@ impl Session {
 
     /// Bring the layer up to date with the placement.
     fn show(&mut self, doc: &mut Document, hard: bool) {
-        if self.shown.is_some_and(|(p, h, _)| p == self.placement && h == hard) {
+        let warp = self.warp();
+        if self.shown.is_some_and(|(w, h, _)| w == warp && h == hard) {
             return;
         }
         let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.layer) else { return };
         // Left where it was, the block is the layer as it was. (Lifting a
         // soft-edged selection and laying it back would thin its edge.)
-        let (pixels, touched) = if self.placement.is_identity() {
-            (self.original.clone(), self.rect())
-        } else {
-            self.pixels.place(&self.placement, &self.rest, hard)
-        };
+        let (pixels, touched) =
+            if self.untouched() { (self.original.clone(), self.rect()) } else { self.pixels.place(warp, &self.rest, hard) };
         layer.pixels = pixels;
         let mut area = touched;
         area.add(self.rect());
         if let Some((_, _, before)) = self.shown {
             area.add(before);
         }
-        self.shown = Some((self.placement, hard, touched));
+        self.shown = Some((warp, hard, touched));
         doc.damage(area);
     }
 
@@ -373,9 +503,12 @@ impl App {
             return false;
         }
         let t = self.views[vi].transform(canvas);
+        let distort = self.tools.transform.distort;
         let Some(s) = self.transform.as_mut() else { return false };
         let at = t.screen_to_doc(pos);
-        s.grab = Some(Grab { handle: hit(&s.placement, s.rect(), &t, pos), start: s.placement, from: at, to: at, fresh });
+        let corners = s.corners();
+        let handle = hit_frame(&s.placement, s.frame(), distort.then_some(&corners), &t, pos);
+        s.grab = Some(Grab { handle, start: s.placement, start_quad: s.quad, from: at, to: at, fresh });
         true
     }
 
@@ -392,7 +525,22 @@ impl App {
         let hard = self.tools.transform.hard;
         let Some(s) = self.transform.as_mut() else { return };
         if let Some(g) = &s.grab {
-            s.placement = dragged(g.handle, &g.start, s.pixels.rect(), g.from, g.to, modifiers);
+            let (start, start_quad, from, to) = (g.start, g.start_quad, g.from, g.to);
+            match g.handle {
+                Handle::Pin { x, y } => {
+                    let before = start_quad.unwrap_or_else(|| corners_of(s.rect()));
+                    let quad = pinned(x, y, &before, &start, from, to, modifiers);
+                    // A press that moves nothing leaves a square block square.
+                    if quad != before || start_quad.is_some() {
+                        s.reshape(&start, quad);
+                    }
+                }
+                handle => {
+                    // Out of square, landing on whole pixels means nothing.
+                    let snap = s.quad.is_none().then(|| s.rect());
+                    s.placement = dragged_frame(handle, &start, s.frame(), snap, from, to, modifiers);
+                }
+            }
         }
         if s.doc == self.docs[di].doc.id {
             s.show(&mut self.docs[di].doc, hard);
@@ -405,7 +553,7 @@ impl App {
         let Some(s) = self.transform.as_mut() else { return };
         let fresh = s.grab.take().is_some_and(|g| g.fresh);
         // A click that moved nothing leaves nothing behind.
-        if fresh && s.placement.is_identity() {
+        if fresh && s.untouched() {
             self.cancel_transform();
         }
     }
@@ -415,6 +563,7 @@ impl App {
         let Some(s) = self.transform.as_mut() else { return };
         let Some(grab) = s.grab.take() else { return };
         s.placement = grab.start;
+        s.quad = grab.start_quad;
         if grab.fresh {
             self.cancel_transform();
         }
@@ -548,6 +697,10 @@ impl App {
             p.scale.y = -p.scale.y;
         }
         ui.separator();
+        ui.checkbox(&mut options.distort, "Distort").on_hover_text(
+            "The handles move the block's corners one at a time, to lean it, taper it or fit it to a shape seen at an angle. \
+             With Shift a corner keeps to one side and its neighbour comes to meet it.",
+        );
         ui.checkbox(&mut options.hard, "Hard pixels")
             .on_hover_text("Copy whole pixels instead of blending between them: for pixel art, and for edges that must stay crisp");
         ui.separator();
@@ -559,7 +712,7 @@ impl App {
                 return;
             }
             if let Some(s) = self.transform.as_mut() {
-                s.placement = p.snapped(rect);
+                s.placement = if s.quad.is_some() { p } else { p.snapped(rect) };
             }
         } else if apply {
             self.apply_transform();
@@ -577,23 +730,47 @@ impl App {
         doc: DocId,
         pointer: Option<Pos2>,
     ) -> Option<CursorIcon> {
-        let (placement, rect, held) = match self.transform.as_deref() {
-            Some(s) if s.doc == doc => (s.placement, s.rect(), s.grab.as_ref().map(|g| g.handle)),
+        let (placement, corners, size, bent, held) = match self.transform.as_deref() {
+            Some(s) if s.doc == doc => (s.placement, s.corners(), s.frame(), s.quad.is_some(), s.grab.as_ref().map(|g| g.handle)),
             _ if self.tools.tool == Tool::Transform => {
                 let rect = self.transform_frames.get(&doc)?.1?;
-                (Placement::identity(rect), rect, None)
+                (Placement::identity(rect), corners_of(rect), size_of(rect), false, None)
             }
             _ => return None,
         };
-        let c = placement.corners(rect);
+        // The handles are on the block's own corners while they are what
+        // is being moved, and otherwise on the frame round it.
+        let pins = (self.tools.transform.distort || matches!(held, Some(Handle::Pin { .. }))).then_some(&corners);
+        let c = corners.map(|c| placement.to_doc(c));
         paint_outline(painter, t, &[c[0], c[1], c[2], c[3], c[0]]);
-        let screen = |(x, y): (i8, i8)| t.doc_to_screen(handle_point(&placement, rect, x, y));
+        let screen = |(x, y): (i8, i8)| {
+            t.doc_to_screen(match pins {
+                Some(quad) => pin_point(&placement, quad, x, y),
+                None => handle_point(&placement, size, x, y),
+            })
+        };
         let quad = CORNERS.map(screen);
-        let (across, down) = ((quad[1] - quad[0]).length(), (quad[3] - quad[0]).length());
+        if bent && pins.is_none() {
+            // The frame is the box round a block that is no longer square.
+            for stroke in [egui::Stroke::new(2.0, Color32::from_black_alpha(70)), egui::Stroke::new(1.0, Color32::from_white_alpha(170))] {
+                for i in 0..4 {
+                    painter.line_segment([quad[i], quad[(i + 1) % 4]], stroke);
+                }
+            }
+        }
+        let (across, down) = (
+            (quad[1] - quad[0]).length().max((quad[2] - quad[3]).length()),
+            (quad[3] - quad[0]).length().max((quad[2] - quad[1]).length()),
+        );
         let dark = egui::Stroke::new(1.0, Color32::from_black_alpha(220));
         let roomy = across.max(down) >= GRIP * 2.5;
         for side in CORNERS.into_iter().chain(EDGES.into_iter().filter(|s| edge_shown(*s, across, down))) {
-            if roomy {
+            if !roomy {
+                continue;
+            }
+            if pins.is_some() {
+                painter.circle(screen(side), 4.5, Color32::WHITE, dark);
+            } else {
                 painter.rect(Rect::from_center_size(screen(side), Vec2::splat(7.0)), 1.0, Color32::WHITE, dark, egui::StrokeKind::Outside);
             }
         }
@@ -606,8 +783,9 @@ impl App {
         }
 
         let pointer = pointer?;
-        Some(match held.unwrap_or_else(|| hit(&placement, rect, t, pointer)) {
+        Some(match held.unwrap_or_else(|| hit_frame(&placement, size, pins, t, pointer)) {
             Handle::Move => CursorIcon::Move,
+            Handle::Pin { .. } => CursorIcon::Grab,
             Handle::Rotate => {
                 // There is no turning cursor to ask the system for.
                 let at = pointer + vec2(14.0, 16.0);
@@ -672,7 +850,7 @@ mod tests {
     fn dragging_handles_moves_scales_and_turns() {
         let rect = IRect::new(50, 50, 150, 100);
         let p = Placement::identity(rect);
-        let corner = |p: &Placement, x, y| handle_point(p, rect, x, y);
+        let corner = |p: &Placement, x, y| handle_point(p, size_of(rect), x, y);
 
         // Moving follows the pointer on whole pixels; Shift keeps to one axis.
         let moved = dragged(Handle::Move, &p, rect, vec2(60.0, 60.0), vec2(75.4, 51.2), NONE);
@@ -845,5 +1023,97 @@ mod tests {
         assert_eq!((pixels.get(110, 40), pixels.get(90, 40)), (Rgba::BLACK.to_px(), crate::color::PX_ZERO));
         d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(150, 0, 200, 20))), "Select");
         assert!(lift(&d).is_none());
+    }
+    #[test]
+    fn pins_move_corners_and_sides() {
+        let rect = IRect::new(100, 100, 200, 160);
+        let p = Placement::identity(rect);
+        let start = corners_of(rect);
+        // A corner goes with the pointer and the others stay.
+        let q = pinned(1, -1, &start, &p, vec2(200.0, 100.0), vec2(230.0, 80.0), NONE);
+        assert_eq!(q, [start[0], vec2(230.0, 80.0), start[2], start[3]]);
+        // With Shift it keeps to the side it moved along, and the corner at
+        // that side's other end comes the other way.
+        let q = pinned(1, -1, &start, &p, vec2(200.0, 100.0), vec2(230.0, 95.0), SHIFT);
+        assert_eq!(q, [vec2(70.0, 100.0), vec2(230.0, 100.0), start[2], start[3]]);
+        let q = pinned(1, -1, &start, &p, vec2(200.0, 100.0), vec2(205.0, 60.0), SHIFT);
+        assert_eq!(q, [start[0], vec2(200.0, 60.0), vec2(200.0, 200.0), start[3]]);
+        // A side takes both of its corners along.
+        let q = pinned(0, 1, &start, &p, vec2(150.0, 160.0), vec2(170.0, 190.0), NONE);
+        assert_eq!(q, [start[0], start[1], vec2(220.0, 190.0), vec2(120.0, 190.0)]);
+        let q = pinned(-1, 0, &start, &p, vec2(100.0, 130.0), vec2(90.0, 150.0), SHIFT);
+        assert_eq!(q, [vec2(100.0, 120.0), start[1], start[2], vec2(100.0, 180.0)]);
+        // In a block that is turned and enlarged, the drag is as the block sees it.
+        let turned = Placement { angle: std::f32::consts::FRAC_PI_2, scale: vec2(2.0, 2.0), ..p };
+        let q = pinned(-1, -1, &start, &turned, vec2(0.0, 0.0), vec2(0.0, 20.0), NONE);
+        assert!(close(q[0], start[0] + vec2(10.0, 0.0)), "{:?}", q[0]);
+
+        // With pins, presses find pins: on the corners as they now are.
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let mut view = View::new(1, 1, vec2(300.0, 200.0), 1);
+        view.center = vec2(150.0, 100.0);
+        let t = view.transform(canvas);
+        let quad = [start[0], vec2(260.0, 70.0), start[2], start[3]];
+        let at = |x: f32, y: f32| hit_frame(&p, size_of(rect), Some(&quad), &t, t.doc_to_screen(vec2(x, y)));
+        assert_eq!(at(260.0, 70.0), Handle::Pin { x: 1, y: -1 });
+        assert_eq!(at(200.0, 100.0), Handle::Move, "the corner is no longer here");
+        assert_eq!(at(180.0, 85.0), Handle::Pin { x: 0, y: -1 }, "the middle of the top side as it now runs");
+        assert_eq!(at(150.0, 130.0), Handle::Move);
+        assert_eq!(at(40.0, 40.0), Handle::Rotate);
+        assert_eq!(hit_frame(&p, size_of(rect), None, &t, t.doc_to_screen(vec2(200.0, 100.0))), Handle::Scale { x: 1, y: -1 });
+    }
+
+    #[test]
+    fn a_session_pulls_pixels_out_of_shape_and_puts_the_shape_elsewhere() {
+        let red = Rgba::rgb(1.0, 0.0, 0.0).to_px();
+        let clear = crate::color::PX_ZERO;
+        let mut d = Document::new(1, "x", 400, 300, None);
+        d.active_layer_mut().pixels.fill_rect(IRect::new(100, 100, 200, 160), red);
+        d.set_selection(Some(Selection::from_rect(400, 300, IRect::new(100, 100, 200, 160))), "Select");
+        let (depth, before) = (d.undo_depth(), d.active_layer().pixels.clone());
+        let px = |d: &Document, x, y| d.active_layer().pixels.get(x, y);
+
+        let mut s = Session::begin(&mut d).unwrap();
+        let start = s.placement;
+        // The bottom corners are pulled apart: narrow at the top, wide below.
+        let quad = pinned(1, 1, &s.corners(), &start, vec2(200.0, 160.0), vec2(260.0, 160.0), SHIFT);
+        assert_eq!(quad, [vec2(100.0, 100.0), vec2(200.0, 100.0), vec2(260.0, 160.0), vec2(40.0, 160.0)]);
+        s.reshape(&start, quad);
+        assert!(!s.untouched() && s.frame() == vec2(220.0, 60.0));
+        s.show(&mut d, false);
+        assert_eq!((px(&d, 150, 130), px(&d, 60, 155), px(&d, 240, 155)), (red, red, red));
+        assert_eq!((px(&d, 60, 105), px(&d, 240, 105), px(&d, 150, 165)), (clear, clear, clear));
+        // A shape no flat sheet can take is refused, and the last good one kept.
+        s.reshape(&start, [quad[0], quad[2], quad[1], quad[3]]);
+        assert_eq!(s.quad, Some(quad));
+
+        // The frame's handles now work on the shape as a whole: moved...
+        s.placement = dragged_frame(Handle::Move, &s.placement, s.frame(), None, vec2(0.0, 0.0), vec2(100.0, 50.0), NONE);
+        s.show(&mut d, false);
+        assert_eq!((px(&d, 250, 180), px(&d, 160, 205), px(&d, 150, 130)), (red, red, clear));
+        // ...and made half as wide about its middle.
+        let frame = s.frame();
+        let grip = handle_point(&s.placement, frame, 1, 0);
+        assert!(close(grip, vec2(360.0, 180.0)), "{grip:?}");
+        s.placement = dragged_frame(Handle::Scale { x: 1, y: 0 }, &s.placement, frame, None, grip, grip - vec2(55.0, 0.0), ALT);
+        s.show(&mut d, false);
+        assert_eq!((px(&d, 250, 180), px(&d, 200, 205), px(&d, 300, 205)), (red, red, red));
+        assert_eq!((px(&d, 160, 205), px(&d, 340, 205)), (clear, clear));
+
+        // Kept, it is one step, and the selection has the same shape.
+        s.apply(&mut d, false);
+        assert_eq!(d.undo_depth(), depth + 1);
+        let sel = d.selection().unwrap();
+        assert_eq!((sel.get(250, 180), sel.get(200, 205), sel.get(160, 205), sel.get(150, 130)), (255, 255, 0, 0));
+        assert!(d.undo());
+        assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
+
+        // A pin pressed and let go where it was changes nothing.
+        let s = Session::begin(&mut d).unwrap();
+        let same = pinned(1, 1, &s.corners(), &s.placement, vec2(200.0, 160.0), vec2(200.0, 160.0), NONE);
+        assert_eq!(same, s.corners());
+        assert!(s.untouched());
+        s.cancel(&mut d);
+        assert_eq!(d.undo_depth(), depth);
     }
 }

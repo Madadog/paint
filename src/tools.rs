@@ -138,11 +138,13 @@ pub struct TransformOptions {
     pub hard: bool,
     /// Width and height typed in the option bar change together.
     pub linked: bool,
+    /// The handles move the corners one by one instead of scaling.
+    pub distort: bool,
 }
 
 impl Default for TransformOptions {
     fn default() -> Self {
-        Self { hard: false, linked: true }
+        Self { hard: false, linked: true, distort: false }
     }
 }
 
