@@ -108,6 +108,8 @@ pub enum Cmd {
     Deselect,
     InvertSelection,
     SelectLayer,
+    /// Ask by how much to grow, shrink, feather or border the selection.
+    ReshapeDialog(dialogs::ReshapeKind),
     Cut,
     Copy,
     /// Paste what Daub copied, or failing that ask the system clipboard.
@@ -1011,6 +1013,11 @@ impl App {
                     self.notify("The layer has nothing on it to select");
                 }
             }
+            Cmd::ReshapeDialog(kind) => match self.active_doc() {
+                Some(d) if d.selection().is_some() => self.dialogs.reshape = Some(dialogs::ReshapeDialog { doc: d.id, kind }),
+                Some(_) => self.notify("Nothing is selected"),
+                None => {}
+            },
             Cmd::Copy | Cmd::Cut => self.copy(ctx, cmd == Cmd::Cut),
             Cmd::Paste | Cmd::Pasted => self.paste(ctx, cmd == Cmd::Paste),
             Cmd::CanvasSizeDialog => {
@@ -1253,6 +1260,10 @@ impl App {
             Action::Deselect => Cmd::Deselect,
             Action::InvertSelection => Cmd::InvertSelection,
             Action::SelectLayer => Cmd::SelectLayer,
+            Action::SelectGrow => Cmd::ReshapeDialog(dialogs::ReshapeKind::Grow),
+            Action::SelectShrink => Cmd::ReshapeDialog(dialogs::ReshapeKind::Shrink),
+            Action::SelectFeather => Cmd::ReshapeDialog(dialogs::ReshapeKind::Feather),
+            Action::SelectBorder => Cmd::ReshapeDialog(dialogs::ReshapeKind::Border),
             Action::ZoomIn => Cmd::ZoomIn,
             Action::ZoomOut => Cmd::ZoomOut,
             Action::ZoomActual => Cmd::ZoomActual,

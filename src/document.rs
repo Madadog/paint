@@ -10,7 +10,7 @@ use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
 use crate::resample::{self, Filter};
-use crate::selection::{self, MaskTile, SelectOp, Selection};
+use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -657,6 +657,12 @@ impl Document {
             None => Selection::all(self.state.width, self.state.height),
         };
         self.set_selection(Some(new), "Invert selection");
+    }
+
+    /// Grow, shrink, feather or border the selection. False if there is none.
+    pub fn reshape_selection(&mut self, change: Reshape) -> bool {
+        let Some(sel) = self.state.selection.clone() else { return false };
+        self.set_selection(Some(sel.reshaped(change)), change.label())
     }
 
     /// Select what is painted on the active layer, as strongly as it is opaque.

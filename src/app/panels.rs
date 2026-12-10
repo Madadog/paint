@@ -280,6 +280,18 @@ impl App {
                     if item(ui, has_doc, "Layer Contents", key(Action::SelectLayer)) {
                         cmds.push(Cmd::SelectLayer);
                     }
+                    ui.separator();
+                    use super::dialogs::ReshapeKind;
+                    for (text, action, kind) in [
+                        ("Grow…", Action::SelectGrow, ReshapeKind::Grow),
+                        ("Shrink…", Action::SelectShrink, ReshapeKind::Shrink),
+                        ("Feather…", Action::SelectFeather, ReshapeKind::Feather),
+                        ("Border…", Action::SelectBorder, ReshapeKind::Border),
+                    ] {
+                        if item(ui, selected, text, key(action)) {
+                            cmds.push(Cmd::ReshapeDialog(kind));
+                        }
+                    }
                 });
                 ui.menu_button("View", |ui| {
                     if item(ui, has_doc, "Zoom In", key(Action::ZoomIn)) {

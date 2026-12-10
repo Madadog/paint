@@ -7,6 +7,7 @@ use crate::colorspace::{ColorSpace, Standard};
 use crate::document::DocId;
 use crate::keymap::{self, Action};
 use crate::resample::Filter;
+use crate::selection::Reshape;
 use crate::tablet::PenButtonAction;
 use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, pos2, vec2};
 use std::path::PathBuf;
@@ -120,6 +121,36 @@ impl ScaleImage {
     }
 }
 
+/// The ways the Select menu can change the selection's outline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReshapeKind {
+    Grow,
+    Shrink,
+    Feather,
+    Border,
+}
+
+/// Asking by how much to change the selection's outline.
+pub struct ReshapeDialog {
+    pub doc: DocId,
+    pub kind: ReshapeKind,
+}
+
+/// The amounts last used for each kind of change, in pixels.
+pub struct ReshapeAmounts {
+    grow: i32,
+    shrink: i32,
+    feather: f32,
+    border: i32,
+    from_edges: bool,
+}
+
+impl Default for ReshapeAmounts {
+    fn default() -> Self {
+        Self { grow: 4, shrink: 4, feather: 8.0, border: 4, from_edges: false }
+    }
+}
+
 /// A plain text box for a file name, for systems without a file dialog.
 pub struct PathDialog {
     /// The document to save, or `None` to open a file.
@@ -151,6 +182,8 @@ pub struct Dialogs {
     pub canvas_size: Option<CanvasSize>,
     pub scale_image: Option<ScaleImage>,
     pub color_space: Option<SpaceDialog>,
+    pub reshape: Option<ReshapeDialog>,
+    pub reshape_amounts: ReshapeAmounts,
     pub path: Option<PathDialog>,
     pub error: Option<String>,
     pub tablet: bool,
@@ -166,6 +199,7 @@ impl Dialogs {
             || self.canvas_size.is_some()
             || self.scale_image.is_some()
             || self.color_space.is_some()
+            || self.reshape.is_some()
             || self.path.is_some()
             || self.error.is_some()
     }
@@ -213,6 +247,7 @@ impl App {
         self.canvas_size_dialog(ctx);
         self.scale_image_dialog(ctx);
         self.color_space_dialog(ctx);
+        self.reshape_dialog(ctx);
         self.path_dialog(ctx);
         self.unsaved_dialog(ctx);
         self.error_dialog(ctx);
@@ -406,6 +441,58 @@ impl App {
             }
             Some(false) => {}
             None => self.dialogs.scale_image = Some(d),
+        }
+    }
+
+    fn reshape_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dialogs.reshape.take() else { return };
+        let a = &mut self.dialogs.reshape_amounts;
+        let mut result = None;
+        egui::Modal::new(egui::Id::unique("daub-reshape")).show(ctx, |ui| {
+            ui.set_width(280.0);
+            let (heading, about, ok) = match d.kind {
+                ReshapeKind::Grow => ("Grow Selection", "Take in everything this close to the selection.", "Grow"),
+                ReshapeKind::Shrink => ("Shrink Selection", "Give up everything this close to the selection's edge.", "Shrink"),
+                ReshapeKind::Feather => ("Feather Selection", "Soften the edge over about this distance either side of it.", "Feather"),
+                ReshapeKind::Border => ("Border Selection", "Keep only a band of this width along the selection's edge.", "Border"),
+            };
+            ui.heading(heading);
+            ui.label(RichText::new(about).weak());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(if d.kind == ReshapeKind::Border { "Width" } else { "By" });
+                match d.kind {
+                    ReshapeKind::Grow => ui.add(egui::DragValue::new(&mut a.grow).range(1..=250).suffix(" px").speed(0.2)),
+                    ReshapeKind::Shrink => ui.add(egui::DragValue::new(&mut a.shrink).range(1..=250).suffix(" px").speed(0.2)),
+                    ReshapeKind::Feather => {
+                        ui.add(egui::DragValue::new(&mut a.feather).range(0.5..=250.0).suffix(" px").speed(0.2).max_decimals(1))
+                    }
+                    ReshapeKind::Border => ui.add(egui::DragValue::new(&mut a.border).range(1..=250).suffix(" px").speed(0.2)),
+                };
+            });
+            if d.kind == ReshapeKind::Shrink {
+                ui.checkbox(&mut a.from_edges, "Away from the image's edges too")
+                    .on_hover_text("Otherwise a selection that runs along an edge of the image stays there");
+            }
+            result = confirm_row(ui, ok);
+        });
+        match result {
+            Some(true) => {
+                let change = match d.kind {
+                    ReshapeKind::Grow => Reshape::Grow(a.grow),
+                    ReshapeKind::Shrink => Reshape::Shrink { by: a.shrink, from_edges: a.from_edges },
+                    ReshapeKind::Feather => Reshape::Feather(a.feather),
+                    ReshapeKind::Border => Reshape::Border(a.border),
+                };
+                if let Some(di) = self.doc_index(d.doc) {
+                    let doc = &mut self.docs[di].doc;
+                    if doc.reshape_selection(change) && doc.selection().is_none() {
+                        self.notify("Nothing is left selected");
+                    }
+                }
+            }
+            Some(false) => {}
+            None => self.dialogs.reshape = Some(d),
         }
     }
 

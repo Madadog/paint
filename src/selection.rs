@@ -13,6 +13,7 @@ use crate::blend::{BlendMode, blend};
 use crate::color::{PX_ZERO, Rgba, f_to_px, lerp_pf, over_pf, px_to_f, scale_pf};
 use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
 use eframe::egui::Vec2;
+use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 pub type MaskData = [u8; TILE_AREA];
@@ -66,6 +67,31 @@ impl SelectOp {
     }
 }
 
+/// A change to the outline of what is selected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reshape {
+    /// Take in everything within so many pixels of the selection.
+    Grow(i32),
+    /// Give up everything within so many pixels of the selection's edge —
+    /// the image's own edges too, if `from_edges`.
+    Shrink { by: i32, from_edges: bool },
+    /// Soften the edge over roughly so many pixels either side of it.
+    Feather(f32),
+    /// Keep only a band of this width along the edge.
+    Border(i32),
+}
+
+impl Reshape {
+    pub fn label(self) -> &'static str {
+        match self {
+            Reshape::Grow(_) => "Grow selection",
+            Reshape::Shrink { .. } => "Shrink selection",
+            Reshape::Feather(_) => "Feather selection",
+            Reshape::Border(_) => "Border selection",
+        }
+    }
+}
+
 // ------------------------------------------------------------------ mask
 
 /// A dense coverage buffer over a rectangle of the image, row by row.
@@ -109,7 +135,73 @@ fn blur_line(buf: &mut [u8], start: usize, stride: usize, len: usize, k: usize, 
     }
 }
 
+/// Raise each `dst[i]` to the largest of `src[i..i + k]`. `src` is longer
+/// than `dst` by `k - 1`. (Van Herk's method: the cost does not depend on `k`.)
+fn window_max(src: &[u8], k: usize, g: &mut Vec<u8>, h: &mut Vec<u8>, dst: &mut [u8]) {
+    let n = src.len();
+    if k <= 1 {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = (*d).max(*s);
+        }
+        return;
+    }
+    g.clear();
+    g.resize(n, 0);
+    h.clear();
+    h.resize(n, 0);
+    for i in 0..n {
+        g[i] = if i % k == 0 { src[i] } else { g[i - 1].max(src[i]) };
+    }
+    for i in (0..n).rev() {
+        h[i] = if i % k == k - 1 || i == n - 1 { src[i] } else { h[i + 1].max(src[i]) };
+    }
+    for (i, d) in dst.iter_mut().enumerate() {
+        *d = (*d).max(h[i].max(g[i + k - 1]));
+    }
+}
+
 impl Mask {
+    /// Every pixel of `out` takes the strongest coverage found within `r`
+    /// pixels of it. Beyond this mask's rectangle there is none to find.
+    pub fn dilated(&self, r: i32, out: IRect) -> Mask {
+        let mut result = Mask::new(out);
+        if out.is_empty() || self.rect.is_empty() {
+            return result;
+        }
+        let r = r.max(0);
+        let (w, sw) = (out.width() as usize, self.rect.width() as usize);
+        let live: Vec<bool> = self.data.chunks(sw).map(|row| row.iter().any(|v| *v != 0)).collect();
+        // Half the width of a disc of that radius, row by row from its middle.
+        let half: Vec<usize> = (0..=r).map(|dy| ((r * r + r - dy * dy) as f32).sqrt() as usize).collect();
+        result.data.par_chunks_mut(w).enumerate().for_each_init(
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |(pad, g, h), (row, dst)| {
+                let y = out.y0 + row as i32;
+                for dy in -r..=r {
+                    let sy = y + dy;
+                    if sy < self.rect.y0 || sy >= self.rect.y1 || !live[(sy - self.rect.y0) as usize] {
+                        continue;
+                    }
+                    let k = half[dy.unsigned_abs() as usize];
+                    // The source row as it lies over this one, with room
+                    // for the disc either side.
+                    pad.clear();
+                    pad.resize(w + 2 * k, 0u8);
+                    let first = out.x0 - k as i32;
+                    let (a, b) = (self.rect.x0.max(first), self.rect.x1.min(first + pad.len() as i32));
+                    if a >= b {
+                        continue;
+                    }
+                    let src = &self.data[(sy - self.rect.y0) as usize * sw..][..sw];
+                    pad[(a - first) as usize..(b - first) as usize]
+                        .copy_from_slice(&src[(a - self.rect.x0) as usize..(b - self.rect.x0) as usize]);
+                    window_max(pad, 2 * k + 1, g, h, dst);
+                }
+            },
+        );
+        result
+    }
+
     /// Nothing selected, over `rect`.
     pub fn new(rect: IRect) -> Self {
         Self { rect, data: vec![0; rect.area().max(0) as usize] }
@@ -545,6 +637,61 @@ impl Selection {
         })
     }
 
+    // ----- reshaping ----------------------------------------------------
+
+    /// A dense copy of the coverage over `rect`, with `outside` standing
+    /// for what lies beyond the image.
+    fn mask_of(&self, rect: IRect, outside: u8) -> Mask {
+        let mut m = Mask::new(rect);
+        let mut i = 0;
+        for y in rect.y0..rect.y1 {
+            for x in rect.x0..rect.x1 {
+                m.data[i] = if x < 0 || y < 0 || x >= self.w || y >= self.h { outside } else { self.get(x, y) };
+                i += 1;
+            }
+        }
+        m
+    }
+
+    /// The selection with everything within `r` pixels of it taken in.
+    pub fn grown(&self, r: i32) -> Selection {
+        let reach = self.bounds.expand(r.max(0)).intersect(IRect::from_size(self.w, self.h));
+        Self::from_mask(self.w, self.h, &self.mask_of(self.bounds, 0).dilated(r, reach))
+    }
+
+    /// The selection less everything within `r` pixels of its edge. Where it
+    /// runs along an edge of the image it stays there, unless `from_edges`.
+    pub fn shrunk(&self, r: i32, from_edges: bool) -> Selection {
+        // What is left is what the unselected part cannot reach.
+        let mut hole = self.mask_of(self.bounds.expand(r.max(0)), if from_edges { 0 } else { 255 });
+        hole.data.iter_mut().for_each(|v| *v = 255 - *v);
+        let mut kept = hole.dilated(r, self.bounds);
+        kept.data.iter_mut().for_each(|v| *v = 255 - *v);
+        Self::from_mask(self.w, self.h, &kept)
+    }
+
+    /// The selection with its edge softened over about `radius` pixels.
+    pub fn feathered(&self, radius: f32) -> Selection {
+        let mask = self.mask_of(self.bounds, 0).feathered(radius, IRect::from_size(self.w, self.h));
+        Self::from_mask(self.w, self.h, &mask)
+    }
+
+    /// A band `width` pixels wide along the selection's edge, half of it
+    /// either side (the odd pixel goes outside).
+    pub fn border(&self, width: i32) -> Selection {
+        let width = width.max(1);
+        self.grown(width - width / 2).combined(&self.shrunk(width / 2, true), SelectOp::Subtract)
+    }
+
+    pub fn reshaped(&self, change: Reshape) -> Selection {
+        match change {
+            Reshape::Grow(r) => self.grown(r),
+            Reshape::Shrink { by, from_edges } => self.shrunk(by, from_edges),
+            Reshape::Feather(radius) => self.feathered(radius),
+            Reshape::Border(width) => self.border(width),
+        }
+    }
+
     // ----- outline ------------------------------------------------------
 
     /// Visit the pieces of the boundary lying in tiles that touch `rect`.
@@ -887,6 +1034,55 @@ mod tests {
         assert!(whole.data.iter().all(|v| *v == 255));
         // Too small a radius to matter changes nothing.
         assert_eq!(Mask::filled(IRect::new(0, 0, 4, 4)).feathered(0.2, clip).rect, IRect::new(0, 0, 4, 4));
+    }
+
+    #[test]
+    fn growing_and_shrinking_move_the_edge_by_whole_pixels() {
+        let (w, h) = (200, 150);
+        let sel = Selection::from_rect(w, h, IRect::new(50, 40, 120, 100));
+        // Straight sides move out by the radius; corners are rounded off.
+        let big = sel.grown(10);
+        assert_eq!(big.bounds(), IRect::new(40, 30, 130, 110));
+        assert_eq!((big.get(40, 70), big.get(39, 70), big.get(85, 30), big.get(85, 29)), (255, 0, 255, 0));
+        assert_eq!((big.get(41, 31), big.get(43, 33)), (0, 255), "the corner is a quarter circle");
+        // Shrinking undoes it but for the corners, which stay square.
+        assert_eq!(total(&big.shrunk(10, true)), total(&sel));
+        let small = sel.shrunk(10, true);
+        assert_eq!(small.bounds(), IRect::new(60, 50, 110, 90));
+        assert_eq!(total(&small), 50.0 * 40.0);
+        assert!(sel.shrunk(40, true).is_empty());
+        assert_eq!(total(&sel.grown(0)), total(&sel));
+
+        // At the image's edge the selection stays put unless told to let go.
+        let all = Selection::all(w, h);
+        assert_eq!(all.shrunk(8, false).bounds(), IRect::new(0, 0, w, h));
+        assert_eq!(all.shrunk(8, true).bounds(), IRect::new(8, 8, w - 8, h - 8));
+        assert_eq!(all.grown(5).bounds(), IRect::new(0, 0, w, h));
+
+        // Soft edges keep their softness and move with the rest.
+        let soft = Selection::from_mask(w, h, &Mask::filled(IRect::new(60, 60, 100, 100)).feathered(6.0, IRect::from_size(w, h)));
+        let grown = soft.grown(7);
+        for x in 40..70 {
+            assert_eq!(grown.get(x - 7, 80), soft.get(x, 80));
+        }
+    }
+
+    #[test]
+    fn feathering_and_bordering_a_selection() {
+        let (w, h) = (200, 150);
+        let sel = Selection::from_rect(w, h, IRect::new(50, 40, 120, 100));
+        let soft = sel.feathered(8.0);
+        assert!(soft.bounds().union(sel.bounds()) == soft.bounds() && soft.bounds() != sel.bounds());
+        let (outside, inside) = (soft.get(49, 70) as i32, soft.get(50, 70) as i32);
+        assert!(outside < 128 && inside > 127 && (outside + inside - 255).abs() <= 2, "half way at the old edge: {outside} {inside}");
+        assert_eq!(soft.get(85, 70), 255);
+        assert!((total(&soft) / total(&sel) - 1.0).abs() < 0.01, "softening neither adds nor removes much");
+
+        let band = sel.border(4);
+        assert_eq!(band.bounds(), IRect::new(48, 38, 122, 102));
+        assert_eq!((band.get(48, 70), band.get(51, 70), band.get(52, 70), band.get(85, 70)), (255, 255, 0, 0));
+        assert_eq!(sel.border(1).bounds(), IRect::new(49, 39, 121, 101));
+        assert_eq!(sel.border(1).get(50, 70), 0);
     }
 
     #[test]

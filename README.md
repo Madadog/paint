@@ -40,7 +40,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 171 tests
+cargo test                       # 173 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -164,6 +164,11 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
   so pictures copied in other programs paste in as a new layer.
 - **Select ▸ All / Deselect / Invert / Layer Contents**, and **Image ▸ Crop to
   Selection**.
+- **Select ▸ Grow / Shrink / Feather / Border** change the outline of what is
+  already selected, by a number of pixels: outwards (corners come out round),
+  inwards, softened, or cut down to a band along the edge. Soft edges stay
+  soft when grown or shrunk. Shrinking leaves a selection that runs along
+  the image's edge where it is, unless you ask otherwise.
 - The selection is part of undo, and follows the image when it is flipped,
   rotated, scaled, resized or cropped. Changing only the selection does not
   mark the image as unsaved.
