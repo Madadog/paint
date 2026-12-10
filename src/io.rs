@@ -717,14 +717,21 @@ mod tests {
 
     #[test]
     fn openraster_keeps_a_layers_shapes() {
-        use crate::vector::{Affine, Kind, Path as Outline, Style};
+        use crate::text::TextOptions;
+        use crate::vector::{Affine, Along, Kind, Path as Outline, Style, TextObject};
         use eframe::egui::vec2;
         let mut doc = Document::new(1, "t", 120, 80, Some(Rgba::WHITE));
         doc.add_vector_layer();
         let id = doc.active_layer().id;
         doc.edit_vector(id, "draw", |v| {
             let style = Style::new(Some(Rgba::rgb(1.0, 0.0, 0.0)), Some(Rgba::BLACK), 3.0);
-            v.add(Kind::Path(Outline::ellipse(vec2(10.0, 10.0), vec2(70.0, 50.0))), style, Affine::translate(vec2(20.0, 5.0)));
+            let oval = v.add(Kind::Path(Outline::ellipse(vec2(10.0, 10.0), vec2(70.0, 50.0))), style, Affine::translate(vec2(20.0, 5.0)));
+            // Text that stays text: set straight, and set round the oval.
+            let options = TextOptions { size: 14.0, ..TextOptions::default() };
+            let ink = Style::new(Some(Rgba::BLACK), None, 1.0);
+            let text = |text: &str, along| Kind::Text(TextObject { text: text.to_owned(), options: options.clone(), along });
+            v.add(text("Hi\nthere", None), ink, Affine::translate(vec2(4.0, 60.0)));
+            v.add(text("Round", Some(Along { path: oval, offset: 30.0 })), ink, Affine::IDENTITY);
         });
         let path = scratch("shapes.ora");
         save(&doc, &path).unwrap();

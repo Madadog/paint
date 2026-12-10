@@ -244,8 +244,6 @@ pub struct App {
     /// When and where the pointer last went down on a canvas, to tell a
     /// double click.
     last_press: Option<(f64, egui::Pos2)>,
-    /// The fonts there are: looked up when the text tool first wants them.
-    fonts: Option<crate::text::Library>,
     /// Where that tool's frame would start out in each image, and the
     /// revision and layer that was worked out for.
     transform_frames: HashMap<DocId, ((u64, Target), Option<IRect>)>,
@@ -387,7 +385,6 @@ impl App {
             picked: None,
             pen: None,
             last_press: None,
-            fonts: None,
             transform_frames: HashMap::new(),
             pen_backlog: Vec::new(),
             last_stroke_end: None,

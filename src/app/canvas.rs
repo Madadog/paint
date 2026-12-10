@@ -176,7 +176,9 @@ pub enum Drag {
         button: PointerButton,
         /// Where the pointer went down, and where the text was then.
         from: Vec2,
-        start: Vec2,
+        start: super::text::Place,
+        /// Where the text goes if this turns out a click and not a drag.
+        click: super::text::Place,
         /// The pointer has gone far enough to be dragging.
         moved: bool,
         /// The press began the text.
@@ -931,7 +933,7 @@ impl App {
                     None => {}
                 }
             }
-            Tool::Text => self.text_press(view, di, at, button),
+            Tool::Text => self.text_press(view, di, &t, pos, button),
             Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => {
                 self.vector_press(view, di, &t, pos, button, double);
             }
@@ -993,8 +995,7 @@ impl App {
                 // A hand that only trembles is clicking, not dragging.
                 *moved |= (at - *from).length() * t.zoom > 3.0;
                 if *moved && let Some(s) = self.text.as_mut() {
-                    let d = at - *from;
-                    s.origin = *start + vec2(d.x.round(), d.y.round());
+                    s.dragged(&self.docs[di].doc, *from, at, *start);
                 }
             }
             Drag::Gradient(g) => {
@@ -1391,7 +1392,7 @@ impl App {
         };
 
         // Where the text being written sits.
-        self.text_overlay(painter, &t, doc_id);
+        self.text_overlay(painter, &t, doc_id, pointer.filter(|_| hovered || owns));
 
         // The picked shape's frame or nodes, and the path the pen is on.
         let vector_icon = self.vector_overlay(painter, &t, doc_id, pointer.filter(|_| hovered || owns));

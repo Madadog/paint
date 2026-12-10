@@ -860,15 +860,8 @@ impl Document {
         self.insert_layer(layer);
     }
 
-    /// Add a layer as part of a step already begun: the caller has made
-    /// the checkpoint.
-    pub fn add_layer_in_step(&mut self, name: &str) {
-        let layer = self.fresh_layer(self.free_name(name));
-        self.insert_layer(layer);
-    }
-
-    /// Add a layer for shapes as part of a step already begun, and say
-    /// what it is known by.
+    /// Add a layer for shapes as part of a step already begun (the caller
+    /// has made the checkpoint), and say what it is known by.
     pub fn add_vector_layer_in_step(&mut self, name: &str) -> u64 {
         let mut layer = self.fresh_layer(self.free_name(name));
         layer.vector = Some(Arc::default());

@@ -31,8 +31,10 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   the painting tools, draws paths, boxes and ovals that can be picked up
   again at any time: moved, scaled, turned, recoloured, and reshaped node by
   node.
-- **Text** — in any font on the computer, typed in a box and shown on the
-  image as you type, on a layer of its own or straight onto the paint.
+- **Text that stays text** — in any font on the computer, typed in a box and
+  shown on the image as you type. Click it again later to change what it
+  says or how it is set, arrange it like any other shape, or set it along a
+  path.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
 - **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
@@ -57,7 +59,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 235 tests
+cargo test                       # 241 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -367,10 +369,10 @@ without scaling anything.
 ## Vector shapes
 
 The toolbox has two tabs. **Paint** holds the tools that work on pixels;
-**Vector** holds the ones that draw *shapes*: paths, boxes and ovals that are
-kept as geometry and painted afresh whenever they change, so they stay sharp
-however often they are moved, scaled or turned. Choosing a tool by its key
-turns to its tab.
+**Vector** holds the ones that draw *shapes*: paths, boxes, ovals and text
+that are kept as geometry and painted afresh whenever they change, so they
+stay sharp however often they are moved, scaled or turned. Choosing a tool
+by its key turns to its tab.
 
 Shapes live on **layers of shapes**, marked *shapes* in the layer list. The
 drawing tools use the active layer if it is one, and otherwise make one
@@ -386,6 +388,7 @@ its shapes, not by resampling its pixels.
 | Pen | `P` | Draw a path node by node |
 | Shape box | `U` | Drag out a box |
 | Shape oval | `Y` | Drag out an oval |
+| Text | `A` | Write text, change text that is there, set text along a path (see [Text](#text)); it is on both tabs |
 
 **Colours.** A new shape takes the foreground colour: as its **fill**, or as
 its **outline** if *Fill* is unticked in the tool bar. With both ticked, the
@@ -393,7 +396,9 @@ outline is in the background colour, so that it stands out from the fill; the
 little squares in the tool bar show what the next shape will get. For a
 shape that is picked, the same tool bar shows what it has: tick or untick the
 fill and the outline, click a square to give that part the foreground
-colour, and set the outline's width. Outlines have round joins and ends.
+colour, and set the outline's width. Outlines have round joins and ends. A
+path with neither fill nor outline is not painted at all: it is a guide,
+shown dashed while these tools are in use.
 
 **Arrange.** A click picks the shape under the pointer — the active layer's
 if there is one there, else the topmost — and makes its layer the active
@@ -412,6 +417,14 @@ arrow keys nudge by a pixel (ten with **Shift**), **Del** removes the shape,
 and the tool bar has **Raise**, **Lower** and **Duplicate**. **Esc** lets go
 of the shape.
 
+A text is a shape like the rest: its frame is the box round its lines, and
+scaling or turning it does not blur it. Double-click it, or press **Edit
+text** in the tool bar, to take it up with the Text tool. A text set along a
+path has no frame, since it goes where its path goes: dragging it, or the
+arrow keys, slide it along the path, and **Off the path** sets it straight
+again where it started. Move or reshape the path and the text follows;
+remove the path and the text is set straight.
+
 **Nodes.** Click a path to see its nodes: squares where it turns a corner,
 dots where it runs through smoothly. Drag a node to move it. The picked
 node shows its two control points, which set how the curve leaves it;
@@ -419,8 +432,8 @@ drag one and the other stays in line with it (**Shift** makes them the same
 length too, **Alt** moves the one alone and makes a corner of the node).
 Double-click the line to put a node there without changing the shape;
 double-click a node to switch it between corner and smooth. **Del** removes
-the node, and the tool bar opens or closes the path. Boxes and ovals are
-paths too: an oval is four smooth nodes.
+the node, and the tool bar opens or closes the path, or reverses the way it
+runs. Boxes and ovals are paths too: an oval is four smooth nodes.
 
 **Pen.** Click to put down corners; press and drag to pull a curve out of
 the node instead. The line from the last node follows the pointer to show
@@ -455,22 +468,51 @@ change, the colour included:
   extra room between **letters**;
 - **Smooth** edges, or — unticked — every pixel either inked or not, which
   is what pixel art wants;
-- **New layer**: the text goes on a layer of its own, named after what it
-  says. Unticked, it goes onto the active layer like paint from a brush —
-  inside the selection, on the mask if that is what is being painted, and
-  only onto what is already painted where **Lock alpha** is on.
+- **Editable**: the text stays text (below). Unticked, it is painted onto
+  the active layer like paint from a brush — inside the selection, on the
+  mask if that is what is being painted, and only onto what is already
+  painted where **Lock alpha** is on — and is paint from then on. (On a
+  layer of shapes, text is a shape either way.)
 
 **Ctrl+Enter** (or **Apply**) keeps the text and **Esc** (or **Cancel**) gives
 it up. As with the transform tool, anything else that changes the image —
 another tool, a menu command, saving — keeps it first, and a text is one step
 to undo. A text with nothing in it leaves nothing behind.
 
-Once kept, a text is paint: it can be moved, transformed and painted over,
-but not typed in again. Letters are set one after another, left to right,
-with the font's kerning; letters the font does not have are borrowed from
-Daub's own (which have plain symbols and emoji in outline). There is no
-shaping, so scripts whose letters join or reorder, and right-to-left text,
-come out as separate letters.
+**Text that stays text.** An editable text is a shape on a layer of shapes
+(see [Vector shapes](#vector-shapes)): on the active layer if it is one,
+otherwise on a new one named after what the text says. The Text tool marks
+a text when the pointer is over it; click, and it is in the box again with
+the tool bar showing its font, size and the rest. Change the words or the
+settings and keep it as before: that is one step to undo, and none at all if
+nothing was changed. It keeps its colour unless another is chosen while it
+is in hand. Emptied, it is removed. The **Arrange** tool moves, scales and
+turns it, and double-clicking it there takes it up as well.
+
+**Text along a path.** Bring the Text tool's pointer near the line of a path
+— anything the Pen, Shape box or Shape oval drew — and the path lights up
+with a dot on it: click, and the text starts there and runs along the path,
+each letter turned to the way the line goes. Left, Centre and Right say
+whether the dot is where the text starts, has its middle, or ends. Drag to
+slide it along; with a text in hand, a click by a path puts it on that path,
+and a click anywhere else takes it off again. A path that closes on itself
+is gone round and round; on an open one, letters that would be past the end
+are left out. Further lines run alongside below the first, on the other side
+of the path.
+
+The text stands on the left of the line as the path was drawn: above a path
+drawn from left to right, and round the outside of a box or an oval. The
+Nodes tool's **Reverse** runs a path the other way, which puts its text on
+the other side. A path that is only there to carry text need not show:
+pick it and untick both **Fill** and **Outline**. A path with neither is
+not painted, and appears as a dashed line while the Vector tab's tools or the
+Text tool are in use.
+
+Letters are set one after another, left to right, with the font's kerning;
+letters the font does not have are borrowed from Daub's own (which have
+plain symbols and emoji in outline). There is no shaping, so scripts whose
+letters join or reorder, and right-to-left text, come out as separate
+letters.
 
 ## Colours
 
@@ -541,10 +583,11 @@ and mouse and pen gestures are fixed.
 | `L` `R` `O` | Line, rectangle, ellipse — drawn with the current brush and shown as you drag; Shift constrains, and “From centre” is in the tool bar |
 | `S` `C` `F` `W` | Select box, oval, lasso, magic wand |
 | `V` `T` `H` | Move the selection (or the whole layer), transform it, pan |
-| `A` | Text |
+| `A` | Text: click to write, click a text to change it, click by a path to write along it |
 | `Q` `K` `P` `U` `Y` | The Vector tab: arrange shapes, edit nodes, pen, shape box, shape oval |
 | `Enter`, Backspace, `Esc` | Finish the path the pen is drawing, take its last node back, give it up |
-| Arrow keys | Nudge the picked shape or node; ten pixels with Shift |
+| Arrow keys | Nudge the picked shape or node, or slide a text along its path; ten pixels with Shift |
+| Double-click a text (Arrange) | Take it up with the Text tool |
 | `[` `]` | Smaller, larger brush |
 | `X` `D` | Swap colours, black and white |
 | Alt+click | Pick a colour while painting |
@@ -705,6 +748,9 @@ is right.
 OpenRaster has no shapes either. A layer of shapes is saved as the paint it
 shows, which is what other programs open, with the shapes beside it for Daub
 to read back; saved as anything else, shapes are flattened with the rest.
+Text among the shapes is saved with the name of its font. On a computer
+without that font the layer looks as it was saved until something on it is
+changed; from then on that text is set in Daub's own font.
 
 ## How the code is laid out
 
@@ -722,8 +768,8 @@ src/
   fill.rs          bucket fill
   gradient.rs      gradient fills
   symmetry.rs      mirror lines and turns for painting in several places at once
-  text.rs          the system's fonts, setting lines of text, painting them
-  vector.rs        shapes that stay shapes: paths, matrices, outlines, the rasteriser
+  text.rs          the system's fonts, setting lines of text, their outlines, painting them
+  vector.rs        shapes that stay shapes: paths, text, matrices, outlines, the rasteriser
   filters.rs       filters and colour adjustments
   resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas
@@ -754,9 +800,9 @@ the format.
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Warping by a mesh or by brush (the transform tool keeps flat sheets flat).
-- Text that stays text: once kept it is paint, and cannot be typed in again.
-  No shaping either: no ligatures, joined scripts or right-to-left lines,
-  and no text along a path or in a box that wraps it.
+- More for text: it is typed in a box beside the image, not on it, and is
+  all in one font, size and colour. No shaping: no ligatures, joined scripts
+  or right-to-left lines. No box that wraps its lines.
 - More for shapes: picking several at once, joining and cutting paths,
   gradients and brushes on outlines, and reading or writing SVG.
 - Adjustment layers and clipping one layer to another; moving a layer and its

@@ -192,7 +192,7 @@ impl Tool {
             Tool::Lasso => "Draw round an area to select it. Start with Shift to add, Alt to subtract, both to intersect.",
             Tool::Wand => "Click to select the area of similar colour. Shift adds, Alt subtracts, both intersect.",
             Tool::Text => {
-                "Click where the text should start and type it in the box. Drag on the image to move it. Ctrl+Enter keeps it, Esc gives it up."
+                "Click where the text should start and type it in the box; click a text to change it, or by a path to set text along it. Drag to move it. Ctrl+Enter keeps it, Esc gives it up."
             }
             Tool::Pan => "Drag to scroll the view. Space or the middle button does this with any tool.",
             Tool::Arrange => {

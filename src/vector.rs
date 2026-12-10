@@ -6,9 +6,15 @@
 //! by cubic Bézier curves. Every object carries a matrix that takes its own
 //! coordinates to the image's, so that moving, scaling, turning and
 //! mirroring change the matrix and leave the nodes be.
+//!
+//! Text is an object too: what it says and how it is set, painted from
+//! the outlines of its letters. It runs in straight lines from the origin
+//! of its own coordinates, or along a path of the same layer, each letter
+//! turned to the way the path runs under it.
 
 use crate::color::{Pf, Rgba};
 use crate::colorspace::ColorSpace;
+use crate::text::{Letter, TextOptions, with_fonts};
 use crate::tiles::{IRect, TileLayer};
 use eframe::egui::{Vec2, vec2};
 use serde::{Deserialize, Serialize};
@@ -201,6 +207,16 @@ impl Path {
         Path { nodes, closed: true }
     }
 
+    /// Run the path the other way: the same line, drawn from its other
+    /// end. One that is closed still starts at the node it started at.
+    pub fn reverse(&mut self) {
+        let kept = if self.closed { self.nodes.len().min(1) } else { 0 };
+        self.nodes[kept..].reverse();
+        for node in &mut self.nodes {
+            std::mem::swap(&mut node.before, &mut node.after);
+        }
+    }
+
     /// How many curves join the nodes.
     pub fn segments(&self) -> usize {
         match self.nodes.len() {
@@ -338,6 +354,121 @@ impl Path {
     }
 }
 
+// -------------------------------------------------------------------- text
+
+/// Where on a path a text is set.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Along {
+    /// The path: an object of the same layer.
+    pub path: u64,
+    /// How far along it the text starts, or has its middle or its end,
+    /// as its lines are aligned: in the path's own units.
+    pub offset: f32,
+}
+
+/// Text that stays text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextObject {
+    pub text: String,
+    pub options: TextOptions,
+    /// The path the text runs along, if it is not set in straight lines.
+    #[serde(default)]
+    pub along: Option<Along>,
+}
+
+impl TextObject {
+    /// The letters, set in lines from the origin, and the box round the
+    /// lines: left, top, right, bottom.
+    fn set(&self, tolerance: f32) -> (Vec<Letter>, [f32; 4]) {
+        with_fonts(|library| {
+            let chain = library.chain(&self.options);
+            let setting = crate::text::set(&chain, &self.text, &self.options, Vec2::ZERO);
+            (setting.letters(&chain, tolerance), setting.frame())
+        })
+    }
+}
+
+/// A path as a line to measure along.
+pub struct Rail {
+    points: Vec<Vec2>,
+    /// How far along the line each point is.
+    marks: Vec<f32>,
+    closed: bool,
+}
+
+impl Rail {
+    pub fn new(path: &Path, tolerance: f32) -> Rail {
+        let mut points: Vec<Vec2> = Vec::new();
+        for p in path.flatten(tolerance) {
+            if points.last().is_none_or(|q| (p - *q).length_sq() > 1e-10) {
+                points.push(p);
+            }
+        }
+        if path.closed && points.len() > 1 {
+            points.push(points[0]);
+        }
+        let mut marks = vec![0.0_f32; points.len().min(1)];
+        for pair in points.windows(2) {
+            marks.push(marks[marks.len() - 1] + (pair[1] - pair[0]).length());
+        }
+        Rail { points, marks, closed: path.closed }
+    }
+
+    pub fn length(&self) -> f32 {
+        self.marks.last().copied().unwrap_or(0.0)
+    }
+
+    /// The place a distance along the line, and the way the line runs
+    /// there. A closed line goes round and round; an open one has nothing
+    /// past its ends.
+    pub fn at(&self, along: f32) -> Option<(Vec2, Vec2)> {
+        let length = self.length();
+        if length <= 0.0 {
+            return None;
+        }
+        let along = if self.closed { along.rem_euclid(length) } else { along };
+        if !(0.0..=length).contains(&along) {
+            return None;
+        }
+        let i = self.marks.partition_point(|mark| *mark <= along).clamp(1, self.points.len() - 1);
+        let (a, b) = (self.points[i - 1], self.points[i]);
+        let dir = (b - a).normalized();
+        Some((a + dir * (along - self.marks[i - 1]), dir))
+    }
+
+    /// How far along the line the place nearest a point is, and how far
+    /// from the point.
+    pub fn nearest(&self, p: Vec2) -> Option<(f32, f32)> {
+        let mut best: Option<(f32, f32)> = None;
+        for (i, pair) in self.points.windows(2).enumerate() {
+            let (a, ab) = (pair[0], pair[1] - pair[0]);
+            let t = ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0);
+            let far = (p - (a + ab * t)).length();
+            if best.is_none_or(|b| far < b.1) {
+                best = Some((self.marks[i] + ab.length() * t, far));
+            }
+        }
+        best
+    }
+}
+
+/// Letters set along a line: each stands where its middle falls, turned to
+/// the way the line runs there. Further lines of text run alongside,
+/// below the first. Letters that fall off the end of an open line are
+/// left out.
+fn bent(letters: &[Letter], rail: &Rail, offset: f32) -> Lines {
+    let mut lines = Lines::new();
+    for letter in letters {
+        let half = letter.advance * 0.5;
+        let Some((at, dir)) = rail.at(offset + letter.at.x + half) else { continue };
+        let down = vec2(-dir.y, dir.x);
+        for contour in &letter.contours {
+            lines.push((contour.iter().map(|q| at + dir * (q.x - half) + down * (q.y + letter.at.y)).collect(), true));
+        }
+    }
+    lines
+}
+
 // ----------------------------------------------------------------- objects
 
 /// How a shape is painted. Colours are held as the pickers give them:
@@ -384,6 +515,7 @@ impl Style {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     Path(Path),
+    Text(TextObject),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -470,68 +602,65 @@ impl Object {
     pub fn path(&self) -> Option<&Path> {
         match &self.kind {
             Kind::Path(path) => Some(path),
+            Kind::Text(_) => None,
         }
     }
 
     pub fn path_mut(&mut self) -> Option<&mut Path> {
         match &mut self.kind {
             Kind::Path(path) => Some(path),
+            Kind::Text(_) => None,
         }
     }
 
-    /// The object's lines in its own coordinates, fine enough for the
-    /// size the matrix shows them at.
-    fn own_lines(&self) -> Lines {
-        let tolerance = TOLERANCE / self.matrix.stretch().max(1e-3);
+    pub fn text(&self) -> Option<&TextObject> {
         match &self.kind {
-            Kind::Path(path) => vec![(path.flatten(tolerance), path.closed)],
+            Kind::Text(text) => Some(text),
+            Kind::Path(_) => None,
         }
     }
 
-    /// The box round the object's lines in its own coordinates, and the
-    /// matrix that puts it on the image. `None` if there is nothing of it.
+    pub fn text_mut(&mut self) -> Option<&mut TextObject> {
+        match &mut self.kind {
+            Kind::Text(text) => Some(text),
+            Kind::Path(_) => None,
+        }
+    }
+
+    /// How fine lines in the object's own coordinates must be to look
+    /// smooth at the size its matrix shows them.
+    fn tolerance(&self) -> f32 {
+        TOLERANCE / self.matrix.stretch().max(1e-3)
+    }
+
+    /// The object's lines in its own coordinates: a path's own line, or
+    /// the outlines of a text's letters set straight.
+    fn own_lines(&self) -> Lines {
+        match &self.kind {
+            Kind::Path(path) => vec![(path.flatten(self.tolerance()), path.closed)],
+            Kind::Text(text) => {
+                let (letters, _) = text.set(self.tolerance());
+                letters.iter().flat_map(|l| l.contours.iter().map(|c| (c.iter().map(|q| l.at + *q).collect(), true))).collect()
+            }
+        }
+    }
+
+    /// The box round the object in its own coordinates, and the matrix
+    /// that puts it on the image: round a path's line, or round a text's
+    /// lines from the top of its tall letters to the bottom of its tails.
+    /// `None` if there is nothing of it.
     pub fn frame(&self) -> Option<Frame> {
-        let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-        for p in self.own_lines().iter().flat_map(|(line, _)| line) {
-            b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
-        }
-        (b[0] <= b[2]).then_some(Frame { own: b, matrix: self.matrix })
-    }
-
-    /// The object's lines as they lie on the image.
-    pub fn lines(&self) -> Lines {
-        let mut lines = self.own_lines();
-        for (line, _) in &mut lines {
-            for p in line {
-                *p = self.matrix.apply(*p);
-            }
-        }
-        lines
-    }
-
-    /// Whether a point of the image is on the object: inside it if it is
-    /// filled, or within `slack` of its outline.
-    pub fn hit(&self, p: Vec2, slack: f32) -> bool {
-        let reach = slack + if self.style.stroke().is_some() { self.style.width * 0.5 * self.matrix.stretch() } else { 0.0 };
-        let mut turns = 0;
-        for (line, closed) in self.lines() {
-            let n = line.len();
-            for i in 0..n {
-                let last = i + 1 == n;
-                let (a, b) = (line[i], line[(i + 1) % n]);
-                if !(last && !closed) && distance_to_segment(p, a, b) <= reach {
-                    return true;
+        let own = match &self.kind {
+            Kind::Path(_) => {
+                let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+                for p in self.own_lines().iter().flat_map(|(line, _)| line) {
+                    b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
                 }
-                // Filling closes what is open.
-                if (a.y <= p.y) != (b.y <= p.y) {
-                    let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
-                    if x > p.x {
-                        turns += if b.y > a.y { 1 } else { -1 };
-                    }
-                }
+                b
             }
-        }
-        self.style.fill.is_some() && turns != 0
+            Kind::Text(text) => text.set(self.tolerance()).1,
+        };
+        (own[0] <= own[2]).then_some(Frame { own, matrix: self.matrix })
     }
 }
 
@@ -564,8 +693,13 @@ impl Vector {
         self.objects.iter_mut().find(|o| o.id == id)
     }
 
+    /// Take an object away. A text that ran along it is set straight
+    /// again, where it stood before it was put on the path.
     pub fn remove(&mut self, id: u64) -> Option<Object> {
         let at = self.objects.iter().position(|o| o.id == id)?;
+        for text in self.objects.iter_mut().filter_map(Object::text_mut) {
+            text.along = text.along.filter(|along| along.path != id);
+        }
         Some(self.objects.remove(at))
     }
 
@@ -589,9 +723,127 @@ impl Vector {
         true
     }
 
+    /// Run a path the other way. Text set along it keeps its place on the
+    /// line, and so runs the other way too, on the other side.
+    pub fn reverse(&mut self, id: u64) -> bool {
+        let Some((rail, _)) = self.rail_of(id) else { return false };
+        let length = rail.length();
+        if let Some(path) = self.get_mut(id).and_then(Object::path_mut) {
+            path.reverse();
+        }
+        for text in self.objects.iter_mut().filter_map(Object::text_mut) {
+            if let Some(along) = text.along.as_mut().filter(|along| along.path == id) {
+                along.offset = length - along.offset;
+            }
+        }
+        true
+    }
+
+    /// The path a text runs along, if it does and the path is still there.
+    pub fn host(&self, object: &Object) -> Option<(&Object, &Path, Along)> {
+        let along = object.text()?.along?;
+        let host = self.get(along.path)?;
+        Some((host, host.path()?, along))
+    }
+
+    /// A path as a line to measure along, in the path's own coordinates,
+    /// and the matrix that puts it on the image.
+    pub fn rail_of(&self, path: u64) -> Option<(Rail, Affine)> {
+        let host = self.get(path)?;
+        Some((Rail::new(host.path()?, host.tolerance()), host.matrix))
+    }
+
+    /// The line a text runs along, in the coordinates of the path it is,
+    /// with that path's matrix and how far along it the text is set.
+    pub fn rail(&self, object: &Object) -> Option<(Rail, Affine, f32)> {
+        let along = object.text()?.along?;
+        let (rail, matrix) = self.rail_of(along.path)?;
+        Some((rail, matrix, along.offset))
+    }
+
+    /// An object's lines in the coordinates they are worked out in, and
+    /// the matrix that puts those on the image: its own, or for a text on
+    /// a path the path's.
+    fn placed(&self, object: &Object) -> (Lines, Affine) {
+        if let Some((rail, matrix, offset)) = self.rail(object)
+            && let Some(text) = object.text()
+        {
+            let (letters, _) = text.set(TOLERANCE / matrix.stretch().max(1e-3));
+            return (bent(&letters, &rail, offset), matrix);
+        }
+        (object.own_lines(), object.matrix)
+    }
+
+    /// An object's lines as they lie on the image.
+    pub fn lines(&self, object: &Object) -> Lines {
+        let (mut lines, matrix) = self.placed(object);
+        for (line, _) in &mut lines {
+            for p in line {
+                *p = matrix.apply(*p);
+            }
+        }
+        lines
+    }
+
+    /// The frame to take hold of an object by. A text on a path has none:
+    /// it goes where the path goes.
+    pub fn frame(&self, object: &Object) -> Option<Frame> {
+        if self.host(object).is_some() { None } else { object.frame() }
+    }
+
+    /// Whether a point of the image is on an object: inside it if it is
+    /// filled, or within `slack` of its outline. Text set straight is
+    /// taken by the box round its lines, which is easier to find than a
+    /// thin letter.
+    pub fn hits(&self, object: &Object, p: Vec2, slack: f32) -> bool {
+        if object.text().is_some()
+            && let Some(frame) = self.frame(object)
+        {
+            let Some(own) = frame.matrix.inverse().map(|back| back.apply(p)) else { return false };
+            let reach = slack / frame.matrix.stretch().max(1e-3);
+            return own.x >= frame.own[0] - reach
+                && own.y >= frame.own[1] - reach
+                && own.x <= frame.own[2] + reach
+                && own.y <= frame.own[3] + reach;
+        }
+        let stretch = self.host(object).map_or(object.matrix, |(host, ..)| host.matrix).stretch();
+        let reach = slack + if object.style.stroke().is_some() { object.style.width * 0.5 * stretch } else { 0.0 };
+        let mut turns = 0;
+        for (line, closed) in self.lines(object) {
+            let n = line.len();
+            for i in 0..n {
+                let last = i + 1 == n;
+                let (a, b) = (line[i], line[(i + 1) % n]);
+                if !(last && !closed) && distance_to_segment(p, a, b) <= reach {
+                    return true;
+                }
+                // Filling closes what is open.
+                if (a.y <= p.y) != (b.y <= p.y) {
+                    let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+                    if x > p.x {
+                        turns += if b.y > a.y { 1 } else { -1 };
+                    }
+                }
+            }
+        }
+        object.style.fill.is_some() && turns != 0
+    }
+
     /// The topmost object at a point of the image.
     pub fn hit(&self, p: Vec2, slack: f32) -> Option<u64> {
-        self.objects.iter().rev().find(|o| o.hit(p, slack)).map(|o| o.id)
+        self.objects.iter().rev().find(|o| self.hits(o, p, slack)).map(|o| o.id)
+    }
+
+    /// The topmost path whose line passes within `slack` of a point of
+    /// the image, and how far along it that is: where a text could be set
+    /// on it.
+    pub fn path_near(&self, p: Vec2, slack: f32) -> Option<(u64, f32)> {
+        self.objects.iter().rev().find_map(|o| {
+            let path = o.path()?;
+            let own = o.matrix.inverse()?.apply(p);
+            let (along, far) = Rail::new(path, o.tolerance()).nearest(own)?;
+            (far * o.matrix.stretch() <= slack).then_some((o.id, along))
+        })
     }
 
     /// Move everything as the image itself is moved, scaled or turned.
@@ -605,20 +857,23 @@ impl Vector {
     pub fn render(&self, width: i32, height: i32, space: &ColorSpace) -> TileLayer {
         let mut out = TileLayer::new(width, height);
         for object in &self.objects {
-            let lines = object.lines();
+            let (own, matrix) = self.placed(object);
+            // Text can ask for hard edges: every pixel inked or not.
+            let hard = object.text().is_some_and(|text| !text.options.antialias);
             if let Some(color) = object.style.fill() {
                 let mut edges = Edges::default();
-                for (line, _) in &lines {
-                    edges.polygon(line);
+                for (line, _) in &own {
+                    let mapped: Vec<Vec2> = line.iter().map(|p| matrix.apply(*p)).collect();
+                    edges.polygon(&mapped);
                 }
-                edges.paint(&mut out, paint_of(color, space));
+                edges.paint(&mut out, paint_of(color, space), hard);
             }
             if let Some(color) = object.style.stroke() {
                 let mut edges = Edges::default();
-                for (line, closed) in object.own_lines() {
-                    stroke(&line, closed, object.style.width * 0.5, &object.matrix, &mut edges);
+                for (line, closed) in &own {
+                    stroke(line, *closed, object.style.width * 0.5, &matrix, &mut edges);
                 }
-                edges.paint(&mut out, paint_of(color, space));
+                edges.paint(&mut out, paint_of(color, space), hard);
             }
         }
         out
@@ -801,7 +1056,7 @@ impl Edges {
 
     /// Lay a colour over a layer wherever the shapes are, and say where
     /// that was.
-    pub fn paint(&self, out: &mut TileLayer, color: Pf) -> IRect {
+    pub fn paint(&self, out: &mut TileLayer, color: Pf, hard: bool) -> IRect {
         let area = self.bounds().intersect(out.bounds());
         if area.is_empty() || color[3] <= 0.0 {
             return IRect::EMPTY;
@@ -813,6 +1068,7 @@ impl Edges {
             let rect = IRect::new(area.x0 + first as i32, y, area.x0 + last as i32 + 1, y + 1);
             out.read_rect(rect, &mut pixels);
             for (p, c) in pixels.iter_mut().zip(&cover[first..=last]) {
+                let c = if hard { (*c >= 0.5) as u8 as f32 } else { *c };
                 let keep = 1.0 - color[3] * c;
                 *p = [color[0] * c + p[0] * keep, color[1] * c + p[1] * keep, color[2] * c + p[2] * keep, color[3] * c + p[3] * keep];
             }
@@ -1133,11 +1389,136 @@ mod tests {
             Style::new(None, Some(Rgba::rgb(1.2, -0.1, 0.3)), 2.5),
             Affine::rotate(0.3),
         );
+        vector.add(words("Round\nand round", 30.0, Some(Along { path: 1, offset: 12.5 })), filled(), Affine::translate(vec2(5.0, 6.0)));
         let text = serde_json::to_string(&vector).unwrap();
         let back: Vector = serde_json::from_str(&text).unwrap();
         assert_eq!(back, vector);
         // And goes on numbering from where it was.
         let mut back = back;
-        assert_eq!(back.add(Kind::Path(Path::default()), Style::default(), Affine::IDENTITY), 2);
+        assert_eq!(back.add(Kind::Path(Path::default()), Style::default(), Affine::IDENTITY), 3);
+    }
+
+    fn words(text: &str, size: f32, along: Option<Along>) -> Kind {
+        Kind::Text(TextObject { text: text.to_owned(), options: TextOptions { size, ..TextOptions::default() }, along })
+    }
+
+    /// The box round all of an object's lines as they lie on the image,
+    /// and how many lines there are.
+    fn reach(vector: &Vector, id: u64) -> ([f32; 4], usize) {
+        let lines = vector.lines(vector.get(id).unwrap());
+        let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for p in lines.iter().flat_map(|(line, _)| line) {
+            b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+        }
+        (b, lines.len())
+    }
+
+    #[test]
+    fn text_is_drawn_as_the_painter_of_letters_draws_it() {
+        let options = TextOptions { size: 64.0, ..TextOptions::default() };
+        let vector = one(words("Daub, g", 64.0, None), filled(), Affine::translate(vec2(12.0, 80.0)));
+        let drawn = vector.render(260, 120, &ColorSpace::srgb()).to_rgba8();
+        let chain = with_fonts(|library| library.chain(&options));
+        let mut painted = TileLayer::new(260, 120);
+        crate::text::set(&chain, "Daub, g", &options, vec2(12.0, 80.0)).paint(&chain, [0.0, 0.0, 0.0, 1.0], true, &mut painted);
+        let painted = painted.to_rgba8();
+        let ink = |pixels: &[u8]| pixels.chunks_exact(4).map(|p| p[3] as f32 / 255.0).sum::<f32>();
+        let worst = drawn.chunks_exact(4).zip(painted.chunks_exact(4)).map(|(a, b)| (a[3] as i32 - b[3] as i32).abs()).max().unwrap();
+        assert!(ink(&painted) > 2000.0 && (ink(&drawn) - ink(&painted)).abs() < ink(&painted) * 0.01, "{} {}", ink(&drawn), ink(&painted));
+        // Pixel for pixel they differ a little along the curves, which the
+        // two make of straight pieces each in its own way.
+        assert!(worst <= 64, "a pixel is out by {worst} in 255");
+        // Its frame is the box round its lines, not its ink: from the
+        // origin to the end of the line, ascent above and descent below.
+        let frame = vector.frame(&vector.objects[0]).unwrap();
+        assert_eq!((frame.own[0], frame.matrix), (0.0, Affine::translate(vec2(12.0, 80.0))));
+        assert!(frame.own[1] < -40.0 && frame.own[3] > 5.0 && frame.own[2] > 150.0, "{:?}", frame.own);
+        // And it is taken hold of anywhere in that box, ink or none.
+        assert_eq!(vector.hit(vec2(14.0, 40.0), 0.0), Some(1));
+        assert_eq!(vector.hit(vec2(8.0, 40.0), 0.0), None);
+        assert_eq!(vector.hit(vec2(8.0, 40.0), 5.0), Some(1));
+        // Hard-edged, every pixel is inked or it is not.
+        let hard = TextOptions { size: 64.0, antialias: false, ..TextOptions::default() };
+        let vector =
+            one(Kind::Text(TextObject { text: "Daub".into(), options: hard, along: None }), filled(), Affine::translate(vec2(12.0, 80.0)));
+        let drawn = vector.render(260, 120, &ColorSpace::srgb()).to_rgba8();
+        assert!(drawn.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255) && ink(&drawn) > 1000.0);
+        // Scaled by its matrix, the same letters take the more room.
+        let twice = one(words("Daub", 64.0, None), filled(), Affine::scale(2.0, 2.0));
+        let once = one(words("Daub", 64.0, None), filled(), Affine::IDENTITY);
+        let (big, small) = (reach(&twice, 1).0, reach(&once, 1).0);
+        assert!(((big[2] - big[0]) - 2.0 * (small[2] - small[0])).abs() < 0.5, "{big:?} {small:?}");
+    }
+
+    #[test]
+    fn text_on_a_path_follows_it_and_stops_at_its_end() {
+        let mut vector = Vector::default();
+        let across =
+            vector.add(Kind::Path(Path::polygon(&[vec2(50.0, 150.0), vec2(350.0, 150.0)], false)), outlined(1.0), Affine::IDENTITY);
+        let straight = vector.add(words("Along", 40.0, None), filled(), Affine::translate(vec2(70.0, 150.0)));
+        let bent =
+            vector.add(words("Along", 40.0, Some(Along { path: across, offset: 20.0 })), filled(), Affine::translate(vec2(5.0, 5.0)));
+        // On a line that runs straight across, it is where it would be set straight.
+        let (free, on) = (reach(&vector, straight), reach(&vector, bent));
+        assert!((0..4).all(|i| (free.0[i] - on.0[i]).abs() < 0.01) && free.1 == on.1, "{free:?} {on:?}");
+        // It has no frame of its own: it is found by its letters, and
+        // goes where its path goes.
+        assert!(vector.frame(vector.get(bent).unwrap()).is_none() && vector.frame(vector.get(straight).unwrap()).is_some());
+        assert!(vector.rail(vector.get(straight).unwrap()).is_none());
+        let (rail, _, offset) = vector.rail(vector.get(bent).unwrap()).unwrap();
+        assert_eq!((rail.length(), offset), (300.0, 20.0));
+        vector.get_mut(across).unwrap().matrix = Affine::translate(vec2(0.0, 100.0));
+        let lowered = reach(&vector, bent);
+        assert!((lowered.0[1] - on.0[1] - 100.0).abs() < 0.01, "{lowered:?}");
+        // Near the end of the line the letters whose middles would be past it are left out.
+        vector.get_mut(bent).unwrap().text_mut().unwrap().along = Some(Along { path: across, offset: 250.0 });
+        let cut = reach(&vector, bent);
+        assert!(cut.1 > 0 && cut.1 < on.1 && cut.0[2] < 365.0, "{cut:?}");
+        // Turn the path and the text turns with it: down the image, the
+        // letters lie on their sides, their tops to the right.
+        *vector.get_mut(across).unwrap() = Object {
+            id: across,
+            matrix: Affine::IDENTITY,
+            style: outlined(1.0),
+            kind: Kind::Path(Path::polygon(&[vec2(200.0, 20.0), vec2(200.0, 320.0)], false)),
+        };
+        vector.get_mut(bent).unwrap().text_mut().unwrap().along = Some(Along { path: across, offset: 20.0 });
+        let down = reach(&vector, bent).0;
+        assert!((down[3] - down[1] - (on.0[2] - on.0[0])).abs() < 0.5 && (down[2] - down[0] - (on.0[3] - on.0[1])).abs() < 0.5, "{down:?}");
+        assert!(down[2] > 225.0 && down[0] > 185.0 && (down[1] - (on.0[0] - 30.0)).abs() < 0.5, "{down:?}");
+        // Run the path the other way and the text hangs under it, back the way it came.
+        vector.get_mut(bent).unwrap().text_mut().unwrap().along = Some(Along { path: across, offset: 150.0 });
+        let upright = reach(&vector, bent).0;
+        assert!(vector.reverse(across) && !vector.reverse(bent));
+        assert_eq!(vector.get(bent).unwrap().text().unwrap().along, Some(Along { path: across, offset: 150.0 }));
+        // Half way along is the same place from either end: the text is
+        // turned about it.
+        let hung = reach(&vector, bent).0;
+        assert!((hung[0] - (400.0 - upright[2])).abs() < 0.01 && (hung[3] - (340.0 - upright[1])).abs() < 0.01, "{upright:?} {hung:?}");
+        assert!(vector.reverse(across));
+        assert_eq!(reach(&vector, bent).0.map(|n| n.round()), upright.map(|n| n.round()));
+        // A closed path reversed is the same line, from the same node.
+        let mut oval = Path::ellipse(vec2(0.0, 0.0), vec2(80.0, 40.0));
+        let was = oval.flatten(0.01);
+        oval.reverse();
+        let now = oval.flatten(0.01);
+        assert_eq!((now[0], now.len()), (was[0], was.len()));
+        assert!((1..now.len()).all(|i| (now[i] - was[was.len() - i]).length() < 0.05));
+        // Round a closed path it goes on past the join.
+        let ring = vector.add(Kind::Path(Path::ellipse(vec2(100.0, 100.0), vec2(200.0, 200.0))), outlined(1.0), Affine::IDENTITY);
+        let (round, _) = vector.rail_of(ring).unwrap();
+        vector.get_mut(bent).unwrap().text_mut().unwrap().along = Some(Along { path: ring, offset: round.length() - 30.0 });
+        assert_eq!(reach(&vector, bent).1, on.1);
+        // A second line runs alongside, further in on the right of the way the path goes.
+        vector.get_mut(bent).unwrap().text_mut().unwrap().text = "Along\nAlong".into();
+        assert_eq!(reach(&vector, bent).1, on.1 * 2);
+        // The path is found by its line, for a text to be set along it.
+        assert_eq!(vector.path_near(vec2(203.0, 120.0), 4.0), Some((across, 100.0)));
+        assert_eq!(vector.path_near(vec2(210.0, 120.0), 4.0), None);
+        // When its path goes, the text is set straight again where it stood.
+        vector.remove(ring);
+        let o = vector.get(bent).unwrap();
+        assert!(o.text().unwrap().along.is_none());
+        assert_eq!(vector.frame(o).map(|f| f.matrix), Some(Affine::translate(vec2(5.0, 5.0))));
     }
 }

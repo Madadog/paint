@@ -8,9 +8,23 @@
 
 use crate::color::Pf;
 use crate::tiles::{IRect, TileLayer};
-use ab_glyph::{Font, FontArc, FontRef, FontVec, Glyph, PxScale, ScaleFont, point};
-use eframe::egui::Vec2;
+use ab_glyph::{Font, FontArc, FontRef, FontVec, Glyph, OutlineCurve, PxScale, ScaleFont, point};
+use eframe::egui::{Vec2, vec2};
+use std::cell::RefCell;
 use std::collections::HashMap;
+
+thread_local! {
+    /// The fonts there are. Looking them up takes a moment, so it waits
+    /// until they are first wanted. (Under test there are only Daub's
+    /// own: the same on every machine.)
+    static FONTS: RefCell<Library> = RefCell::new(Library::with(!cfg!(test)));
+}
+
+/// Do something with the fonts there are. Not to be called from within
+/// itself.
+pub fn with_fonts<R>(f: impl FnOnce(&mut Library) -> R) -> R {
+    FONTS.with(|library| f(&mut library.borrow_mut()))
+}
 
 /// Fonts that come with Daub, so that there is always something to set
 /// text in: the first is what a new text is set in.
@@ -57,8 +71,10 @@ pub struct TextOptions {
     pub spacing: f32,
     /// Smooth edges. Off, every pixel is either inked or not.
     pub antialias: bool,
-    /// The text gets a layer of its own instead of going onto the active one.
-    pub new_layer: bool,
+    /// The text stays text, on a layer of shapes, instead of being
+    /// painted onto the active layer.
+    #[serde(alias = "new_layer")]
+    pub editable: bool,
 }
 
 impl Default for TextOptions {
@@ -71,7 +87,7 @@ impl Default for TextOptions {
             line_height: 1.0,
             spacing: 0.0,
             antialias: true,
-            new_layer: true,
+            editable: true,
         }
     }
 }
@@ -126,17 +142,13 @@ fn face_label(info: &fontique::FontInfo) -> String {
 }
 
 impl Library {
-    /// Every font the system offers, and Daub's own.
-    pub fn new() -> Self {
-        Self::with(true)
-    }
-
     /// Daub's own fonts only: the same on every machine.
     #[cfg(test)]
     pub fn own() -> Self {
         Self::with(false)
     }
 
+    /// Daub's own fonts, and the system's if they are asked for.
     fn with(system_fonts: bool) -> Self {
         let mut collection = fontique::Collection::new(fontique::CollectionOptions { shared: false, system_fonts });
         let mut families: Vec<String> =
@@ -234,6 +246,17 @@ fn scale(font: &FontArc, size: f32) -> PxScale {
     PxScale::from(size * font.height_unscaled() / em)
 }
 
+/// One letter of set text as an outline.
+pub struct Letter {
+    /// Where the letter starts on its baseline.
+    pub at: Vec2,
+    /// How far on the next letter would start.
+    pub advance: f32,
+    /// Its closed outlines, as offsets from `at`. Where one lies inside
+    /// another and runs the other way round, it is a hole.
+    pub contours: Vec<Vec<Vec2>>,
+}
+
 /// Text set in lines, ready to paint.
 pub struct Setting {
     /// Each letter with the font it is in, placed on the canvas.
@@ -311,6 +334,68 @@ impl Setting {
         let top = self.lines.first().map_or(0.0, |l| l.2) - self.ascent;
         let bottom = self.lines.last().map_or(0.0, |l| l.2) + self.descent;
         [left, top, right.max(left), bottom]
+    }
+
+    /// The letters as outlines made of straight pieces, none further than
+    /// `tolerance` from the curve it stands for.
+    pub fn letters(&self, chain: &[FontArc], tolerance: f32) -> Vec<Letter> {
+        let tolerance = tolerance.max(1e-3);
+        let mut letters = Vec::with_capacity(self.glyphs.len());
+        for (which, glyph) in &self.glyphs {
+            let font = chain[*which].as_scaled(glyph.scale);
+            let mut letter =
+                Letter { at: vec2(glyph.position.x, glyph.position.y), advance: font.h_advance(glyph.id), contours: Vec::new() };
+            // Fonts measure upwards from the baseline, images downwards.
+            let (h, v) = (font.h_scale_factor(), font.v_scale_factor());
+            let place = |p: ab_glyph::Point| vec2(p.x * h, -p.y * v);
+            let mut contour: Vec<Vec2> = Vec::new();
+            for curve in chain[*which].outline(glyph.id).map(|o| o.curves).unwrap_or_default() {
+                let (from, bend, control, to) = match curve {
+                    OutlineCurve::Line(a, b) => (place(a), 0.0, [place(a); 2], place(b)),
+                    OutlineCurve::Quad(a, b, c) => {
+                        let (a, b, c) = (place(a), place(b), place(c));
+                        // The same curve with two control points.
+                        ((a), (a - b * 2.0 + c).length() * 2.0 / 3.0, [a + (b - a) * (2.0 / 3.0), c + (b - c) * (2.0 / 3.0)], c)
+                    }
+                    OutlineCurve::Cubic(a, b, c, d) => {
+                        let (a, b, c, d) = (place(a), place(b), place(c), place(d));
+                        (a, (a - b * 2.0 + c).length().max((b - c * 2.0 + d).length()), [b, c], d)
+                    }
+                };
+                // A curve that does not start where the last ended starts a new outline.
+                if contour.last().is_none_or(|last| (*last - from).length_sq() > 1e-6) {
+                    letter.contours.extend((contour.len() > 2).then(|| std::mem::take(&mut contour)));
+                    contour.clear();
+                    contour.push(from);
+                }
+                let steps = ((0.75 * bend / tolerance).sqrt().ceil() as usize).clamp(1, 64);
+                for k in 1..=steps {
+                    let t = k as f32 / steps as f32;
+                    let u = 1.0 - t;
+                    contour.push(if k == steps {
+                        to
+                    } else {
+                        from * (u * u * u) + control[0] * (3.0 * u * u * t) + control[1] * (3.0 * u * t * t) + to * (t * t * t)
+                    });
+                }
+            }
+            letter.contours.extend((contour.len() > 2).then_some(contour));
+            for contour in &mut letter.contours {
+                // An outline ends where it began: once is enough.
+                if contour.len() > 1 && (contour[0] - contour[contour.len() - 1]).length_sq() <= 1e-6 {
+                    contour.pop();
+                }
+            }
+            // Fonts of one kind draw their letters clockwise and of another
+            // anticlockwise. Turned all one way, letters that overlap add
+            // up instead of cutting holes in each other.
+            let area = |c: &Vec<Vec2>| (0..c.len()).map(|i| c[i].x * c[(i + 1) % c.len()].y - c[(i + 1) % c.len()].x * c[i].y).sum::<f32>();
+            if letter.contours.iter().map(area).sum::<f32>() < 0.0 {
+                letter.contours.iter_mut().for_each(|c| c.reverse());
+            }
+            letters.push(letter);
+        }
+        letters
     }
 
     /// Paint the letters in a colour (premultiplied, in the image's own
@@ -431,6 +516,40 @@ mod tests {
         let mut layer = TileLayer::new(100, 100);
         assert!(set(&chain, "away", &options, vec2(500.0, -300.0)).paint(&chain, [1.0; 4], true, &mut layer).is_empty());
         assert!(layer.is_blank());
+    }
+
+    #[test]
+    fn letters_have_outlines_that_match_their_painted_shapes() {
+        let options = TextOptions { size: 120.0, ..TextOptions::default() };
+        let chain = with_fonts(|library| library.chain(&options));
+        let setting = set(&chain, "oB", &options, vec2(20.0, 150.0));
+        let letters = setting.letters(&chain, 0.05);
+        assert_eq!(letters.len(), 2);
+        // An o is a ring: an outline and a hole. A B has two holes.
+        assert_eq!((letters[0].contours.len(), letters[1].contours.len()), (2, 3));
+        assert_eq!(letters[0].at, vec2(20.0, 150.0));
+        assert!(
+            letters[1].at.x > 60.0 && (letters[0].advance - (letters[1].at.x - 20.0)).abs() < 2.0,
+            "kerning aside, one follows the other"
+        );
+        // The area the outlines enclose, holes taken off, is the ink the font's own painter lays.
+        let area = |contour: &Vec<Vec2>| {
+            (0..contour.len())
+                .map(|i| contour[i].x * contour[(i + 1) % contour.len()].y - contour[(i + 1) % contour.len()].x * contour[i].y)
+                .sum::<f32>()
+                / 2.0
+        };
+        let enclosed: f32 = letters.iter().flat_map(|l| &l.contours).map(area).sum::<f32>().abs();
+        let mut layer = TileLayer::new(260, 200);
+        setting.paint(&chain, [0.0, 0.0, 0.0, 1.0], true, &mut layer);
+        let inked: f32 = layer.to_rgba8().chunks_exact(4).map(|p| p[3] as f32 / 255.0).sum();
+        assert!((enclosed - inked).abs() < inked * 0.01, "outlines enclose {enclosed}, the painter inks {inked}");
+        // Letters rise above the baseline: upwards is the smaller y.
+        let top = letters[1].contours.iter().flatten().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        assert!((-95.0..-75.0).contains(&top), "{top}");
+        // Blanks have no outline but take their room.
+        let blank = set(&chain, " ", &options, vec2(0.0, 0.0)).letters(&chain, 0.05);
+        assert!(blank[0].contours.is_empty() && blank[0].advance > 10.0);
     }
 
     #[test]
