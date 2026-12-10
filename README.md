@@ -53,7 +53,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 210 tests
+cargo test                       # 217 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -81,7 +81,7 @@ Linux), use `--simple-dialogs`.
 | Linux, X11 | XInput2, on a second connection to the X server | yes | yes | yes | pan / pick colour |
 | Linux, Wayland | `tablet-unstable-v2` via [octotablet](https://crates.io/crates/octotablet) | yes | yes | yes | pan / pick colour (configurable) |
 | Windows | Windows Ink via octotablet | yes | yes | yes | configurable |
-| macOS | not implemented — the pen works as a mouse, without pressure | – | – | – | – |
+| macOS | the tablet data in AppKit's mouse events, read by an event monitor | yes | yes | yes | whatever the tablet's driver makes of them |
 | Any | touch screens that report force are used as pressure | yes | – | – | – |
 
 **Edit ▸ Tablet Settings…** shows which back-end is in use, the devices it
@@ -114,7 +114,10 @@ the window with the mouse or the keyboard.
 >   simulated mouse. The XInput2 back-end starts and listens there; its pen
 >   events have never been seen.
 > - *Windows and macOS* builds are only type-checked (`cargo check --target …`),
->   never run.
+>   never run. On macOS the part that decides what AppKit's events mean
+>   (where the tip lands and lifts, pressure, tilt, the eraser end, a pen
+>   that was near before the program was) is tested on its own; the part
+>   that asks AppKit for them has never met a Mac or a pen.
 >
 > If the pen misbehaves, `--no-tablet` falls back to plain pointer input, and
 > `RUST_LOG=daub=debug` prints what the pen reports (arriving, leaving, tip and
@@ -648,7 +651,8 @@ src/
   io.rs            flat image formats and OpenRaster, with their colour profiles
   projection.rs    per-image GPU texture pyramid, refreshed only where pixels changed
   view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting
-  tablet/          pen back-ends: x11.rs (XInput2), octo.rs (Wayland, Windows);
+  tablet/          pen back-ends: x11.rs (XInput2), octo.rs (Wayland, Windows),
+                   macos.rs (AppKit);
                    wayland_tests.rs (the mock compositor), sim.rs (a scripted pen)
   app/             the egui application: canvas windows, panels, colour pickers,
                    dialogs, the transform and text tools
@@ -661,7 +665,6 @@ the format.
 
 ## Not there yet
 
-- Pen pressure on macOS.
 - Moving or resizing the window with the pen on Wayland desktops where Daub
   draws its own title bar.
 - Waking up for the pen on Wayland and Windows. Pen events there do not wake

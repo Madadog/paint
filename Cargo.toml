@@ -49,6 +49,13 @@ octotablet = "0.1"
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))'.dependencies]
 x11rb = { version = "0.14", features = ["xinput"] }
 
+# Pen input on macOS, read from AppKit's events: the bindings winit uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+block2 = "0.5"
+objc2-app-kit = { version = "0.2", default-features = false, features = ["std", "block2", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.2", default-features = false, features = ["std", "NSGeometry", "NSThread"] }
+
 # The Wayland pen tests (src/tablet/wayland_tests.rs) stand up a small mock compositor.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))'.dev-dependencies]
 wayland-backend = { version = "0.3", features = ["client_system"] }

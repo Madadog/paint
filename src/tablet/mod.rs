@@ -9,14 +9,19 @@
 //! * **X11** – XInput2 on a second connection ([`x11`]). winit already moves
 //!   the pointer; this adds pressure, tilt and sub-pixel positions.
 //! * **Windows** – Windows Ink (`RealTimeStylus`) via `octotablet`.
+//! * **macOS** – the tablet data AppKit puts in its mouse events
+//!   ([`macos`]). winit moves the pointer here too.
 //! * **Anywhere else** – pressure from egui touch events when the platform
-//!   provides it (see `input.rs`), otherwise the pen acts as a mouse.
+//!   provides it, otherwise the pen acts as a mouse.
 
 #[cfg(any(
     target_os = "windows",
     all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm")))
 ))]
 mod octo;
+// What its events mean is tested everywhere; only macOS builds the rest.
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 #[cfg(feature = "sim-pen")]
 mod sim;
 #[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))]
@@ -428,6 +433,11 @@ fn create_backend(cc: &eframe::CreationContext<'_>) -> (Option<Box<dyn Backend>>
         RawDisplayHandle::Windows(_) => match octo::OctoBackend::new(cc, false) {
             Ok(b) => (Some(Box::new(b)), String::new()),
             Err(e) => (None, format!("Windows Ink unavailable: {e}")),
+        },
+        #[cfg(target_os = "macos")]
+        RawDisplayHandle::AppKit(_) => match macos::MacBackend::new(cc) {
+            Ok(b) => (Some(Box::new(b)), String::new()),
+            Err(e) => (None, format!("macOS tablet events unavailable: {e}")),
         },
         _ => (None, "no pen back-end for this platform; pressure is used if the system reports it as touch force".to_owned()),
     }
