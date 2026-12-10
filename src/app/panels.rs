@@ -10,6 +10,7 @@ use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
 use crate::gradient;
 use crate::keymap::Action;
+use crate::palette::Palette;
 use crate::selection::SelectOp;
 use crate::tools::Tool;
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Vec2, vec2};
@@ -87,19 +88,31 @@ fn item(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
     clicked
 }
 
-/// The colours offered as ready-made swatches.
-fn palette() -> Vec<Rgba> {
-    let mut out: Vec<Rgba> = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].iter().map(|&v| Rgba::rgb(v, v, v)).collect();
-    for (s, v) in [(0.85, 0.95), (0.6, 0.7), (0.35, 1.0)] {
-        for i in 0..12 {
-            out.push(Rgba::from_hsv([i as f32 / 12.0, s, v]));
-        }
+/// A colour swatch `size` points square.
+fn swatch(ui: &mut egui::Ui, c: Rgba, size: f32, picked: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    ui.painter().rect_filled(rect, 2.0, color32(c));
+    if picked {
+        ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect.shrink(2.0), 1.0, egui::Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Inside);
+    } else if resp.hovered() {
+        ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
     }
-    // Earths and skin tones.
-    for (r, g, b) in [(84, 52, 34), (133, 87, 53), (181, 128, 84), (222, 172, 128), (242, 208, 176), (252, 232, 214)] {
-        out.push(Rgba::from_u8(r, g, b));
-    }
-    out
+    resp
+}
+
+/// What the palette's own menu and buttons can ask for.
+enum PaletteChange {
+    Choose(usize),
+    New,
+    Duplicate,
+    Rename,
+    Delete,
+    Import,
+    Export,
+    AddForeground,
+    RemovePicked,
+    SetPicked,
 }
 
 impl App {
@@ -636,14 +649,6 @@ impl App {
             }
         });
 
-        let swatch = |ui: &mut egui::Ui, c: Rgba, size: f32| -> egui::Response {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-            ui.painter().rect_filled(rect, 2.0, color32(c));
-            if resp.hovered() {
-                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
-            }
-            resp
-        };
         let mut chosen: Option<(Rgba, bool)> = None;
         if !self.tools.recent.is_empty() {
             ui.add_space(4.0);
@@ -651,7 +656,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(2.0);
                 for &c in &self.tools.recent {
-                    let r = swatch(ui, c, 20.0);
+                    let r = swatch(ui, c, 20.0, false);
                     if r.clicked() {
                         chosen = Some((c, false));
                     } else if r.secondary_clicked() {
@@ -661,23 +666,162 @@ impl App {
             });
         }
         ui.add_space(4.0);
-        ui.label(RichText::new("Palette").weak().small()).on_hover_text("Click for foreground, right-click for background");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(1.0);
-            for c in palette() {
-                let r = swatch(ui, c, 14.0);
-                if r.clicked() {
-                    chosen = Some((c, false));
-                } else if r.secondary_clicked() {
-                    chosen = Some((c, true));
-                }
-            }
-        });
+        if let Some(c) = self.palette_panel(ui) {
+            chosen = Some(c);
+        }
         match chosen {
             Some((c, true)) => self.set_bg(c),
             Some((c, false)) => self.set_fg(c),
             None => {}
         }
+    }
+
+    /// The palette in use, the list to choose another from, and the means
+    /// to change one's own. Returns a colour that was clicked, and whether
+    /// it was asked for as the background.
+    fn palette_panel(&mut self, ui: &mut egui::Ui) -> Option<(Rgba, bool)> {
+        let ctx = ui.ctx().clone();
+        let builtin = Palette::builtin();
+        let index = if self.ui.palette <= self.ui.palettes.len() { self.ui.palette } else { 0 };
+        let own = index > 0;
+        let mut change = None;
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            let name = if own { self.ui.palettes[index - 1].name.as_str() } else { builtin.name.as_str() };
+            egui::ComboBox::from_id_salt("daub-palette").selected_text(name).width(128.0).show_ui(ui, |ui| {
+                if ui.selectable_label(!own, &builtin.name).clicked() {
+                    change = Some(PaletteChange::Choose(0));
+                }
+                for (i, p) in self.ui.palettes.iter().enumerate() {
+                    if ui.selectable_label(index == i + 1, &p.name).clicked() {
+                        change = Some(PaletteChange::Choose(i + 1));
+                    }
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                for (enabled, text, what) in [
+                    (true, "New Palette", PaletteChange::New),
+                    (true, "Duplicate", PaletteChange::Duplicate),
+                    (own, "Rename…", PaletteChange::Rename),
+                    (own, "Delete", PaletteChange::Delete),
+                    (true, "Import…", PaletteChange::Import),
+                    (true, "Export…", PaletteChange::Export),
+                ] {
+                    if matches!(what, PaletteChange::Import) {
+                        ui.separator();
+                    }
+                    if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
+                        change = Some(what);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Make palettes of your own, or bring them in from files");
+        });
+        if let Some((text, focus)) = &mut self.ui.palette_rename {
+            let resp = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY).hint_text("Palette name"));
+            if std::mem::take(focus) {
+                resp.request_focus();
+            }
+            if resp.lost_focus() {
+                let name = text.trim().to_owned();
+                let taken = name == builtin.name || self.ui.palettes.iter().enumerate().any(|(i, p)| i + 1 != index && p.name == name);
+                if own && !name.is_empty() && !taken && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.ui.palettes[index - 1].name = name;
+                } else if taken {
+                    self.notify("Another palette already has that name");
+                }
+                self.ui.palette_rename = None;
+            }
+        }
+        let colors = if own { &self.ui.palettes[index - 1].colors } else { &builtin.colors };
+        let pick = self.ui.palette_pick.filter(|i| own && *i < colors.len());
+        let mut clicked = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(1.0);
+            for (i, &c) in colors.iter().enumerate() {
+                let r = swatch(ui, c, 14.0, pick == Some(i)).on_hover_text(c.hex());
+                if r.clicked() {
+                    chosen = Some((c, false));
+                    clicked = Some(i);
+                } else if r.secondary_clicked() {
+                    chosen = Some((c, true));
+                    clicked = Some(i);
+                }
+            }
+        });
+        if colors.is_empty() {
+            ui.weak("Nothing in it yet. + adds the foreground colour.");
+        }
+        if own {
+            ui.horizontal(|ui| {
+                if ui.small_button("+").on_hover_text("Add the foreground colour to this palette").clicked() {
+                    change = Some(PaletteChange::AddForeground);
+                }
+                if ui.add_enabled(pick.is_some(), egui::Button::new("−").small()).on_hover_text("Remove the swatch last clicked").clicked()
+                {
+                    change = Some(PaletteChange::RemovePicked);
+                }
+                let set = ui.add_enabled(pick.is_some(), egui::Button::new("Set").small());
+                if set.on_hover_text("Change the swatch last clicked to the foreground colour").clicked() {
+                    change = Some(PaletteChange::SetPicked);
+                }
+            });
+        }
+        if clicked.is_some() {
+            self.ui.palette_pick = clicked;
+        }
+        let fg = self.tools.fg;
+        match change {
+            None => {}
+            Some(PaletteChange::Choose(i)) => {
+                self.ui.palette = i;
+                self.ui.palette_pick = None;
+                self.ui.palette_rename = None;
+            }
+            Some(PaletteChange::New) => {
+                self.add_palette(Palette { name: "My palette".to_owned(), colors: Vec::new() });
+                self.ui.palette_rename = Some((self.current_palette().name.clone(), true));
+            }
+            Some(PaletteChange::Duplicate) => {
+                let mut copy = self.current_palette().into_owned();
+                copy.name.push_str(" copy");
+                self.add_palette(copy);
+            }
+            Some(PaletteChange::Rename) => self.ui.palette_rename = Some((self.current_palette().name.clone(), true)),
+            Some(PaletteChange::Delete) => {
+                self.ui.palettes.remove(index - 1);
+                self.ui.palette = 0;
+                self.ui.palette_pick = None;
+                self.ui.palette_rename = None;
+            }
+            Some(PaletteChange::Import) => self.ask_palette_file(&ctx, false),
+            Some(PaletteChange::Export) => self.ask_palette_file(&ctx, true),
+            Some(PaletteChange::AddForeground) => {
+                let colors = &mut self.ui.palettes[index - 1].colors;
+                match colors.iter().position(|c| c.to_rgb8() == fg.to_rgb8()) {
+                    Some(i) => self.ui.palette_pick = Some(i),
+                    None if colors.len() < crate::palette::MAX_COLORS => {
+                        colors.push(fg);
+                        self.ui.palette_pick = Some(colors.len() - 1);
+                    }
+                    None => self.notify("The palette is full"),
+                }
+            }
+            Some(PaletteChange::RemovePicked) => {
+                if let Some(i) = pick {
+                    self.ui.palettes[index - 1].colors.remove(i);
+                    self.ui.palette_pick = None;
+                }
+            }
+            Some(PaletteChange::SetPicked) => {
+                if let Some(i) = pick {
+                    self.ui.palettes[index - 1].colors[i] = fg;
+                }
+            }
+        }
+        chosen
     }
 
     // -------------------------------------------------------------- right

@@ -14,6 +14,7 @@ mod fill;
 mod gradient;
 mod io;
 mod keymap;
+mod palette;
 mod projection;
 mod resample;
 mod selection;

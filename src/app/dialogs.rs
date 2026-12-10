@@ -151,10 +151,24 @@ impl Default for ReshapeAmounts {
     }
 }
 
+/// What a file is being asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathPurpose {
+    Open,
+    Save(DocId),
+    ImportPalette,
+    ExportPalette,
+}
+
+impl PathPurpose {
+    fn saves(self) -> bool {
+        matches!(self, PathPurpose::Save(_) | PathPurpose::ExportPalette)
+    }
+}
+
 /// A plain text box for a file name, for systems without a file dialog.
 pub struct PathDialog {
-    /// The document to save, or `None` to open a file.
-    pub save_doc: Option<DocId>,
+    pub purpose: PathPurpose,
     pub text: String,
     pub focus: bool,
 }
@@ -580,7 +594,12 @@ impl App {
         let mut result = None;
         egui::Modal::new(egui::Id::unique("daub-path")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading(if d.save_doc.is_some() { "Save Image As" } else { "Open Image" });
+            ui.heading(match d.purpose {
+                PathPurpose::Open => "Open Image",
+                PathPurpose::Save(_) => "Save Image As",
+                PathPurpose::ImportPalette => "Import Palette",
+                PathPurpose::ExportPalette => "Export Palette",
+            });
             ui.label(RichText::new("File path").weak());
             let mut edit = egui::TextEdit::singleline(&mut d.text).desired_width(f32::INFINITY).hint_text("/path/to/picture.png").show(ui);
             let resp = edit.response.clone();
@@ -588,21 +607,25 @@ impl App {
                 // Start with the suggestion selected, so typing replaces it;
                 // when opening, carry on from the end of the folder instead.
                 let end = egui::text::CCursor::new(d.text.chars().count());
-                let start = if d.save_doc.is_some() { egui::text::CCursor::new(0) } else { end };
+                let start = if d.purpose.saves() { egui::text::CCursor::new(0) } else { end };
                 edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
                 edit.state.store(ui.ctx(), resp.id);
                 resp.request_focus();
                 d.focus = false;
             }
-            if d.save_doc.is_some() {
-                ui.label(
-                    RichText::new("The extension picks the format. “.ora” keeps layers; others save a flattened image.").weak().small(),
-                );
+            let hint = match d.purpose {
+                PathPurpose::Open => "",
+                PathPurpose::Save(_) => "The extension picks the format. “.ora” keeps layers; others save a flattened image.",
+                PathPurpose::ImportPalette => "A GIMP palette (.gpl), or a text file with one hex colour to a line.",
+                PathPurpose::ExportPalette => "Written as a GIMP palette (.gpl), which most paint programs read.",
+            };
+            if !hint.is_empty() {
+                ui.label(RichText::new(hint).weak().small());
             }
             // Swallow the Enter that confirms, or it would also dismiss
             // whatever this leads to (an error message, say).
             let enter = resp.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-            result = confirm_row(ui, if d.save_doc.is_some() { "Save" } else { "Open" });
+            result = confirm_row(ui, if d.purpose.saves() { "Save" } else { "Open" });
             if enter {
                 result = Some(true);
             }
@@ -610,9 +633,11 @@ impl App {
         match result {
             Some(true) if !d.text.trim().is_empty() => {
                 let path = PathBuf::from(d.text.trim());
-                let message = match d.save_doc {
-                    Some(doc) => super::FileResult::SaveAs(doc, path),
-                    None => super::FileResult::Open(vec![path]),
+                let message = match d.purpose {
+                    PathPurpose::Save(doc) => super::FileResult::SaveAs(doc, path),
+                    PathPurpose::Open => super::FileResult::Open(vec![path]),
+                    PathPurpose::ImportPalette => super::FileResult::ImportPalette(path),
+                    PathPurpose::ExportPalette => super::FileResult::ExportPalette(path),
                 };
                 self.file_result(message);
             }

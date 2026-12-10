@@ -12,6 +12,7 @@ use crate::colorspace::ColorSpace;
 use crate::document::{Clip, DocId, Document};
 use crate::io;
 use crate::keymap::{Action, Keymap, Shortcut};
+use crate::palette::Palette;
 use crate::projection::{Projection, Quad};
 use crate::settings::{self, Settings};
 use crate::tablet::{BackendChoice, PenSample, Tablet};
@@ -128,6 +129,8 @@ enum FileResult {
     SaveAs(DocId, PathBuf),
     /// An ICC profile picked for the colour space dialog.
     Profile(PathBuf),
+    ImportPalette(PathBuf),
+    ExportPalette(PathBuf),
     Cancelled,
 }
 
@@ -154,6 +157,13 @@ struct UiState {
     hex: String,
     /// Layer being renamed: its id and the text so far.
     rename: Option<(u64, String, bool)>,
+    /// The user's own palettes, the one in use (0 is the built-in one,
+    /// then these counting from 1), and the swatch last clicked in it.
+    palettes: Vec<Palette>,
+    palette: usize,
+    palette_pick: Option<usize>,
+    /// The new name being typed for the palette in use.
+    palette_rename: Option<(String, bool)>,
     /// What the upper part of the right-hand panel shows.
     right_tab: panels::RightTab,
     /// The image and revision the history list last scrolled to.
@@ -281,6 +291,10 @@ impl App {
                 edit_bg: false,
                 hex: tools.fg.hex(),
                 rename: None,
+                palettes: Vec::new(),
+                palette: 0,
+                palette_pick: None,
+                palette_rename: None,
                 right_tab: panels::RightTab::Brushes,
                 history_seen: (0, 0),
                 show_panels: true,
@@ -418,6 +432,13 @@ impl App {
                 recent: self.tools.recent.iter().map(|c| c.hex()).collect(),
                 selector: self.ui.picker.selector,
                 sliders: self.ui.picker.model,
+                palettes: self
+                    .ui
+                    .palettes
+                    .iter()
+                    .map(|p| settings::SavedPalette { name: p.name.clone(), colors: p.colors.iter().map(|c| c.hex()).collect() })
+                    .collect(),
+                palette: self.ui.palette.checked_sub(1).and_then(|i| self.ui.palettes.get(i)).map_or(String::new(), |p| p.name.clone()),
             },
             tools: settings::Tools {
                 fill: self.tools.fill,
@@ -456,6 +477,13 @@ impl App {
         }
         self.ui.picker.selector = s.colors.selector;
         self.ui.picker.model = s.colors.sliders;
+        self.ui.palettes = s
+            .colors
+            .palettes
+            .iter()
+            .map(|p| Palette { name: p.name.clone(), colors: p.colors.iter().filter_map(|c| Rgba::parse_hex(c)).collect() })
+            .collect();
+        self.ui.palette = self.ui.palettes.iter().position(|p| p.name == s.colors.palette && !p.name.is_empty()).map_or(0, |i| i + 1);
         self.tools.fill = s.tools.fill;
         self.tools.gradient = s.tools.gradient;
         self.tools.select = s.tools.select;
@@ -610,7 +638,7 @@ impl App {
             if !text.ends_with(std::path::MAIN_SEPARATOR) {
                 text.push(std::path::MAIN_SEPARATOR);
             }
-            self.dialogs.path = Some(dialogs::PathDialog { save_doc: None, text, focus: true });
+            self.dialogs.path = Some(dialogs::PathDialog { purpose: dialogs::PathPurpose::Open, text, focus: true });
             return;
         }
         if self.native_dialog_open {
@@ -642,7 +670,7 @@ impl App {
         let folder = d.path.as_ref().and_then(|p| p.parent().map(|p| p.to_owned()));
         if self.simple_dialogs {
             let text = folder.unwrap_or_else(start_folder).join(&suggested).display().to_string();
-            self.dialogs.path = Some(dialogs::PathDialog { save_doc: Some(doc), text, focus: true });
+            self.dialogs.path = Some(dialogs::PathDialog { purpose: dialogs::PathPurpose::Save(doc), text, focus: true });
             return;
         }
         if self.native_dialog_open {
@@ -693,7 +721,89 @@ impl App {
                     d.load(&path);
                 }
             }
+            FileResult::ImportPalette(path) => self.import_palette(&path),
+            FileResult::ExportPalette(path) => self.export_palette(path),
             FileResult::Cancelled => {}
+        }
+    }
+
+    /// Ask for a palette file to read, or one to write the palette in use to.
+    fn ask_palette_file(&mut self, ctx: &egui::Context, export: bool) {
+        let name = self.current_palette().name.clone();
+        if self.simple_dialogs {
+            let mut text = start_folder().display().to_string();
+            if !text.ends_with(std::path::MAIN_SEPARATOR) {
+                text.push(std::path::MAIN_SEPARATOR);
+            }
+            let purpose = if export {
+                text.push_str(&format!("{name}.gpl"));
+                dialogs::PathPurpose::ExportPalette
+            } else {
+                dialogs::PathPurpose::ImportPalette
+            };
+            self.dialogs.path = Some(dialogs::PathDialog { purpose, text, focus: true });
+            return;
+        }
+        if self.native_dialog_open {
+            return;
+        }
+        self.native_dialog_open = true;
+        let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let dialog = rfd::AsyncFileDialog::new();
+            let result = if export {
+                let dialog =
+                    dialog.set_title("Export palette").set_file_name(format!("{name}.gpl")).add_filter("GIMP palette (*.gpl)", &["gpl"]);
+                pollster::block_on(dialog.save_file()).map(|f| FileResult::ExportPalette(f.path().to_owned()))
+            } else {
+                let dialog =
+                    dialog.set_title("Import palette").add_filter("Palettes", &["gpl", "hex", "txt"]).add_filter("All files", &["*"]);
+                pollster::block_on(dialog.pick_file()).map(|f| FileResult::ImportPalette(f.path().to_owned()))
+            };
+            let _ = tx.send(result.unwrap_or(FileResult::Cancelled));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The palette the colour panel shows.
+    fn current_palette(&self) -> std::borrow::Cow<'_, Palette> {
+        match self.ui.palette.checked_sub(1).and_then(|i| self.ui.palettes.get(i)) {
+            Some(p) => std::borrow::Cow::Borrowed(p),
+            None => std::borrow::Cow::Owned(Palette::builtin()),
+        }
+    }
+
+    /// Add a palette under a name no other has, and switch to it.
+    fn add_palette(&mut self, mut palette: Palette) {
+        let base = if palette.name.trim().is_empty() { "Palette".to_owned() } else { palette.name.trim().to_owned() };
+        let taken = |name: &str| name == Palette::builtin().name || self.ui.palettes.iter().any(|p| p.name == name);
+        palette.name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|name| !taken(name)).unwrap();
+        self.ui.palettes.push(palette);
+        self.ui.palette = self.ui.palettes.len();
+        self.ui.palette_pick = None;
+    }
+
+    fn import_palette(&mut self, path: &std::path::Path) {
+        let fallback = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Imported");
+        let read =
+            std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| Palette::parse(&String::from_utf8_lossy(&bytes), fallback));
+        match read {
+            Ok(palette) => {
+                let count = palette.colors.len();
+                self.add_palette(palette);
+                self.notify(format!("Imported {count} colours as “{}”", self.current_palette().name));
+            }
+            Err(e) => self.dialogs.error = Some(format!("Could not read a palette from {}:\n{e}", path.display())),
+        }
+    }
+
+    fn export_palette(&mut self, mut path: PathBuf) {
+        if path.extension().is_none() {
+            path.set_extension("gpl");
+        }
+        match std::fs::write(&path, self.current_palette().to_gpl()) {
+            Ok(()) => self.notify(format!("Wrote the palette to {}", path.display())),
+            Err(e) => self.dialogs.error = Some(format!("Could not write {}:\n{e}", path.display())),
         }
     }
 

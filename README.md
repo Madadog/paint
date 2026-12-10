@@ -40,7 +40,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 174 tests
+cargo test                       # 176 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -268,6 +268,23 @@ Each colour remembers what its numbers were in every model, so a hue survives
 a trip through grey or black, and a mix typed in as CMYK or OKLCH stays as
 typed.
 
+### Palettes
+
+Below the picker are the colours used lately and a **palette**: click a swatch
+for the foreground colour, right-click for the background. Daub's own palette
+is always there; **Edit** beside its name makes palettes of your own.
+
+- **New Palette** starts an empty one, **Duplicate** copies the one showing —
+  the way to get a version of Daub's palette you can change.
+- In a palette of your own, **+** adds the foreground colour, **−** removes
+  the swatch last clicked, and **Set** changes that swatch to the foreground
+  colour.
+- **Import…** reads a GIMP palette (`.gpl`) or a text file with one hex colour
+  to a line, which is how most palette collections hand them out.
+  **Export…** writes a `.gpl`.
+
+Your palettes are kept in the settings file.
+
 ## Keys
 
 These are the keys things start out on. **Edit ▸ Keyboard Shortcuts…** lists
@@ -322,8 +339,8 @@ Daub keeps one file, written a moment after something in it changes:
 | macOS | `~/Library/Application Support/daub/settings.json` |
 
 It holds the keyboard shortcuts you changed, the brush and eraser as you left
-them, brushes saved to **My brushes**, the colours and recent colours, which
-colour picker and sliders you use, the tool options, the tablet's pressure
+them, brushes saved to **My brushes**, the colours and recent colours, your
+palettes, which colour picker and sliders you use, the tool options, the tablet's pressure
 curve and button assignments, and the recently used files (**File ▸ Open
 Recent**). It is plain JSON and safe to edit or delete; a part Daub cannot
 make sense of is ignored rather than taking the rest with it.
@@ -408,6 +425,7 @@ src/
   gradient.rs      gradient fills
   resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas
+  palette.rs       palettes and the files they come in
   keymap.rs        what keys can do, the default keys, the user's changes
   settings.rs      the settings file
   io.rs            flat image formats and OpenRaster, with their colour profiles

@@ -50,6 +50,18 @@ pub struct Colors {
     pub recent: Vec<String>,
     pub selector: Selector,
     pub sliders: Model,
+    /// The user's own palettes, and the name of the one in use (empty for
+    /// the built-in one).
+    pub palettes: Vec<SavedPalette>,
+    pub palette: String,
+}
+
+/// A palette as the file holds it: colours as `#rrggbb`.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedPalette {
+    pub name: String,
+    pub colors: Vec<String>,
 }
 
 impl Default for Colors {
@@ -60,6 +72,8 @@ impl Default for Colors {
             recent: Vec::new(),
             selector: Selector::HsvSquare,
             sliders: Model::Hsv,
+            palettes: Vec::new(),
+            palette: String::new(),
         }
     }
 }
@@ -220,6 +234,8 @@ mod tests {
         s.colors.recent = vec!["#ff0000".to_owned(), "#00ff00".to_owned()];
         s.colors.selector = Selector::LchWheel;
         s.colors.sliders = Model::Cmyk;
+        s.colors.palettes = vec![SavedPalette { name: "Mine".to_owned(), colors: vec!["#102030".to_owned(), "#ffffff".to_owned()] }];
+        s.colors.palette = "Mine".to_owned();
         s.tools.fill.tolerance = 0.4;
         s.tools.select.feather = 12.0;
         s.tablet.curve.gamma = 0.7;
