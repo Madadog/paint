@@ -336,6 +336,9 @@ impl App {
                     if item(ui, true, "Keyboard Shortcuts…", key(Action::Shortcuts)) {
                         self.dialogs.shortcuts = true;
                     }
+                    if item(ui, true, "Names of New Images…", key(Action::FileNames)) {
+                        self.dialogs.names = Some(super::dialogs::NamesDialog::new(&self.name_pattern));
+                    }
                     if item(ui, true, "Tablet Settings…", key(Action::TabletSettings)) {
                         self.dialogs.tablet = true;
                     }

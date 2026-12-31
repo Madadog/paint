@@ -201,11 +201,19 @@ impl ScreenSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileSettings {
     /// New images keep 16 bits per channel in their files.
     pub sixteen_bits: bool,
+    /// What new images are called: see `filename.rs`.
+    pub name_pattern: String,
+}
+
+impl Default for FileSettings {
+    fn default() -> Self {
+        Self { sixteen_bits: false, name_pattern: crate::filename::DEFAULT.to_owned() }
+    }
 }
 
 /// The smallest the main window can be made, in points.

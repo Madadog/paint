@@ -13,6 +13,7 @@ use crate::brush::presets::{self, Preset};
 use crate::color::{ColorState, Rgba};
 use crate::colorspace::ColorSpace;
 use crate::document::{Clip, DocId, Document, Target};
+use crate::filename;
 use crate::filters::{Effect, EffectKind};
 use crate::gradient::Stops;
 use crate::io;
@@ -223,7 +224,8 @@ pub struct App {
     views: Vec<View>,
     active: Option<ViewId>,
     next_id: u64,
-    untitled: u32,
+    /// What new images are called: see `filename.rs`.
+    name_pattern: String,
     tools: ToolState,
     tablet: Tablet,
     drag: Drag,
@@ -344,7 +346,7 @@ impl App {
             views: Vec::new(),
             active: None,
             next_id: 1,
-            untitled: 0,
+            name_pattern: filename::DEFAULT.to_owned(),
             ui: UiState {
                 presets: presets::catalog(),
                 thumbs: HashMap::new(),
@@ -575,7 +577,7 @@ impl App {
             },
             tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
             view: settings::ViewSettings { pixel_grid: self.ui.pixel_grid, screen: self.screen_choice.clone() },
-            files: settings::FileSettings { sixteen_bits: self.ui.deep_new },
+            files: settings::FileSettings { sixteen_bits: self.ui.deep_new, name_pattern: self.name_pattern.clone() },
             window: settings::WindowSettings {
                 panels: self.ui.show_panels,
                 right_tab: self.ui.right_tab,
@@ -633,6 +635,7 @@ impl App {
         self.ui.pixel_grid = s.view.pixel_grid;
         self.set_screen(s.view.screen.clone());
         self.ui.deep_new = s.files.sixteen_bits;
+        self.name_pattern = s.files.name_pattern.clone();
         self.window = s.window.clone();
         self.ui.show_panels = s.window.panels;
         self.ui.right_tab = s.window.right_tab;
@@ -686,10 +689,37 @@ impl App {
     }
 
     fn new_document_in(&mut self, w: i32, h: i32, background: Option<Rgba>, space: ColorSpace) -> DocId {
-        self.untitled += 1;
-        let mut doc = Document::new_in(0, format!("Untitled-{}", self.untitled), w, h, background, space);
+        let name = self.untitled_name(&self.name_pattern, None);
+        let mut doc = Document::new_in(0, name, w, h, background, space);
         doc.state.deep = self.ui.deep_new;
         self.add_document(doc)
+    }
+
+    /// What a new image is called: the pattern filled in, and not a name
+    /// that another open image or a file saved lately has. `renaming` is an
+    /// image whose own name does not count.
+    fn untitled_name(&self, pattern: &str, renaming: Option<DocId>) -> String {
+        let stem = |name: &str| std::path::Path::new(name).file_stem().and_then(|n| n.to_str()).unwrap_or(name).to_owned();
+        let mut used: Vec<String> = Vec::new();
+        for d in self.docs.iter().map(|e| &e.doc).filter(|d| Some(d.id) != renaming) {
+            // Only a saved image's name has an extension to leave off.
+            used.push(if d.path.is_some() { stem(&d.name) } else { d.name.clone() });
+        }
+        used.extend(self.recent_files.iter().filter_map(|p| Some(stem(p.file_name()?.to_str()?))));
+        filename::make(pattern, filename::Moment::now(), |name| used.iter().any(|u| u == name))
+    }
+
+    /// Call new images something else from now on, and the open ones that
+    /// were never saved too.
+    fn set_name_pattern(&mut self, pattern: String) {
+        self.name_pattern = pattern;
+        for i in 0..self.docs.len() {
+            let d = &self.docs[i].doc;
+            if d.path.is_none() {
+                let name = self.untitled_name(&self.name_pattern, Some(d.id));
+                self.docs[i].doc.name = name;
+            }
+        }
     }
 
     fn add_view(&mut self, doc: DocId) -> Option<ViewId> {
@@ -816,7 +846,15 @@ impl App {
         };
         let folder = d.path.as_ref().and_then(|p| p.parent().map(|p| p.to_owned()));
         if self.simple_dialogs {
-            let text = folder.unwrap_or_else(start_folder).join(&suggested).display().to_string();
+            let folder = folder.unwrap_or_else(start_folder);
+            let mut suggested = suggested;
+            if d.path.is_none() {
+                // Not a name that would write over something there.
+                let (stem, extension) = suggested.rsplit_once('.').unwrap_or((&suggested, "png"));
+                let mut names = (1..).map(|n| if n == 1 { format!("{stem}.{extension}") } else { format!("{stem}-{n}.{extension}") });
+                suggested = names.find(|name| !folder.join(name).exists()).unwrap();
+            }
+            let text = folder.join(&suggested).display().to_string();
             self.dialogs.path = Some(dialogs::PathDialog { purpose: dialogs::PathPurpose::Save(doc), text, focus: true });
             return;
         }
@@ -1791,6 +1829,10 @@ impl App {
             }
             Action::Shortcuts => {
                 self.dialogs.shortcuts = true;
+                return;
+            }
+            Action::FileNames => {
+                self.dialogs.names = Some(dialogs::NamesDialog::new(&self.name_pattern));
                 return;
             }
             Action::TabletSettings => {

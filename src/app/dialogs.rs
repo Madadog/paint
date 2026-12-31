@@ -5,6 +5,7 @@ use super::App;
 use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
 use crate::document::{DocId, Document, Target};
+use crate::filename;
 use crate::filters::{self, Effect};
 use crate::gradient::{Fade, MAX_STOPS, Stop, Stops};
 use crate::keymap::{self, Action};
@@ -399,6 +400,19 @@ enum KeyChange {
     ResetAll,
 }
 
+/// Choosing what new images are called.
+pub struct NamesDialog {
+    pattern: String,
+    /// Put the cursor in the box when it opens.
+    focus: bool,
+}
+
+impl NamesDialog {
+    pub fn new(pattern: &str) -> Self {
+        Self { pattern: pattern.to_owned(), focus: true }
+    }
+}
+
 #[derive(Default)]
 pub struct Dialogs {
     pub new_image: Option<NewImage>,
@@ -409,6 +423,7 @@ pub struct Dialogs {
     pub reshape: Option<ReshapeDialog>,
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
+    pub names: Option<NamesDialog>,
     pub path: Option<PathDialog>,
     pub error: Option<String>,
     pub tablet: bool,
@@ -440,6 +455,7 @@ impl Dialogs {
             || self.screen.is_some()
             || self.reshape.is_some()
             || self.effect.is_some()
+            || self.names.is_some()
             || self.path.is_some()
             || self.error.is_some()
     }
@@ -543,6 +559,7 @@ impl App {
         self.screen_dialog(ctx);
         self.reshape_dialog(ctx);
         self.effect_dialog(ctx);
+        self.names_dialog(ctx);
         self.path_dialog(ctx);
         self.unsaved_dialog(ctx);
         self.error_dialog(ctx);
@@ -1025,6 +1042,58 @@ impl App {
                     self.notify(format!("The screen is taken to show {}", self.screen.name()));
                 }
             }
+        }
+    }
+
+    /// Choose what new images are called.
+    fn names_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.dialogs.names.take() else { return };
+        let mut result = None;
+        egui::Modal::new(egui::Id::unique("daub-names")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Names of New Images");
+            ui.label("What an image is called, and its file, until you give it a name of its own.");
+            ui.add_space(6.0);
+            let edit = ui.add(egui::TextEdit::singleline(&mut d.pattern).desired_width(f32::INFINITY).hint_text("Untitled"));
+            if std::mem::take(&mut d.focus) {
+                edit.request_focus();
+            }
+            let enter = edit.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Now that makes").weak());
+                ui.label(RichText::new(filename::make(&d.pattern, filename::Moment::now(), |_| false)).strong());
+            });
+            ui.add_space(6.0);
+            ui.label("Click to add:");
+            ui.horizontal_wrapped(|ui| {
+                for (part, what) in filename::PARTS {
+                    if ui.button(RichText::new(part).monospace()).on_hover_text(what).clicked() {
+                        d.pattern.push_str(part);
+                    }
+                }
+                let number = "a number, which goes up until the name is free; “###” is a number of at least three digits";
+                if ui.button(RichText::new("#").monospace()).on_hover_text(number).clicked() {
+                    d.pattern.push('#');
+                }
+            });
+            ui.label(
+                RichText::new("Anything else is kept as it is. Without a #, a name that is taken gets “-2”, “-3”… at its end.")
+                    .weak()
+                    .small(),
+            );
+            ui.add_space(4.0);
+            if ui.add_enabled(d.pattern != filename::DEFAULT, egui::Button::new("Reset")).on_hover_text(filename::DEFAULT).clicked() {
+                d.pattern = filename::DEFAULT.to_owned();
+            }
+            result = confirm_row(ui, "OK");
+            if enter {
+                result = Some(true);
+            }
+        });
+        match result {
+            Some(true) => self.set_name_pattern(d.pattern),
+            Some(false) => {}
+            None => self.dialogs.names = Some(d),
         }
     }
 

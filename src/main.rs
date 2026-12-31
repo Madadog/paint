@@ -10,6 +10,7 @@ mod color;
 mod colorspace;
 mod composite;
 mod document;
+mod filename;
 mod fill;
 mod filters;
 mod gradient;

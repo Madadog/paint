@@ -59,7 +59,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 241 tests
+cargo test                       # 245 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -631,7 +631,7 @@ Daub keeps one file, written a moment after something in it changes:
 
 It holds the keyboard shortcuts you changed, the brush and eraser as you left
 them, brushes saved to **My brushes**, the colours and recent colours, your
-palettes, which colour picker and sliders you use, the tool options, the tablet's pressure
+palettes, which colour picker and sliders you use, what new images are called, the tool options, the tablet's pressure
 curve and button assignments, the recently used files (**File ▸ Open
 Recent**), and how the window was left: its size, whether it was maximised,
 which panels were showing, how tall the layer list was, and whether image
@@ -729,6 +729,14 @@ other formats save the flattened picture (JPEG on a white background), and Daub
 says so when layers were dropped. Closing an image or quitting with unsaved
 changes asks first.
 
+An image that has never been saved is called by the day it was made,
+`2027-03-09-Untitled`, and that is the name saving suggests. **Edit ▸ Names of
+New Images…** changes the pattern: `YYYY`, `YY`, `MM`, `DD`, `HH`, `mm` and
+`ss` stand for the date and time, `#` for a number (`###` for one of at least
+three digits), and anything else is kept as it is. The pattern to begin with is
+`YYYY-MM-DD-Untitled`. A name that is taken, by an open image or a file saved
+lately, gets the next free number.
+
 Daub paints with 16 bits to each channel, and files get 8 unless the image
 says otherwise: tick **Image ▸ 16 Bits per Channel in Files** and its PNG,
 TIFF and OpenRaster files keep all 16 — for gradients that must not band,
@@ -765,6 +773,7 @@ src/
   document.rs      layers, undo history, damage tracking, image operations
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, stroke path smoothing, the engines, presets
+  filename.rs      what new images are called: the pattern and the date in it
   fill.rs          bucket fill
   gradient.rs      gradient fills
   symmetry.rs      mirror lines and turns for painting in several places at once
