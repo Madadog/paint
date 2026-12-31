@@ -3,6 +3,7 @@
 // No console window behind the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod anim;
 mod app;
 mod blend;
 mod brush;
@@ -17,6 +18,7 @@ mod gradient;
 mod io;
 mod keymap;
 mod palette;
+mod pixel;
 mod projection;
 mod resample;
 mod selection;
@@ -24,6 +26,7 @@ mod settings;
 mod symmetry;
 mod tablet;
 mod text;
+mod tilemap;
 mod tiles;
 mod tools;
 mod vector;

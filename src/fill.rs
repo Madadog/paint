@@ -217,6 +217,7 @@ pub fn bucket_fill(doc: &mut Document, x: i32, y: i32, color: Rgba, opt: FillOpt
     let lock = doc.target_lock();
     apply_mask(doc.target_mut(), rect, &mask, color, opt.opacity, lock);
     doc.damage(rect);
+    doc.absorb_target();
     true
 }
 

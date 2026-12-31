@@ -200,7 +200,6 @@ impl TileLayer {
     }
 
     /// Ignored outside the layer.
-    #[cfg(test)]
     pub fn put(&mut self, x: i32, y: i32, p: Px) {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return;

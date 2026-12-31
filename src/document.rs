@@ -5,6 +5,7 @@
 //! copy-on-write tile grids, a snapshot costs one pointer per tile and shares
 //! all pixel data that the following edit leaves alone.
 
+use crate::anim::{Cel, Frame, Tag};
 use crate::blend::{BlendMode, blend};
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
@@ -13,6 +14,7 @@ use crate::filters::Effect;
 use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
 use crate::symmetry::{Arm, Symmetry};
+use crate::tilemap::{Reframe, TileEditing, Tilemap, Tileset};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
 use crate::vector::{Affine, Vector};
 use eframe::egui::vec2;
@@ -67,6 +69,14 @@ pub struct Layer {
     /// paint is theirs: it is painted afresh whenever they change, and
     /// nothing else may paint on it.
     pub vector: Option<Arc<Vector>>,
+    /// Tiles the layer's paint is put together from. They can be painted
+    /// on: see [`Document::absorb_tiles`].
+    pub map: Option<Arc<Tilemap>>,
+    /// The layer shows the same picture in every frame.
+    pub still: bool,
+    /// The layer's picture in each frame, if there is more than one frame
+    /// and it is not still. The current frame's is out of date: see `anim.rs`.
+    pub cels: Vec<Cel>,
 }
 
 impl Layer {
@@ -131,6 +141,13 @@ pub struct DocState {
     /// Files of the image keep all 16 bits of each channel, where their
     /// type can hold them, instead of 8.
     pub deep: bool,
+    /// The frames of an animation. An image that is none has one.
+    pub frames: Vec<Frame>,
+    /// The frame whose paint is in the layers.
+    pub frame: usize,
+    pub tags: Vec<Tag>,
+    /// The tiles that layers are made from.
+    pub tilesets: Vec<Arc<Tileset>>,
 }
 
 impl DocState {
@@ -228,6 +245,29 @@ fn masked(pixels: &TileLayer, mask: &TileLayer) -> TileLayer {
     out
 }
 
+/// The paint of two layers as one: each as its mask lets it show, the
+/// upper laid on the lower.
+fn merged(upper: &Layer, lower: &Layer) -> TileLayer {
+    let seen = |layer: &Layer| match layer.mask_on() {
+        Some(mask) => masked(&layer.pixels, mask),
+        None => layer.pixels.clone(),
+    };
+    let (mut out, from) = (seen(lower), seen(upper));
+    let op = upper.opacity.min(1.0);
+    for ty in 0..from.tiles_high() {
+        for tx in 0..from.tiles_wide() {
+            let Some(src) = from.tile(tx, ty) else { continue };
+            let dst = out.tile_mut(tx, ty);
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                if s[3] != 0 {
+                    *d = f_to_px(blend(px_to_f(*d), scale_pf(px_to_f(*s), op), upper.blend, false));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Pixels lifted out of an image, where their top-left corner was, and
 /// the colour space they are in.
 #[derive(Clone)]
@@ -304,6 +344,11 @@ pub struct Document {
     /// Edits go to the active layer's mask, if it has one, and not to
     /// its paint.
     pub edit_mask: bool,
+    /// What painting on a layer of tiles does to them: also a setting.
+    pub tile_editing: TileEditing,
+    /// The canvas repeats across and down, for patterns that join up with
+    /// themselves: pixel tools that leave on one side come in on the other.
+    pub wrap: [bool; 2],
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
     /// What could be redone before the latest step was taken, kept in
@@ -318,7 +363,7 @@ pub struct Document {
     revision: u64,
     /// Steps dropped off the far end of the undo history.
     forgotten: usize,
-    next_layer_id: u64,
+    pub(crate) next_layer_id: u64,
     next_stroke: u64,
     coalesce: Option<(u64, Instant)>,
 }
@@ -339,7 +384,8 @@ impl Document {
         if let Some(bg) = background {
             let mut pixels = TileLayer::new(width, height);
             pixels.fill(doc.state.space.color_from_srgb(bg).to_px());
-            doc.push_layer("Background", pixels);
+            // Should the image become an animation, this stays put.
+            doc.push_layer("Background", pixels).still = true;
         }
         doc.push_layer("Layer 1", TileLayer::new(width, height));
         doc.state.active = doc.state.layers.len() - 1;
@@ -360,10 +406,16 @@ impl Document {
                 selection: None,
                 space: ColorSpace::srgb(),
                 deep: false,
+                frames: vec![Frame::default()],
+                frame: 0,
+                tags: Vec::new(),
+                tilesets: Vec::new(),
             },
             overlay: None,
             symmetry: Symmetry::default(),
             edit_mask: false,
+            tile_editing: TileEditing::default(),
+            wrap: [false; 2],
             undo: Vec::new(),
             redo: Vec::new(),
             withdrawn: Vec::new(),
@@ -397,6 +449,9 @@ impl Document {
             group: None,
             depth: 0,
             vector: None,
+            map: None,
+            still: false,
+            cels: Vec::new(),
         });
         self.state.active = self.state.layers.len() - 1;
         self.damage_all();
@@ -678,7 +733,7 @@ impl Document {
     }
 
     /// Damage whatever differs between `self.state` and `old`.
-    fn damage_between(&mut self, old: &DocState) {
+    pub(crate) fn damage_between(&mut self, old: &DocState) {
         let new = &self.state;
         if new.width != old.width || new.height != old.height {
             self.resized = true;
@@ -710,6 +765,20 @@ impl Document {
             }
         }
         self.damage(rect);
+    }
+
+    /// Say that the image changed other than by a step.
+    pub(crate) fn touched(&mut self) {
+        self.revision += 1;
+        self.coalesce = None;
+    }
+
+    /// Set the size of the canvas. The caller has seen to the layers.
+    pub(crate) fn set_size(&mut self, w: i32, h: i32) {
+        self.state.width = w;
+        self.state.height = h;
+        self.resized = true;
+        self.damage_all();
     }
 
     /// A number that is different after every step taken, undone, redone
@@ -791,6 +860,9 @@ impl Document {
         }
         picture.compact(touched);
         self.damage(dirty.union(touched));
+        if !ov.on_mask {
+            self.absorb_tiles(ov.layer, dirty.union(touched));
+        }
     }
 
     /// Abandon the stroke in progress, leaving the document as it was.
@@ -809,7 +881,7 @@ impl Document {
 
     // ----- layer operations --------------------------------------------
 
-    fn fresh_layer(&mut self, name: String) -> Layer {
+    pub(crate) fn fresh_layer(&mut self, name: String) -> Layer {
         let id = self.next_layer_id;
         self.next_layer_id += 1;
         Layer {
@@ -824,11 +896,14 @@ impl Document {
             group: None,
             depth: 0,
             vector: None,
+            map: None,
+            still: false,
+            cels: Vec::new(),
         }
     }
 
     /// The first of "Layer 1", "Layer 2"… that no row has yet.
-    fn free_name(&self, stem: &str) -> String {
+    pub(crate) fn free_name(&self, stem: &str) -> String {
         (1..).map(|n| format!("{stem} {n}")).find(|name| self.state.layers.iter().all(|l| l.name != *name)).unwrap()
     }
 
@@ -846,10 +921,13 @@ impl Document {
         }
     }
 
-    fn insert_layer(&mut self, mut layer: Layer) {
+    /// Put a new layer in, above the active one. In an animation its paint
+    /// is the current frame's, unless it has cels already.
+    pub(crate) fn insert_layer(&mut self, mut layer: Layer) {
         let (at, depth) = self.place_above();
         layer.depth = depth;
         self.state.layers.insert(at, layer);
+        self.state.fit_cels();
         self.state.active = at;
         self.edit_mask = false;
     }
@@ -921,12 +999,14 @@ impl Document {
 
     /// Make plain paint of the active layer's shapes: they can then be
     /// painted on, and no longer reshaped.
+    /// Tiles become paint in the same way.
     pub fn rasterise_layer(&mut self) -> bool {
-        if self.active_layer().vector.is_none() {
+        if self.active_layer().vector.is_none() && self.active_layer().map.is_none() {
             return false;
         }
         self.checkpoint("Rasterise layer");
-        self.active_layer_mut().vector = None;
+        let frame = self.state.frame;
+        self.active_layer_mut().each_cel(frame, |cel| (cel.vector, cel.map) = (None, None));
         true
     }
 
@@ -1085,6 +1165,13 @@ impl Document {
         layers[top].group.is_some() || (top > 0 && layers[top - 1].group.is_none() && layers[top - 1].depth == layers[top].depth)
     }
 
+    /// Whether the layer that takes the place of some rows is still: if
+    /// they came to one picture for every frame, or were all to be so once
+    /// there are frames.
+    fn stays_still(&self, rows: std::ops::Range<usize>, cels: &[Cel]) -> bool {
+        if self.state.animated() { cels.is_empty() } else { self.state.layers[rows].iter().all(|l| l.still) }
+    }
+
     pub fn merge_down(&mut self) {
         if !self.can_merge_down() {
             return;
@@ -1095,41 +1182,29 @@ impl Document {
             // The group's layers become one, which keeps what the group had.
             self.checkpoint("Merge group");
             let start = self.state.unit_start(top);
-            let pixels = composite::flatten_rows(Source { state: &self.state, overlay: None }, start, top);
+            let (pixels, cels) =
+                self.state.compose_frames(start..top, |st| composite::flatten_rows(Source { state: st, overlay: None }, start, top));
+            let still = self.stays_still(start..top, &cels);
             let group = &mut self.state.layers[top];
             group.group = None;
-            group.pixels = pixels;
+            (group.pixels, group.cels, group.still) = (pixels, cels, still);
             self.state.layers.drain(start..top);
             self.state.active = start;
             self.damage_all();
             return;
         }
         self.checkpoint("Merge down");
-        let upper = self.state.layers.remove(top);
+        let (pixels, cels) = self.state.compose_frames(top - 1..top + 1, |st| merged(&st.layers[top], &st.layers[top - 1]));
+        let still = self.stays_still(top - 1..top + 1, &cels);
+        self.state.layers.remove(top);
         let lower = &mut self.state.layers[top - 1];
-        // Paint from another layer cannot become part of a shape.
-        lower.vector = None;
-        // Masks are worked into the paint first: the two layers' paint
-        // becomes one, which neither mask would suit.
-        if let Some(mask) = lower.mask.take().filter(|m| m.on) {
-            lower.pixels = masked(&lower.pixels, &mask.pixels);
-        }
-        let from = match upper.mask_on() {
-            Some(mask) => masked(&upper.pixels, mask),
-            None => upper.pixels,
-        };
-        let op = upper.opacity.min(1.0);
-        for ty in 0..from.tiles_high() {
-            for tx in 0..from.tiles_wide() {
-                let Some(src) = from.tile(tx, ty) else { continue };
-                let dst = lower.pixels.tile_mut(tx, ty);
-                for (d, s) in dst.iter_mut().zip(src.iter()) {
-                    if s[3] != 0 {
-                        *d = f_to_px(blend(px_to_f(*d), scale_pf(px_to_f(*s), op), upper.blend, false));
-                    }
-                }
-            }
-        }
+        // Paint from another layer cannot become part of a shape or a tile.
+        (lower.vector, lower.map) = (None, None);
+        // Masks are worked into the paint: the two layers' paint becomes
+        // one, which neither mask would suit.
+        lower.mask = None;
+        lower.still = still;
+        (lower.pixels, lower.cels) = (pixels, cels);
         self.state.active = top - 1;
         self.damage_all();
     }
@@ -1182,11 +1257,15 @@ impl Document {
             return false;
         }
         self.checkpoint("Apply mask");
+        let frame = self.state.frame;
         let layer = self.active_layer_mut();
         if let Some(mask) = layer.mask.take() {
-            layer.pixels = masked(&layer.pixels, &mask.pixels);
-            // What is left of a shape with a piece hidden is paint.
-            layer.vector = None;
+            layer.each_cel(frame, |cel| {
+                cel.pixels = masked(&cel.pixels, &mask.pixels);
+                // What is left of a shape or a tile with a piece hidden is
+                // paint.
+                (cel.vector, cel.map) = (None, None);
+            });
         }
         self.edit_mask = false;
         self.damage_all();
@@ -1218,6 +1297,15 @@ impl Document {
     }
 
     /// Empty the picture being edited, or just the selected part of it.
+    /// Take what was just done to all of the picture being edited into its
+    /// tiles, if it is made of any.
+    pub fn absorb_target(&mut self) {
+        if !self.editing_mask() {
+            let (index, all) = (self.state.active.min(self.state.layers.len() - 1), self.bounds());
+            self.absorb_tiles(index, all);
+        }
+    }
+
     pub fn clear_layer(&mut self) {
         if !self.paintable() {
             return;
@@ -1233,6 +1321,7 @@ impl Document {
                 self.damage_all();
             }
         }
+        self.absorb_target();
     }
 
     /// Fill the picture being edited, or just the selected part of it,
@@ -1247,6 +1336,7 @@ impl Document {
         if let Some(sel) = self.state.selection.clone() {
             let changed = selection::fill(self.target_mut(), &sel, color, lock);
             self.damage(changed);
+            self.absorb_target();
             return;
         }
         let pixels = self.target_mut();
@@ -1264,6 +1354,7 @@ impl Document {
             pixels.fill(color.to_px());
         }
         self.damage_all();
+        self.absorb_target();
     }
 
     /// Give a picture new pixels as one undo step. False, and no step, if
@@ -1279,6 +1370,11 @@ impl Document {
             *picture = pixels;
         }
         self.damage(changed);
+        if !target.mask
+            && let Some(index) = self.state.layers.iter().position(|l| l.id == target.layer)
+        {
+            self.absorb_tiles(index, changed);
+        }
         true
     }
 
@@ -1308,9 +1404,11 @@ impl Document {
 
     pub fn flatten(&mut self) {
         self.checkpoint("Flatten image");
-        let pixels = composite::flatten_to_layer(Source { state: &self.state, overlay: None });
+        let rows = 0..self.state.layers.len();
+        let (pixels, cels) = self.state.compose_frames(rows, |st| composite::flatten_to_layer(Source { state: st, overlay: None }));
         let mut layer = self.fresh_layer("Flattened".to_owned());
-        layer.pixels = pixels;
+        layer.still = cels.is_empty() && self.state.animated();
+        (layer.pixels, layer.cels) = (pixels, cels);
         self.state.layers = vec![layer];
         self.state.active = 0;
         self.edit_mask = false;
@@ -1417,6 +1515,7 @@ impl Document {
                 self.damage_all();
             }
         }
+        self.absorb_target();
         Some(clip)
     }
 
@@ -1452,14 +1551,42 @@ impl Document {
     /// `w`×`h`.
     /// `m` is what the change does to places on the image: shapes are
     /// moved by it and painted afresh, not resampled.
-    fn replace_pixels(&mut self, w: i32, h: i32, m: Affine, f: impl Fn(&TileLayer) -> TileLayer, g: impl Fn(&Selection) -> Selection) {
+    /// `how` is the same change, for maps: they are put together afresh.
+    fn replace_pixels(
+        &mut self,
+        (w, h): (i32, i32),
+        how: Reframe,
+        m: Affine,
+        f: impl Fn(&TileLayer) -> TileLayer,
+        g: impl Fn(&Selection) -> Selection,
+    ) {
+        let (old, new) = ([self.state.width, self.state.height], [w, h]);
+        for set in &mut self.state.tilesets {
+            how.tileset(set, old, new);
+        }
+        let (space, sets, frame) = (&self.state.space, &self.state.tilesets, self.state.frame);
         for layer in &mut self.state.layers {
-            match &mut layer.vector {
-                Some(vector) => {
+            let mut torn = false;
+            layer.each_cel(frame, |cel| {
+                if let Some(vector) = &mut cel.vector {
                     Arc::make_mut(vector).transform(&m);
-                    layer.pixels = vector.render(w, h, &self.state.space);
+                    cel.pixels = vector.render(w, h, space);
+                    return;
                 }
-                None => layer.pixels = f(&layer.pixels),
+                if let Some(map) = &cel.map {
+                    let set = sets.iter().find(|t| t.id == map.tileset);
+                    if let Some((map, set)) = set.and_then(|set| Some((how.map(map, set, old, new)?, set))) {
+                        cel.pixels = map.render(set, w, h);
+                        cel.map = Some(Arc::new(map));
+                        return;
+                    }
+                    torn = true;
+                }
+                cel.pixels = f(&cel.pixels);
+            });
+            if torn {
+                // A map in one frame and paint in another would not do.
+                layer.each_cel(frame, |cel| cel.map = None);
             }
             if let Some(mask) = &mut layer.mask {
                 mask.pixels = f(&mask.pixels);
@@ -1483,21 +1610,23 @@ impl Document {
         let (w, h) = (w.max(1), h.max(1));
         self.checkpoint(label);
         let m = Affine::translate(vec2(dx as f32, dy as f32));
-        self.replace_pixels(w, h, m, |p| p.shifted(w, h, dx, dy), |s| s.shifted(w, h, dx, dy));
+        self.replace_pixels((w, h), Reframe::Shift(dx, dy), m, |p| p.shifted(w, h, dx, dy), |s| s.shifted(w, h, dx, dy));
     }
 
     pub fn flip_horizontal(&mut self) {
         self.checkpoint("Flip horizontal");
         let (w, h) = (self.state.width, self.state.height);
         let m = Affine([-1.0, 0.0, 0.0, 1.0, w as f32, 0.0]);
-        self.replace_pixels(w, h, m, |p| p.remapped(w, h, |x, y| (w - 1 - x, y)), |s| s.remapped(w, h, |x, y| (w - 1 - x, y)));
+        let how = Reframe::Flip { upright: false };
+        self.replace_pixels((w, h), how, m, |p| p.remapped(w, h, |x, y| (w - 1 - x, y)), |s| s.remapped(w, h, |x, y| (w - 1 - x, y)));
     }
 
     pub fn flip_vertical(&mut self) {
         self.checkpoint("Flip vertical");
         let (w, h) = (self.state.width, self.state.height);
         let m = Affine([1.0, 0.0, 0.0, -1.0, 0.0, h as f32]);
-        self.replace_pixels(w, h, m, |p| p.remapped(w, h, |x, y| (x, h - 1 - y)), |s| s.remapped(w, h, |x, y| (x, h - 1 - y)));
+        let how = Reframe::Flip { upright: true };
+        self.replace_pixels((w, h), how, m, |p| p.remapped(w, h, |x, y| (x, h - 1 - y)), |s| s.remapped(w, h, |x, y| (x, h - 1 - y)));
     }
 
     /// Rotate a quarter turn, clockwise or anticlockwise.
@@ -1506,7 +1635,7 @@ impl Document {
         let (w, h) = (self.state.width, self.state.height);
         let from = move |x: i32, y: i32| if clockwise { (y, h - 1 - x) } else { (w - 1 - y, x) };
         let m = if clockwise { Affine([0.0, 1.0, -1.0, 0.0, h as f32, 0.0]) } else { Affine([0.0, -1.0, 1.0, 0.0, 0.0, w as f32]) };
-        self.replace_pixels(h, w, m, |p| p.remapped(h, w, from), |s| s.remapped(h, w, from));
+        self.replace_pixels((h, w), Reframe::Turn { clockwise }, m, |p| p.remapped(h, w, from), |s| s.remapped(h, w, from));
     }
 
     /// Stretch or shrink the whole image, every layer and the selection
@@ -1518,7 +1647,13 @@ impl Document {
         }
         self.checkpoint("Scale image");
         let m = Affine::scale(w as f32 / self.state.width as f32, h as f32 / self.state.height as f32);
-        self.replace_pixels(w, h, m, |p| resample::scale_layer(p, w, h, filter), |s| resample::scale_selection(s, w, h, filter));
+        self.replace_pixels(
+            (w, h),
+            Reframe::Scale(filter),
+            m,
+            |p| resample::scale_layer(p, w, h, filter),
+            |s| resample::scale_selection(s, w, h, filter),
+        );
         true
     }
 
@@ -1526,7 +1661,7 @@ impl Document {
     pub fn trim_to_content(&mut self) -> bool {
         let mut b = IRect::EMPTY;
         for l in &self.state.layers {
-            b.add(l.pixels.content_bounds());
+            l.for_each_cel(self.state.frame, |cel| b.add(cel.pixels.content_bounds()));
         }
         if b.is_empty() || b == self.bounds() {
             return false;
@@ -1563,11 +1698,14 @@ impl Document {
                 *c = Some([now.r, now.g, now.b, a]);
             }
         };
-        for vector in self.state.layers.iter_mut().filter_map(|l| l.vector.as_mut()) {
-            for object in &mut Arc::make_mut(vector).objects {
-                reread(&mut object.style.fill);
-                reread(&mut object.style.stroke);
-            }
+        let frame = self.state.frame;
+        for layer in self.state.layers.iter_mut().filter(|l| l.vector.is_some()) {
+            layer.each_cel(frame, |cel| {
+                for object in cel.vector.iter_mut().flat_map(|v| &mut Arc::make_mut(v).objects) {
+                    reread(&mut object.style.fill);
+                    reread(&mut object.style.stroke);
+                }
+            });
         }
         self.state.space = space;
         self.damage_all();
@@ -1582,12 +1720,17 @@ impl Document {
     pub fn convert_space(&mut self, space: ColorSpace) -> bool {
         let Some(convert) = self.state.space.converter_to(&space) else { return false };
         self.checkpoint(format!("Convert to {}", space.name()));
-        let (w, h) = (self.state.width, self.state.height);
+        let (w, h, frame) = (self.state.width, self.state.height, self.state.frame);
+        self.convert_tilesets(&convert);
         for layer in &mut self.state.layers {
-            layer.pixels = match &layer.vector {
-                Some(vector) => vector.render(w, h, &space),
-                None => convert.layer(&layer.pixels),
-            };
+            layer.each_cel(frame, |cel| {
+                let set = cel.map.as_ref().and_then(|m| self.state.tilesets.iter().find(|t| t.id == m.tileset));
+                cel.pixels = match (&cel.vector, &cel.map, set) {
+                    (Some(vector), ..) => vector.render(w, h, &space),
+                    (_, Some(map), Some(set)) => map.render(set, w, h),
+                    _ => convert.layer(&cel.pixels),
+                };
+            });
         }
         self.state.space = space;
         self.damage_all();
@@ -1615,7 +1758,12 @@ impl Document {
     pub fn memory_bytes(&self) -> usize {
         // Tiles shared between layers (or within a filled one) count once.
         let mut seen = std::collections::HashSet::new();
-        for pixels in self.state.layers.iter().flat_map(|l| std::iter::once(&l.pixels).chain(l.mask.as_ref().map(|m| &m.pixels))) {
+        let pictures = |l: &'_ Layer| -> Vec<TileLayer> {
+            let mut all: Vec<TileLayer> = l.mask.iter().map(|m| m.pixels.clone()).collect();
+            l.for_each_cel(self.state.frame, |cel| all.push(cel.pixels.clone()));
+            all
+        };
+        for pixels in self.state.layers.iter().flat_map(pictures) {
             for ty in 0..pixels.tiles_high() {
                 for tx in 0..pixels.tiles_wide() {
                     if let Some(tile) = pixels.tile_arc(tx, ty) {
