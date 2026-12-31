@@ -64,6 +64,8 @@ pub struct TagDialog {
     doc: DocId,
     index: usize,
     tag: Tag,
+    /// Added for this dialog, so it goes again if that is called off.
+    new: bool,
 }
 
 /// Cutting a sheet up into frames.
@@ -165,7 +167,7 @@ impl App {
             FrameCmd::AddTag => {
                 let index = d.add_tag(picked);
                 let (doc, tag) = (d.id, d.state.tags[index].clone());
-                self.dialogs.tag = Some(TagDialog { doc, index, tag });
+                self.dialogs.tag = Some(TagDialog { doc, index, tag, new: true });
                 keep = true;
             }
             FrameCmd::Link | FrameCmd::Unlink => {
@@ -208,7 +210,8 @@ impl App {
         let home = d.state.frame;
         // The shortest tag round the current frame is what plays.
         let tags = d.state.tags.iter().enumerate().filter(|(_, t)| (t.from..=t.to).contains(&home));
-        let tag = tags.min_by_key(|(_, t)| t.to - t.from).map(|(i, _)| i).filter(|_| self.ui.play_tag);
+        // One frame is nothing to play.
+        let tag = tags.filter(|(_, t)| t.to > t.from).min_by_key(|(_, t)| t.to - t.from).map(|(i, _)| i).filter(|_| self.ui.play_tag);
         let order = d.state.play_order(tag);
         let at = order.iter().position(|&f| f == home).unwrap_or(0);
         let next = self.now + d.state.frames[home].duration as f64 / 1000.0;
@@ -282,18 +285,29 @@ impl App {
             return;
         }
         self.skins.retain(|s| s.doc != id);
-        for away in wanted {
-            let frame = (now + away) as usize;
+        let picture = |frame: usize| {
             let mut state = d.state.at_frame(frame);
             // What is the same in every frame would only be laid over itself.
             for layer in state.layers.iter_mut().filter(|l| l.group.is_none() && l.cels.is_empty()) {
                 layer.visible = false;
             }
             let flat = flatten_to_layer(Source { state: &state, overlay: None });
-            let mut rgba = match d.state.space.converter_to(&self.screen) {
+            match d.state.space.converter_to(&self.screen) {
                 Some(convert) => convert.layer(&flat).to_rgba8(),
                 None => flat.to_rgba8(),
-            };
+            }
+        };
+        let here = picture(now as usize);
+        for away in wanted {
+            let frame = (now + away) as usize;
+            let mut rgba = picture(frame);
+            // Nor does a frame show where it is no different from this one:
+            // that would only tint the colours being worked with.
+            for (skin, own) in rgba.chunks_exact_mut(4).zip(here.chunks_exact(4)) {
+                if skin == own {
+                    skin.fill(0);
+                }
+            }
             if onion.tinted {
                 let tint = if away < 0 { [235, 60, 60] } else { [60, 110, 245] };
                 for (i, v) in rgba.iter_mut().enumerate().filter(|(i, _)| i % 4 != 3) {
@@ -596,7 +610,7 @@ impl App {
         self.cmds.extend(cmds);
         if let Some(index) = tag_clicked {
             let tag = self.docs[di].doc.state.tags[index].clone();
-            self.dialogs.tag = Some(TagDialog { doc: id, index, tag });
+            self.dialogs.tag = Some(TagDialog { doc: id, index, tag, new: false });
         }
     }
 
@@ -703,7 +717,7 @@ impl App {
                 ui.end_row();
             });
             ui.add_space(4.0);
-            delete = ui.button("Delete This Tag").clicked();
+            delete = !t.new && ui.button("Delete This Tag").clicked();
             result = dialogs::confirm_row(ui, "OK");
         });
         let d = &mut self.docs[di].doc;
@@ -717,6 +731,7 @@ impl App {
                 }
                 d.set_tag(t.index, t.tag);
             }
+            Some(false) if t.new => d.revert_checkpoint(),
             Some(false) => {}
             None => self.dialogs.tag = Some(t),
         }

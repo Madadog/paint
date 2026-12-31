@@ -843,8 +843,14 @@ impl App {
 
     pub(super) fn left_panel(&mut self, ui: &mut egui::Ui) {
         let keys = self.keymap.labels();
-        egui::Panel::left("daub-tools").resizable(false).exact_size(196.0).show(ui, |ui| {
+        // The scroll bar goes in the margin, or it would cover the last
+        // column of the palette.
+        let mut frame = egui::Frame::side_top_panel(ui.style());
+        frame.inner_margin.right = 1;
+        egui::Panel::left("daub-tools").resizable(false).exact_size(196.0).frame(frame).show(ui, |ui| {
+            ui.spacing_mut().scroll.bar_width = 6.0;
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.set_max_width(180.0);
                 ui.add_space(4.0);
                 // The tab follows the tool, however it was chosen.
                 self.ui.tool_tab = self.tools.tool.tab(self.ui.tool_tab);
@@ -863,6 +869,8 @@ impl App {
                 });
                 ui.separator();
                 egui::Grid::new(("daub-toolbox", self.ui.tool_tab)).num_columns(2).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+                    // The longest names must not push the columns apart.
+                    ui.spacing_mut().button_padding.x = 2.0;
                     for (i, tool) in self.ui.tool_tab.tools().iter().copied().enumerate() {
                         let button = egui::Button::new(tool.name()).selected(self.tools.tool == tool).min_size(vec2(88.0, 24.0));
                         // A pixel tool answers to the key of the one it stands in for.
@@ -917,6 +925,14 @@ impl App {
         });
 
         ui.add_space(4.0);
+        let mut chosen: Option<(Rgba, bool)> = None;
+        // Pixel art is made with the palette first of all, so there it is
+        // within reach however tall the toolbox is.
+        let palette_first = self.pixel_mode();
+        if palette_first {
+            chosen = self.palette_panel(ui);
+            ui.add_space(6.0);
+        }
         let look = self.look();
         let state = if self.ui.edit_bg { &mut self.ui.bg } else { &mut self.ui.fg };
         if self.ui.picker.show(ui, state, &look) {
@@ -951,7 +967,6 @@ impl App {
             }
         });
 
-        let mut chosen: Option<(Rgba, bool)> = None;
         if !self.tools.recent.is_empty() {
             ui.add_space(4.0);
             ui.label(RichText::new("Recent").weak().small());
@@ -968,7 +983,7 @@ impl App {
             });
         }
         ui.add_space(4.0);
-        if let Some(c) = self.palette_panel(ui) {
+        if !palette_first && let Some(c) = self.palette_panel(ui) {
             chosen = Some(c);
         }
         match chosen {

@@ -828,15 +828,12 @@ impl App {
                 continue;
             }
             match io::load_noted(path, 0) {
-                Ok((mut doc, note)) => {
+                Ok((doc, note)) => {
                     if let Some(note) = note {
                         self.notify(format!("Opened {}. {note}", doc.name));
                     }
                     let frames = doc.state.frames.len();
                     if frames > 1 && !io::keeps_frames(path) {
-                        // Saving over the file would leave one frame of it.
-                        doc.path = None;
-                        doc.name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Animation").to_owned();
                         self.notify(format!("Opened {} frames of {}. They can be saved as .ora or .gif.", frames, path.display()));
                     }
                     self.add_document(doc);
@@ -896,8 +893,11 @@ impl App {
     /// Returns true if it was saved right away.
     fn save_doc(&mut self, ctx: &egui::Context, doc: DocId, force_ask: bool) -> bool {
         let Some(di) = self.doc_index(doc) else { return false };
+        let animated = self.docs[di].doc.state.animated();
         match self.docs[di].doc.path.clone() {
-            Some(path) if !force_ask => self.save_doc_to(doc, path),
+            // One frame does not go over a file without asking: that may be
+            // a sheet the frames were cut from, or another animation.
+            Some(path) if !force_ask && (!animated || io::keeps_frames(&path)) => self.save_doc_to(doc, path),
             _ => {
                 self.ask_save(ctx, doc);
                 false
@@ -936,15 +936,20 @@ impl App {
         let Some(di) = self.doc_index(doc) else { return };
         let d = &self.docs[di].doc;
         let layered = d.state.needs_layers();
-        let suggested = match &d.path {
+        // The file to go over again, if it can hold the image.
+        let own = d.path.as_ref().filter(|p| !d.state.animated() || io::keeps_frames(p));
+        let suggested = match own {
             Some(p) => p.file_name().and_then(|n| n.to_str()).unwrap_or("image.png").to_owned(),
-            None => format!("{}.{}", d.name, if layered { "ora" } else { "png" }),
+            None => {
+                let name = d.path.as_ref().and_then(|p| p.file_stem()?.to_str()).unwrap_or(&d.name);
+                format!("{name}.{}", if layered { "ora" } else { "png" })
+            }
         };
         let folder = d.path.as_ref().and_then(|p| p.parent().map(|p| p.to_owned()));
         if self.simple_dialogs {
             let folder = folder.unwrap_or_else(start_folder);
             let mut suggested = suggested;
-            if d.path.is_none() {
+            if own.is_none() {
                 // Not a name that would write over something there.
                 let (stem, extension) = suggested.rsplit_once('.').unwrap_or((&suggested, "png"));
                 let mut names = (1..).map(|n| if n == 1 { format!("{stem}.{extension}") } else { format!("{stem}-{n}.{extension}") });

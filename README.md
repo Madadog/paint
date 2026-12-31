@@ -35,6 +35,11 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   shown on the image as you type. Click it again later to change what it
   says or how it is set, arrange it like any other shape, or set it along a
   path.
+- **Pixel mode** — a **Pixel** tab of tools that paint every pixel whole or
+  not at all: pencil, fill, line, box, oval, dithered gradients, shading along
+  a ramp; with **animation** on a timeline, onion skins and tags, and
+  **tilemaps** that make their tiles as you paint. Out it goes as an animated
+  GIF, a sprite sheet, or a map for the Tiled editor.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
 - **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
@@ -49,8 +54,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   without rubbing it out; unlimited-feeling undo (100 steps, copy-on-write so
   it stays cheap); 16-bit-per-channel pixels, kept in PNG, TIFF and
   OpenRaster files when you ask for them.
-- Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI and layered
-  OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint).
+- Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF (animated too), QOI
+  and layered OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint).
 
 ## Building and running
 
@@ -59,7 +64,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 245 tests
+cargo test                       # 287 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -514,6 +519,93 @@ plain symbols and emoji in outline). There is no shaping, so scripts whose
 letters join or reorder, and right-to-left text, come out as separate
 letters.
 
+## Pixel mode
+
+![Pixel mode: a small animation over a tilemap, with the timeline and the Tiles panel](docs/pixel.png)
+
+The **Pixel** tab of the toolbox (or `` ` ``) is for work where each pixel
+counts. While it shows:
+
+- its tools paint every pixel wholly or not at all, in exactly the colour
+  chosen, and answer to the keys of the tools they stand in for: `B` is the
+  pencil, `R` the pixel box;
+- selections have no soft edges, transforms copy pixels rather than blending
+  them, text is written without smoothing, and **Image ▸ Scale Image** starts
+  out on *Nearest*;
+- a new image starts at 64 × 64 with nothing on it, small images open large,
+  at a whole number of screen pixels to each of theirs, and the palette comes
+  first in the colour panel.
+
+It is the same image and the same layers as in the other tabs, so a sprite can
+be blurred and a painting can be touched up by the pixel.
+
+| | |
+|---|---|
+| **Pencil**, **Pixel eraser** | 1 to 128 pixels, square or round. **Pixel-perfect** leaves out the doubled corners of a thin line. The right button picks a colour, as everywhere |
+| **Pixel fill** | An area, or with **Contiguous** off every pixel of its colour |
+| **Pixel line**, **box**, **oval** | Shown as you drag. Shift gives a line steps of one length, and a box or an oval equal sides |
+| **Dither** | A gradient of whole colours broken up into a pattern: to the background colour, into nothing, or through the ramp |
+| **Shade** | Moves the colours you paint over one step along the **Ramp**, or a step lighter or darker. Shift goes the other way. Each stroke moves a pixel once |
+| **Recolour** | Changes the colour you press on into the foreground colour, and touches nothing else |
+| **Place tiles** | See below |
+
+Pencil, fill and shapes can go through a **pattern** (checks, lines and
+other dithers) instead of solid. **Ctrl+`B`** makes the selection the pencil's
+tip. **Symmetry** works here as it does for brushes. The ramp is made in the
+Shade tool's options: colour by colour, as shades of the one in hand, or of a
+small palette.
+
+In the **Pixel** menu, **Repeat Canvas Across** and **Down** show the image
+beside itself and let strokes run over its edges and in again on the other
+side, for textures that must tile. **Outline** draws a line round what is on
+the layer, or on its outermost pixels. **Palette From Image** collects the
+colours in use, and **Reduce Colours…** brings an image down to a palette, or
+to its own best few colours, with or without dithering.
+
+### Animation
+
+The timeline under the canvas has a column for each frame and a row for each
+layer, and shows in pixel mode and for any image with more than one frame
+(Ctrl+`T` hides it). **+ Frame** adds a copy of the current frame, **+ Empty**
+one with nothing on it; click a number to go to a frame, Shift+click to pick
+several, and right-click for the rest. A full dot is a picture, a ring an
+empty one, and pictures that are joined are one picture shown in several
+frames: change it in one and it changes in all.
+
+- **Layer Stays the Same in Every Frame** is for backgrounds. Layers of
+  shapes always do; so do names, opacity, blend modes and masks.
+- **Onion skin** lets the frames before and after show through, in red and
+  blue, wherever they differ from the current one.
+- **Tag…** names a run of frames, such as *walk*, and says whether it plays
+  forward, backward or to and fro. **By tag** plays only the one you are in.
+- `/` plays and stops, `,` and `.` step. Anything that changes the image stops
+  the animation, on the frame it was started from.
+- **Cut Sheet Into Frames…** turns a sprite sheet into an animation, **Add
+  Images as Frames…** adds numbered pictures, or the frames of a GIF.
+
+**Export Animation…** writes an animated GIF, a sprite sheet or a picture for
+each frame, at up to 32 times the size, of everything or of one tag. A
+sheet gets a `.json` file beside it with each frame's place and time and the
+tags, laid out the way Aseprite does it, which most game engines read.
+
+### Tilemaps
+
+A tilemap layer is built from tiles: small pictures on a grid, each used as
+often as you like. **New Tilemap Layer…** asks for their size; **Make Tilemap
+of Layer…** cuts up what is there and finds the tiles that repeat, mirrored
+and turned ones too.
+
+Paint on such a layer with any tool, in any tab, and the tiles follow. The
+**Tiles** panel says how: what you paint **makes new tiles**, reusing any that
+are alike, or **changes the tile everywhere** it is used. **Place tiles** lays
+those you pick in the panel, one or a block of them, by the stroke, in boxes
+or as a fill; `Alt` takes them up from the image, and Shift+`X`, `Y` and `Z`
+mirror, flip and turn them. Every frame of an animation can have a map of its
+own over the same tiles.
+
+Tilesets come in and go out as pictures, and **Pixel ▸ Export Tilemap for
+Tiled…** writes a `.tmj` map with its tiles beside it.
+
 ## Colours
 
 Click the foreground or background chip to choose which one the picker edits.
@@ -589,6 +681,11 @@ and mouse and pen gestures are fixed.
 | Arrow keys | Nudge the picked shape or node, or slide a text along its path; ten pixels with Shift |
 | Double-click a text (Arrange) | Take it up with the Text tool |
 | `[` `]` | Smaller, larger brush |
+| `` ` `` | Pixel mode on or off; there, the tools' keys give the pixel tools |
+| `/` `,` `.` | Play or stop; previous, next frame. Shift+`,` `.`: first, last |
+| Ctrl+`.`, Ctrl+Shift+`.` | New frame, new empty frame |
+| Ctrl+`T`, Ctrl+`B` | The timeline; the selection as the pencil's tip |
+| Shift+`X` `Y` `Z` | Mirror, flip, turn the tiles in hand |
 | `X` `D` | Swap colours, black and white |
 | Alt+click | Pick a colour while painting |
 | Right-click | Pick a colour with any tool |
@@ -634,7 +731,7 @@ them, brushes saved to **My brushes**, the colours and recent colours, your
 palettes, which colour picker and sliders you use, what new images are called, the tool options, the tablet's pressure
 curve and button assignments, the recently used files (**File ▸ Open
 Recent**), and how the window was left: its size, whether it was maximised,
-which panels were showing, how tall the layer list was, and whether image
+which panels were showing, how tall the layer list and the timeline were, and whether image
 windows fill the work area. On Linux under X11 the window also comes back
 where it was; elsewhere the system places it. It is plain JSON and safe to edit or delete; a part Daub cannot
 make sense of is ignored rather than taking the rest with it.
@@ -726,7 +823,10 @@ or too vivid, but nothing in an image or a file changes.
 
 Saving picks the format from the file name. Only `.ora` keeps layers; the
 other formats save the flattened picture (JPEG on a white background), and Daub
-says so when layers were dropped. Closing an image or quitting with unsaved
+says so when layers were dropped. `.ora` and `.gif` keep the frames of an
+animation; anything else holds the one showing, so Save asks for a name rather
+than write that over a sheet or an animation. Animated GIF, WebP and PNG files
+open with all their frames. Closing an image or quitting with unsaved
 changes asks first.
 
 An image that has never been saved is called by the day it was made,
@@ -760,6 +860,9 @@ Text among the shapes is saved with the name of its font. On a computer
 without that font the layer looks as it was saved until something on it is
 changed; from then on that text is set in Daub's own font.
 
+Frames, tags, tilesets and maps are kept beside the layers in the same way:
+Daub reads them back, and another program opens the frame that was showing.
+
 ## How the code is laid out
 
 ```
@@ -775,6 +878,9 @@ src/
   brush/           brush model, tips, stroke path smoothing, the engines, presets
   filename.rs      what new images are called: the pattern and the date in it
   fill.rs          bucket fill
+  pixel.rs         painting whole pixels: strokes, patterns, ramps, outlines, reducing colours
+  anim.rs          frames, what each layer has in them, tags
+  tilemap.rs       tilesets and maps, and keeping them in step with the paint
   gradient.rs      gradient fills
   symmetry.rs      mirror lines and turns for painting in several places at once
   text.rs          the system's fonts, setting lines of text, their outlines, painting them
@@ -786,13 +892,15 @@ src/
   keymap.rs        what keys can do, the default keys, the user's changes
   settings.rs      the settings file
   io.rs            flat image formats and OpenRaster, with their colour profiles
+  export.rs        animations, sprite sheets, tilesets and maps for other programs
   projection.rs    per-image GPU texture pyramid, refreshed only where pixels changed
   view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting
   tablet/          pen back-ends: x11.rs (XInput2), octo.rs (Wayland, Windows),
                    macos.rs (AppKit);
                    wayland_tests.rs (the mock compositor), sim.rs (a scripted pen)
   app/             the egui application: canvas windows, panels, colour pickers,
-                   dialogs, the transform, text and vector tools
+                   dialogs, the transform, text, vector and pixel tools, the
+                   timeline, the Tiles panel
 vendor/octotablet/ the pen library for Wayland and Windows, with fixes (see VENDORED.md there)
 ```
 
@@ -819,6 +927,10 @@ the format.
 - Finding out the screen's colour profile by itself, or telling the system
   what a window's colours are: the screen's space is set by hand (see Colour
   spaces). No HDR, no soft-proofing, and no grey or CMYK images.
+
+- More for pixel art: indexed images, whose colours change with the palette;
+  sound; tiles that fit themselves to their neighbours; isometric and
+  hexagonal grids; reading Aseprite and Tiled files.
 
 ## Licence
 
