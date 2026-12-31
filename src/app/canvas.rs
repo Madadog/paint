@@ -1,6 +1,7 @@
 //! Document windows: drawing the canvas, and turning pointer, pen and touch
 //! input into painting and navigation.
 
+use super::pixel::{PixelDrag, TileDrag};
 use super::vector::VectorDrag;
 use super::{App, Cmd};
 use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams, lay_paths};
@@ -12,8 +13,9 @@ use crate::gradient::{Gradient, GradientOptions, Ramp};
 use crate::selection::{self, SelectOp, Selection};
 use crate::symmetry::{Symmetry, clip_line};
 use crate::tablet::PenSample;
+use crate::tilemap::Tilemap;
 use crate::tiles::{IRect, TileLayer};
-use crate::tools::{Tool, constrain_shape, select_area, select_outline, shape_outline, shape_samples, wand_area};
+use crate::tools::{SelectOptions, Tool, constrain_shape, select_area, select_outline, shape_outline, shape_samples, wand_area};
 use crate::view::{CanvasStyle, ViewId, ViewTransform, paint_ants, paint_canvas, paint_outline};
 use eframe::egui::{self, Color32, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Vec2, vec2};
 use std::sync::Arc;
@@ -133,6 +135,8 @@ pub struct MoveDrag {
     offset: [i32; 2],
     /// Set when a selection is moved rather than the whole layer.
     lifted: Option<Lifted>,
+    /// The tiles of a tilemap that is moved whole.
+    map: Option<Arc<Tilemap>>,
 }
 
 /// What the pointer is doing on a canvas between press and release.
@@ -163,6 +167,10 @@ pub enum Drag {
     },
     Move(Box<MoveDrag>),
     Gradient(Box<GradientDrag>),
+    /// One of the tools that paint whole pixels.
+    Pixel(Box<PixelDrag>),
+    /// Tiles being laid.
+    Tiles(Box<TileDrag>),
     /// A handle of the transform tool's frame; the tool's session knows which.
     Transform {
         view: ViewId,
@@ -200,6 +208,8 @@ impl Drag {
             Drag::Move(m) => Some(m.view),
             Drag::Gradient(g) => Some(g.view),
             Drag::Vector(g) => Some(g.view),
+            Drag::Pixel(p) => Some(p.view),
+            Drag::Tiles(p) => Some(p.view),
             Drag::Pan { view, .. }
             | Drag::Rotate { view, .. }
             | Drag::Zoom { view, .. }
@@ -218,6 +228,8 @@ impl Drag {
             Drag::Move(m) => Some(m.doc),
             Drag::Gradient(g) => Some(g.doc),
             Drag::Vector(g) => Some(g.doc),
+            Drag::Pixel(p) => Some(p.doc),
+            Drag::Tiles(p) => Some(p.doc),
             _ => None,
         }
     }
@@ -231,6 +243,8 @@ impl Drag {
             Drag::Move(m) => Some(m.button),
             Drag::Gradient(g) => Some(g.button),
             Drag::Vector(g) => Some(g.button),
+            Drag::Pixel(p) => Some(p.button),
+            Drag::Tiles(p) => Some(p.button),
             Drag::Pan { button, .. }
             | Drag::Rotate { button, .. }
             | Drag::Zoom { button, .. }
@@ -317,7 +331,11 @@ impl App {
 
         // First placement: room for the image at up to 1:1, staggered so
         // that new windows do not hide each other's title bars.
-        let want = vec2(d.width() as f32, d.height() as f32) / ppp + vec2(40.0, 40.0 + STRIP + 28.0);
+        let mut want = vec2(d.width() as f32, d.height() as f32) / ppp + vec2(40.0, 40.0 + STRIP + 28.0);
+        if v.whole {
+            // A small image that is shown large.
+            want = want.max(area.size() * 0.7);
+        }
         let default_size = want.min(area.size() * 0.82).max(vec2(340.0, 280.0)).min(area.size());
         let n = (v.id % 7) as f32;
         let default_pos = area.min + vec2(20.0 + n * 30.0, 14.0 + n * 30.0);
@@ -392,6 +410,7 @@ impl App {
             checker: self.checker.as_ref().map(|t| t.id()).unwrap_or_default(),
             checker_size: 8.0,
             pixel_grid: self.ui.pixel_grid,
+            wrap: entry.doc.wrap,
         };
         entry.proj.set_screen(&self.screen);
         let complete =
@@ -401,6 +420,13 @@ impl App {
         }
         if self.tools.tool == Tool::Transform {
             self.transform_frame(di);
+        }
+        let (view, t) = (&self.views[vi], self.views[vi].transform(rect));
+        self.tile_grid(&painter, view, &t, rect, di);
+        self.make_skins(&ctx, di);
+        self.paint_skins(&painter, &self.views[vi], &t, di);
+        if self.tools.tool == Tool::Tiles {
+            self.make_tile_sheets(&ctx, di);
         }
         self.canvas_overlays(&ctx, &painter, vi, di, rect, &resp);
 
@@ -752,6 +778,16 @@ impl App {
             return;
         }
 
+        let pen_eraser = self.tablet.pen_in_use(now) && self.tablet.pen.eraser;
+        // Alt takes up the colour under the pencil, or the fill.
+        if modifiers.alt && (tool.has_nib() || tool == Tool::PixelFill) {
+            self.pick(di, at);
+            self.drag = Drag::Pick { view, button };
+            return;
+        }
+        // Drawing on an animation that is playing stops it, on the frame it
+        // was started from.
+        self.stop_playing();
         let paints = matches!(
             tool,
             Tool::Brush
@@ -763,7 +799,8 @@ impl App {
                 | Tool::Ellipse
                 | Tool::Move
                 | Tool::Transform
-        );
+                | Tool::Tiles
+        ) || tool.by_pixel();
         if paints && !(tool == Tool::Brush && modifiers.alt) {
             if !self.docs[di].doc.target_shown() {
                 self.notify("The active layer is hidden. Show it or pick another layer to work on.");
@@ -777,7 +814,7 @@ impl App {
         match tool {
             Tool::Brush | Tool::Eraser => {
                 let pen = self.tablet.pen_in_use(now);
-                let erase = tool == Tool::Eraser || (pen && self.tablet.pen.eraser);
+                let erase = tool == Tool::Eraser || pen_eraser;
                 let brush = if erase { self.tools.eraser.clone() } else { self.tools.brush.clone() };
                 let cloning = brush.engine == EngineKind::Clone && !erase;
                 if tool == Tool::Brush && modifiers.alt {
@@ -889,12 +926,13 @@ impl App {
                 let selection = d.selection().cloned();
                 d.checkpoint(if selection.is_some() { "Move selection" } else { "Move layer" });
                 let original = d.target().clone();
+                let map = d.active_map().map(|(map, _)| map.clone()).filter(|_| selection.is_none() && !d.editing_mask());
                 let lifted = selection.map(|selection| {
                     let mut rest = original.clone();
                     selection::erase(&mut rest, &selection);
                     Lifted { pixels: selection::extract(&original, &selection), rest, selection }
                 });
-                self.drag = Drag::Move(Box::new(MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted }));
+                self.drag = Drag::Move(Box::new(MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted, map }));
             }
             Tool::Transform => {
                 if self.transform_press(vi, di, rect, pos) {
@@ -920,8 +958,9 @@ impl App {
             }
             Tool::Wand => {
                 let op = self.tools.select.op_for(modifiers);
+                let look = self.select_look();
                 let d = &mut self.docs[di].doc;
-                match wand_area(d, at.x.floor() as i32, at.y.floor() as i32, &self.tools.select) {
+                match wand_area(d, at.x.floor() as i32, at.y.floor() as i32, &look) {
                     Some(area) => {
                         d.select(area, op, "Magic wand");
                     }
@@ -937,6 +976,16 @@ impl App {
             Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => {
                 self.vector_press(view, di, &t, pos, button, double);
             }
+            Tool::Tiles => self.tiles_press(view, di, at, button, modifiers, pen_eraser),
+            Tool::Pencil
+            | Tool::PixelEraser
+            | Tool::PixelFill
+            | Tool::PixelLine
+            | Tool::PixelBox
+            | Tool::PixelOval
+            | Tool::Dither
+            | Tool::Shade
+            | Tool::Recolour => self.pixel_press(view, di, at, button, modifiers, pen_eraser),
             Tool::Pan => {}
         }
         let _ = ctx;
@@ -1003,6 +1052,8 @@ impl App {
                 g.moved_at = time;
             }
             Drag::Vector(g) => g.pointer(at, t.zoom),
+            Drag::Pixel(p) => self.pixel_moved(p, di, at),
+            Drag::Tiles(p) => self.tiles_moved(p, di, at),
             Drag::Move(m) => {
                 let d = at - m.start;
                 let new = [d.x.round() as i32, d.y.round() as i32];
@@ -1018,6 +1069,7 @@ impl App {
                             let b = lifted.selection.bounds();
                             doc.damage(b.translate(old[0], old[1]).union(b.translate(new[0], new[1])));
                         }
+                        None if m.map.is_some() => doc.shift_map(m.map.as_ref().unwrap(), new[0], new[1]),
                         None => {
                             *doc.target_mut() = m.original.shifted(w, h, new[0], new[1]);
                             doc.damage_all();
@@ -1063,6 +1115,7 @@ impl App {
             Drag::Select(s) => {
                 let zoom = self.views[vi].zoom;
                 let (a, b) = s.corners(modifiers);
+                let look = self.select_look();
                 let d = &mut self.docs[di].doc;
                 // Barely moving is a click, not a tiny selection.
                 let reach = if s.tool == Tool::Lasso {
@@ -1076,7 +1129,7 @@ impl App {
                     }
                     return;
                 }
-                let area = select_area(s.tool, a, b, &s.points, &self.tools.select, d.width(), d.height());
+                let area = select_area(s.tool, a, b, &s.points, &look, d.width(), d.height());
                 d.select(area, s.op, s.tool.name());
             }
             Drag::Move(m) => {
@@ -1087,8 +1140,12 @@ impl App {
                     // The selection travels with its pixels.
                     let moved = lifted.selection.shifted(d.width(), d.height(), m.offset[0], m.offset[1]);
                     d.state.selection = (!moved.is_empty()).then(|| Arc::new(moved));
+                    // On a tilemap, what was put down becomes tiles.
+                    d.absorb_target();
                 }
             }
+            Drag::Pixel(p) => self.pixel_release(*p, di, modifiers),
+            Drag::Tiles(p) => self.tiles_release(*p, di),
             Drag::Transform { .. } => self.transform_release(di, modifiers),
             Drag::Vector(g) => self.vector_release(*g, di, modifiers),
             held @ Drag::Text { .. } => self.text_release(held),
@@ -1143,6 +1200,12 @@ impl App {
             }
             Drag::Transform { .. } => return self.transform_drag(di, modifiers),
             Drag::Vector(_) => return self.vector_frame(di, modifiers),
+            Drag::Pixel(_) => {
+                let Drag::Pixel(mut p) = std::mem::replace(&mut self.drag, Drag::None) else { return };
+                self.pixel_frame(&mut p, di, modifiers);
+                self.drag = Drag::Pixel(p);
+                return;
+            }
             Drag::Gradient(_) => {
                 let Drag::Gradient(mut g) = std::mem::replace(&mut self.drag, Drag::None) else { return };
                 // A gradient that is slow to paint (a huge image) waits for
@@ -1248,6 +1311,8 @@ impl App {
             Drag::Shape(s) => self.drop_preview(s.preview),
             Drag::Transform { .. } => self.transform_drag_cancel(),
             Drag::Vector(g) => self.vector_drag_cancel(*g),
+            Drag::Pixel(p) => self.pixel_cancel(*p),
+            Drag::Tiles(p) => self.tiles_cancel(*p),
             held @ Drag::Text { .. } => self.text_drag_cancel(held),
             Drag::Gradient(g) => {
                 if let Some(di) = self.doc_index(g.doc) {
@@ -1257,6 +1322,10 @@ impl App {
             Drag::Move(m) => {
                 if let Some(di) = self.doc_index(m.doc) {
                     let d = &mut self.docs[di].doc;
+                    if m.map.is_some() {
+                        d.revert_checkpoint();
+                        return;
+                    }
                     if m.offset != [0, 0] {
                         *d.target_mut() = m.original;
                         d.damage_all();
@@ -1266,6 +1335,16 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// How areas are selected: as the options say, but in pixel mode every
+    /// pixel is wholly in or out.
+    fn select_look(&self) -> SelectOptions {
+        let mut look = self.tools.select;
+        if self.pixel_mode() {
+            (look.antialias, look.feather) = (false, 0.0);
+        }
+        look
     }
 
     /// Take the foreground colour from the image.
@@ -1314,7 +1393,7 @@ impl App {
 
         // The lines painting is repeated across, while a painting tool is held.
         let symmetry = self.docs[di].doc.symmetry;
-        if symmetry.on && tool.uses_brush() {
+        if symmetry.on && (tool.uses_brush() || (tool.by_pixel() && !matches!(tool, Tool::PixelFill | Tool::Dither))) {
             let (w, h) = (self.docs[di].doc.state.width, self.docs[di].doc.state.height);
             let centre = symmetry.centre_px(w, h);
             let line = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 200, 255, 210));
@@ -1357,6 +1436,13 @@ impl App {
                 painter.line_segment([end - vec2(4.0, 4.0), end + vec2(4.0, 4.0)], stroke);
                 painter.line_segment([end - vec2(4.0, -4.0), end + vec2(4.0, -4.0)], stroke);
             }
+        }
+        // The line a pattern gradient runs along.
+        if let Drag::Pixel(p) = &self.drag
+            && p.view == v.id
+            && let Some((from, to)) = p.gradient_line(modifiers)
+        {
+            paint_outline(painter, &t, &[from, to]);
         }
         // The area a selection tool is marking out.
         if let Drag::Select(s) = &self.drag
@@ -1402,9 +1488,14 @@ impl App {
         }
         let Some(pointer) = pointer else { return };
         let navigating = matches!(self.drag, Drag::Pan { .. } | Drag::Rotate { .. } | Drag::Zoom { .. });
-        let picking = matches!(self.drag, Drag::Pick { .. }) || tool == Tool::Eyedropper || (tool == Tool::Brush && modifiers.alt);
+        let picking = matches!(self.drag, Drag::Pick { .. })
+            || tool == Tool::Eyedropper
+            || ((tool == Tool::Brush || tool.has_nib() || tool == Tool::PixelFill) && modifiers.alt);
         let pen_eraser = self.tablet.pen_in_use(self.now) && self.tablet.pen.eraser;
 
+        if !navigating && !picking && !space && self.drag.view().is_none_or(|id| id == v.id) {
+            self.pixel_overlay(painter, v, &t, di, t.screen_to_doc(pointer));
+        }
         let icon = if navigating || tool == Tool::Pan {
             if self.drag.is_none() { CursorIcon::Grab } else { CursorIcon::Grabbing }
         } else if space && self.drag.is_none() {

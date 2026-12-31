@@ -392,6 +392,8 @@ impl Session {
             return self.cancel(d);
         }
         self.show(d, hard);
+        // On a tilemap, what was laid down becomes tiles.
+        d.absorb_target();
         // The selection goes where its pixels went.
         if let Some(mask) = &self.mask {
             let b = mask.bounds();
@@ -525,7 +527,7 @@ impl App {
     /// Once a frame while a handle is held: follow the pointer and the
     /// keys that change what the drag means.
     pub(super) fn transform_drag(&mut self, di: usize, modifiers: Modifiers) {
-        let hard = self.tools.transform.hard;
+        let hard = self.hard_pixels();
         let Some(s) = self.transform.as_mut() else { return };
         if let Some(g) = &s.grab {
             let (start, start_quad, from, to) = (g.start, g.start_quad, g.from, g.to);
@@ -591,9 +593,14 @@ impl App {
         Some(s)
     }
 
+    /// Whether pixels are moved whole, never blended.
+    fn hard_pixels(&self) -> bool {
+        self.tools.transform.hard || self.pixel_mode()
+    }
+
     /// Keep what the tool has made of its pixels.
     pub(super) fn apply_transform(&mut self) {
-        let hard = self.tools.transform.hard;
+        let hard = self.hard_pixels();
         let Some(s) = self.transform_end() else { return };
         if let Some(di) = self.doc_index(s.doc) {
             s.apply(&mut self.docs[di].doc, hard);
@@ -606,7 +613,7 @@ impl App {
         if self.tools.tool != Tool::Transform {
             self.transform_frames.clear();
         }
-        let hard = self.tools.transform.hard;
+        let hard = self.hard_pixels();
         let Some(s) = self.transform.as_mut() else { return };
         let doc = self.docs.iter_mut().map(|e| &mut e.doc).find(|d| d.id == s.doc);
         match doc {
@@ -649,6 +656,7 @@ impl App {
         };
         let mut p = before;
         let (w, h) = (rect.width().max(1) as f32, rect.height().max(1) as f32);
+        let whole = self.pixel_mode();
         let options = &mut self.tools.transform;
         fn field<'a>(value: &'a mut f32, speed: f64, prefix: &str, suffix: &str) -> egui::DragValue<'a> {
             egui::DragValue::new(value).speed(speed).max_decimals(1).prefix(prefix.to_owned()).suffix(suffix.to_owned())
@@ -704,7 +712,10 @@ impl App {
             "The handles move the block's corners one at a time, to lean it, taper it or fit it to a shape seen at an angle. \
              With Shift a corner keeps to one side and its neighbour comes to meet it.",
         );
-        ui.checkbox(&mut options.hard, "Hard pixels")
+        let mut always = true;
+        let hard = if whole { &mut always } else { &mut options.hard };
+        ui.add_enabled(!whole, egui::Checkbox::new(hard, "Hard pixels"))
+            .on_disabled_hover_text("In pixel mode pixels are always moved whole")
             .on_hover_text("Copy whole pixels instead of blending between them: for pixel art, and for edges that must stay crisp");
         ui.separator();
         let apply = ui.add_enabled(active, egui::Button::new("Apply")).on_hover_text("Keep the result  (Enter)").clicked();

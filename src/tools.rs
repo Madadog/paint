@@ -6,9 +6,11 @@ use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document};
 use crate::fill::{FillOptions, fill_mask};
 use crate::gradient::GradientOptions;
+use crate::pixel::{Nib, PixelOptions, Stamp};
 use crate::resample::Filter;
 use crate::selection::{Mask, SelectOp, Selection};
 use crate::text::TextOptions;
+use crate::tilemap::{Block, TileEditing};
 use crate::tiles::IRect;
 use crate::vector::Style;
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
@@ -39,23 +41,42 @@ pub enum Tool {
     Pen,
     ShapeBox,
     ShapeOval,
+    /// The pixel tools: every pixel is painted whole or not at all.
+    Pencil,
+    PixelEraser,
+    PixelFill,
+    PixelLine,
+    PixelBox,
+    PixelOval,
+    /// A gradient of a few colours, broken up into patterns.
+    Dither,
+    /// Make what is there lighter or darker, colour by colour.
+    Shade,
+    /// Change one colour into another.
+    Recolour,
+    /// Lay the tiles of a tilemap.
+    Tiles,
 }
 
-/// The toolbox keeps painting and drawing with shapes apart, a tab each.
+/// The toolbox keeps painting, drawing with shapes and drawing by the pixel
+/// apart, a tab each. With the pixel tab showing, Daub is in pixel mode:
+/// selections, transforms and text keep to whole pixels too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ToolTab {
     #[default]
     Paint,
     Vector,
+    Pixel,
 }
 
 impl ToolTab {
-    pub const ALL: [ToolTab; 2] = [ToolTab::Paint, ToolTab::Vector];
+    pub const ALL: [ToolTab; 3] = [ToolTab::Paint, ToolTab::Vector, ToolTab::Pixel];
 
     pub fn name(self) -> &'static str {
         match self {
             ToolTab::Paint => "Paint",
             ToolTab::Vector => "Vector",
+            ToolTab::Pixel => "Pixel",
         }
     }
 
@@ -63,6 +84,7 @@ impl ToolTab {
         match self {
             ToolTab::Paint => "Tools that work on pixels: brushes, fills, selections",
             ToolTab::Vector => "Tools that work on shapes: paths, boxes, ovals and text that can be changed afterwards",
+            ToolTab::Pixel => "Pixel mode: tools that paint whole pixels, for pixel art, sprites and tilemaps",
         }
     }
 
@@ -88,12 +110,33 @@ impl ToolTab {
                 Tool::Pan,
             ],
             ToolTab::Vector => &[Tool::Arrange, Tool::Nodes, Tool::Pen, Tool::ShapeBox, Tool::ShapeOval, Tool::Text, Tool::Pan],
+            ToolTab::Pixel => &[
+                Tool::Pencil,
+                Tool::PixelEraser,
+                Tool::Eyedropper,
+                Tool::PixelFill,
+                Tool::PixelLine,
+                Tool::Dither,
+                Tool::PixelBox,
+                Tool::PixelOval,
+                Tool::Shade,
+                Tool::Recolour,
+                Tool::Tiles,
+                Tool::Move,
+                Tool::Transform,
+                Tool::SelectRect,
+                Tool::SelectEllipse,
+                Tool::Lasso,
+                Tool::Wand,
+                Tool::Text,
+                Tool::Pan,
+            ],
         }
     }
 }
 
 impl Tool {
-    pub const ALL: [Tool; 21] = [
+    pub const ALL: [Tool; 31] = [
         Tool::Brush,
         Tool::Eraser,
         Tool::Eyedropper,
@@ -115,6 +158,16 @@ impl Tool {
         Tool::Pen,
         Tool::ShapeBox,
         Tool::ShapeOval,
+        Tool::Pencil,
+        Tool::PixelEraser,
+        Tool::PixelFill,
+        Tool::PixelLine,
+        Tool::PixelBox,
+        Tool::PixelOval,
+        Tool::Dither,
+        Tool::Shade,
+        Tool::Recolour,
+        Tool::Tiles,
     ];
 
     pub fn name(self) -> &'static str {
@@ -140,11 +193,23 @@ impl Tool {
             Tool::Pen => "Pen",
             Tool::ShapeBox => "Shape box",
             Tool::ShapeOval => "Shape oval",
+            Tool::Pencil => "Pencil",
+            Tool::PixelEraser => "Pixel eraser",
+            Tool::PixelFill => "Pixel fill",
+            Tool::PixelLine => "Pixel line",
+            Tool::PixelBox => "Pixel box",
+            Tool::PixelOval => "Pixel oval",
+            Tool::Dither => "Dither",
+            Tool::Shade => "Shade",
+            Tool::Recolour => "Recolour",
+            Tool::Tiles => "Place tiles",
         }
     }
 
-    pub fn key(self) -> Key {
-        match self {
+    /// The key the tool starts out on. The pixel tools that take the place of
+    /// another tool answer to that one's: see [`Self::in_mode`].
+    pub fn key(self) -> Option<Key> {
+        Some(match self {
             Tool::Brush => Key::B,
             Tool::Eraser => Key::E,
             Tool::Eyedropper => Key::I,
@@ -166,7 +231,29 @@ impl Tool {
             Tool::Pen => Key::P,
             Tool::ShapeBox => Key::U,
             Tool::ShapeOval => Key::Y,
-        }
+            Tool::Shade => Key::J,
+            Tool::Tiles => Key::Z,
+            _ => return None,
+        })
+    }
+
+    /// The tools that do the same job by the brush and by the pixel.
+    const TWINS: [(Tool, Tool); 7] = [
+        (Tool::Brush, Tool::Pencil),
+        (Tool::Eraser, Tool::PixelEraser),
+        (Tool::Fill, Tool::PixelFill),
+        (Tool::Gradient, Tool::Dither),
+        (Tool::Line, Tool::PixelLine),
+        (Tool::Rectangle, Tool::PixelBox),
+        (Tool::Ellipse, Tool::PixelOval),
+    ];
+
+    /// The tool that does this one's job in pixel mode, or out of it.
+    pub fn in_mode(self, pixel: bool) -> Tool {
+        let twin = Self::TWINS
+            .iter()
+            .find_map(|&(brush, by_pixel)| if pixel { (brush == self).then_some(by_pixel) } else { (by_pixel == self).then_some(brush) });
+        twin.unwrap_or(self)
     }
 
     pub fn hint(self) -> &'static str {
@@ -206,6 +293,16 @@ impl Tool {
             }
             Tool::ShapeBox => "Drag to draw a box that stays a shape. Shift makes it square; Alt draws from the middle.",
             Tool::ShapeOval => "Drag to draw an oval that stays a shape. Shift makes it a circle; Alt draws from the middle.",
+            Tool::Pencil => "Paint whole pixels. Alt picks a colour; Shift+click draws a straight line from the last point.",
+            Tool::PixelEraser => "Clear whole pixels. Shift+click clears a straight line from the last point.",
+            Tool::PixelFill => "Fill the area under the cursor with the foreground colour, every pixel of it and no other.",
+            Tool::PixelLine => "Drag to draw a line one pixel at a time. Shift makes all its steps the same length.",
+            Tool::PixelBox => "Drag to draw a box. Shift makes it square; Alt draws from the middle.",
+            Tool::PixelOval => "Drag to draw an oval. Shift makes it a circle; Alt draws from the middle.",
+            Tool::Dither => "Drag to lay a gradient of whole colours, broken up into a pattern. Shift snaps to 15° steps.",
+            Tool::Shade => "Paint over colours of the ramp to move each one step along it. Shift goes the other way.",
+            Tool::Recolour => "Press on a colour and paint: only pixels of that colour change, to the foreground colour.",
+            Tool::Tiles => "Lay tiles on a tilemap layer. Pick them in the Tiles panel, or with Alt (drag for several) from the image.",
         }
     }
 
@@ -226,6 +323,17 @@ impl Tool {
     /// Tools that draw a new shape.
     pub fn draws_shape(self) -> bool {
         matches!(self, Tool::Pen | Tool::ShapeBox | Tool::ShapeOval)
+    }
+
+    /// Tools that paint whole pixels.
+    pub fn by_pixel(self) -> bool {
+        use Tool::*;
+        matches!(self, Pencil | PixelEraser | PixelFill | PixelLine | PixelBox | PixelOval | Dither | Shade | Recolour)
+    }
+
+    /// Pixel tools with a tip that follows the pointer.
+    pub fn has_nib(self) -> bool {
+        matches!(self, Tool::Pencil | Tool::PixelEraser | Tool::Shade | Tool::Recolour)
     }
 
     /// Tools that lay down paint with a brush.
@@ -329,6 +437,41 @@ impl SelectOptions {
     }
 }
 
+/// What the tile tool does with a press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TileMode {
+    /// Put the picked tiles down along the pointer's way.
+    #[default]
+    Stamp,
+    Erase,
+    /// Cover a box with the picked tiles, over and over.
+    Box,
+    /// Cover all cells that are alike and touch.
+    Fill,
+}
+
+impl TileMode {
+    pub const ALL: [TileMode; 4] = [TileMode::Stamp, TileMode::Erase, TileMode::Box, TileMode::Fill];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TileMode::Stamp => "Place",
+            TileMode::Erase => "Remove",
+            TileMode::Box => "Box",
+            TileMode::Fill => "Fill",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            TileMode::Stamp => "Put the picked tiles down where you press and drag",
+            TileMode::Erase => "Empty the cells you press on or drag over",
+            TileMode::Box => "Drag out a box to cover it with the picked tiles",
+            TileMode::Fill => "Cover all cells that hold the same and touch the one you click",
+        }
+    }
+}
+
 pub struct ToolState {
     pub tool: Tool,
     pub fg: Rgba,
@@ -349,6 +492,13 @@ pub struct ToolState {
     pub text: TextOptions,
     /// How new shapes are painted.
     pub vector: VectorOptions,
+    pub pixel: PixelOptions,
+    /// A piece of an image the pencil paints with, instead of its own tip.
+    pub stamp: Option<Stamp>,
+    pub tile_mode: TileMode,
+    /// The tiles the tile tool puts down.
+    pub block: Block,
+    pub tile_editing: TileEditing,
     /// How Scale Image works out the new pixels.
     pub scale_filter: Filter,
     /// Where the clone brush copies from: set with Ctrl+click.
@@ -373,6 +523,11 @@ impl Default for ToolState {
             transform: TransformOptions::default(),
             text: TextOptions::default(),
             vector: VectorOptions::default(),
+            pixel: PixelOptions::default(),
+            stamp: None,
+            tile_mode: TileMode::Stamp,
+            block: Block::default(),
+            tile_editing: TileEditing::default(),
             scale_filter: Filter::Cubic,
             clone_source: None,
             recent: Vec::new(),
@@ -388,6 +543,14 @@ impl ToolState {
 
     pub fn active_brush_mut(&mut self) -> &mut Brush {
         if self.tool == Tool::Eraser { &mut self.eraser } else { &mut self.brush }
+    }
+
+    /// The pixels the pixel tool in hand covers at once.
+    pub fn nib(&self) -> Nib {
+        match &self.stamp {
+            Some(stamp) if self.tool == Tool::Pencil => Nib::stamp(stamp),
+            _ => Nib::new(self.pixel.size, self.pixel.round),
+        }
     }
 
     /// Note that a colour was painted with.
@@ -570,10 +733,16 @@ mod tests {
 
     #[test]
     fn tool_keys_are_distinct() {
-        let mut keys: Vec<_> = Tool::ALL.iter().map(|t| t.key()).collect();
+        let mut keys: Vec<_> = Tool::ALL.iter().filter_map(|t| t.key()).collect();
+        let count = keys.len();
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), Tool::ALL.len());
+        assert_eq!(keys.len(), count);
+        // A tool without a key of its own stands in for one that has.
+        for tool in Tool::ALL.into_iter().filter(|t| t.key().is_none() && *t != Tool::Recolour) {
+            assert_eq!(tool.in_mode(false).in_mode(true), tool);
+            assert!(tool.in_mode(false).key().is_some(), "{tool:?}");
+        }
     }
 
     #[test]

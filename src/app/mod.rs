@@ -4,7 +4,10 @@ mod canvas;
 pub mod colors;
 mod dialogs;
 mod panels;
+mod pixel;
 mod text;
+mod tiles;
+mod timeline;
 mod vector;
 pub use panels::RightTab;
 mod transform;
@@ -152,6 +155,20 @@ pub enum Cmd {
     SwapColors,
     DefaultColors,
     CancelDrag,
+    /// Turn to other frames, or change them.
+    Frames(timeline::FrameCmd),
+    /// Ask for a file to write something for other programs to.
+    Export(dialogs::ExportKind),
+    /// Ask for a picture of tiles, or for pictures to add as frames.
+    ImportTiles,
+    ImportFrames,
+    /// A tilemap layer, new or made of the active one.
+    TilemapDialog(bool),
+    /// A line round what is on the layer, or just inside it.
+    Outline(bool),
+    TakeStamp,
+    PaletteFromImage,
+    ReduceDialog,
 }
 
 enum FileResult {
@@ -161,6 +178,9 @@ enum FileResult {
     Profile(PathBuf),
     ImportPalette(PathBuf),
     ExportPalette(PathBuf),
+    Export(DocId, dialogs::ExportKind, PathBuf),
+    Tiles(DocId, PathBuf),
+    Frames(DocId, Vec<PathBuf>),
     Cancelled,
 }
 
@@ -212,6 +232,25 @@ struct UiState {
     history_seen: (DocId, u64),
     show_panels: bool,
     pixel_grid: bool,
+    tile_grid: bool,
+    /// The timeline is wanted, where there is a use for it.
+    timeline: bool,
+    timeline_height: f32,
+    /// The other end of a stretch of frames picked in the timeline.
+    frame_anchor: Option<(DocId, usize)>,
+    /// The image and frame the timeline last scrolled to.
+    frame_seen: (DocId, usize),
+    play_loop: bool,
+    /// Play only the tag that the current frame is in.
+    play_tag: bool,
+    onion: settings::Onion,
+    /// The set the Tiles panel shows when the active layer has none, the
+    /// new name being typed for one, and the last size asked for.
+    tileset: Option<u64>,
+    tileset_rename: Option<(u64, String, bool)>,
+    tile_size: [i32; 2],
+    /// How many shades to make a ramp of.
+    ramp_steps: usize,
     /// New images keep 16 bits per channel in their files.
     deep_new: bool,
     /// The space the colour pickers' numbers are in: the active image's.
@@ -237,6 +276,11 @@ pub struct App {
     /// The colours the screen shows, and how that was chosen.
     screen: ColorSpace,
     screen_choice: settings::ScreenSettings,
+    /// An animation that is playing.
+    playing: Option<timeline::Playing>,
+    /// Neighbouring frames that show through, and sets of tiles, as textures.
+    skins: Vec<timeline::OnionSkin>,
+    tile_sheets: Vec<tiles::TileSheet>,
     /// A text being written with the text tool.
     text: Option<Box<text::Session>>,
     /// The shape the vector tools have picked, and the path the pen is
@@ -371,6 +415,18 @@ impl App {
                 history_seen: (0, 0),
                 show_panels: true,
                 pixel_grid: true,
+                tile_grid: true,
+                timeline: true,
+                timeline_height: 170.0,
+                frame_anchor: None,
+                frame_seen: (0, 0),
+                play_loop: true,
+                play_tag: true,
+                onion: settings::Onion::default(),
+                tileset: None,
+                tileset_rename: None,
+                tile_size: [16, 16],
+                ramp_steps: 5,
                 deep_new: false,
                 picker_space: ColorSpace::srgb(),
                 custom_count: 0,
@@ -383,6 +439,9 @@ impl App {
             transform: None,
             screen: ColorSpace::srgb(),
             screen_choice: settings::ScreenSettings::default(),
+            playing: None,
+            skins: Vec::new(),
+            tile_sheets: Vec::new(),
             text: None,
             picked: None,
             pen: None,
@@ -574,15 +633,25 @@ impl App {
                 pick_from_all_layers: self.tools.pick_merged,
                 shapes_from_centre: self.tools.shape_from_center,
                 scale_filter: self.tools.scale_filter,
+                pixel: self.tools.pixel.clone(),
+                tile_mode: self.tools.tile_mode,
+                tile_editing: self.tools.tile_editing,
             },
             tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
-            view: settings::ViewSettings { pixel_grid: self.ui.pixel_grid, screen: self.screen_choice.clone() },
+            view: settings::ViewSettings {
+                pixel_grid: self.ui.pixel_grid,
+                tile_grid: self.ui.tile_grid,
+                screen: self.screen_choice.clone(),
+                onion: self.ui.onion,
+            },
             files: settings::FileSettings { sixteen_bits: self.ui.deep_new, name_pattern: self.name_pattern.clone() },
             window: settings::WindowSettings {
                 panels: self.ui.show_panels,
                 right_tab: self.ui.right_tab,
                 layers_height: self.ui.layers_height.round(),
                 maximize_images: self.ui.maximize_images,
+                timeline: self.ui.timeline,
+                timeline_height: self.ui.timeline_height.round(),
                 ..self.window.clone()
             },
             recent_files: self.recent_files.clone(),
@@ -627,12 +696,20 @@ impl App {
         self.tools.text = s.tools.text.clone();
         self.tools.vector = s.tools.shapes;
         self.ui.tool_tab = s.tools.tab;
+        if !s.tools.tab.tools().contains(&self.tools.tool) {
+            self.tools.tool = s.tools.tab.tools()[0];
+        }
+        self.tools.pixel = s.tools.pixel.clone();
+        self.tools.tile_mode = s.tools.tile_mode;
+        self.tools.tile_editing = s.tools.tile_editing;
         self.tools.pick_merged = s.tools.pick_from_all_layers;
         self.tools.shape_from_center = s.tools.shapes_from_centre;
         self.tools.scale_filter = s.tools.scale_filter;
         self.tablet.curve = s.tablet.curve;
         self.tablet.buttons = s.tablet.buttons;
         self.ui.pixel_grid = s.view.pixel_grid;
+        self.ui.tile_grid = s.view.tile_grid;
+        self.ui.onion = s.view.onion;
         self.set_screen(s.view.screen.clone());
         self.ui.deep_new = s.files.sixteen_bits;
         self.name_pattern = s.files.name_pattern.clone();
@@ -641,6 +718,8 @@ impl App {
         self.ui.right_tab = s.window.right_tab;
         self.ui.layers_height = s.window.layers_height;
         self.ui.maximize_images = s.window.maximize_images;
+        self.ui.timeline = s.window.timeline;
+        self.ui.timeline_height = s.window.timeline_height;
         self.recent_files = s.recent_files.clone();
     }
 
@@ -729,6 +808,10 @@ impl App {
         let id = self.fresh_id();
         let mut view = View::new(id, doc, size, ordinal);
         view.maximized = self.ui.maximize_images;
+        if self.pixel_mode() && size.max_elem() <= 512.0 {
+            // Pixel art is looked at up close.
+            (view.fit_cap, view.whole) = (32.0, true);
+        }
         self.views.push(view);
         self.active = Some(id);
         Some(id)
@@ -745,9 +828,16 @@ impl App {
                 continue;
             }
             match io::load_noted(path, 0) {
-                Ok((doc, note)) => {
+                Ok((mut doc, note)) => {
                     if let Some(note) = note {
                         self.notify(format!("Opened {}. {note}", doc.name));
+                    }
+                    let frames = doc.state.frames.len();
+                    if frames > 1 && !io::keeps_frames(path) {
+                        // Saving over the file would leave one frame of it.
+                        doc.path = None;
+                        doc.name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Animation").to_owned();
+                        self.notify(format!("Opened {} frames of {}. They can be saved as .ora or .gif.", frames, path.display()));
                     }
                     self.add_document(doc);
                     self.note_recent(path);
@@ -767,7 +857,7 @@ impl App {
         let Some(di) = self.doc_index(doc) else { return false };
         if !io::is_supported(&path) {
             // No (or an unknown) extension: choose by whether layers matter.
-            let layered = self.docs[di].doc.state.layers.len() > 1;
+            let layered = self.docs[di].doc.state.needs_layers();
             let mut name = path.file_name().unwrap_or_default().to_owned();
             name.push(if layered { ".ora" } else { ".png" });
             path.set_file_name(name);
@@ -776,12 +866,18 @@ impl App {
             Ok(colours) => {
                 let d = &mut self.docs[di].doc;
                 let layers = d.state.layers.len();
+                let frames = d.state.frames.len();
+                let tiles = d.state.layers.iter().any(|l| l.map.is_some());
                 d.name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_owned();
                 d.path = Some(path.clone());
                 d.mark_saved();
                 self.note_recent(&path);
                 let colours = colours.map(|c| format!(" ({c})")).unwrap_or_default();
-                if layers > 1 && !io::keeps_layers(&path) {
+                if frames > 1 && !io::keeps_frames(&path) {
+                    self.notify(format!("Saved only the frame showing to {}{colours}. Use .ora to keep all {frames}.", path.display()));
+                } else if layers == 1 && tiles && !io::keeps_layers(&path) {
+                    self.notify(format!("Saved {}{colours}. Use .ora to keep the tiles too.", path.display()));
+                } else if layers > 1 && !io::keeps_layers(&path) {
                     self.notify(format!("Saved a flattened image to {}{colours}. Use .ora to keep the {layers} layers.", path.display()));
                 } else {
                     self.notify(format!("Saved {}{colours}", path.display()));
@@ -839,7 +935,7 @@ impl App {
     fn ask_save(&mut self, ctx: &egui::Context, doc: DocId) {
         let Some(di) = self.doc_index(doc) else { return };
         let d = &self.docs[di].doc;
-        let layered = d.state.layers.len() > 1;
+        let layered = d.state.needs_layers();
         let suggested = match &d.path {
             Some(p) => p.file_name().and_then(|n| n.to_str()).unwrap_or("image.png").to_owned(),
             None => format!("{}.{}", d.name, if layered { "ora" } else { "png" }),
@@ -867,11 +963,12 @@ impl App {
             let mut dialog = rfd::AsyncFileDialog::new()
                 .set_title("Save image")
                 .set_file_name(suggested)
-                .add_filter("OpenRaster, keeps layers (*.ora)", &["ora"])
+                .add_filter("OpenRaster, keeps layers and frames (*.ora)", &["ora"])
                 .add_filter("PNG (*.png)", &["png"])
                 .add_filter("JPEG (*.jpg)", &["jpg", "jpeg"])
                 .add_filter("WebP (*.webp)", &["webp"])
-                .add_filter("Other image formats", &["bmp", "tga", "tif", "tiff", "gif", "qoi"]);
+                .add_filter("GIF, keeps frames (*.gif)", &["gif"])
+                .add_filter("Other image formats", &["bmp", "tga", "tif", "tiff", "qoi"]);
             if let Some(folder) = folder {
                 dialog = dialog.set_directory(folder);
             }
@@ -910,6 +1007,9 @@ impl App {
             }
             FileResult::ImportPalette(path) => self.import_palette(&path),
             FileResult::ExportPalette(path) => self.export_palette(path),
+            FileResult::Export(doc, what, path) => self.export(doc, what, &path),
+            FileResult::Tiles(doc, path) => self.import_tiles(doc, &path),
+            FileResult::Frames(doc, paths) => self.import_frames(doc, paths),
             FileResult::Cancelled => {}
         }
     }
@@ -949,6 +1049,114 @@ impl App {
             };
             let _ = tx.send(result.unwrap_or(FileResult::Cancelled));
             ctx.request_repaint();
+        });
+    }
+
+    /// Ask for a file to export something of an image to, or to take tiles
+    /// or frames from.
+    fn ask_file(&mut self, ctx: &egui::Context, purpose: dialogs::PathPurpose) {
+        use dialogs::{ExportKind, PathPurpose};
+        let doc = match purpose {
+            PathPurpose::Export(doc, _) | PathPurpose::ImportTiles(doc) | PathPurpose::ImportFrames(doc) => doc,
+            _ => return,
+        };
+        let Some(d) = self.doc_index(doc).map(|di| &self.docs[di].doc) else { return };
+        let folder = d.path.as_ref().and_then(|p| p.parent()).map(PathBuf::from);
+        // Only a saved image's name has an extension to leave off.
+        let stem = d.path.as_ref().and_then(|p| p.file_stem()?.to_str()).unwrap_or(&d.name).to_owned();
+        let stem = match purpose {
+            PathPurpose::Export(_, ExportKind::Tileset(id)) => d.state.tileset(id).map_or(stem, |t| t.name.clone()),
+            _ => stem,
+        };
+        let extension = if let PathPurpose::Export(_, what) = purpose { what.extension() } else { "" };
+        if self.simple_dialogs {
+            let folder = folder.unwrap_or_else(start_folder);
+            let text = if purpose.saves() {
+                // Not a name that would write over something there.
+                let mut names = (1..).map(|n| if n == 1 { format!("{stem}.{extension}") } else { format!("{stem}-{n}.{extension}") });
+                let name = names.find(|name| !folder.join(name).exists()).unwrap();
+                folder.join(name).display().to_string()
+            } else {
+                folder.join("").display().to_string()
+            };
+            self.dialogs.path = Some(dialogs::PathDialog { purpose, text, focus: true });
+            return;
+        }
+        if self.native_dialog_open {
+            return;
+        }
+        self.native_dialog_open = true;
+        let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut dialog = rfd::AsyncFileDialog::new().set_title(purpose.title());
+            if let Some(folder) = folder {
+                dialog = dialog.set_directory(folder);
+            }
+            if !purpose.saves() {
+                let mut all: Vec<&str> = io::FLAT_EXTENSIONS.to_vec();
+                all.push(io::LAYERED_EXTENSION);
+                dialog = dialog.add_filter("Images", &all).add_filter("All files", &["*"]);
+            }
+            let one = |f: rfd::FileHandle| f.path().to_owned();
+            let result = match purpose {
+                PathPurpose::Export(doc, what) => {
+                    let dialog = dialog.set_file_name(format!("{stem}.{extension}")).add_filter(format!("*.{extension}"), &[extension]);
+                    pollster::block_on(dialog.save_file()).map(|f| FileResult::Export(doc, what, one(f)))
+                }
+                PathPurpose::ImportTiles(doc) => pollster::block_on(dialog.pick_file()).map(|f| FileResult::Tiles(doc, one(f))),
+                _ => pollster::block_on(dialog.pick_files()).map(|f| FileResult::Frames(doc, f.into_iter().map(one).collect())),
+            };
+            let _ = tx.send(result.unwrap_or(FileResult::Cancelled));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Write something of an image for other programs.
+    fn export(&mut self, doc: DocId, what: dialogs::ExportKind, path: &std::path::Path) {
+        let Some(di) = self.doc_index(doc) else { return };
+        let d = &self.docs[di].doc;
+        let done = match what {
+            dialogs::ExportKind::Frames(what) => crate::export::animation(d, &what, path),
+            dialogs::ExportKind::Tileset(id) => crate::export::tileset(d, id, path),
+            dialogs::ExportKind::Tiled => crate::export::tiled(d, path),
+        };
+        match done {
+            Ok(text) => self.notify(text),
+            Err(e) => self.dialogs.error = Some(format!("Could not export to {}:\n{e}.", path.display())),
+        }
+    }
+
+    /// Add images as frames of the active layer: every frame of those that
+    /// have several.
+    fn import_frames(&mut self, doc: DocId, mut paths: Vec<PathBuf>) {
+        let Some(di) = self.doc_index(doc) else { return };
+        // Numbered files come in order, however they were picked.
+        paths.sort();
+        let (w, h) = (self.docs[di].doc.width(), self.docs[di].doc.height());
+        let space = self.docs[di].doc.state.space.clone();
+        let mut pictures = Vec::new();
+        for path in &paths {
+            match io::load(path, 0) {
+                Ok(from) => {
+                    let convert = from.state.space.converter_to(&space);
+                    for (flat, frame) in from.state.flat_frames().iter().zip(&from.state.frames) {
+                        let flat = convert.as_ref().map_or_else(|| (**flat).clone(), |c| c.layer(flat));
+                        pictures.push((flat.shifted(w, h, 0, 0), frame.duration));
+                    }
+                }
+                Err(e) => {
+                    self.dialogs.error = Some(format!("Could not open {}:\n{e}", path.display()));
+                    return;
+                }
+            }
+        }
+        let wanted = pictures.len();
+        let count = self.docs[di].doc.add_pictures(pictures);
+        self.ui.timeline |= count > 0;
+        self.notify(match count {
+            0 => "Pick a layer of paint that is not still: the pictures go on it, one to a frame".to_owned(),
+            n if n < wanted => format!("Added {n} of {wanted} pictures: an image can have no more frames"),
+            n => format!("Added {n} picture{} as frames", if n == 1 { "" } else { "s" }),
         });
     }
 
@@ -1022,6 +1230,8 @@ impl App {
         }
         self.views.retain(|v| v.doc != doc);
         self.docs.retain(|e| e.doc.id != doc);
+        self.skins.retain(|s| s.doc != doc);
+        self.tile_sheets.retain(|s| s.doc != doc);
         if self.tools.clone_source.is_some_and(|(d, _)| d == doc) {
             self.tools.clone_source = None;
         }
@@ -1153,6 +1363,9 @@ impl App {
         if busy && edits {
             return;
         }
+        if (edits && cmd != Cmd::Frames(timeline::FrameCmd::Play)) || cmd == Cmd::CancelDrag {
+            self.stop_playing();
+        }
         // Pixels the transform tool holds are settled before anything else
         // changes the image: undoing gives the transform up, any other
         // edit keeps it.
@@ -1204,7 +1417,7 @@ impl App {
             }
         }
         match cmd {
-            Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::new(self.ui.deep_new)),
+            Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::new(self.ui.deep_new, self.pixel_mode())),
             Cmd::Open => self.ask_open(ctx),
             Cmd::OpenPaths(paths) => self.open_paths(&paths),
             Cmd::Save | Cmd::SaveAs => {
@@ -1450,8 +1663,9 @@ impl App {
                 }
             }
             Cmd::ScaleImageDialog => {
+                let filter = if self.pixel_mode() { crate::resample::Filter::Nearest } else { self.tools.scale_filter };
                 if let Some(d) = self.active_doc() {
-                    self.dialogs.scale_image = Some(dialogs::ScaleImage::new(d.id, d.width(), d.height()));
+                    self.dialogs.scale_image = Some(dialogs::ScaleImage::new(d.id, d.width(), d.height(), filter));
                 }
             }
             Cmd::ColorSpaceDialog => {
@@ -1480,6 +1694,26 @@ impl App {
                 self.set_fg(Rgba::BLACK);
                 self.set_bg(Rgba::WHITE);
             }
+            Cmd::Frames(cmd) => self.frame_command(ctx, cmd),
+            Cmd::Export(what) => {
+                if let Some(doc) = self.active_doc().map(|d| d.id) {
+                    self.ask_file(ctx, dialogs::PathPurpose::Export(doc, what));
+                }
+            }
+            Cmd::ImportTiles | Cmd::ImportFrames => {
+                if let Some(doc) = self.active_doc().map(|d| d.id) {
+                    let tiles = cmd == Cmd::ImportTiles;
+                    self.ask_file(
+                        ctx,
+                        if tiles { dialogs::PathPurpose::ImportTiles(doc) } else { dialogs::PathPurpose::ImportFrames(doc) },
+                    );
+                }
+            }
+            Cmd::TilemapDialog(of_layer) => self.ask_tile_size(of_layer),
+            Cmd::Outline(inside) => self.outline_layer(inside),
+            Cmd::TakeStamp => self.take_stamp(),
+            Cmd::PaletteFromImage => self.palette_from_image(),
+            Cmd::ReduceDialog => self.dialogs.reduce = self.active_doc().map(|d| dialogs::ReduceDialog::new(d.id)),
             Cmd::CancelDrag => {
                 // With nothing in hand, Esc lets go of the picked shape.
                 if busy {
@@ -1791,6 +2025,9 @@ impl App {
             Action::Maximize => Cmd::ToggleMaximize,
             Action::Cancel => Cmd::CancelDrag,
             Action::Tool(tool) => {
+                // In pixel mode a tool's key gives the one that does its
+                // job there; a pixel tool's own key goes into pixel mode.
+                let tool = tool.in_mode(self.pixel_mode());
                 self.tools.tool = tool;
                 self.ui.tool_tab = tool.tab(self.ui.tool_tab);
                 return;
@@ -1805,6 +2042,52 @@ impl App {
                     };
                     self.notify(text);
                 }
+                return;
+            }
+            Action::PixelMode => {
+                self.set_pixel_mode(!self.pixel_mode());
+                return;
+            }
+            Action::WrapAcross | Action::WrapDown => {
+                if let Some(doc) = self.active_doc_mut() {
+                    let wrap = &mut doc.wrap[(action == Action::WrapDown) as usize];
+                    *wrap = !*wrap;
+                }
+                return;
+            }
+            Action::OutlineOutside => Cmd::Outline(false),
+            Action::OutlineInside => Cmd::Outline(true),
+            Action::BrushFromSelection => Cmd::TakeStamp,
+            Action::PaletteFromImage => Cmd::PaletteFromImage,
+            Action::ReduceColours => Cmd::ReduceDialog,
+            Action::Timeline => {
+                self.ui.timeline = !self.ui.timeline;
+                if self.ui.timeline && !self.pixel_mode() && !self.active_doc().is_some_and(|d| d.state.animated()) {
+                    self.notify("The timeline shows in pixel mode, and for images that have frames");
+                }
+                return;
+            }
+            Action::OnionSkin => {
+                self.ui.onion.on = !self.ui.onion.on;
+                return;
+            }
+            Action::Play => Cmd::Frames(timeline::FrameCmd::Play),
+            Action::FramePrevious => Cmd::Frames(timeline::FrameCmd::Step(-1)),
+            Action::FrameNext => Cmd::Frames(timeline::FrameCmd::Step(1)),
+            Action::FrameFirst => Cmd::Frames(timeline::FrameCmd::GoTo(0)),
+            Action::FrameLast => Cmd::Frames(timeline::FrameCmd::GoTo(usize::MAX)),
+            Action::FrameNew => Cmd::Frames(timeline::FrameCmd::New),
+            Action::FrameNewEmpty => Cmd::Frames(timeline::FrameCmd::NewEmpty),
+            Action::FrameDelete => Cmd::Frames(timeline::FrameCmd::Delete),
+            Action::TilemapNew => Cmd::TilemapDialog(false),
+            Action::TilesFromLayer => Cmd::TilemapDialog(true),
+            Action::TileMirror => return self.turn_block(|b| b.flipped(false), false),
+            Action::TileFlip => return self.turn_block(|b| b.flipped(true), false),
+            Action::TileTurn => return self.turn_block(|b| b.turned(), true),
+            Action::BrushSmaller | Action::BrushLarger if self.tools.tool.by_pixel() => {
+                let step = if action == Action::BrushLarger { 1 } else { -1 };
+                let size = &mut self.tools.pixel.size;
+                *size = (*size + step).clamp(*crate::pixel::SIZES.start(), *crate::pixel::SIZES.end());
                 return;
             }
             Action::BrushSmaller | Action::BrushLarger => {
@@ -1945,12 +2228,14 @@ impl eframe::App for App {
             self.shortcuts(&ctx);
         }
 
+        self.play(&ctx);
         self.menu_bar(ui);
         if self.ui.show_panels {
             self.tool_options(ui);
             self.status_bar(ui);
             self.left_panel(ui);
             self.right_panel(ui);
+            self.timeline_panel(ui);
         }
         let area = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::from_gray(24)))
@@ -1969,6 +2254,9 @@ impl eframe::App for App {
         self.transform_guard();
         self.text_guard();
         self.vector_guard();
+        for entry in &mut self.docs {
+            entry.doc.tile_editing = self.tools.tile_editing;
+        }
         self.show_views(&ctx, area);
         self.text_window(&ctx);
         self.show_dialogs(&ctx);

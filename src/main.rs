@@ -11,6 +11,7 @@ mod color;
 mod colorspace;
 mod composite;
 mod document;
+mod export;
 mod filename;
 mod fill;
 mod filters;

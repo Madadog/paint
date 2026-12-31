@@ -11,7 +11,7 @@
 
 use crate::color::{PX_ZERO, Px};
 use crate::colorspace::Converter;
-use crate::document::{DocState, Document, Layer};
+use crate::document::{DocState, Document};
 use crate::resample::{self, Filter};
 use crate::tiles::{IRect, TileLayer, tile_index};
 use std::collections::{BTreeSet, HashMap};
@@ -274,6 +274,64 @@ impl Tilemap {
             }
         }
         out
+    }
+}
+
+/// A few cells put down together: what the tile tool lays.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Block {
+    /// The set the tiles are from.
+    pub tileset: u64,
+    pub w: i32,
+    pub h: i32,
+    pub cells: Vec<Cell>,
+}
+
+impl Block {
+    pub fn one(tileset: u64, cell: Cell) -> Block {
+        Block { tileset, w: 1, h: 1, cells: vec![cell] }
+    }
+
+    /// The cells of a map in a box. Outside the grid there is nothing.
+    pub fn from_map(map: &Tilemap, area: IRect) -> Block {
+        let cells = (area.y0..area.y1).flat_map(|r| (area.x0..area.x1).map(move |c| (c, r))).map(|(c, r)| map.get(c, r)).collect();
+        Block { tileset: map.tileset, w: area.width(), h: area.height(), cells }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.iter().all(|c| *c == Cell::EMPTY)
+    }
+
+    /// The cell at a place, the block repeating in every direction.
+    pub fn get(&self, c: i32, r: i32) -> Cell {
+        if self.cells.is_empty() {
+            return Cell::EMPTY;
+        }
+        self.cells[(r.rem_euclid(self.h) * self.w + c.rem_euclid(self.w)) as usize]
+    }
+
+    /// What goes where when the block is put down with its first cell at a
+    /// place. Its empty cells leave alone what is there.
+    pub fn at(&self, c: i32, r: i32) -> impl Iterator<Item = (i32, i32, Cell)> + '_ {
+        let w = self.w.max(1);
+        self.cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| **cell != Cell::EMPTY)
+            .map(move |(i, cell)| (c + i as i32 % w, r + i as i32 / w, *cell))
+    }
+
+    pub fn flipped(&self, upright: bool) -> Block {
+        let from = |c: i32, r: i32| if upright { self.get(c, self.h - 1 - r) } else { self.get(self.w - 1 - c, r) };
+        let cells = (0..self.w * self.h).map(|i| from(i % self.w, i / self.w).flipped(upright)).collect();
+        Block { cells, ..*self }
+    }
+
+    /// Given a quarter turn clockwise. Only for square tiles.
+    pub fn turned(&self) -> Block {
+        let (w, h) = (self.h, self.w);
+        let cells = (0..w * h).map(|i| self.get(i / w, self.h - 1 - i % w).turned(true)).collect();
+        Block { tileset: self.tileset, w, h, cells }
     }
 }
 
@@ -543,13 +601,6 @@ impl DocState {
     }
 }
 
-impl Layer {
-    /// Whether the layer is made from tiles.
-    pub fn is_tiles(&self) -> bool {
-        self.map.is_some()
-    }
-}
-
 impl Document {
     /// The map being worked on, and the set its tiles are from.
     pub fn active_map(&self) -> Option<(&Arc<Tilemap>, &Arc<Tileset>)> {
@@ -561,7 +612,7 @@ impl Document {
         (1..).map(|n| format!("Tiles {n}")).find(|name| self.state.tilesets.iter().all(|t| t.name != *name)).unwrap()
     }
 
-    fn add_tileset(&mut self, mut set: Tileset) -> u64 {
+    pub(crate) fn add_tileset(&mut self, mut set: Tileset) -> u64 {
         set.id = self.next_layer_id;
         self.next_layer_id += 1;
         if set.name.is_empty() {
@@ -644,6 +695,19 @@ impl Document {
         layer.map = Some(map);
         self.damage(changed);
         true
+    }
+
+    /// Move the active map as a whole, as part of a step already begun: the
+    /// grid goes along, so that the tiles stay as they are. `map` is how it
+    /// was before.
+    pub fn shift_map(&mut self, map: &Tilemap, dx: i32, dy: i32) {
+        let Some(set) = self.state.tileset(map.tileset).cloned() else { return };
+        let size = [self.state.width, self.state.height];
+        let Some(moved) = Reframe::Shift(dx, dy).map(map, &set, size, size) else { return };
+        let layer = self.active_layer_mut();
+        layer.pixels = moved.render(&set, size[0], size[1]);
+        layer.map = Some(Arc::new(moved));
+        self.damage_all();
     }
 
     /// Take what was painted on a layer of tiles, inside `rect`, into its
@@ -910,6 +974,31 @@ impl Document {
         })
     }
 
+    /// Change the picture of every tile, and draw the maps anew with them.
+    /// Part of a step begun already. True if any of them came out different.
+    pub(crate) fn change_tiles(&mut self, f: impl Fn(&TileLayer) -> TileLayer) -> bool {
+        let before = self.state.tilesets.clone();
+        for set in &mut self.state.tilesets {
+            let (w, h) = (set.w, set.h);
+            Arc::make_mut(set).map_tiles(w, h, &f);
+        }
+        if self.state.tilesets == before {
+            return false;
+        }
+        let (w, h, frame) = (self.width(), self.height(), self.state.frame);
+        let sets = self.state.tilesets.clone();
+        for layer in self.state.layers.iter_mut().filter(|l| l.map.is_some()) {
+            layer.each_cel(frame, |cel| {
+                if let Some(map) = &cel.map
+                    && let Some(set) = sets.iter().find(|s| s.id == map.tileset)
+                {
+                    cel.pixels = map.render(set, w, h);
+                }
+            });
+        }
+        true
+    }
+
     /// Bring the tiles into another colour space.
     pub(crate) fn convert_tilesets(&mut self, convert: &Converter) {
         for set in &mut self.state.tilesets {
@@ -923,6 +1012,35 @@ impl Document {
 mod tests {
     use super::*;
     use crate::color::Rgba;
+
+    #[test]
+    fn blocks_of_tiles_turn_as_one() {
+        let cells: Vec<Cell> = (0..6).map(Cell::of).collect();
+        let b = Block { tileset: 1, w: 3, h: 2, cells };
+        let turned = b.turned();
+        assert_eq!((turned.w, turned.h), (2, 3));
+        assert_eq!(turned.cells.iter().map(|c| c.tile().unwrap()).collect::<Vec<_>>(), [3, 0, 4, 1, 5, 2]);
+        assert_eq!(b.turned().turned().turned().turned(), b);
+        assert_eq!(b.flipped(false).flipped(false), b);
+        assert_eq!(b.turned().turned(), b.flipped(true).flipped(false));
+        assert_eq!(b.get(-1, 2), Cell::of(2));
+        assert_eq!(b.at(5, 7).last(), Some((7, 8, Cell::of(5))));
+    }
+
+    #[test]
+    fn moving_a_map_keeps_its_tiles() {
+        let mut d = Document::new(1, "m", 32, 32, None);
+        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: vec![vec![px(9); 64].into()] }));
+        d.checkpoint("cells");
+        d.set_cells(&[(0, 0, Cell::of(0))]);
+        let map = d.active_map().unwrap().0.clone();
+        d.checkpoint("move");
+        d.shift_map(&map, 3, 5);
+        let (map, set) = d.active_map().unwrap();
+        assert_eq!(set.tiles.len(), 1);
+        assert_eq!(map.cell_rect(1, 1), IRect::new(3, 5, 11, 13));
+        assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(3, 5, 11, 13));
+    }
 
     fn px(n: u16) -> Px {
         [n, 0, 0, 65535]

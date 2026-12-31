@@ -188,6 +188,11 @@ impl DocState {
         self.frames.len() > 1
     }
 
+    /// Whether a flat picture would leave something of the image out.
+    pub fn needs_layers(&self) -> bool {
+        self.layers.len() > 1 || self.animated() || self.layers.iter().any(|l| l.map.is_some())
+    }
+
     /// Whether a layer has paint of its own in every frame.
     fn wants_cels(&self, layer: &Layer) -> bool {
         self.animated() && !layer.still && layer.group.is_none()
@@ -208,6 +213,30 @@ impl DocState {
                 layer.store(self.frame);
             }
         }
+    }
+
+    /// Put in a frame after `now`: a copy of it or one with nothing on it.
+    /// The cels have to be up to date. Gives its place.
+    fn insert_frame(&mut self, now: usize, copy: bool) -> usize {
+        let at = now + 1;
+        self.frames.insert(at, self.frames[now]);
+        self.shift_tags(at, 1);
+        for i in 0..self.layers.len() {
+            let wants = self.wants_cels(&self.layers[i]);
+            let layer = &mut self.layers[i];
+            if !wants {
+                continue;
+            }
+            if layer.cels.is_empty() {
+                let mut only = layer.current(now);
+                only.link = 1;
+                layer.cels.push(only);
+            }
+            let link = layer.free_link();
+            let cel = if copy { Cel { link, ..layer.cels[now].clone() } } else { layer.empty_cel(link) };
+            layer.cels.insert(at, cel);
+        }
+        at
     }
 
     /// Put another frame's paint in the layers.
@@ -342,28 +371,41 @@ impl Document {
         if self.state.frames.len() >= MAX_FRAMES {
             return false;
         }
-        self.frame_step(if copy { "New frame" } else { "New empty frame" }, |state| {
-            let (now, at) = (state.frame, state.frame + 1);
-            state.frames.insert(at, state.frames[now]);
-            state.shift_tags(at, 1);
-            for i in 0..state.layers.len() {
-                let wants = state.wants_cels(&state.layers[i]);
-                let layer = &mut state.layers[i];
-                if !wants {
-                    continue;
-                }
-                if layer.cels.is_empty() {
-                    let mut only = layer.current(now);
-                    only.link = 1;
-                    layer.cels.push(only);
-                }
-                let link = layer.free_link();
-                let cel = if copy { Cel { link, ..layer.cels[now].clone() } } else { layer.empty_cel(link) };
-                layer.cels.insert(at, cel);
-            }
-            at
-        });
+        self.frame_step(if copy { "New frame" } else { "New empty frame" }, |state| state.insert_frame(state.frame, copy));
         true
+    }
+
+    /// Put pictures on the active layer, one to a frame, each shown for so
+    /// many milliseconds. They go in after the current frame, or start on
+    /// it if the layer is empty there. Says how many found room.
+    pub fn add_pictures(&mut self, mut pictures: Vec<(TileLayer, u32)>) -> usize {
+        let layer = self.active_layer();
+        if layer.group.is_some() || layer.still || layer.vector.is_some() || layer.map.is_some() {
+            return 0;
+        }
+        let here = layer.pixels.is_blank();
+        pictures.truncate(MAX_FRAMES - self.state.frames.len() + here as usize);
+        if pictures.is_empty() {
+            return 0;
+        }
+        let count = pictures.len();
+        self.frame_step("Images as frames", |state| {
+            let (active, first) = (state.active, state.frame);
+            let mut at = first;
+            for (n, (picture, duration)) in pictures.into_iter().enumerate() {
+                if n > 0 || !here {
+                    at = state.insert_frame(at, false);
+                }
+                state.frames[at].duration = duration.clamp(*DURATIONS.start(), *DURATIONS.end());
+                let layer = &mut state.layers[active];
+                match layer.cels.get(at).map(|c| c.link) {
+                    Some(link) => layer.cels.iter_mut().filter(|c| c.link == link).for_each(|c| c.pixels = picture.clone()),
+                    None => layer.pixels = picture,
+                }
+            }
+            if here { first } else { first + 1 }
+        });
+        count
     }
 
     /// Take frames out. The last one left cannot go.
@@ -743,6 +785,28 @@ mod tests {
         assert!(d.state.tags.is_empty(), "a tag goes with its frames");
         assert!(d.set_duration(0..=0, 3));
         assert_eq!(d.state.frames[0].duration, *DURATIONS.start());
+    }
+
+    #[test]
+    fn pictures_go_in_as_frames() {
+        let picture = |v: u16| {
+            let mut p = TileLayer::new(16, 16);
+            p.put(0, 0, [v, 0, 0, 65535]);
+            p
+        };
+        let mut d = Document::new(1, "p", 16, 16, None);
+        // An empty image starts with the first of them.
+        assert_eq!(d.add_pictures(vec![(picture(1), 50), (picture(2), 70)]), 2);
+        assert_eq!((d.state.frames.len(), d.state.frame), (2, 0));
+        assert_eq!(d.state.frames.iter().map(|f| f.duration).collect::<Vec<_>>(), [50, 70]);
+        // Later ones go in after the one showing.
+        assert_eq!(d.add_pictures(vec![(picture(3), 90)]), 1);
+        let reds: Vec<u16> = d.state.flat_frames().iter().map(|f| f.get(0, 0)[0]).collect();
+        assert_eq!((reds, d.state.frame), (vec![1, 3, 2], 1));
+        sound(&d);
+        d.undo();
+        d.undo();
+        assert!(!d.state.animated() && d.active_layer().pixels.is_blank());
     }
 
     #[test]

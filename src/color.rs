@@ -99,6 +99,11 @@ impl Rgba {
         [q(self.r), q(self.g), q(self.b)]
     }
 
+    /// How light the colour looks, `0..=1`: for putting colours in order.
+    pub fn luma(self) -> f32 {
+        0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b
+    }
+
     pub fn to_hsv(self) -> [f32; 3] {
         rgb_to_hsv([self.r, self.g, self.b])
     }

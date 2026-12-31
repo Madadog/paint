@@ -212,7 +212,6 @@ impl TileLayer {
     }
 
     /// True if no pixel has any coverage.
-    #[cfg(test)]
     pub fn is_blank(&self) -> bool {
         self.tiles.iter().flatten().all(|t| t.iter().all(|p| p[3] == 0))
     }

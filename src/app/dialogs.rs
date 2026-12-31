@@ -2,13 +2,17 @@
 //! changes, tablet settings, help.
 
 use super::App;
+use super::tiles::TileSizeDialog;
+use super::timeline::{ExportDialog, SheetDialog, TagDialog};
 use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
 use crate::document::{DocId, Document, Target};
+use crate::export::FrameExport;
 use crate::filename;
 use crate::filters::{self, Effect};
 use crate::gradient::{Fade, MAX_STOPS, Stop, Stops};
 use crate::keymap::{self, Action};
+use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
 use crate::selection::Reshape;
 use crate::settings::ScreenSettings;
@@ -37,8 +41,10 @@ pub struct NewImage {
 }
 
 impl NewImage {
-    pub fn new(deep: bool) -> Self {
-        Self { width: 1920, height: 1080, background: Background::White, space: Standard::Srgb, deep }
+    /// In pixel mode an image starts out small, with nothing on it.
+    pub fn new(deep: bool, pixel: bool) -> Self {
+        let (width, height, background) = if pixel { (64, 64, Background::Transparent) } else { (1920, 1080, Background::White) };
+        Self { width, height, background, space: Standard::Srgb, deep }
     }
 }
 
@@ -175,11 +181,12 @@ pub struct ScaleImage {
     old: (i32, i32),
     /// Width and height change together.
     linked: bool,
+    filter: Filter,
 }
 
 impl ScaleImage {
-    pub fn new(doc: DocId, w: i32, h: i32) -> Self {
-        Self { doc, width: w, height: h, old: (w, h), linked: true }
+    pub fn new(doc: DocId, w: i32, h: i32, filter: Filter) -> Self {
+        Self { doc, width: w, height: h, old: (w, h), linked: true, filter }
     }
 
     /// Both sides at `factor` times the old size, as near as the limits allow.
@@ -361,6 +368,26 @@ fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, histogram: Option<&[f
     }
 }
 
+/// What is to be written for other programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    Frames(FrameExport),
+    /// A set of tiles, by its id.
+    Tileset(u64),
+    /// The tilemap layers, for the Tiled editor.
+    Tiled,
+}
+
+impl ExportKind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportKind::Frames(what) => what.file.extension(),
+            ExportKind::Tileset(_) => "png",
+            ExportKind::Tiled => "tmj",
+        }
+    }
+}
+
 /// What a file is being asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathPurpose {
@@ -368,11 +395,29 @@ pub enum PathPurpose {
     Save(DocId),
     ImportPalette,
     ExportPalette,
+    Export(DocId, ExportKind),
+    /// A sheet to cut tiles from.
+    ImportTiles(DocId),
+    ImportFrames(DocId),
 }
 
 impl PathPurpose {
-    fn saves(self) -> bool {
-        matches!(self, PathPurpose::Save(_) | PathPurpose::ExportPalette)
+    pub fn saves(self) -> bool {
+        matches!(self, PathPurpose::Save(_) | PathPurpose::ExportPalette | PathPurpose::Export(..))
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PathPurpose::Open => "Open Image",
+            PathPurpose::Save(_) => "Save Image As",
+            PathPurpose::ImportPalette => "Import Palette",
+            PathPurpose::ExportPalette => "Export Palette",
+            PathPurpose::Export(_, ExportKind::Frames(_)) => "Export Animation",
+            PathPurpose::Export(_, ExportKind::Tileset(_)) => "Export Tileset",
+            PathPurpose::Export(_, ExportKind::Tiled) => "Export Tilemap for Tiled",
+            PathPurpose::ImportTiles(_) => "Import Tileset",
+            PathPurpose::ImportFrames(_) => "Add Images as Frames",
+        }
     }
 }
 
@@ -407,6 +452,23 @@ pub struct NamesDialog {
     focus: bool,
 }
 
+/// Bringing an image down to a few colours.
+pub struct ReduceDialog {
+    doc: DocId,
+    how: Reduce,
+    /// Use the palette that is showing, not the image's best colours.
+    palette: bool,
+    count: usize,
+    /// All layers, frames and tiles, or only the active layer as it is now.
+    everywhere: bool,
+}
+
+impl ReduceDialog {
+    pub fn new(doc: DocId) -> Self {
+        Self { doc, how: Reduce::Nearest, palette: true, count: 16, everywhere: true }
+    }
+}
+
 impl NamesDialog {
     pub fn new(pattern: &str) -> Self {
         Self { pattern: pattern.to_owned(), focus: true }
@@ -424,6 +486,11 @@ pub struct Dialogs {
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
     pub names: Option<NamesDialog>,
+    pub reduce: Option<ReduceDialog>,
+    pub tag: Option<TagDialog>,
+    pub sheet: Option<SheetDialog>,
+    pub export: Option<ExportDialog>,
+    pub tile_size: Option<TileSizeDialog>,
     pub path: Option<PathDialog>,
     pub error: Option<String>,
     pub tablet: bool,
@@ -456,6 +523,11 @@ impl Dialogs {
             || self.reshape.is_some()
             || self.effect.is_some()
             || self.names.is_some()
+            || self.reduce.is_some()
+            || self.tag.is_some()
+            || self.sheet.is_some()
+            || self.export.is_some()
+            || self.tile_size.is_some()
             || self.path.is_some()
             || self.error.is_some()
     }
@@ -526,7 +598,7 @@ fn size_fields(ui: &mut egui::Ui, width: &mut i32, height: &mut i32) {
 }
 
 /// OK / Cancel row. Returns `Some(true)` for OK, `Some(false)` for Cancel.
-fn confirm_row(ui: &mut egui::Ui, ok: &str) -> Option<bool> {
+pub(super) fn confirm_row(ui: &mut egui::Ui, ok: &str) -> Option<bool> {
     let mut out = None;
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -560,6 +632,9 @@ impl App {
         self.reshape_dialog(ctx);
         self.effect_dialog(ctx);
         self.names_dialog(ctx);
+        self.reduce_dialog(ctx);
+        self.timeline_dialogs(ctx);
+        self.tile_size_dialog(ctx);
         self.path_dialog(ctx);
         self.unsaved_dialog(ctx);
         self.error_dialog(ctx);
@@ -572,6 +647,7 @@ impl App {
 
     fn new_image_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.new_image.take() else { return };
+        let pixel = self.pixel_mode();
         let mut result = None;
         egui::Modal::new(egui::Id::unique("daub-new-image")).show(ctx, |ui| {
             ui.set_width(300.0);
@@ -579,15 +655,28 @@ impl App {
             ui.add_space(6.0);
             size_fields(ui, &mut d.width, &mut d.height);
             ui.horizontal_wrapped(|ui| {
-                for (label, w, h) in [
-                    ("1280×720", 1280, 720),
-                    ("1920×1080", 1920, 1080),
-                    ("3840×2160", 3840, 2160),
-                    ("1024²", 1024, 1024),
-                    ("2048²", 2048, 2048),
-                    ("4096²", 4096, 4096),
-                    ("A4 300 dpi", 2480, 3508),
-                ] {
+                let sizes = if pixel {
+                    [
+                        ("16²", 16, 16),
+                        ("32²", 32, 32),
+                        ("64²", 64, 64),
+                        ("128²", 128, 128),
+                        ("256²", 256, 256),
+                        ("160×144", 160, 144),
+                        ("320×180", 320, 180),
+                    ]
+                } else {
+                    [
+                        ("1280×720", 1280, 720),
+                        ("1920×1080", 1920, 1080),
+                        ("3840×2160", 3840, 2160),
+                        ("1024²", 1024, 1024),
+                        ("2048²", 2048, 2048),
+                        ("4096²", 4096, 4096),
+                        ("A4 300 dpi", 2480, 3508),
+                    ]
+                };
+                for (label, w, h) in sizes {
                     if ui.small_button(label).clicked() {
                         (d.width, d.height) = (w, h);
                     }
@@ -695,7 +784,7 @@ impl App {
     fn scale_image_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.scale_image.take() else { return };
         let mut result = None;
-        let mut filter = self.tools.scale_filter;
+        let mut filter = d.filter;
         egui::Modal::new(egui::Id::unique("daub-scale-image")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("Scale Image");
@@ -747,7 +836,11 @@ impl App {
             ui.label(RichText::new(filter.description()).weak().small());
             result = confirm_row(ui, "Scale");
         });
-        self.tools.scale_filter = filter;
+        d.filter = filter;
+        // Pixel mode has a method of its own to start with.
+        if !self.pixel_mode() {
+            self.tools.scale_filter = filter;
+        }
         match result {
             Some(true) => {
                 let (w, h) = (d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE));
@@ -891,6 +984,62 @@ impl App {
             }
             Some(false) => {}
             None => self.dialogs.reshape = Some(d),
+        }
+    }
+
+    fn reduce_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut r) = self.dialogs.reduce.take() else { return };
+        let Some(di) = self.doc_index(r.doc) else { return };
+        let palette = self.current_palette().into_owned();
+        let mut result = None;
+        egui::Modal::new(egui::Id::unique("daub-reduce")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.heading("Reduce Colours");
+            ui.label(RichText::new("Every pixel gets one of a few colours, and is there wholly or not at all.").weak());
+            ui.add_space(6.0);
+            let name = format!("The palette “{}”, {} colours", palette.name, palette.colors.len());
+            ui.add_enabled(!palette.colors.is_empty(), egui::RadioButton::new(r.palette, name)).clicked().then(|| r.palette = true);
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut r.palette, false, "The image's best");
+                if ui.add(egui::DragValue::new(&mut r.count).range(2..=256).suffix(" colours")).changed() {
+                    r.palette = false;
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Dithering");
+                for how in Reduce::ALL {
+                    ui.selectable_value(&mut r.how, how, how.name());
+                }
+            });
+            ui.add_space(6.0);
+            ui.radio_value(&mut r.everywhere, true, "All layers, frames and tiles");
+            ui.radio_value(&mut r.everywhere, false, "The active layer in this frame");
+            result = confirm_row(ui, "Reduce");
+        });
+        match result {
+            Some(true) => {
+                let d = &mut self.docs[di].doc;
+                if !r.everywhere && !d.paintable() {
+                    self.notify("The active layer has no paint. Pick another, or reduce them all.");
+                    return;
+                }
+                let colours = if r.palette && !palette.colors.is_empty() {
+                    palette.colors
+                } else {
+                    let frames = if r.everywhere { d.state.flat_frames() } else { vec![std::sync::Arc::new(d.target().clone())] };
+                    let frames: Vec<_> = match d.state.space.to_srgb() {
+                        Some(convert) => frames.iter().map(|f| std::sync::Arc::new(convert.layer(f))).collect(),
+                        None => frames,
+                    };
+                    pixel::best_colours(&pixel::colours_in(frames.iter().map(|f| &**f)), r.count)
+                };
+                if colours.is_empty() || !d.reduce_colours(&colours, r.how, r.everywhere) {
+                    self.notify("That changed nothing");
+                }
+            }
+            Some(false) => {}
+            None => self.dialogs.reduce = Some(r),
         }
     }
 
@@ -1102,12 +1251,7 @@ impl App {
         let mut result = None;
         egui::Modal::new(egui::Id::unique("daub-path")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading(match d.purpose {
-                PathPurpose::Open => "Open Image",
-                PathPurpose::Save(_) => "Save Image As",
-                PathPurpose::ImportPalette => "Import Palette",
-                PathPurpose::ExportPalette => "Export Palette",
-            });
+            ui.heading(d.purpose.title());
             ui.label(RichText::new("File path").weak());
             let mut edit = egui::TextEdit::singleline(&mut d.text).desired_width(f32::INFINITY).hint_text("/path/to/picture.png").show(ui);
             let resp = edit.response.clone();
@@ -1123,9 +1267,13 @@ impl App {
             }
             let hint = match d.purpose {
                 PathPurpose::Open => "",
-                PathPurpose::Save(_) => "The extension picks the format. “.ora” keeps layers; others save a flattened image.",
+                PathPurpose::Save(_) => "The extension picks the format. “.ora” keeps layers, frames and tiles; “.gif” keeps frames; others save a flattened image.",
                 PathPurpose::ImportPalette => "A GIMP palette (.gpl), or a text file with one hex colour to a line.",
                 PathPurpose::ExportPalette => "Written as a GIMP palette (.gpl), which most paint programs read.",
+                PathPurpose::Export(_, ExportKind::Tiled) => "A .tmj map, with a picture of its tiles beside it.",
+                PathPurpose::Export(..) => "",
+                PathPurpose::ImportTiles(_) => "A picture with tiles of one size side by side.",
+                PathPurpose::ImportFrames(_) => "An image, or an animated GIF for all of its frames.",
             };
             if !hint.is_empty() {
                 ui.label(RichText::new(hint).weak().small());
@@ -1146,6 +1294,9 @@ impl App {
                     PathPurpose::Open => super::FileResult::Open(vec![path]),
                     PathPurpose::ImportPalette => super::FileResult::ImportPalette(path),
                     PathPurpose::ExportPalette => super::FileResult::ExportPalette(path),
+                    PathPurpose::Export(doc, what) => super::FileResult::Export(doc, what, path),
+                    PathPurpose::ImportTiles(doc) => super::FileResult::Tiles(doc, path),
+                    PathPurpose::ImportFrames(doc) => super::FileResult::Frames(doc, vec![path]),
                 };
                 self.file_result(message);
             }

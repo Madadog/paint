@@ -9,11 +9,13 @@
 //! where the file type has a place for one, and is converted to sRGB
 //! where it has not.
 
+use crate::anim::{Cel, DURATIONS, Frame, MAX_FRAMES, Tag};
 use crate::blend::BlendMode;
 use crate::color::Px;
 use crate::colorspace::{self, ColorSpace, Converter};
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
+use crate::tilemap::{Cell, TILE_SIDES, Tilemap, Tileset};
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
 use crate::vector::Vector;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat};
@@ -32,6 +34,11 @@ fn extension(path: &Path) -> String {
 /// True if saving to this path keeps layers.
 pub fn keeps_layers(path: &Path) -> bool {
     extension(path) == LAYERED_EXTENSION
+}
+
+/// True if saving to this path keeps all frames of an animation.
+pub fn keeps_frames(path: &Path) -> bool {
+    keeps_layers(path) || extension(path) == "gif"
 }
 
 pub fn is_supported(path: &Path) -> bool {
@@ -168,7 +175,7 @@ fn read_profile(icc: Option<&[u8]>) -> Tagged {
 
 // ------------------------------------------------------------------ load
 
-#[cfg(test)]
+/// Open a file, whatever there is to say about its colours.
 pub fn load(path: &Path, id: DocId) -> Result<Document, String> {
     load_noted(path, id).map(|(doc, _)| doc)
 }
@@ -199,7 +206,58 @@ fn load_flat(path: &Path, id: DocId) -> Result<(Document, Option<String>), Strin
     // A file that came with 16 bits per channel goes back out with them.
     doc.state.deep = deep;
     doc.push_layer("Layer 1", pixels);
+    let frames = moving_pictures(path);
+    if frames.len() > 1 {
+        doc.state.frames = frames.iter().map(|(_, ms)| Frame { duration: *ms }).collect();
+        let cel = |(i, (img, _)): (usize, (image::RgbaImage, u32))| {
+            let mut pixels = layer_from_image(DynamicImage::ImageRgba8(img), w, h, 0, 0);
+            if let Some(convert) = &tagged.import {
+                pixels = convert.layer(&pixels);
+            }
+            Cel { link: i as u32 + 1, pixels, vector: None, map: None }
+        };
+        let cels: Vec<Cel> = frames.into_iter().enumerate().map(cel).collect();
+        let layer = doc.active_layer_mut();
+        layer.pixels = cels[0].pixels.clone();
+        layer.cels = cels;
+        doc.state.fit_cels();
+    }
     Ok((doc, tagged.note))
+}
+
+/// The frames of an animated GIF, WebP or PNG and how long each is shown.
+/// For a file that holds one picture, or has something wrong with it past
+/// the first, there are none.
+fn moving_pictures(path: &Path) -> Vec<(image::RgbaImage, u32)> {
+    use image::AnimationDecoder;
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let file = std::io::BufReader::new(file);
+    let format = image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.format());
+    let frames = match format {
+        Some(ImageFormat::Gif) => image::codecs::gif::GifDecoder::new(file).map(|d| d.into_frames()),
+        Some(ImageFormat::WebP) => match image::codecs::webp::WebPDecoder::new(file) {
+            Ok(d) if d.has_animation() => Ok(d.into_frames()),
+            _ => return Vec::new(),
+        },
+        Some(ImageFormat::Png) => match image::codecs::png::PngDecoder::new(file) {
+            Ok(d) if d.is_apng().unwrap_or(false) => d.apng().map(|d| d.into_frames()),
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let Ok(frames) = frames else { return Vec::new() };
+    frames
+        .take(MAX_FRAMES)
+        .map_while(|f| f.map_err(|e| log::warn!("{}: a frame cannot be read: {e}", path.display())).ok())
+        .map(|f| {
+            let (numer, denom) = f.delay().numer_denom_ms();
+            let ms = numer / denom.max(1);
+            // Files that name no time, or next to none, are shown at ten
+            // frames a second by everything.
+            let ms = if ms < 20 { 100 } else { ms.min(*DURATIONS.end()) };
+            (f.into_buffer(), ms)
+        })
+        .collect()
 }
 
 /// A picture kept in an OpenRaster file, and where its corner goes.
@@ -226,6 +284,87 @@ struct OraLayer {
     mask: Option<(OraPicture, bool)>,
     /// Where the layer's shapes are written down: also only Daub's.
     vector: Option<String>,
+    /// The layer is the same in every frame.
+    still: bool,
+}
+
+/// What Daub keeps in an OpenRaster file beside what the format has a place
+/// for: frames and tiles. Other programs see the frame that was showing.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct Extras {
+    /// How long each frame is shown, in milliseconds.
+    frames: Vec<u32>,
+    /// The frame that the layers' own pictures are of.
+    frame: usize,
+    tags: Vec<Tag>,
+    tilesets: Vec<SavedTiles>,
+    /// For each layer, from the bottom up.
+    layers: Vec<SavedLayer>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedTiles {
+    id: u64,
+    name: String,
+    w: i32,
+    h: i32,
+    count: usize,
+    /// All the tiles in one picture.
+    src: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct SavedLayer {
+    map: Option<SavedMap>,
+    cels: Vec<SavedCel>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedMap {
+    tileset: u64,
+    origin: [i32; 2],
+    cols: i32,
+    rows: i32,
+    /// The numbers are those of the Tiled map editor.
+    cells: Vec<u32>,
+}
+
+/// A layer's picture in one frame. Only the first of those that are linked
+/// says what is on it, and none that is the layer's own.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct SavedCel {
+    link: u32,
+    src: Option<String>,
+    x: i32,
+    y: i32,
+    vector: Option<Vector>,
+    map: Option<SavedMap>,
+}
+
+impl SavedMap {
+    fn of(map: &Tilemap) -> SavedMap {
+        let cells = map.cells.iter().map(|c| c.0).collect();
+        SavedMap { tileset: map.tileset, origin: map.origin, cols: map.cols, rows: map.rows, cells }
+    }
+
+    /// The map, if it fits a canvas and a set it can be made from.
+    fn map(&self, sets: &[(u64, Arc<Tileset>)], w: i32, h: i32) -> Option<(Arc<Tilemap>, Arc<Tileset>)> {
+        let (_, set) = sets.iter().find(|(id, _)| *id == self.tileset)?;
+        let mut map = Tilemap::over(set, w, h, self.origin);
+        if (map.origin, map.cols, map.rows, map.cells.len()) != (self.origin, self.cols, self.rows, self.cells.len()) {
+            return None;
+        }
+        map.cells = self
+            .cells
+            .iter()
+            .map(|c| Cell(*c))
+            .map(|c| if c.tile().is_some_and(|t| t < set.tiles.len()) { c } else { Cell::EMPTY })
+            .collect();
+        Some((Arc::new(map), set.clone()))
+    }
 }
 
 /// Collect the rows of a stack element, top first. Groups nested deeper
@@ -268,6 +407,7 @@ fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLay
                 (picture, attr("daub-mask") != Some("off"))
             }),
             vector: attr("daub-vector-src").filter(|_| !stack).map(str::to_owned),
+            still: attr("daub-still") == Some("true"),
         });
         if stack {
             collect_layers(child, depth + 1, out);
@@ -322,14 +462,24 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
             }
         })
         .collect();
-    let mut read = |picture: &OraPicture| -> Result<(TileLayer, Tagged), String> {
+    // Frames and tiles, as long as they are about the layers there are.
+    let extras = root.attribute("daub-extras").and_then(|name| {
+        let mut text = String::new();
+        zip.by_name(name).ok()?.read_to_string(&mut text).ok()?;
+        serde_json::from_str::<Extras>(&text).map_err(|e| log::warn!("the frames and tiles cannot be read ({e})")).ok()
+    });
+    let extras = extras.filter(|e| e.layers.len() == layers.len());
+    let mut read_at = |picture: &OraPicture, w: i32, h: i32| -> Result<(TileLayer, Tagged), String> {
         let src = &picture.src;
         let mut bytes = Vec::new();
         zip.by_name(src).map_err(|_| format!("layer image {src} is missing"))?.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         let (img, icc) = decode(image::ImageReader::new(std::io::Cursor::new(&bytes))).map_err(|e| format!("{src}: {e}"))?;
         deep |= is_deep(&img);
+        // Sheets of tiles are as large as they are.
+        let (w, h) = if w == 0 { (img.width() as i32, img.height() as i32) } else { (w, h) };
         Ok((layer_from_image(img, w, h, picture.x, picture.y), read_profile(icc.as_deref())))
     };
+    let mut read = |picture: &OraPicture| read_at(picture, w, h);
     // The file lists layers top first; documents store them bottom first.
     for (index, l) in layers.iter().rev().enumerate() {
         let mut pixels = TileLayer::new(w, h);
@@ -363,14 +513,103 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         layer.group = l.group;
         layer.depth = l.depth;
         layer.mask = mask;
+        layer.still = l.still;
         if l.selected {
             active = Some(index);
         }
+    }
+    if let Some(extras) = extras {
+        let space = doc.state.space.clone();
+        load_extras(&mut doc, extras, |src, x, y, sheet| {
+            let picture = OraPicture { src: src.to_owned(), x, y };
+            let (pixels, tagged) = if sheet { read_at(&picture, 0, 0)? } else { read_at(&picture, w, h)? };
+            Ok(match tagged.space.converter_to(&space) {
+                Some(convert) => convert.layer(&pixels),
+                None => pixels,
+            })
+        })?;
     }
     doc.state.active = active.unwrap_or(doc.state.layers.len() - 1);
     doc.state.deep = deep;
     doc.state.tidy();
     Ok((doc, note))
+}
+
+/// Put the frames and tiles of a file into the document made from the rest
+/// of it. `read` gives a picture from the file, by its name and place.
+fn load_extras(
+    doc: &mut Document,
+    extras: Extras,
+    mut read: impl FnMut(&str, i32, i32, bool) -> Result<TileLayer, String>,
+) -> Result<(), String> {
+    let (w, h) = (doc.width(), doc.height());
+    let mut sets: Vec<(u64, Arc<Tileset>)> = Vec::new();
+    for saved in &extras.tilesets {
+        if !TILE_SIDES.contains(&saved.w) || !TILE_SIDES.contains(&saved.h) {
+            return Err(format!("the tiles of “{}” are {} × {} pixels, which cannot be", saved.name, saved.w, saved.h));
+        }
+        let sheet = read(&saved.src, 0, 0, true)?;
+        let mut set = Tileset::from_sheet(saved.name.clone(), &sheet, saved.w, saved.h);
+        // Blank tiles at the end are tiles all the same, up to as many as
+        // the sheet has room for.
+        let room = (sheet.width() / saved.w) as usize * (sheet.height() / saved.h) as usize;
+        let blank = set.blank();
+        set.tiles.resize(saved.count.min(room), blank);
+        let id = doc.add_tileset(set);
+        let set = doc.state.tileset(id).cloned().ok_or("internal error: no tileset")?;
+        sets.push((saved.id, set));
+    }
+    let count = extras.frames.len().clamp(1, MAX_FRAMES);
+    if count > 1 {
+        doc.state.frames =
+            extras.frames.iter().take(count).map(|ms| Frame { duration: (*ms).clamp(*DURATIONS.start(), *DURATIONS.end()) }).collect();
+        doc.state.frame = extras.frame.min(count - 1);
+        doc.state.tags = extras.tags.into_iter().filter(|t| t.from <= t.to && t.to < count).collect();
+    }
+    let frame = doc.state.frame;
+    for (layer, saved) in doc.state.layers.iter_mut().zip(extras.layers) {
+        if layer.group.is_some() {
+            continue;
+        }
+        if let Some((map, set)) = saved.map.as_ref().and_then(|m| m.map(&sets, w, h)) {
+            layer.pixels = map.render(&set, w, h);
+            layer.map = Some(map);
+        }
+        if count == 1 || layer.still || saved.cels.len() != count {
+            continue;
+        }
+        let own = saved.cels[frame].link;
+        let mut made: Vec<Cel> =
+            vec![Cel { link: own, pixels: layer.pixels.clone(), vector: layer.vector.clone(), map: layer.map.clone() }];
+        for cel in saved.cels {
+            if let Some(done) = made.iter().find(|c| c.link == cel.link) {
+                layer.cels.push(done.clone());
+                continue;
+            }
+            let mut pixels = match &cel.src {
+                Some(src) => read(src, cel.x, cel.y, false)?,
+                None => TileLayer::new(w, h),
+            };
+            let map = match cel.map.as_ref().and_then(|m| m.map(&sets, w, h)) {
+                Some((map, set)) => {
+                    pixels = map.render(&set, w, h);
+                    Some(map)
+                }
+                None => None,
+            };
+            // Every picture of a layer is of the kind the layer is.
+            let vector = layer.vector.as_ref().map(|_| Arc::new(cel.vector.unwrap_or_default()));
+            let map = layer
+                .map
+                .as_ref()
+                .map(|own| map.unwrap_or_else(|| Arc::new(Tilemap { cells: vec![Cell::EMPTY; own.cells.len()], ..(**own).clone() })));
+            let cel = Cel { link: cel.link, pixels, vector, map };
+            made.push(cel.clone());
+            layer.cels.push(cel);
+        }
+    }
+    doc.state.fit_cels();
+    Ok(())
 }
 
 // ------------------------------------------------------------------ save
@@ -411,6 +650,10 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
         return save_ora(doc, path).map(|()| None);
     }
     let format = ImageFormat::from_path(path).map_err(|_| format!("unknown image type “.{}”", extension(path)))?;
+    if format == ImageFormat::Gif && doc.state.animated() {
+        let count = crate::export::gif(&doc.state, &Default::default(), path)?;
+        return Ok(Some(format!("all {count} frames")));
+    }
     let (w, h) = (doc.width() as u32, doc.height() as u32);
     let space = &doc.state.space;
     let colours = colours_for(space, format);
@@ -477,6 +720,13 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
     Ok((!notes.is_empty()).then(|| notes.join(", ")))
 }
 
+/// Write a picture that is in sRGB as an 8-bit PNG.
+pub fn write_png(pixels: &TileLayer, path: &Path) -> Result<(), String> {
+    let (w, h) = (pixels.width() as u32, pixels.height() as u32);
+    let png = encode_png(&layer_rgba8(pixels, pixels.bounds()), w, h, ExtendedColorType::Rgba8, None)?;
+    std::fs::write(path, png).map_err(|e| e.to_string())
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -501,7 +751,8 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     // 16 bits per channel if the image keeps them, and colours outside
     // sRGB with their profile.
     let deep = doc.saves_deep();
-    let mut picture = |name: &str, pixels: &TileLayer, colours: bool| -> Result<IRect, String> {
+    type Zip = zip::ZipWriter<std::io::BufWriter<std::fs::File>>;
+    let picture = |zip: &mut Zip, name: &str, pixels: &TileLayer, colours: bool| -> Result<IRect, String> {
         let mut rect = pixels.content_bounds();
         if rect.is_empty() {
             rect = IRect::new(0, 0, 1, 1);
@@ -520,9 +771,45 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     };
 
     let mut shapes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut extras =
+        Extras { frames: st.frames.iter().map(|f| f.duration).collect(), frame: st.frame, tags: st.tags.clone(), ..Default::default() };
+    for (n, set) in st.tilesets.iter().enumerate() {
+        let src = format!("data/tiles{n}.png");
+        // The sheet goes in whole, so that every tile is where it should be.
+        zip.start_file(src.as_str(), stored).map_err(err)?;
+        let sheet = set.sheet(set.sheet_columns());
+        let icc = (!st.space.is_srgb()).then(|| st.space.icc());
+        let (pixels, colour) = if deep {
+            (layer_rgba16(&sheet, sheet.bounds()), ExtendedColorType::Rgba16)
+        } else {
+            (layer_rgba8(&sheet, sheet.bounds()), ExtendedColorType::Rgba8)
+        };
+        zip.write_all(&encode_png(&pixels, sheet.width() as u32, sheet.height() as u32, colour, icc)?).map_err(io)?;
+        extras.tilesets.push(SavedTiles { id: set.id, name: set.name.clone(), w: set.w, h: set.h, count: set.tiles.len(), src });
+    }
+    let has_extras = st.animated() || !st.tilesets.is_empty();
+    let mut picture = |name: &str, pixels: &TileLayer, colours: bool| picture(&mut zip, name, pixels, colours);
+    for (index, layer) in st.layers.iter().enumerate() {
+        let mut saved = SavedLayer { map: layer.map.as_ref().map(|m| SavedMap::of(m)), cels: Vec::new() };
+        for (n, cel) in layer.cels.iter().enumerate() {
+            let mut out = SavedCel { link: cel.link, ..Default::default() };
+            if layer.cels[..n].iter().all(|c| c.link != cel.link) && cel.link != layer.link(st.frame) {
+                if !cel.pixels.is_blank() {
+                    let name = format!("data/layer{index}-frame{n}.png");
+                    let rect = picture(&name, &cel.pixels, true)?;
+                    (out.src, out.x, out.y) = (Some(name), rect.x0, rect.y0);
+                }
+                out.vector = cel.vector.as_ref().map(|v| (**v).clone());
+                out.map = cel.map.as_ref().map(|m| SavedMap::of(m));
+            }
+            saved.cels.push(out);
+        }
+        extras.layers.push(saved);
+    }
     let mut stack = String::new();
     stack.push_str("<?xml version='1.0' encoding='UTF-8'?>\n");
-    stack.push_str(&format!("<image version=\"0.0.3\" w=\"{}\" h=\"{}\" xres=\"72\" yres=\"72\">\n  <stack>\n", st.width, st.height));
+    let link = if has_extras { " daub-extras=\"data/daub.json\"" } else { "" };
+    stack.push_str(&format!("<image version=\"0.0.3\" w=\"{}\" h=\"{}\" xres=\"72\" yres=\"72\"{link}>\n  <stack>\n", st.width, st.height));
     // How many groups are open as the rows go by, top first.
     let mut open = 0;
     let close = |stack: &mut String, open: &mut u8, to: u8| {
@@ -557,6 +844,9 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         if layer.alpha_lock {
             attrs.push_str(" alpha-lock=\"true\"");
         }
+        if layer.still {
+            attrs.push_str(" daub-still=\"true\"");
+        }
         if index == st.active {
             attrs.push_str(" selected=\"true\"");
         }
@@ -575,6 +865,9 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         } else {
             stack.push_str(&format!("{indent}<layer {attrs} />\n"));
         }
+    }
+    if has_extras {
+        shapes.push(("data/daub.json".to_owned(), serde_json::to_vec(&extras).map_err(|e| e.to_string())?));
     }
     close(&mut stack, &mut open, 0);
     stack.push_str("  </stack>\n</image>\n");
@@ -636,6 +929,82 @@ mod tests {
         doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 150, 100), Rgba::BLACK.to_px());
         doc.state.active = 1;
         doc
+    }
+
+    #[test]
+    fn openraster_keeps_frames_tags_and_tiles() {
+        use crate::anim::Direction;
+        let red = Rgba::rgb(1.0, 0.0, 0.0).to_px();
+        let blue = Rgba::rgb(0.0, 0.0, 1.0).to_px();
+        let mut doc = Document::new(1, "moving", 40, 24, None);
+        // A layer that is drawn anew in frames 1 and 3; 2 is linked to 1.
+        doc.active_layer_mut().pixels.put(3, 4, red);
+        doc.add_frame(true);
+        doc.link_cels(0, 0..=1);
+        doc.add_frame(false);
+        doc.active_layer_mut().pixels.put(30, 20, blue);
+        doc.set_duration(2..=2, 250);
+        doc.state.tags.push(Tag { name: "all".to_owned(), from: 0, to: 2, direction: Direction::PingPong });
+        // A still background of tiles, the last of them blank, another set
+        // of the same tiles that nothing uses, and shapes.
+        let tiles: Vec<Arc<[Px]>> = vec![vec![red; 64].into(), vec![blue; 64].into(), vec![[0; 4]; 64].into()];
+        doc.add_tilemap(Err(Tileset { id: 0, name: "bricks".to_owned(), w: 8, h: 8, tiles: tiles.clone() }));
+        doc.import_tileset(Tileset { id: 0, name: "spare".to_owned(), w: 8, h: 8, tiles });
+        doc.checkpoint("tiles");
+        doc.set_cells(&[(0, 0, Cell::of(1)), (4, 2, Cell::of(0).flipped(true)), (1, 1, Cell::of(2))]);
+        doc.go_to_frame(0);
+        doc.checkpoint("tiles");
+        doc.set_cells(&[(2, 2, Cell::of(0))]);
+        doc.add_layer();
+        let background = doc.state.active;
+        doc.active_layer_mut().pixels.put(0, 0, blue);
+        doc.set_still(background, true);
+        doc.go_to_frame(1);
+
+        let path = scratch("moving.ora");
+        save(&doc, &path).unwrap();
+        let mut back = load(&path, 2).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!((back.state.frames.len(), back.state.frame), (3, 1));
+        assert_eq!(back.state.frames[2].duration, 250);
+        assert!(back.state.tags == doc.state.tags);
+        assert_eq!(back.state.tilesets.iter().map(|t| (t.name.as_str(), t.tiles.len())).collect::<Vec<_>>(), [("bricks", 3), ("spare", 3)]);
+        for n in 0..3 {
+            for d in [&mut doc, &mut back] {
+                d.go_to_frame(n);
+            }
+            for (a, b) in doc.state.layers.iter().zip(&back.state.layers) {
+                assert_eq!(a.pixels.to_rgba8(), b.pixels.to_rgba8(), "{} in frame {n}", a.name);
+                assert_eq!(a.still, b.still);
+                assert_eq!(a.map.as_ref().map(|m| m.cells.clone()), b.map.as_ref().map(|m| m.cells.clone()), "frame {n}");
+            }
+        }
+        let first = &back.state.layers[0];
+        assert!(first.link(0) == first.link(1) && first.link(1) != first.link(2));
+        // The maps read still follow their tiles.
+        let set = back.state.tilesets[0].id;
+        assert!(back.state.layers.iter().filter_map(|l| l.map.as_ref()).all(|m| m.tileset == set));
+        assert!(!back.is_modified());
+    }
+
+    #[test]
+    fn extras_that_make_no_sense_are_passed_over() {
+        // A map for a set that is not there, and frames without cels.
+        let mut doc = Document::new(1, "odd", 16, 16, None);
+        doc.active_layer_mut().pixels.put(1, 1, [65535; 4]);
+        let map = SavedMap { tileset: 9, origin: [0, 0], cols: 1000, rows: 1000, cells: vec![1] };
+        let layers = vec![SavedLayer { map: Some(map), cels: Vec::new() }];
+        let tags = vec![Tag { name: "far".to_owned(), from: 5, to: 9, direction: Default::default() }];
+        load_extras(&mut doc, Extras { frames: vec![0, 100], frame: 7, tags, layers, ..Default::default() }, |_, _, _, _| {
+            Err("no".to_owned())
+        })
+        .unwrap();
+        assert_eq!((doc.state.frames.len(), doc.state.frame, doc.state.tags.len()), (2, 1, 0));
+        assert!(doc.active_layer().map.is_none() && doc.active_layer().cels.len() == 2);
+        assert_eq!(doc.active_layer().pixels.get(1, 1), [65535; 4]);
+        // Tiles of no size at all are an error.
+        let set = SavedTiles { id: 1, name: "t".to_owned(), w: 0, h: 8, count: 1, src: String::new() };
+        assert!(load_extras(&mut doc, Extras { tilesets: vec![set], ..Default::default() }, |_, _, _, _| Err("no".to_owned())).is_err());
     }
 
     #[test]

@@ -245,6 +245,9 @@ impl Session {
             Mode::Paint { .. } => {
                 if blank {
                     d.revert_checkpoint();
+                } else {
+                    // On a tilemap, the letters become tiles.
+                    d.absorb_target();
                 }
                 None
             }
@@ -347,10 +350,20 @@ impl App {
         Some(s)
     }
 
+    /// How text is set: as the options say, but in pixel mode always as
+    /// whole pixels on the layer.
+    fn text_look(&self) -> TextOptions {
+        let mut look = self.tools.text.clone();
+        if self.pixel_mode() {
+            (look.antialias, look.editable) = (false, false);
+        }
+        look
+    }
+
     /// Keep the text that is being written.
     pub(super) fn apply_text(&mut self) {
         let Some(mut s) = self.text_end() else { return };
-        let (options, color) = (self.tools.text.clone(), self.tools.fg);
+        let (options, color) = (self.text_look(), self.tools.fg);
         let Some(di) = self.doc_index(s.doc) else { return };
         let d = &mut self.docs[di].doc;
         if s.is_live(d) {
@@ -374,12 +387,13 @@ impl App {
     /// Twice a frame, before anything reads the image: a session belongs
     /// to the tool, and to the image as the tool left it.
     pub(super) fn text_guard(&mut self) {
+        let look = self.text_look();
         let Some(s) = self.text.as_mut() else { return };
         let doc = self.docs.iter_mut().map(|e| &mut e.doc).find(|d| d.id == s.doc);
         match doc {
             Some(d) if s.is_live(d) => {
                 if self.tools.tool == Tool::Text {
-                    s.show(d, &self.tools.text, self.tools.fg);
+                    s.show(d, &look, self.tools.fg);
                 } else {
                     self.apply_text();
                 }
@@ -410,7 +424,7 @@ impl App {
     pub(super) fn text_press(&mut self, view: ViewId, di: usize, t: &ViewTransform, pos: Pos2, button: PointerButton) {
         let at = t.screen_to_doc(pos);
         let doc = self.docs[di].doc.id;
-        let editable = self.tools.text.editable;
+        let editable = self.text_look().editable;
         if self.text.as_ref().is_some_and(|s| s.doc != doc) {
             self.apply_text();
         }
@@ -556,14 +570,17 @@ impl App {
         ui.label("Letters");
         ui.add(egui::DragValue::new(&mut options.spacing).range(-50.0..=500.0).speed(0.2).max_decimals(1).suffix(" px"))
             .on_hover_text("Extra room after every letter");
-        ui.checkbox(&mut options.antialias, "Smooth")
-            .on_hover_text("Smooth the edges of the letters. Off, each pixel is inked or it is not.");
-        ui.add_enabled(!active, egui::Checkbox::new(&mut options.editable, "Editable"))
-            .on_hover_text(
-                "Keep the text as text, on a layer of shapes: it can be taken up again and changed, arranged with the Vector tab's \
+        // In pixel mode there is no choice about either.
+        if !self.pixel_mode() {
+            ui.checkbox(&mut options.antialias, "Smooth")
+                .on_hover_text("Smooth the edges of the letters. Off, each pixel is inked or it is not.");
+            ui.add_enabled(!active, egui::Checkbox::new(&mut options.editable, "Editable"))
+                .on_hover_text(
+                    "Keep the text as text, on a layer of shapes: it can be taken up again and changed, arranged with the Vector tab's \
                  tools, and set along a path. Off, it is painted onto the active layer.",
-            )
-            .on_disabled_hover_text("What the text becomes was settled when it was begun");
+                )
+                .on_disabled_hover_text("What the text becomes was settled when it was begun");
+        }
         ui.separator();
         let apply = ui.add_enabled(active, egui::Button::new("Apply")).on_hover_text("Keep the text  (Ctrl+Enter)").clicked();
         let cancel = ui.add_enabled(active, egui::Button::new("Cancel")).on_hover_text("Give the text up  (Esc)").clicked();
@@ -646,7 +663,7 @@ impl App {
         };
         let Some(s) = self.text.as_ref().filter(|s| s.doc == doc) else {
             // What a click would take up.
-            match at.map(|at| aim(d, at, t.zoom, self.tools.text.editable)) {
+            match at.map(|at| aim(d, at, t.zoom, self.text_look().editable)) {
                 Some(Aim::Edit(index, object)) => {
                     if let Some(v) = &d.state.layers[index].vector
                         && let Some(o) = v.get(object)

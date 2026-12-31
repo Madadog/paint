@@ -13,10 +13,12 @@ use crate::color::{Model, Rgba};
 use crate::colorspace::{ColorSpace, Standard};
 use crate::fill::FillOptions;
 use crate::gradient::{GradientOptions, Stop, Stops};
+use crate::pixel::PixelOptions;
 use crate::resample::Filter;
 use crate::tablet::{PenButtonAction, PressureCurve};
 use crate::text::TextOptions;
-use crate::tools::{SelectOptions, ToolTab, TransformOptions, VectorOptions};
+use crate::tilemap::TileEditing;
+use crate::tools::{SelectOptions, TileMode, ToolTab, TransformOptions, VectorOptions};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -126,6 +128,9 @@ pub struct Tools {
     pub text: TextOptions,
     /// How new shapes are painted.
     pub shapes: VectorOptions,
+    pub pixel: PixelOptions,
+    pub tile_mode: TileMode,
+    pub tile_editing: TileEditing,
     /// The tab of the toolbox that is showing.
     pub tab: ToolTab,
     pub pick_from_all_layers: bool,
@@ -143,6 +148,9 @@ impl Default for Tools {
             transform: TransformOptions::default(),
             text: TextOptions::default(),
             shapes: VectorOptions::default(),
+            pixel: PixelOptions::default(),
+            tile_mode: TileMode::Stamp,
+            tile_editing: TileEditing::default(),
             tab: ToolTab::Paint,
             pick_from_all_layers: true,
             shapes_from_centre: false,
@@ -168,12 +176,37 @@ impl Default for TabletSettings {
 #[serde(default)]
 pub struct ViewSettings {
     pub pixel_grid: bool,
+    /// Lines between the tiles of a tilemap layer.
+    pub tile_grid: bool,
     pub screen: ScreenSettings,
+    pub onion: Onion,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        Self { pixel_grid: true, screen: ScreenSettings::default() }
+        Self { pixel_grid: true, tile_grid: true, screen: ScreenSettings::default(), onion: Onion::default() }
+    }
+}
+
+/// The frames before and after the one being drawn, showing through it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Onion {
+    pub on: bool,
+    pub before: usize,
+    pub after: usize,
+    /// How strongly the nearest frame shows, `0..=1`.
+    pub strength: f32,
+    /// Earlier frames in red and later ones in blue, not their own colours.
+    pub tinted: bool,
+}
+
+/// The most frames that can show through on either side.
+pub const MAX_ONION: usize = 8;
+
+impl Default for Onion {
+    fn default() -> Self {
+        Self { on: false, before: 1, after: 1, strength: 0.35, tinted: true }
     }
 }
 
@@ -230,6 +263,9 @@ pub struct WindowSettings {
     pub maximized: bool,
     /// The tool, colour, brush and layer panels are showing.
     pub panels: bool,
+    /// The timeline is showing, where there is a use for it.
+    pub timeline: bool,
+    pub timeline_height: f32,
     pub right_tab: RightTab,
     /// Height of the layer list.
     pub layers_height: f32,
@@ -244,6 +280,8 @@ impl Default for WindowSettings {
             position: None,
             maximized: false,
             panels: true,
+            timeline: true,
+            timeline_height: 170.0,
             right_tab: RightTab::Brushes,
             layers_height: 300.0,
             maximize_images: false,
@@ -258,6 +296,7 @@ impl WindowSettings {
         self.size = [fix(self.size[0], MIN_WINDOW[0], 16384.0, 1400.0), fix(self.size[1], MIN_WINDOW[1], 16384.0, 880.0)];
         self.position = self.position.filter(|p| p.iter().all(|v| v.is_finite() && v.abs() < 100_000.0));
         self.layers_height = fix(self.layers_height, 150.0, 4000.0, 300.0);
+        self.timeline_height = fix(self.timeline_height, 90.0, 4000.0, 170.0);
         self
     }
 }
@@ -390,6 +429,8 @@ mod tests {
             right_tab: RightTab::History,
             layers_height: 222.0,
             maximize_images: true,
+            timeline: false,
+            timeline_height: 240.0,
         };
         s.recent_files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.ora")];
         s

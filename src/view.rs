@@ -67,6 +67,9 @@ pub struct View {
     /// Largest zoom that fitting may choose (new views do not blow small
     /// images up past 1:1).
     pub fit_cap: f32,
+    /// Fitting shows each pixel of a small image as a square of a whole
+    /// number of points.
+    pub whole: bool,
     /// Cleared when the user closes the window.
     pub open: bool,
     pub maximized: bool,
@@ -95,6 +98,7 @@ impl View {
             mirror: false,
             auto_fit: true,
             fit_cap: 1.0,
+            whole: false,
             open: true,
             maximized: false,
             place: None,
@@ -204,7 +208,8 @@ impl View {
         let bh = doc_size.x * s.abs() + doc_size.y * c.abs();
         let margin = 16.0;
         let avail = (canvas.size() - Vec2::splat(margin * 2.0)).max(Vec2::splat(16.0));
-        self.set_zoom((avail.x / bw.max(1.0)).min(avail.y / bh.max(1.0)).min(self.fit_cap));
+        let zoom = (avail.x / bw.max(1.0)).min(avail.y / bh.max(1.0)).min(self.fit_cap);
+        self.set_zoom(if self.whole && zoom > 1.0 { zoom.floor() } else { zoom });
         self.center = doc_size * 0.5;
     }
 
@@ -248,7 +253,12 @@ pub struct CanvasStyle {
     /// Size of one checker square in points.
     pub checker_size: f32,
     pub pixel_grid: bool,
+    /// Show the image over again next to itself, across and down.
+    pub wrap: [bool; 2],
 }
+
+/// The most times the image is shown over again on each side of itself.
+const REPEATS: i32 = 6;
 
 /// Make the 2×2 texture the transparency checkerboard is tiled from.
 pub fn checker_texture(ctx: &egui::Context) -> egui::TextureHandle {
@@ -261,6 +271,16 @@ pub fn checker_texture(ctx: &egui::Context) -> egui::TextureHandle {
         mipmap_mode: None,
     };
     ctx.load_texture("daub-checker", image, options)
+}
+
+/// A piece of a texture on a quadrilateral, its corners going round from
+/// the top left.
+pub fn textured_quad(texture: TextureId, corners: [Pos2; 4], uv: Rect, tint: Color32) -> Shape {
+    let mut mesh = quad_mesh(texture, corners, [uv.left_top(), uv.right_top(), uv.right_bottom(), uv.left_bottom()]);
+    for v in &mut mesh.vertices {
+        v.color = tint;
+    }
+    Shape::mesh(mesh)
 }
 
 fn quad_mesh(texture: TextureId, corners: [Pos2; 4], uvs: [Pos2; 4]) -> Mesh {
@@ -323,7 +343,31 @@ pub fn paint_canvas(
     // The image itself.
     let lod = Lod::for_scale(view.zoom * ppp);
     let visible = view.visible_doc_rect(canvas, doc.bounds());
-    let complete = proj.prepare(ctx, doc.source(), lod, visible, frame, deadline);
+    let mut complete = proj.prepare(ctx, doc.source(), lod, visible, frame, deadline);
+
+    // The image over again around it, a little dimmed, for one that is to
+    // repeat without a seam.
+    if style.wrap != [false; 2] {
+        let reach = style.wrap.map(|on| if on { REPEATS } else { 0 });
+        let all = doc.bounds();
+        for (i, j) in (-reach[1]..=reach[1]).flat_map(|j| (-reach[0]..=reach[0]).map(move |i| (i, j))).filter(|at| *at != (0, 0)) {
+            let (dx, dy) = (i * all.x1, j * all.y1);
+            let seen = view.visible_doc_rect(canvas, all.translate(dx, dy)).translate(-dx, -dy);
+            if seen.is_empty() {
+                continue;
+            }
+            complete &= proj.prepare(ctx, doc.source(), lod, seen, frame, deadline);
+            quads.clear();
+            proj.quads(lod, seen, quads);
+            let (dx, dy) = (dx as f32, dy as f32);
+            for q in quads.iter() {
+                let [x0, y0, x1, y1] = q.doc;
+                let corners = [place(x0 + dx, y0 + dy), place(x1 + dx, y0 + dy), place(x1 + dx, y1 + dy), place(x0 + dx, y1 + dy)];
+                let uv = Rect::from_min_max(pos2(q.uv[0], q.uv[1]), pos2(q.uv[2], q.uv[3]));
+                painter.add(textured_quad(q.texture, corners, uv, Color32::from_white_alpha(170)));
+            }
+        }
+    }
     quads.clear();
     proj.quads(lod, visible, quads);
     for q in quads.iter() {

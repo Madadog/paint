@@ -85,6 +85,18 @@ impl Pattern {
     }
 }
 
+/// The colours a dithered gradient of these settings has, start to end.
+pub fn gradient_colours(opt: &PixelOptions, space: &ColorSpace, fg: Rgba, bg: Rgba) -> Vec<Px> {
+    match opt.through {
+        Through::Colours => vec![ink(space, fg), ink(space, bg)],
+        Through::Transparent => vec![ink(space, fg), PX_ZERO],
+        Through::Ramp => {
+            let ramp: Vec<Px> = opt.ramp_colours().into_iter().map(|c| ink(space, c)).collect();
+            if ramp.is_empty() { vec![ink(space, fg)] } else { ramp }
+        }
+    }
+}
+
 /// What of a box or an oval is painted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Body {
@@ -94,6 +106,26 @@ pub enum Body {
     /// An outline in the foreground colour round a body in the background
     /// colour.
     Both,
+}
+
+impl Body {
+    pub const ALL: [Body; 3] = [Body::Outline, Body::Filled, Body::Both];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Body::Outline => "Outline",
+            Body::Filled => "Filled",
+            Body::Both => "Both",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Body::Outline => "Only the edge, in the foreground colour",
+            Body::Filled => "All of it, in the foreground colour",
+            Body::Both => "An edge in the foreground colour round a body in the background colour",
+        }
+    }
 }
 
 /// How the shading pencil finds the next colour.
@@ -290,6 +322,24 @@ impl Nib {
     /// The top-left pixel of the nib when the pointer is at a place.
     pub fn corner(&self, at: Vec2) -> (i32, i32) {
         ((at.x - (self.w - 1) as f32 / 2.0).floor() as i32, (at.y - (self.h - 1) as f32 / 2.0).floor() as i32)
+    }
+
+    /// The line round the covered pixels, in pieces, counted from the corner.
+    pub fn edge(&self) -> Vec<[Vec2; 2]> {
+        let on = |x: i32, y: i32| (0..self.w).contains(&x) && (0..self.h).contains(&y) && self.cover[(y * self.w + x) as usize];
+        let mut out = Vec::new();
+        for y in 0..=self.h {
+            for x in 0..=self.w {
+                let (a, right, below) = (vec2(x as f32, y as f32), vec2(1.0, 0.0), vec2(0.0, 1.0));
+                if on(x, y) != on(x, y - 1) {
+                    out.push([a, a + right]);
+                }
+                if on(x, y) != on(x - 1, y) {
+                    out.push([a, a + below]);
+                }
+            }
+        }
+        out
     }
 
     /// The covered pixels, counted from the corner.
@@ -682,6 +732,17 @@ impl PixelStroke {
         doc.damage(self.dirty);
     }
 
+    /// Lay a dithered gradient instead of what the stroke has so far.
+    pub fn gradient(&mut self, doc: &mut Document, from: Vec2, to: Vec2, colours: &[Px], opt: &PixelOptions) {
+        self.wipe(doc);
+        let area = doc.selection().map_or(doc.bounds(), |s| s.bounds());
+        if let Some(ov) = &mut doc.overlay {
+            dither_gradient(&mut ov.buf, area, from, to, colours, opt);
+        }
+        self.dirty = area;
+        doc.damage(area);
+    }
+
     /// Make the stroke part of the image. False if nothing came of it.
     pub fn end(self, doc: &mut Document) -> bool {
         if !self.is_live(doc) {
@@ -895,6 +956,36 @@ impl Reduce {
     }
 }
 
+impl Document {
+    /// Bring the image down to a few colours, given in sRGB: the picture
+    /// being edited, or every layer of paint and every tile, in all frames.
+    /// False if there was nothing to change.
+    pub fn reduce_colours(&mut self, colours: &[Rgba], how: Reduce, everywhere: bool) -> bool {
+        let space = self.state.space.clone();
+        let sel = self.state.selection.clone();
+        if !everywhere {
+            let out = reduce(self.target(), sel.as_deref(), &space, colours, how);
+            return self.replace_pixels_of(self.active_target(), "Reduce colours", out);
+        }
+        self.checkpoint("Reduce colours");
+        let mut changed = self.change_tiles(|t| reduce(t, None, &space, colours, how));
+        let frame = self.state.frame;
+        for layer in self.state.layers.iter_mut().filter(|l| l.group.is_none() && l.vector.is_none() && l.map.is_none()) {
+            layer.each_cel(frame, |cel| {
+                let out = reduce(&cel.pixels, sel.as_deref(), &space, colours, how);
+                changed |= !out.diff_rect(&cel.pixels).is_empty();
+                cel.pixels = out;
+            });
+        }
+        if !changed {
+            self.revert_checkpoint();
+            return false;
+        }
+        self.damage_all();
+        true
+    }
+}
+
 /// Bring a picture down to the colours given (in sRGB), each pixel wholly
 /// opaque or wholly clear.
 pub fn reduce(layer: &TileLayer, sel: Option<&Selection>, space: &ColorSpace, colours: &[Rgba], how: Reduce) -> TileLayer {
@@ -967,7 +1058,10 @@ pub fn reduce(layer: &TileLayer, sel: Option<&Selection>, space: &ColorSpace, co
                     i
                 }
             };
-            out.put(x, y, inks[i]);
+            // Tiles in which nothing changes stay shared.
+            if inks[i] != p {
+                out.put(x, y, inks[i]);
+            }
         }
         owed.swap(0, 1);
         owed[1].fill([0.0; 3]);
@@ -999,6 +1093,32 @@ mod tests {
 
     fn centre(x: i32, y: i32) -> Vec2 {
         vec2(x as f32 + 0.5, y as f32 + 0.5)
+    }
+
+    #[test]
+    fn colours_are_reduced_in_every_frame_and_tile() {
+        use crate::tilemap::{Cell, Tileset};
+        let grey = Rgba::rgb(0.15, 0.15, 0.15).to_px();
+        let mut d = Document::new(1, "r", 16, 16, None);
+        d.active_layer_mut().pixels.put(0, 0, grey);
+        d.add_frame(true);
+        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: vec![vec![grey; 64].into()] }));
+        d.checkpoint("cells");
+        d.set_cells(&[(1, 1, Cell::of(0))]);
+        d.go_to_frame(0);
+        let steps = d.undo_label().map(str::to_owned);
+        let two = [Rgba::BLACK, Rgba::WHITE];
+        assert!(d.reduce_colours(&two, Reduce::Nearest, true));
+        let black = Rgba::BLACK.to_px();
+        assert_eq!(d.state.tilesets[0].tiles[0][5], black);
+        let flat = d.state.flat_frames();
+        assert_eq!((flat[0].get(0, 0), flat[1].get(0, 0), flat[1].get(9, 9)), (black, black, black));
+        // Nothing left to do is no step.
+        let label = d.undo_label().map(str::to_owned);
+        assert!(!d.reduce_colours(&two, Reduce::Nearest, true));
+        assert_eq!(d.undo_label().map(str::to_owned), label);
+        d.undo();
+        assert_eq!((d.undo_label().map(str::to_owned), d.state.flat_frames()[1].get(0, 0)), (steps, grey));
     }
 
     #[test]

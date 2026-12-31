@@ -29,6 +29,7 @@ pub enum RightTab {
     #[default]
     Brushes,
     Settings,
+    Tiles,
     History,
 }
 
@@ -69,7 +70,7 @@ fn blend_combo(ui: &mut egui::Ui, salt: &str, mode: &mut BlendMode) -> bool {
 }
 
 /// A slider for the options bar, with its name in front.
-fn bar_percent(ui: &mut egui::Ui, label: &str, value: &mut f32) {
+pub(super) fn bar_percent(ui: &mut egui::Ui, label: &str, value: &mut f32) {
     ui.label(label);
     ui.add(
         Slider::new(value, 0.0..=1.0)
@@ -186,7 +187,7 @@ fn mask_items<'a>(ui: &mut egui::Ui, row: LayerRow, has_doc: bool, key: &dyn Fn(
     }
 }
 
-fn item(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
+pub(super) fn item(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
     let button = egui::Button::new(text).shortcut_text(shortcut);
     let clicked = ui.add_enabled(enabled, button).clicked();
     if clicked {
@@ -196,7 +197,7 @@ fn item(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
 }
 
 /// A colour swatch `size` points square.
-fn swatch(ui: &mut egui::Ui, screen: &ColorSpace, c: Rgba, size: f32, picked: bool) -> egui::Response {
+pub(super) fn swatch(ui: &mut egui::Ui, screen: &ColorSpace, c: Rgba, size: f32, picked: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     ui.painter().rect_filled(rect, 2.0, color32(screen.color_from_srgb(c)));
     if picked {
@@ -398,6 +399,9 @@ impl App {
                     if item(ui, has_doc, "New Vector Layer", key(Action::LayerNewVector)) {
                         cmds.push(Cmd::LayerAddVector);
                     }
+                    if item(ui, has_doc, "New Tilemap Layer…", key(Action::TilemapNew)) {
+                        self.act(Action::TilemapNew);
+                    }
                     if item(ui, has_doc, "Duplicate Layer", key(Action::LayerDuplicate)) {
                         cmds.push(Cmd::LayerDuplicate);
                     }
@@ -454,6 +458,8 @@ impl App {
                         }
                     }
                 });
+                ui.menu_button("Animation", |ui| self.animation_menu(ui, &|a| key(a).to_owned()));
+                ui.menu_button("Pixel", |ui| self.pixel_menu(ui, &|a| key(a).to_owned()));
                 ui.menu_button("Filter", |ui| {
                     let repeat = self.last_effect.map_or("Repeat Last".to_owned(), |e| format!("Repeat {}", e.name()));
                     if item(ui, has_doc && self.last_effect.is_some(), &repeat, key(Action::RepeatEffect)) {
@@ -498,6 +504,16 @@ impl App {
                     }
                     ui.separator();
                     if ui.checkbox(&mut self.ui.pixel_grid, "Pixel Grid When Zoomed In").clicked() {
+                        ui.close();
+                    }
+                    if ui.checkbox(&mut self.ui.tile_grid, "Tile Grid on Tilemap Layers").clicked() {
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(&mut self.ui.timeline, "Timeline")
+                        .on_hover_text("Shown in pixel mode, and for images with frames")
+                        .clicked()
+                    {
                         ui.close();
                     }
                     if item(ui, true, "Screen Colours…", key(Action::ScreenColors)) {
@@ -556,7 +572,7 @@ impl App {
 
     /// The tool bar's button for how painting repeats across the image,
     /// and the menu behind it.
-    fn symmetry_menu(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn symmetry_menu(&mut self, ui: &mut egui::Ui) {
         let Some(doc) = self.active_doc_mut() else { return };
         let (w, h) = (doc.state.width as f32, doc.state.height as f32);
         let sym = &mut doc.symmetry;
@@ -624,16 +640,22 @@ impl App {
                     }
                     ui.separator();
                     self.symmetry_menu(ui);
+                } else if tool.by_pixel() || tool == Tool::Tiles {
+                    self.pixel_options(ui);
                 } else if tool.is_select() {
+                    let whole = self.pixel_mode();
                     let opt = &mut self.tools.select;
                     for op in SelectOp::ALL {
                         ui.selectable_value(&mut opt.op, op, op.name());
                     }
                     ui.separator();
-                    ui.label("Feather");
-                    ui.add(Slider::new(&mut opt.feather, 0.0..=100.0).suffix(" px").max_decimals(0))
-                        .on_hover_text("Soften the edge of the selection over this distance");
-                    if matches!(tool, Tool::SelectEllipse | Tool::Lasso) {
+                    // In pixel mode a pixel is selected or it is not.
+                    if !whole {
+                        ui.label("Feather");
+                        ui.add(Slider::new(&mut opt.feather, 0.0..=100.0).suffix(" px").max_decimals(0))
+                            .on_hover_text("Soften the edge of the selection over this distance");
+                    }
+                    if !whole && matches!(tool, Tool::SelectEllipse | Tool::Lasso) {
                         ui.checkbox(&mut opt.antialias, "Smooth edge")
                             .on_hover_text("Anti-alias the edge instead of following whole pixels");
                     }
@@ -829,7 +851,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for tab in ToolTab::ALL {
-                        let button = egui::Button::new(tab.name()).selected(self.ui.tool_tab == tab).min_size(vec2(88.0, 22.0));
+                        let button = egui::Button::new(tab.name()).selected(self.ui.tool_tab == tab).min_size(vec2(57.0, 22.0));
                         if ui.add(button).on_hover_text(tab.hint()).clicked() && self.ui.tool_tab != tab {
                             self.ui.tool_tab = tab;
                             // A tab opens on its first tool, unless the one in hand is on it too.
@@ -843,7 +865,9 @@ impl App {
                 egui::Grid::new(("daub-toolbox", self.ui.tool_tab)).num_columns(2).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
                     for (i, tool) in self.ui.tool_tab.tools().iter().copied().enumerate() {
                         let button = egui::Button::new(tool.name()).selected(self.tools.tool == tool).min_size(vec2(88.0, 24.0));
-                        let tip = match keys.get(&Action::Tool(tool)).filter(|k| !k.is_empty()) {
+                        // A pixel tool answers to the key of the one it stands in for.
+                        let named = |t| keys.get(&Action::Tool(t)).filter(|k| !k.is_empty());
+                        let tip = match named(tool).or_else(|| named(tool.in_mode(false))) {
                             Some(k) => format!("{}  ({k})\n{}", tool.name(), tool.hint()),
                             None => format!("{}\n{}", tool.name(), tool.hint()),
                         };
@@ -1116,12 +1140,14 @@ impl App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.ui.right_tab, RightTab::Brushes, "Brushes");
                 ui.selectable_value(&mut self.ui.right_tab, RightTab::Settings, "Brush settings");
+                ui.selectable_value(&mut self.ui.right_tab, RightTab::Tiles, "Tiles");
                 ui.selectable_value(&mut self.ui.right_tab, RightTab::History, "History");
             });
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.ui.right_tab {
                 RightTab::Brushes => self.brush_presets(ui),
                 RightTab::Settings => self.brush_settings(ui),
+                RightTab::Tiles => self.tiles_panel(ui),
                 RightTab::History => self.history_panel(ui),
             });
         });
@@ -1658,6 +1684,13 @@ impl App {
                             if doc.state.layers[index].vector.is_some() {
                                 ui.label(RichText::new("shapes").small().weak())
                                     .on_hover_text("A layer of shapes: the Vector tab's tools draw and change them");
+                            }
+                            if doc.state.layers[index].map.is_some() {
+                                ui.label(RichText::new("tiles").small().weak())
+                                    .on_hover_text("A tilemap layer: built from the tiles in the Tiles panel");
+                            }
+                            if doc.state.layers[index].still && doc.state.animated() {
+                                ui.label(RichText::new("still").small().weak()).on_hover_text("The same picture in every frame");
                             }
                             if let Some(mask) = &doc.state.layers[index].mask {
                                 let edited = active && doc.editing_mask();
