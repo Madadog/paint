@@ -1013,6 +1013,115 @@ mod tests {
     use super::*;
     use crate::color::Rgba;
 
+    /// Everything there is to see of an image, in every frame.
+    fn look(d: &Document) -> (Vec<Vec<u8>>, Vec<usize>) {
+        (d.state.flat_frames().iter().map(|f| f.to_rgba8()).collect(), d.state.tilesets.iter().map(|t| t.tiles.len()).collect())
+    }
+
+    /// Frames, layers and maps fit each other.
+    fn check(d: &Document, after: &str) {
+        let s = &d.state;
+        assert!(s.frame < s.frames.len(), "{after}");
+        assert!(s.tags.iter().all(|t| t.from <= t.to && t.to < s.frames.len()), "{after}");
+        for layer in &s.layers {
+            assert!(layer.cels.is_empty() || layer.cels.len() == s.frames.len(), "{after}: {} cels", layer.cels.len());
+            assert_eq!((layer.pixels.width(), layer.pixels.height()), (d.width(), d.height()), "{after}");
+            if let Some(map) = &layer.map {
+                let set = s.tileset(map.tileset).unwrap_or_else(|| panic!("{after}: the map's tiles are gone"));
+                assert_eq!(map.cells.len() as i32, map.cols * map.rows, "{after}");
+                assert!(map.cells.iter().filter_map(|c| c.tile()).all(|t| t < set.tiles.len()), "{after}");
+                let drawn = map.render(set, d.width(), d.height());
+                assert!(drawn.to_rgba8() == layer.pixels.to_rgba8(), "{after}: “{}” does not look like its map", layer.name);
+            }
+        }
+    }
+
+    #[test]
+    fn whatever_is_done_fits_together_and_can_be_undone() {
+        for seed in 0..300u64 {
+            let mut rng = crate::color::Rng::new(seed + 1);
+            let mut random = |n: usize| (rng.next_u64() >> 33) as usize % n.max(1);
+            let mut d = Document::new(1, "any", 24, 16, Some(Rgba::WHITE));
+            d.tile_editing = TileEditing { grow: seed % 3 != 0, mirrored: seed % 2 == 0 };
+            let start = look(&d);
+            let steps = d.undo_depth();
+            let mut done = String::new();
+            for _ in 0..45 {
+                let (frames, layers) = (d.state.frames.len(), d.state.layers.len());
+                let set = d.state.tilesets.get(random(d.state.tilesets.len())).map(|t| (t.id, t.tiles.len()));
+                let (a, b) = (random(frames), random(frames));
+                let range = a.min(b)..=a.max(b);
+                let layer = random(layers);
+                let what = random(30);
+                match what {
+                    0..=7 if d.paintable() => {
+                        d.checkpoint("Paint");
+                        let ink = [Rgba::BLACK, Rgba::rgb(1.0, 0.0, 0.0), Rgba::TRANSPARENT][random(3)].to_px();
+                        let (x, y) = (random(24) as i32, random(16) as i32);
+                        let (w, h) = (1 + random(9) as i32, 1 + random(9) as i32);
+                        for (x, y) in (y..y + h).flat_map(|y| (x..x + w).map(move |x| (x, y))) {
+                            if x < d.width() && y < d.height() {
+                                d.target_mut().put(x, y, ink);
+                            }
+                        }
+                        d.absorb_target();
+                    }
+                    8 if frames < 6 => drop(d.add_frame(true)),
+                    9 if frames < 6 => drop(d.add_frame(false)),
+                    10 => drop(d.delete_frames(range)),
+                    11 => drop(d.move_frames(range, random(frames))),
+                    12 => drop(d.reverse_frames(range)),
+                    13 => drop(d.set_still(layer, random(2) == 0)),
+                    14 => drop(d.link_cels(layer, range)),
+                    15 => drop(d.unlink_cels(layer, range)),
+                    16 => drop(d.copy_cel(layer, a, b)),
+                    17 if layers < 5 => {
+                        let blank = Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: Vec::new() };
+                        d.add_tilemap(Err(blank));
+                    }
+                    18 => drop(d.tiles_from_layer(8, 4)),
+                    19 => {
+                        let count = d.active_map().map_or(0, |(_, set)| set.tiles.len());
+                        if count > 0 {
+                            d.checkpoint("Cells");
+                            let cell = Cell::of(random(count)).flipped(random(2) == 0);
+                            d.set_cells(&[(random(3) as i32, random(2) as i32, cell)]);
+                        }
+                    }
+                    20 => drop(set.map(|(id, n)| d.delete_tile(id, random(n)))),
+                    21 => drop(set.map(|(id, n)| d.turn_tile(id, random(n), |c| c.flipped(false)))),
+                    22 => drop(set.map(|(id, _)| d.drop_unused_tiles(id))),
+                    23 => drop(set.map(|(id, n)| d.move_tile(id, random(n), random(n)))),
+                    24 if layers < 5 => d.duplicate_layer(),
+                    25 => d.merge_down(),
+                    26 => d.delete_layer(),
+                    27 => d.flip_horizontal(),
+                    28 => {
+                        d.add_tag(range);
+                    }
+                    29 => {
+                        d.move_layer(if random(2) == 0 { 1 } else { -1 });
+                    }
+                    _ => {}
+                }
+                d.go_to_frame(random(d.state.frames.len()));
+                d.state.active = random(d.state.layers.len());
+                done = format!(
+                    "seed {seed}, {what} after{}",
+                    done.rsplit_once("after").map_or("", |(_, d)| d).to_owned() + &format!(" {what}")
+                );
+                check(&d, &done);
+            }
+            let end = look(&d);
+            while d.undo_depth() > steps && d.undo() {
+                check(&d, &format!("undoing, {done}"));
+            }
+            assert!(look(&d) == start, "{done}");
+            while d.redo() {}
+            assert!(look(&d) == end, "{done}");
+        }
+    }
+
     #[test]
     fn blocks_of_tiles_turn_as_one() {
         let cells: Vec<Cell> = (0..6).map(Cell::of).collect();

@@ -66,6 +66,8 @@ pub struct TagDialog {
     tag: Tag,
     /// Added for this dialog, so it goes again if that is called off.
     new: bool,
+    /// Put the cursor in the name.
+    focus: bool,
 }
 
 /// Cutting a sheet up into frames.
@@ -167,7 +169,7 @@ impl App {
             FrameCmd::AddTag => {
                 let index = d.add_tag(picked);
                 let (doc, tag) = (d.id, d.state.tags[index].clone());
-                self.dialogs.tag = Some(TagDialog { doc, index, tag, new: true });
+                self.dialogs.tag = Some(TagDialog { doc, index, tag, new: true, focus: true });
                 keep = true;
             }
             FrameCmd::Link | FrameCmd::Unlink => {
@@ -610,7 +612,7 @@ impl App {
         self.cmds.extend(cmds);
         if let Some(index) = tag_clicked {
             let tag = self.docs[di].doc.state.tags[index].clone();
-            self.dialogs.tag = Some(TagDialog { doc: id, index, tag, new: false });
+            self.dialogs.tag = Some(TagDialog { doc: id, index, tag, new: false, focus: true });
         }
     }
 
@@ -697,7 +699,14 @@ impl App {
             ui.add_space(6.0);
             egui::Grid::new("daub-tag-fields").num_columns(2).show(ui, |ui| {
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut t.tag.name).desired_width(170.0));
+                let mut edit = egui::TextEdit::singleline(&mut t.tag.name).desired_width(170.0).show(ui);
+                if std::mem::take(&mut t.focus) {
+                    // The name is there to be typed over.
+                    let end = egui::text::CCursor::new(t.tag.name.chars().count());
+                    edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+                    edit.state.store(ui.ctx(), edit.response.id);
+                    edit.response.request_focus();
+                }
                 ui.end_row();
                 ui.label("Frames");
                 ui.horizontal(|ui| {
