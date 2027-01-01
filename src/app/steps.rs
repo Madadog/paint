@@ -446,7 +446,7 @@ impl App {
                 if window.step == Some(i) {
                     ui.indent(("step", i), |ui| {
                         ui.spacing_mut().slider_width = 150.0;
-                        settings(ui, &mut entry.step, Aids { histograms: None, gradients: &self.ui.gradients });
+                        settings(ui, &mut entry.step, Aids { gradients: &self.ui.gradients, ..Default::default() });
                     });
                 }
             }

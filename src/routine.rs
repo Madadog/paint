@@ -295,7 +295,11 @@ impl Step {
                 if doc.active_layer().adjust.is_none() {
                     return Err("the layer is no adjustment");
                 }
-                doc.set_adjustment(effect.clone());
+                let mut effect = effect.clone();
+                if let Effect::Likeness(like) = &mut effect {
+                    like.from = doc.cast_below();
+                }
+                doc.set_adjustment(effect);
                 Ok(())
             }
             Step::Fill([r, g, b, a]) => {

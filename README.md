@@ -132,7 +132,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 576 tests
+cargo test                       # 582 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -621,11 +621,13 @@ does the last one again with the same settings.
 - **Brightness and contrast**, **Hue and saturation** (Ctrl+`U`), and
   **Levels** (Ctrl+`L`), which shows how the layer's tones are spread and
   lets you set the black point, white point and midtones, and how dark and
-  light the result may get.
+  light the result may get. **Automatic** sets the points to the darkest and
+  the lightest that is there.
 - **Curves** (Ctrl+`M`) — a line from dark to light to pull about: up where the
   image should be lighter, down where darker. Click the line for a point, drag
   it, double-click it to take it out. **All** works on red, green and blue
-  alike, after what each of them has of its own.
+  alike, after what each of them has of its own. **Automatic** stretches each of
+  the three to its whole range, which also takes a tint or a veil away.
 - **Exposure** — more or less light in stops, as if the picture had been taken
   so, with light added to the darks and the middle tones on their own.
 - **Vibrance** — makes weak colours stronger and leaves strong ones much as they
@@ -658,6 +660,11 @@ does the last one again with the same settings.
   layer clipped to a layer painted in plain greys, it is a sheet of tone that
   can be painted and changed at any time; in **Multiply**, its paper lets what
   is below show.
+- **Colours of another picture** — takes over how the colours of another picture
+  lie, its warmth, its contrast, which of them go together: of an open image, a
+  reference image or a file. As much of it as you like, and with its own lights
+  and darks if they are to stay. As an adjustment layer it brings several layers
+  from different places together.
 - **Invert colours** (Ctrl+Shift+`I`), **Desaturate**, **Posterise** and
   **Threshold**.
 - **Gaussian blur**; **Motion blur**, along a line at any angle; **Radial
@@ -1583,7 +1590,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour, black and white and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, photo filters, tints, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer; outlines of a gradient or pattern are left out, and where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same, and screentones are left out. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour, black and white and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, photo filters, tints, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer; outlines of a gradient or pattern are left out, and where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same, and screentones and the colours of another picture are left out. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains and grounds of several kinds, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
@@ -1616,6 +1623,7 @@ src/
   relief.rs        bevels: a slope and the light on it
   document.rs      layers, undo history, damage tracking, image operations
   screentone.rs    tones as dots and lines
+  likeness.rs      the colours of one picture for another
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, what moves them, stroke path smoothing, the
                    engines, presets, sets and their files

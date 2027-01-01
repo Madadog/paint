@@ -14,6 +14,7 @@ mod find;
 mod indexed;
 mod interface;
 mod keep;
+mod likeness;
 mod mend;
 mod overview;
 mod pad;
@@ -222,6 +223,8 @@ pub enum Cmd {
     BrushPaper,
     /// Ask for a picture to fill the picked shapes with.
     PatternFile,
+    /// Of one of the pictures there are, for the active adjustment.
+    TakeColours(usize),
     /// Ask for files of brushes to add.
     ImportBrushes,
     ReadBrushes(Vec<PathBuf>),
@@ -256,6 +259,7 @@ enum FileResult {
     BrushTip(PathBuf),
     BrushPaper(PathBuf),
     Pattern(PathBuf),
+    Likeness(PathBuf),
     Brushes(Vec<PathBuf>),
     ExportBrushes(usize, PathBuf),
     ExportPalette(PathBuf),
@@ -1235,6 +1239,7 @@ impl App {
             FileResult::BrushTip(path) => self.tip_from_file(&path),
             FileResult::BrushPaper(path) => self.paper_from_file(&path),
             FileResult::Pattern(path) => self.pattern_from_file(&path),
+            FileResult::Likeness(path) => self.colours_from_file(&path),
             FileResult::Brushes(paths) => self.cmds.push(Cmd::ReadBrushes(paths)),
             FileResult::ExportBrushes(set, mut path) => {
                 if path.extension().is_none() {
@@ -1389,6 +1394,7 @@ impl App {
                     pollster::block_on(dialog.pick_files()).map(|f| FileResult::StepFiles(f.into_iter().map(one).collect()))
                 }
                 PathPurpose::StepFolder => pollster::block_on(dialog.pick_folder()).map(|f| FileResult::StepFolder(one(f))),
+                PathPurpose::Likeness => pollster::block_on(dialog.pick_file()).map(|f| FileResult::Likeness(one(f))),
                 PathPurpose::Pattern => pollster::block_on(dialog.pick_file()).map(|f| FileResult::Pattern(one(f))),
                 PathPurpose::BrushPaper => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushPaper(one(f))),
                 PathPurpose::BrushTip => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushTip(one(f))),
@@ -2111,6 +2117,7 @@ impl App {
             }
             Cmd::TilemapDialog(of_layer) => self.ask_tile_size(of_layer),
             Cmd::Outline(inside) => self.outline_layer(inside),
+            Cmd::TakeColours(i) => self.take_colours(ctx, i),
             Cmd::PatternFile => self.ask_file(ctx, dialogs::PathPurpose::Pattern),
             Cmd::BrushPaper => self.ask_file(ctx, dialogs::PathPurpose::BrushPaper),
             Cmd::ImportBrushes => self.ask_file(ctx, dialogs::PathPurpose::ImportBrushes),

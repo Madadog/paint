@@ -12,6 +12,7 @@
 use crate::blurs;
 use crate::color::{PX_ZERO, Px, Rgba, hsl_to_rgb, rgb_to_hsl};
 use crate::colorspace::ColorSpace;
+use crate::likeness::Likeness;
 use crate::mixing::{Balance, Inks, Mixer};
 use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::resample::Dense;
@@ -60,6 +61,7 @@ pub enum EffectKind {
     Curves,
     GradientMap,
     Screentone,
+    Likeness,
     Balance,
     Inks,
     Mixer,
@@ -81,7 +83,7 @@ pub enum EffectKind {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 28] = [
+    pub const ALL: [EffectKind; 29] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
@@ -99,6 +101,7 @@ impl EffectKind {
         EffectKind::Threshold,
         EffectKind::GradientMap,
         EffectKind::Screentone,
+        EffectKind::Likeness,
         EffectKind::Blur,
         EffectKind::MotionBlur,
         EffectKind::RadialBlur,
@@ -124,6 +127,7 @@ impl EffectKind {
             EffectKind::Curves => "Curves",
             EffectKind::GradientMap => "Gradient map",
             EffectKind::Screentone => "Screentone",
+            EffectKind::Likeness => "Colours of another picture",
             EffectKind::Balance => "Colour balance",
             EffectKind::Inks => "Selective colour",
             EffectKind::Mixer => "Channel mixer",
@@ -147,7 +151,7 @@ impl EffectKind {
 
     /// The kinds that go colour by colour, and so can be a layer that
     /// adjusts what is below it.
-    pub const ADJUSTMENTS: [EffectKind; 17] = [
+    pub const ADJUSTMENTS: [EffectKind; 18] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
@@ -165,6 +169,7 @@ impl EffectKind {
         EffectKind::Threshold,
         EffectKind::GradientMap,
         EffectKind::Screentone,
+        EffectKind::Likeness,
     ];
 
     /// True if there is anything to set before it is applied.
@@ -184,6 +189,7 @@ impl EffectKind {
             EffectKind::Threshold => Effect::Threshold { level: 0.5 },
             EffectKind::Curves => Effect::Curves(Curves::default()),
             EffectKind::GradientMap => Effect::GradientMap(GradientMap::default()),
+            EffectKind::Likeness => Effect::Likeness(Likeness::default()),
             EffectKind::Screentone => Effect::Screentone(Screentone::default()),
             EffectKind::Balance => Effect::Balance(Balance::default()),
             EffectKind::Inks => Effect::Inks(Inks::default()),
@@ -246,6 +252,8 @@ pub enum Effect {
     GradientMap(GradientMap),
     /// Tones as dots or lines.
     Screentone(Screentone),
+    /// The colours of one picture for another.
+    Likeness(Likeness),
     /// Red against cyan and so on, for dark and light by themselves.
     Balance(Balance),
     /// Ink for some colours and not for others.
@@ -343,6 +351,7 @@ impl Effect {
             Effect::Curves(_) => EffectKind::Curves,
             Effect::GradientMap(_) => EffectKind::GradientMap,
             Effect::Screentone(_) => EffectKind::Screentone,
+            Effect::Likeness(_) => EffectKind::Likeness,
             Effect::Balance(_) => EffectKind::Balance,
             Effect::Inks(_) => EffectKind::Inks,
             Effect::Mixer(_) => EffectKind::Mixer,
@@ -402,6 +411,7 @@ impl Effect {
             Effect::Threshold { level } => Box::new(move |rgb| [if luma(rgb) >= level { 1.0 } else { 0.0 }; 3]),
             Effect::Curves(ref curves) => Box::new(curves.recolour()),
             Effect::GradientMap(ref map) => Box::new(map.recolour(space)),
+            Effect::Likeness(ref like) => Box::new(like.recolour(space.is_linear())),
             Effect::Balance(balance) => Box::new(move |rgb| balance.of(rgb)),
             Effect::Inks(inks) => Box::new(move |rgb| inks.of(rgb)),
             Effect::Mixer(mixer) => Box::new(move |rgb| mixer.of(rgb)),
@@ -757,6 +767,24 @@ fn keep_alpha(old: &TileLayer, mut new: TileLayer) -> TileLayer {
         new.set_tile(tx, ty, tile.map(Arc::from));
     }
     new
+}
+
+/// Where the darkest and the lightest of it are, by a histogram: but for a
+/// thousandth at either end, which may be specks. All of it if there is
+/// next to nothing between.
+pub fn ends(bins: &[f32]) -> [f32; 2] {
+    let few = bins.iter().sum::<f32>() * 0.001;
+    let past = |bins: &mut dyn Iterator<Item = &f32>| {
+        let mut so_far = 0.0;
+        bins.take_while(|b| {
+            so_far += **b;
+            so_far <= few
+        })
+        .count()
+    };
+    let last = bins.len().saturating_sub(1);
+    let (dark, light) = (past(&mut bins.iter()), last.saturating_sub(past(&mut bins.iter().rev())));
+    if light < dark + 4 { [0.0, 1.0] } else { [dark as f32 / last as f32, light as f32 / last as f32] }
 }
 
 /// How much of a layer is at each of 256 brightnesses, and then at each
@@ -1133,5 +1161,18 @@ mod tests {
         let back = Effect::Offset { across: 0.5, down: 0.5 }.apply(&out, &ColorSpace::srgb(), None);
         assert_eq!(back.content_bounds(), layer.content_bounds());
         assert_eq!(back.get(90, 60), layer.get(90, 60));
+    }
+
+    #[test]
+    fn the_ends_of_a_picture_leave_out_specks() {
+        let mut bins = vec![0.0; 256];
+        bins[51..=204].fill(1.0);
+        assert_eq!(ends(&bins), [0.2, 0.8]);
+        (bins[0], bins[255]) = (0.1, 0.1);
+        assert_eq!(ends(&bins), [0.2, 0.8]);
+        bins.fill(0.0);
+        assert_eq!(ends(&bins), [0.0, 1.0]);
+        bins[90] = 1.0;
+        assert_eq!(ends(&bins), [0.0, 1.0]);
     }
 }

@@ -1453,6 +1453,7 @@ impl App {
         let mut cmds = Vec::new();
         let keys = self.keymap.labels();
         let shortcut = |a: Action| keys.get(&a).map_or("", String::as_str);
+        let pictures: Vec<String> = self.pictures().into_iter().map(|(_, name)| name).collect();
         let doc = &mut self.docs[di].doc;
         let key = doc.id.wrapping_mul(1000).wrapping_add(doc.state.active as u64);
         let row = LayerRow::of(doc);
@@ -1579,7 +1580,8 @@ impl App {
         });
         ui.separator();
 
-        let aids = super::dialogs::Aids { gradients: &self.ui.gradients, ..Default::default() };
+        let picked = std::cell::Cell::new(None);
+        let aids = super::dialogs::Aids { histograms: None, gradients: &self.ui.gradients, pictures: Some((&pictures, &picked)) };
         // Below the list, which so stays where it is as rows are picked.
         if let Some(mut effect) = doc.active_layer().adjust.clone().filter(|e| e.kind().has_options() && !row.several) {
             egui::Panel::bottom("specks-adjust").show_separator_line(true).resizable(false).show(ui, |ui| {
@@ -1591,6 +1593,9 @@ impl App {
                 ui.add_space(2.0);
             });
             doc.set_adjustment(effect);
+            if let Some(i) = picked.get() {
+                cmds.push(Cmd::TakeColours(i));
+            }
         }
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

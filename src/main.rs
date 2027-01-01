@@ -39,6 +39,7 @@ mod kept;
 mod keymap;
 mod krita;
 mod layers;
+mod likeness;
 mod lineup;
 mod looks;
 mod mend;

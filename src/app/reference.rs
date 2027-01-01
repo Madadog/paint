@@ -6,6 +6,7 @@ use crate::color::Rgba;
 use crate::composite::flatten_to_layer;
 use crate::document::Document;
 use crate::io;
+use crate::tiles::TileLayer;
 use eframe::egui::{self, Color32, Rect, Sense, Vec2, pos2, vec2};
 use std::path::PathBuf;
 
@@ -27,6 +28,16 @@ pub struct Reference {
     centre: Vec2,
     mirror: bool,
     grey: bool,
+}
+
+impl Reference {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) fn layer(&self) -> TileLayer {
+        TileLayer::from_rgba8(self.pixels.width() as i32, self.pixels.height() as i32, &self.pixels)
+    }
 }
 
 impl App {

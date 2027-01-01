@@ -629,11 +629,10 @@ mod tests {
         let back = there_and_back(&greys, &wide);
         assert!(!back.near && apart(&greys, &back.effect, &wide) < 1e-3);
         // Nothing is left out but what is no adjustment, or none that there is there.
-        assert!(
-            EffectKind::ALL
-                .iter()
-                .all(|k| { *k == EffectKind::Screentone || write(&k.start(), &wide).is_some() == EffectKind::ADJUSTMENTS.contains(k) })
-        );
+        assert!(EffectKind::ALL.iter().all(|k| {
+            matches!(k, EffectKind::Screentone | EffectKind::Likeness)
+                || write(&k.start(), &wide).is_some() == EffectKind::ADJUSTMENTS.contains(k)
+        }));
     }
 
     fn numbers(v: &[i16]) -> Vec<u8> {

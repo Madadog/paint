@@ -14,6 +14,7 @@ use crate::filename;
 use crate::filters::{self, Effect};
 use crate::gradient::{Fade, MAX_STOPS, Mix, Stop, Stops};
 use crate::keymap::{self, Action};
+use crate::likeness::{Cast, Likeness};
 use crate::mixing::{Balance, Inks, Mixer};
 use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::pixel::{self, Reduce};
@@ -26,6 +27,7 @@ use crate::tablet::PenButtonAction;
 use crate::tiles::TileLayer;
 use crate::tones::{Curves, GradientMap};
 use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, Vec2, pos2, vec2};
+use std::cell::Cell;
 use std::path::PathBuf;
 
 const MAX_SIDE: i32 = 16384;
@@ -267,10 +269,14 @@ pub struct EffectDialog {
 
 impl EffectDialog {
     /// For the picture a document is editing; none if it has none.
-    pub fn new(doc: &Document, effect: Effect) -> Option<Self> {
+    pub fn new(doc: &Document, mut effect: Effect) -> Option<Self> {
         let target = doc.active_target();
         let original = doc.picture(target)?.clone();
         let source = doc.effect_source(target)?;
+        if let Effect::Likeness(like) = &mut effect {
+            let space = &doc.state.space;
+            like.from = Cast::of(&source, doc.selection().map(|s| &**s), space, space);
+        }
         let histograms = matches!(effect, Effect::Levels { .. } | Effect::Curves(_)).then(|| filters::histograms(&source));
         Some(Self {
             doc: doc.id,
@@ -284,6 +290,21 @@ impl EffectDialog {
             cost: 0.0,
             histograms,
         })
+    }
+
+    pub(super) fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    pub(super) fn effect_mut(&mut self) -> &mut Effect {
+        &mut self.effect
+    }
+
+    /// The image as it was before, if it is the one being worked on.
+    pub(super) fn without(&self, doc: &Document) -> Option<Document> {
+        let mut doc = (doc.id == self.doc).then(|| doc.snapshot())?;
+        *doc.picture_mut(self.target)? = self.original.clone();
+        Some(doc)
     }
 }
 
@@ -324,6 +345,9 @@ pub(super) struct Aids<'a> {
     pub histograms: Option<&'a [Vec<f32>; 4]>,
     /// The saved gradients, to pick one from.
     pub gradients: &'a [Stops],
+    /// The names of the pictures there are to take colours from, and where to
+    /// say which it is to be: one past the last for one in a file.
+    pub pictures: Option<(&'a [String], &'a Cell<Option<usize>>)>,
 }
 
 fn bars(painter: &egui::Painter, rect: egui::Rect, bins: &[f32], colour: Color32) {
@@ -375,6 +399,14 @@ fn curves_controls(ui: &mut egui::Ui, curves: &mut Curves, aids: Aids) {
     ui.horizontal(|ui| {
         if ui.add_enabled(!curves.channel(at).is_plain(), egui::Button::new("Straighten")).clicked() {
             curves.set_channel(at, Curve::default());
+        }
+        if let Some(bins) = aids.histograms
+            && ui.button("Automatic").on_hover_text("Each colour from its darkest to its lightest, which also takes a tint away").clicked()
+        {
+            for (i, bins) in bins.iter().enumerate().skip(1) {
+                let [dark, light] = filters::ends(bins);
+                curves.set_channel(i, Curve::new(vec![[dark, 0.0], [light, 1.0]]));
+            }
         }
         ui.label(RichText::new("Click for a point, double-click it away.").weak().small());
     });
@@ -464,6 +496,34 @@ fn one_of<const N: usize>(ui: &mut egui::Ui, salt: &str, names: [&str; N], used:
     });
     ui.data_mut(|d| d.insert_temp(id, at));
     at
+}
+
+fn likeness_controls(ui: &mut egui::Ui, like: &mut Likeness, aids: Aids) {
+    let name = if like.to.is_none() { "Pick a picture" } else { &like.like };
+    match aids.pictures {
+        Some((names, picked)) => {
+            ui.horizontal(|ui| {
+                ui.label("Like");
+                egui::ComboBox::from_id_salt("specks-likeness").selected_text(name).width(170.0).truncate().show_ui(ui, |ui| {
+                    for (i, name) in names.iter().enumerate() {
+                        if ui.selectable_label(false, name).clicked() {
+                            picked.set(Some(i));
+                        }
+                    }
+                    if ui.selectable_label(false, "From a file…").clicked() {
+                        picked.set(Some(names.len()));
+                    }
+                });
+            });
+        }
+        None => {
+            ui.label(format!("Like {name}"));
+        }
+    }
+    ui.add_enabled_ui(like.to.is_some(), |ui| {
+        percent(ui, &mut like.strength, 1.0, "Strength");
+        ui.checkbox(&mut like.keep_light, "Keep its lights and darks").on_hover_text("Only the colours change, not how light anything is");
+    });
 }
 
 fn balance_controls(ui: &mut egui::Ui, balance: &mut Balance) {
@@ -661,6 +721,13 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids
                     painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], egui::Stroke::new(1.0, colour));
                 }
             }
+            if let Some([_, red, green, blue]) = aids.histograms
+                && ui.button("Automatic").on_hover_text("From the darkest to the lightest that is there").clicked()
+            {
+                let ends = [red, green, blue].map(|bins| filters::ends(bins));
+                *black = ends.iter().map(|e| e[0]).fold(1.0, f32::min);
+                *white = ends.iter().map(|e| e[1]).fold(0.0, f32::max);
+            }
             level(ui, black, "Black point");
             level(ui, white, "White point");
             ui.add(Slider::new(gamma, 0.1..=10.0).logarithmic(true).text("Midtones").max_decimals(2));
@@ -678,6 +745,7 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids
         Effect::Curves(curves) => curves_controls(ui, curves, aids),
         Effect::GradientMap(map) => map_controls(ui, map, aids),
         Effect::Screentone(tone) => screentone_controls(ui, tone),
+        Effect::Likeness(like) => likeness_controls(ui, like, aids),
         Effect::Balance(balance) => balance_controls(ui, balance),
         Effect::Inks(inks) => inks_controls(ui, inks),
         Effect::Mixer(mixer) => mixer_controls(ui, mixer),
@@ -826,6 +894,8 @@ pub enum PathPurpose {
     /// And one for the paper under a brush.
     BrushPaper,
     Pattern,
+    /// A picture to take the colours of.
+    Likeness,
     ImportBrushes,
     /// Which of the sets.
     ExportBrushes(usize),
@@ -866,6 +936,7 @@ impl PathPurpose {
             PathPurpose::BrushTip => "Brush Tip from a Picture",
             PathPurpose::BrushPaper => "Brush Paper from a Picture",
             PathPurpose::Pattern => "Picture to Fill With",
+            PathPurpose::Likeness => "Picture With the Colours Wanted",
             PathPurpose::ImportBrushes => "Import Brushes",
             PathPurpose::ExportBrushes(_) => "Export Brushes",
         }
@@ -1386,6 +1457,8 @@ impl App {
     fn effect_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.effect.take() else { return };
         let Some(di) = self.doc_index(d.doc).filter(|&di| self.docs[di].doc.picture(d.target).is_some()) else { return };
+        let names: Vec<String> = self.pictures().into_iter().map(|(_, name)| name).collect();
+        let picked = Cell::new(None);
         let mut result = None;
         // Closing the program takes precedence: the layer goes back as it was.
         if self.pending_close.is_some() {
@@ -1395,22 +1468,37 @@ impl App {
             // what there is to look at.
             let id = egui::Id::unique("specks-effect");
             let area = egui::Modal::default_area(id).anchor(egui::Align2::RIGHT_TOP, vec2(-8.0, 62.0));
+            let waits = self.dialogs.path.is_some();
             egui::Modal::new(id).area(area).backdrop_color(Color32::TRANSPARENT).show(ctx, |ui| {
                 ui.set_width(276.0);
-                ui.heading(d.effect.name());
-                ui.add_space(4.0);
-                ui.spacing_mut().slider_width = 150.0;
-                let aids = Aids { histograms: d.histograms.as_ref(), gradients: &self.ui.gradients };
-                effect_controls(ui, &mut d.effect, aids);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut d.preview, "Preview");
-                    if ui.button("Reset").clicked() {
-                        d.effect = d.effect.kind().start();
+                ui.add_enabled_ui(!waits, |ui| {
+                    ui.heading(d.effect.name());
+                    ui.add_space(4.0);
+                    ui.spacing_mut().slider_width = 150.0;
+                    let aids = Aids { histograms: d.histograms.as_ref(), gradients: &self.ui.gradients, pictures: Some((&names, &picked)) };
+                    effect_controls(ui, &mut d.effect, aids);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut d.preview, "Preview");
+                        if ui.button("Reset").clicked() {
+                            let was = d.effect.clone();
+                            d.effect = d.effect.kind().start();
+                            if let (Effect::Likeness(like), Effect::Likeness(was)) = (&mut d.effect, was) {
+                                like.from = was.from;
+                            }
+                        }
+                    });
+                    // The keys are for the dialog in front, if there is one.
+                    if !waits {
+                        result = confirm_row(ui, "Apply");
                     }
                 });
-                result = confirm_row(ui, "Apply");
             });
+        }
+        if let Some(i) = picked.get() {
+            self.dialogs.effect = Some(d);
+            self.take_colours(ctx, i);
+            return;
         }
         if let Effect::Clouds { colours, .. } = &mut d.effect {
             // Always the two in hand, also when it starts anew.
@@ -1852,6 +1940,7 @@ impl App {
                 PathPurpose::ImportSteps => "A file of steps saved from here (.specksteps).",
                 PathPurpose::Reference => "A picture to keep in view while painting.",
                 PathPurpose::BrushTip => "Dark shapes on light paper, a picture with clear parts, or a GIMP brush (.gbr, .gih).",
+                PathPurpose::Likeness => "How its colours lie is looked at; the picture itself is not kept.",
                 PathPurpose::Pattern => "It repeats, side by side. A GIMP pattern (.pat) will do too.",
                 PathPurpose::BrushPaper => "Light is high and dark is low. A GIMP pattern (.pat) will do too.",
                 PathPurpose::ImportBrushes => "Krita (.bundle, .kpp), Photoshop (.abr), GIMP (.gbr, .gih), or a set saved from here.",
@@ -1887,6 +1976,7 @@ impl App {
                     PathPurpose::Reference => super::FileResult::References(vec![path]),
                     PathPurpose::BrushTip => super::FileResult::BrushTip(path),
                     PathPurpose::Pattern => super::FileResult::Pattern(path),
+                    PathPurpose::Likeness => super::FileResult::Likeness(path),
                     PathPurpose::BrushPaper => super::FileResult::BrushPaper(path),
                     PathPurpose::ImportBrushes => super::FileResult::Brushes(vec![path]),
                     PathPurpose::ExportBrushes(set) => super::FileResult::ExportBrushes(set, path),

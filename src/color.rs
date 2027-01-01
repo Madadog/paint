@@ -219,6 +219,14 @@ pub const OKLCH_CHROMA_MAX: f32 = 0.33;
 /// `0.0..=1.0`, chroma from 0 to about 0.32, hue in turns (`0.0..1.0`).
 /// Equal steps look about equally large, which HSV and HSL cannot claim.
 pub fn rgb_to_oklch(rgb: [f32; 3]) -> [f32; 3] {
+    let [lightness, a, b] = rgb_to_oklab(rgb);
+    let chroma = a.hypot(b);
+    let hue = if chroma < 1e-4 { 0.0 } else { (b.atan2(a) / std::f32::consts::TAU).rem_euclid(1.0) };
+    [lightness, chroma, hue]
+}
+
+/// sRGB to OKLab: lightness, green to red, and blue to yellow.
+pub fn rgb_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = rgb.map(srgb_to_linear);
     let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
@@ -226,16 +234,22 @@ pub fn rgb_to_oklch(rgb: [f32; 3]) -> [f32; 3] {
     let lightness = 0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s;
     let a = 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s;
     let b = 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s;
-    let chroma = a.hypot(b);
-    let hue = if chroma < 1e-4 { 0.0 } else { (b.atan2(a) / std::f32::consts::TAU).rem_euclid(1.0) };
-    [lightness, chroma, hue]
+    [lightness, a, b]
+}
+
+/// And back. What sRGB cannot show is cut off.
+pub fn oklab_to_rgb(lab: [f32; 3]) -> [f32; 3] {
+    oklab_to_linear(lab).map(|v| linear_to_srgb(v.clamp(0.0, 1.0)))
 }
 
 /// Linear-light sRGB for an OKLCH colour; outside `0.0..=1.0` where the
 /// colour cannot be shown.
 fn oklch_to_linear([lightness, chroma, hue]: [f32; 3]) -> [f32; 3] {
     let (sin, cos) = (hue * std::f32::consts::TAU).sin_cos();
-    let (a, b) = (chroma * cos, chroma * sin);
+    oklab_to_linear([lightness, chroma * cos, chroma * sin])
+}
+
+fn oklab_to_linear([lightness, a, b]: [f32; 3]) -> [f32; 3] {
     let l = (lightness + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
     let m = (lightness - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
     let s = (lightness - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);

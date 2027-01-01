@@ -1069,7 +1069,7 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
     for layer in &st.layers {
         if let Some(effect) = &layer.adjust
             && let Some(what) = match psd_adjust::write(effect, &st.space) {
-                None => Some("screentone layers, which no such file has words for, went empty"),
+                None => Some("adjustments that no such file has words for went empty: screentones, and the colours of another picture"),
                 Some((.., false)) => Some("gradient maps lost what was see-through in them"),
                 _ => None,
             }

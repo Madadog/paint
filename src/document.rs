@@ -15,6 +15,7 @@ use crate::filters::{Effect, place_in};
 use crate::indexed::Indexed;
 use crate::kept::Kept;
 use crate::layers::Picks;
+use crate::likeness::Cast;
 use crate::looks::{self, Style};
 use crate::resample::{self, Filter};
 use crate::rulers::Ruler;
@@ -477,6 +478,11 @@ pub struct Document {
     pub(crate) picks: Picks,
     next_stroke: u64,
     coalesce: Option<(u64, Instant)>,
+}
+
+/// What a mask lets show, as a selection.
+fn covered(mask: &TileLayer) -> Selection {
+    Selection::from_fn(mask.width(), mask.height(), mask.bounds(), |x, y| (mask_cover(mask.get(x, y)) * 255.0 + 0.5) as u8)
 }
 
 impl Document {
@@ -1183,6 +1189,7 @@ impl Document {
         let taken = self.state.layers.iter().any(|l| l.name == name);
         let mut layer = self.fresh_layer(if taken { self.free_name(name) } else { name.to_owned() });
         layer.adjust = Some(effect);
+        let sets = matches!(&layer.adjust, Some(Effect::Likeness(like)) if like.to.is_some());
         if let Some(sel) = &self.state.selection {
             let mut pixels = TileLayer::new(self.state.width, self.state.height);
             pixels.fill(Rgba::BLACK.to_px());
@@ -1190,7 +1197,30 @@ impl Document {
             layer.mask = Some(LayerMask { pixels, on: true });
         }
         self.insert_layer(layer);
+        if sets {
+            let below = self.cast_below();
+            if let Some(Effect::Likeness(like)) = &mut self.active_layer_mut().adjust {
+                like.from = below;
+            }
+        }
         self.damage_all();
+    }
+
+    /// How the colours lie that the active adjustment is there to change.
+    pub fn cast_below(&self) -> Option<Cast> {
+        let mut state = self.state.clone();
+        let (at, mask) = (state.active, state.layers[state.active].mask.clone());
+        let mut depth = state.layers[at].depth;
+        state.layers[at].visible = false;
+        for layer in &mut state.layers[at + 1..] {
+            // The groups it is in stay, as does nothing else above.
+            let holds = layer.depth < depth;
+            depth = depth.min(layer.depth);
+            layer.visible &= holds;
+        }
+        let picture = composite::flatten_to_layer(Source { state: &state, overlay: None });
+        let sel = mask.filter(|m| m.on).map(|m| covered(&m.pixels));
+        Cast::of(&picture, sel.as_ref(), &state.space, &state.space)
     }
 
     /// Set the active adjustment differently. Calls in quick succession are
@@ -1651,10 +1681,7 @@ impl Document {
     /// Select what the active layer's mask lets show.
     pub fn select_mask(&mut self) -> bool {
         let Some(mask) = &self.active_layer().mask else { return false };
-        let pixels = &mask.pixels;
-        let area = Selection::from_fn(self.state.width, self.state.height, self.bounds(), |x, y| {
-            (mask_cover(pixels.get(x, y)) * 255.0 + 0.5) as u8
-        });
+        let area = covered(&mask.pixels);
         self.set_selection(Some(area), "Select from mask")
     }
 
@@ -1792,6 +1819,11 @@ impl Document {
         }
         let target = self.active_target();
         let Some(source) = self.effect_source(target) else { return false };
+        let mut effect = effect.clone();
+        if let Effect::Likeness(like) = &mut effect {
+            // It goes by what is there, which may not be what was there.
+            like.from = Cast::of(&source, self.state.selection.as_deref(), &self.state.space, &self.state.space);
+        }
         let pixels = effect.apply_for(&source, &self.state.space, self.state.selection.as_deref(), self.target_lock());
         self.replace_pixels_of(target, effect.name(), pixels)
     }
