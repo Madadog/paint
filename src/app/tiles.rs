@@ -994,6 +994,7 @@ impl App {
                     TilesFor::NewLayer => {
                         d.add_tilemap(Err(Tileset::empty(w, h, grid)));
                     }
+                    TilesFor::ActiveLayer if d.locked() => self.notify(super::LOCKED),
                     TilesFor::ActiveLayer => {
                         d.tiles_from_layer(w, h, grid);
                     }

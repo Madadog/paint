@@ -157,13 +157,13 @@ pub(super) fn path_at(d: &Document, at: Vec2, slack: f32) -> Option<(usize, Alon
     on_shown_shapes(d, |vector| vector.path_near(at, slack).map(|(path, offset)| Along { path, offset }))
 }
 
-/// Look for something on the layers of shapes that show: on the active
-/// one first, then from the top down.
+/// Look for something on the layers of shapes that show and are not
+/// locked: on the active one first, then from the top down.
 fn on_shown_shapes<T>(d: &Document, find: impl Fn(&Vector) -> Option<T>) -> Option<(usize, T)> {
     let layers = &d.state.layers;
     let on = |index: usize| {
         let vector = layers[index].vector.as_ref()?;
-        if !d.state.shown(index) {
+        if !d.state.shown(index) || d.state.locked_at(index) {
             return None;
         }
         Some((index, find(vector)?))

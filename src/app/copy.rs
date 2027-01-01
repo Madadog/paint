@@ -174,6 +174,10 @@ impl CopyDialog {
                 ui.spinner();
             }
         });
+        let over = self.what.most.filter(|most| self.what.format == Format::Jpeg && shown.copy.bytes.len() > *most as usize * 1000);
+        if let Some(most) = over {
+            ui.label(RichText::new(format!("No quality brings it under {most} kB: make it smaller")).color(ui.visuals().warn_fg_color));
+        }
         if shown.before.is_some() {
             ui.checkbox(&mut self.before, "As it was").on_hover_text("Before the format had its way with it, to compare");
         }

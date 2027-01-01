@@ -1203,7 +1203,7 @@ impl Document {
     pub fn bake_style(&mut self) -> bool {
         let row = self.state.active.min(self.state.layers.len() - 1);
         let layer = &self.state.layers[row];
-        if layer.style.is_none() || !layer.has_paint() {
+        if layer.style.is_none() || !layer.has_paint() || self.locked() {
             return false;
         }
         self.checkpoint("Layer effects to paint");

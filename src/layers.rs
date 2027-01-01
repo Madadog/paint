@@ -518,4 +518,31 @@ mod tests {
         d.pick(inside);
         assert!(d.locked() && !d.active_layer().locked && !d.paintable());
     }
+
+    #[test]
+    fn nothing_gets_at_what_is_locked() {
+        use crate::filters::Effect;
+        use crate::routine::{Plain, Step};
+        let mut d = Document::new(1, "t", 30, 30, Some(crate::color::Rgba::WHITE));
+        d.add_layer();
+        d.set_selection(Some(crate::selection::Selection::from_rect(30, 30, crate::tiles::IRect::new(5, 5, 20, 20))), "Select");
+        d.fill_layer(crate::color::Rgba::BLACK);
+        let looks = vec![crate::looks::Look::new(crate::looks::LookKind::Shadow)];
+        d.set_style(crate::looks::Style { looks, ..Default::default() });
+        d.add_mask();
+        d.edit_mask = false;
+        d.toggle_lock();
+        let (rows, steps) = (d.state.layers.len(), d.steps_taken());
+        assert!(d.cut().is_none() && !d.bake_style() && !d.apply_mask() && !d.rasterise_layer());
+        assert!(!d.tiles_from_layer(8, 8, None) && !d.reduce_colours(&[crate::color::Rgba::WHITE], Default::default(), false));
+        let plain = [Plain::DeleteLayer, Plain::MergeDown, Plain::Rasterise, Plain::ApplyMask, Plain::Clear].map(Step::Plain);
+        for step in plain.into_iter().chain([Step::Fill([1.0; 4]), Step::Effect(Effect::Invert)]) {
+            assert_eq!(step.play(&mut d), Err("the layer is locked"), "{}", step.name());
+        }
+        assert_eq!((d.state.layers.len(), d.steps_taken()), (rows, steps));
+        // Nor does the layer above go into it.
+        d.add_layer();
+        d.merge_down();
+        assert_eq!(d.state.layers.len(), rows + 1);
+    }
 }

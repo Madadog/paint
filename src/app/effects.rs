@@ -121,7 +121,10 @@ impl App {
                 style = Style::default();
             }
             let text = "Make them part of the layer's paint, where they no longer follow it";
-            bake = ui.add_enabled(has && paint && !doc.several(), egui::Button::new("To Paint")).on_hover_text(text).clicked();
+            bake = ui
+                .add_enabled(has && paint && !doc.several() && !doc.locked(), egui::Button::new("To Paint"))
+                .on_hover_text(text)
+                .clicked();
         });
         if doc.active_layer().style.as_deref().map_or_else(|| !style.is_nothing(), |s| *s != style) {
             doc.set_style(style);

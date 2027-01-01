@@ -203,11 +203,17 @@ impl Step {
         const NO_PAINT: &str = "the layer has no paint of its own";
         const NO_MASK: &str = "the layer has no mask";
         const NONE: &str = "nothing is selected";
+        const LOCKED: &str = "the layer is locked";
         doc.paint_selection(false);
         let could = |done: bool, why: &'static str| if done { Ok(()) } else { Err(why) };
         let paints = matches!(self, Step::Effect(_) | Step::Fill(_) | Step::Plain(Plain::Clear));
         if paints && !doc.paintable() {
-            return Err(NO_PAINT);
+            return Err(if doc.locked() { LOCKED } else { NO_PAINT });
+        }
+        let changes = matches!(self, Step::Mend { .. } | Step::SetAdjust(_))
+            || matches!(self, Step::Plain(Plain::DeleteLayer | Plain::MergeDown | Plain::Rasterise | Plain::ApplyMask));
+        if changes && doc.picks_locked() {
+            return Err(LOCKED);
         }
         match self {
             Step::Plain(plain) => {

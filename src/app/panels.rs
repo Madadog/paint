@@ -1549,7 +1549,7 @@ impl App {
         if let Some(mut effect) = doc.active_layer().adjust.clone().filter(|e| e.kind().has_options() && !row.several) {
             egui::Panel::bottom("specks-adjust").show_separator_line(true).resizable(false).show(ui, |ui| {
                 ui.add_space(4.0);
-                ui.add_enabled_ui(!busy, |ui| {
+                ui.add_enabled_ui(!busy && !doc.locked(), |ui| {
                     ui.spacing_mut().slider_width = 98.0;
                     super::dialogs::effect_controls(ui, &mut effect, aids);
                 });

@@ -858,7 +858,7 @@ impl Document {
     /// looks stay as they are.
     pub fn tiles_from_layer(&mut self, w: i32, h: i32, grid: Option<Grid>) -> bool {
         let layer = self.active_layer();
-        if !layer.has_paint() || layer.map.is_some() {
+        if !layer.has_paint() || layer.map.is_some() || self.locked() {
             return false;
         }
         self.checkpoint("Make tilemap from layer");
