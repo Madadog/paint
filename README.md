@@ -137,7 +137,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 595 tests
+cargo test                       # 596 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -342,6 +342,12 @@ holds that has no counterpart is listed after the import.
 frame round what its own window shows: press in it to go there, turn the wheel
 over it to come closer. It can show the image mirrored or in greys all the while,
 which is how faults in a drawing and in its lights and darks come to notice.
+
+**Window ▸ Histogram** shows how much of the image, or of the layer's own paint, is
+how light, or how red, green and blue, and follows along as you work. Only what
+is selected counts, if anything is. Point at a level for how much there is of it;
+below stand how much has run into either end, where nothing is left to tell
+darks or lights apart.
 
 **View ▸ See Images** shows the images themselves another way: **In greys**, or as
 people see them who are red-blind, green-blind or blue-blind. Nothing in the
@@ -848,7 +854,8 @@ adds empty canvas there.
 wall, a screen. Put the four rings on its corners; the lines between them should
 run along what is on it. How wide and high it really is follows from how it
 recedes, if the picture has not been cropped before; or pick a shape for it, such as
-A4, or type a size. Shapes, text and tilemaps in the image become paint.
+A4, or type a size. Shapes, text and tilemaps in the image become paint. While a corner is
+dragged, what is round it shows large beside it.
 
 Otherwise every layer, mask and frame is cropped, and shapes and text stay what they are. A
 tilemap becomes paint if the frame is turned. In pixel mode pixels stay whole.
@@ -1672,8 +1679,7 @@ src/
   likeness.rs      the colours of one picture for another
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, what moves them, stroke path smoothing, help
-                   for the hand, the
-                   engines, presets, sets and their files
+                   for the hand, the engines, presets, sets and their files
   curve.rs         curves through points, for brushes and adjustments
   krita.rs         reading Krita's brushes
   abr.rs           reading Photoshop's
@@ -1688,6 +1694,7 @@ src/
   anim.rs          frames, what each layer has in them, tags
   sound.rs         sounds on the timeline: reading, mixing and playing them
   tilemap.rs       tilesets and maps, and keeping them in step with the paint
+  tally.rs         how much of a picture is how light, for the histogram
   terrain.rs       tiles that choose themselves to join up
   ground.rs        tiles in which several kinds of ground meet
   gradient.rs      gradient fills

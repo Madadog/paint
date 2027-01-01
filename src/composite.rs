@@ -283,6 +283,10 @@ fn lay_with(
 }
 
 /// Flatten one 64×64 cell of the document. Returns false if it is empty.
+pub fn flat_tile(src: &Work<'_>, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA]) -> bool {
+    composite_cell(src, tx, ty, acc)
+}
+
 fn composite_cell(src: &Work<'_>, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA]) -> bool {
     acc.fill(PF_ZERO);
     composite_rows(src, 0, src.state.layers.len(), 0, tx, ty, acc, false, false)

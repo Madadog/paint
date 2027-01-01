@@ -219,6 +219,7 @@ pub enum Action {
     ScreenColors,
     SeeGreys,
     Overview,
+    Histogram,
     Harmony,
     ProofColors,
     ProofSetup,
@@ -364,6 +365,7 @@ impl Action {
             ScreenColors,
             SeeGreys,
             Overview,
+            Histogram,
             Harmony,
             ProofColors,
             ProofSetup,
@@ -532,6 +534,7 @@ impl Action {
             ScreenColors => "view.screen_colours",
             SeeGreys => "view.in_greys",
             Overview => "window.overview",
+            Histogram => "window.histogram",
             Harmony => "window.colours_together",
             ProofColors => "view.proof_colours",
             ProofSetup => "view.proof_setup",
@@ -705,6 +708,7 @@ impl Action {
             ScreenColors => "Screen colours",
             SeeGreys => "See images in greys",
             Overview => "Overview of the image",
+            Histogram => "Histogram of the image",
             Harmony => "Colours that go together",
             ProofColors => "Proof colours on or off",
             ProofSetup => "Proof setup",
@@ -880,7 +884,7 @@ impl Action {
             New | Open | Quit | Paste | SwapColors | DefaultColors | Shortcuts | TabletSettings | FileNames | Interface | ScreenColors
         ) || matches!(
             self,
-            ProofSetup | SeeGreys | Overview | Harmony | MixingPad | ReferenceOpen | TogglePanels | PixelMode | About | Tool(_)
+            ProofSetup | SeeGreys | Overview | Histogram | Harmony | MixingPad | ReferenceOpen | TogglePanels | PixelMode | About | Tool(_)
         )
     }
 }

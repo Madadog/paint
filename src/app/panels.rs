@@ -702,6 +702,9 @@ impl App {
                     if item(ui, true, "Overview", key(Action::Overview)) {
                         self.dialogs.overview.open = true;
                     }
+                    if item(ui, true, "Histogram", key(Action::Histogram)) {
+                        self.dialogs.histogram.open = true;
+                    }
                     if item(ui, true, "Colours That Go Together", key(Action::Harmony)) {
                         self.dialogs.harmony.open = true;
                     }

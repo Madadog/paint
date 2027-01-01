@@ -12,6 +12,7 @@ mod dialogs;
 mod effects;
 mod find;
 mod harmony;
+mod histogram;
 mod indexed;
 mod interface;
 mod keep;
@@ -2623,6 +2624,10 @@ impl App {
             }
             Action::Harmony => {
                 self.dialogs.harmony.open = !self.dialogs.harmony.open;
+                return;
+            }
+            Action::Histogram => {
+                self.dialogs.histogram.open = !self.dialogs.histogram.open;
                 return;
             }
             Action::Overview => {

@@ -9,8 +9,9 @@ use crate::crop::{Frame, Quad, flat_size, off_straight, sound, true_ratio};
 use crate::document::DocId;
 use crate::resample::Projection;
 use crate::tools::Tool;
-use crate::view::{ViewTransform, paint_outline};
+use crate::view::{CanvasStyle, View, ViewTransform, paint_canvas, paint_outline};
 use eframe::egui::{self, Color32, CursorIcon, Modifiers, PointerButton, Pos2, Vec2, vec2};
+use std::time::{Duration, Instant};
 
 /// The shapes a frame can keep to: a name, and how wide and high.
 const SHAPES: [(&str, [f32; 2]); 9] = [
@@ -442,7 +443,15 @@ impl App {
         }
         let c = self.cropping(di);
         if self.crop.aslant {
-            return self.flat_overlay(painter, t, &c, pointer);
+            let icon = self.flat_overlay(painter, t, &c, pointer);
+            if let Drag::Crop(g) = &self.drag
+                && let Hold::Corner(i) = g.hold
+                && g.doc == c.doc
+            {
+                let view = g.view;
+                self.loupe(painter, t, di, view, &c, i);
+            }
+            return icon;
         }
         let frame = self.crop_frame(&c);
         // What goes is darkened: all round the frame, as far as can be seen.
@@ -505,6 +514,48 @@ impl App {
             Hold::Turn => super::transform::turn_icon(painter, pointer),
             Hold::Pull(at) => resize_icon(t.doc_to_screen(frame.point(at)) - t.doc_to_screen(frame.center)),
         })
+    }
+
+    /// What is round a corner, large, beside it while it is dragged.
+    fn loupe(&mut self, painter: &egui::Painter, t: &ViewTransform, di: usize, view: ViewId, c: &Cropping, corner: usize) {
+        const SIDE: f32 = 150.0;
+        let at = t.doc_to_screen(c.quad[corner]);
+        let room = painter.clip_rect().shrink(4.0);
+        // Away from the middle of the frame, where nothing is to be seen to.
+        let middle = c.quad.iter().fold(Vec2::ZERO, |sum, p| sum + t.doc_to_screen(*p).to_vec2()) / 4.0;
+        let way = at.to_vec2() - middle;
+        let mut place = at + vec2(if way.x < 0.0 { -1.0 } else { 1.0 }, if way.y < 0.0 { -1.0 } else { 1.0 }) * (SIDE * 0.5 + 24.0);
+        for side in 0..2 {
+            let fits = |v: f32| v - SIDE / 2.0 >= room.min[side] && v + SIDE / 2.0 <= room.max[side];
+            if !fits(place[side]) {
+                place[side] = at[side] * 2.0 - place[side];
+            }
+        }
+        let rect = egui::Rect::from_center_size(place, Vec2::splat(SIDE));
+        let Some((rotation, mirror)) = self.views.iter().find(|v| v.id == view).map(|v| (v.rotation, v.mirror)) else { return };
+        let deadline = Instant::now() + Duration::from_millis(6);
+        let entry = &mut self.docs[di];
+        let mut near = View::new(0, c.doc, canvas_size(c.canvas), 0);
+        (near.center, near.rotation, near.mirror) = (c.quad[corner], rotation, mirror);
+        near.set_zoom((t.zoom * 4.0).clamp(1.0, 16.0).max(t.zoom));
+        let style = CanvasStyle {
+            backdrop: Color32::from_gray(40),
+            checker: self.checker.as_ref().map(|t| t.id()).unwrap_or_default(),
+            checker_size: 8.0,
+            pixel_grid: false,
+            wrap: [false; 2],
+        };
+        let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+        if !paint_canvas(&painter, rect, &near, &entry.doc, &mut entry.proj, &style, self.frame, deadline, &mut self.quads) {
+            painter.ctx().request_repaint();
+        }
+        let t = near.transform(rect);
+        for other in [(corner + 1) % 4, (corner + 3) % 4] {
+            paint_outline(&painter, &t, &[c.quad[corner], c.quad[other]]);
+        }
+        painter.circle_stroke(rect.center(), 3.5, egui::Stroke::new(3.0, Color32::from_black_alpha(160)));
+        painter.circle_stroke(rect.center(), 3.5, egui::Stroke::new(1.5, Color32::WHITE));
+        painter.rect_stroke(rect, 0.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
     }
 
     /// The same where there are four free corners.

@@ -1064,6 +1064,7 @@ pub struct Dialogs {
     pub shortcuts: bool,
     pub interface: bool,
     pub overview: super::overview::Overview,
+    pub histogram: super::histogram::Histogram,
     pub harmony: super::harmony::Harmony,
     pub keys: KeyEditor,
     pub gradients: GradientEditor,
@@ -1239,6 +1240,7 @@ impl App {
         self.colouring_window(ctx);
         self.pad_window(ctx);
         self.harmony_window(ctx);
+        self.histogram_window(ctx);
         self.about_window(ctx);
         self.find_window(ctx);
         self.paint_pen_cursor(ctx);

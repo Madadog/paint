@@ -75,6 +75,7 @@ mod sound;
 mod svg;
 mod symmetry;
 mod tablet;
+mod tally;
 mod terrain;
 mod text;
 mod tiled;
