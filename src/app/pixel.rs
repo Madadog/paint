@@ -534,7 +534,7 @@ impl App {
             }
             Tool::Dither => {
                 ui.label("Pattern");
-                egui::ComboBox::from_id_salt("daub-dither").selected_text(opt.dither.name()).width(70.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("specks-dither").selected_text(opt.dither.name()).width(70.0).show_ui(ui, |ui| {
                     for dither in Dither::ALL {
                         ui.selectable_value(&mut opt.dither, dither, dither.name());
                     }
@@ -576,7 +576,7 @@ impl App {
         if !stamped
             && matches!(tool, Tool::Pencil | Tool::PixelEraser | Tool::PixelLine | Tool::PixelBox | Tool::PixelOval | Tool::PixelFill)
         {
-            egui::ComboBox::from_id_salt("daub-pattern").selected_text(opt.pattern.name()).width(92.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("specks-pattern").selected_text(opt.pattern.name()).width(92.0).show_ui(ui, |ui| {
                 for pattern in Pattern::ALL {
                     ui.horizontal(|ui| {
                         pattern_chip(ui, pattern);

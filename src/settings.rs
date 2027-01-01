@@ -311,7 +311,14 @@ pub fn default_path() -> Option<PathBuf> {
     } else {
         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
     };
-    folder.map(|f| f.join("daub").join("settings.json"))
+    folder.map(|f| f.join("specks").join("settings.json"))
+}
+
+/// Where the settings were while the program was called Daub, for when there
+/// are none under the new name yet. `path` is where they are now.
+fn old_path(path: &Path) -> Option<PathBuf> {
+    let folder = path.parent().filter(|f| f.ends_with("specks"))?;
+    Some(folder.with_file_name("daub").join(path.file_name()?)).filter(|old| !path.exists() && old.is_file())
 }
 
 /// Move one part out of the file into `into`, if it is there and makes sense.
@@ -368,7 +375,8 @@ impl Settings {
 
     /// Read the settings file. A missing file is simply the defaults.
     pub fn load(path: &Path) -> Settings {
-        match std::fs::read_to_string(path) {
+        let old = old_path(path);
+        match std::fs::read_to_string(old.as_deref().unwrap_or(path)) {
             Ok(text) => Settings::parse(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => {
@@ -443,7 +451,7 @@ mod tests {
         assert_eq!(gone.space(), ColorSpace::standard(Standard::DisplayP3));
         assert!(ScreenSettings::default().space().is_srgb());
         // One that can be read is the screen, whatever is named beside it.
-        let path = std::env::temp_dir().join(format!("daub-screen-{}.icc", std::process::id()));
+        let path = std::env::temp_dir().join(format!("specks-screen-{}.icc", std::process::id()));
         std::fs::write(&path, ColorSpace::standard(Standard::AdobeRgb).icc()).unwrap();
         let read = ScreenSettings { space: Standard::Srgb, profile: Some(path.clone()) };
         assert_eq!(read.space(), ColorSpace::standard(Standard::AdobeRgb));
@@ -451,9 +459,23 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_before_the_new_name_are_found() {
+        let dir = std::env::temp_dir().join(format!("specks-old-settings-{}", std::process::id()));
+        let (old, new) = (dir.join("daub").join("settings.json"), dir.join("specks").join("settings.json"));
+        let sample = sample();
+        sample.save(&old).unwrap();
+        assert_eq!(Settings::load(&new).colors.foreground, sample.colors.foreground);
+        // Once there are settings under the new name, those count.
+        Settings::default().save(&new).unwrap();
+        assert_eq!(Settings::load(&new).colors.foreground, Settings::default().colors.foreground);
+        assert!(old.is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn settings_survive_a_round_trip_through_the_file() {
         let s = sample();
-        let dir = std::env::temp_dir().join(format!("daub-settings-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("specks-settings-test-{}", std::process::id()));
         let path = dir.join("nested").join("settings.json");
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

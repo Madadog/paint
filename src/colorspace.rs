@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-/// The colour spaces Daub can make itself. Others come embedded in files.
+/// The colour spaces Specks can make itself. Others come embedded in files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Standard {
     Srgb,

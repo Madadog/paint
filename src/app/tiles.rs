@@ -99,7 +99,7 @@ impl App {
                 None => sheet.to_rgba8(),
             };
             let image = egui::ColorImage::from_rgba_unmultiplied([sheet.width() as usize, sheet.height() as usize], &rgba);
-            let texture = ctx.load_texture("daub-tiles", image, egui::TextureOptions::NEAREST);
+            let texture = ctx.load_texture("specks-tiles", image, egui::TextureOptions::NEAREST);
             self.tile_sheets.push(TileSheet { doc: d.id, set: set.clone(), columns, texture });
         }
     }
@@ -220,7 +220,7 @@ impl App {
                 }
             } else {
                 ui.add_enabled_ui(!on_map, |ui| {
-                    egui::ComboBox::from_id_salt("daub-tileset").selected_text(&set.name).width(150.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("specks-tileset").selected_text(&set.name).width(150.0).show_ui(ui, |ui| {
                         for (other, name) in &sets {
                             if ui.selectable_label(*other == id, name).clicked() {
                                 self.ui.tileset = Some(*other);
@@ -388,7 +388,7 @@ impl App {
         let columns = ((ui.available_width() - 14.0) / step.x).floor().max(1.0) as i32;
         let rows = (set.tiles.len() as i32 + columns - 1) / columns;
         let mut out = None;
-        egui::ScrollArea::vertical().id_salt("daub-tile-grid").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("specks-tile-grid").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
             let (rect, response) = ui.allocate_exact_size(vec2(columns as f32 * step.x, rows as f32 * step.y), Sense::click_and_drag());
             let place = |c: i32, r: i32| Rect::from_min_size(rect.min + vec2(c as f32 * step.x + 1.0, r as f32 * step.y + 1.0), size);
             for (i, _) in set.tiles.iter().enumerate() {
@@ -483,7 +483,7 @@ impl App {
         let Some(mut t) = self.dialogs.tile_size.take() else { return };
         let Some(di) = self.doc_index(t.doc) else { return };
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("daub-tile-size")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-tile-size")).show(ctx, |ui| {
             ui.set_width(290.0);
             let (title, ok) = match t.what {
                 TilesFor::NewLayer => ("New Tilemap Layer", "Create"),

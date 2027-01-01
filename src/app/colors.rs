@@ -279,7 +279,7 @@ fn lch_wheel_image(look: &Look, lightness: f32) -> egui::ColorImage {
 impl Picker {
     /// Show the selector and the sliders. Returns true if the colour changed.
     pub fn show(&mut self, ui: &mut egui::Ui, state: &mut ColorState, look: &Look) -> bool {
-        egui::ComboBox::from_id_salt("daub-colour-selector").width(ui.available_width()).selected_text(self.selector.name()).show_ui(
+        egui::ComboBox::from_id_salt("specks-colour-selector").width(ui.available_width()).selected_text(self.selector.name()).show_ui(
             ui,
             |ui| {
                 for s in Selector::ALL {
@@ -373,7 +373,7 @@ impl Picker {
                 texture.id()
             }
             None => {
-                let texture = ctx.load_texture("daub-colour-field", image, options);
+                let texture = ctx.load_texture("specks-colour-field", image, options);
                 let id = texture.id();
                 self.field = Some((want, look.clone(), texture));
                 id

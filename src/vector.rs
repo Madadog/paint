@@ -1416,11 +1416,11 @@ mod tests {
     #[test]
     fn text_is_drawn_as_the_painter_of_letters_draws_it() {
         let options = TextOptions { size: 64.0, ..TextOptions::default() };
-        let vector = one(words("Daub, g", 64.0, None), filled(), Affine::translate(vec2(12.0, 80.0)));
+        let vector = one(words("Specks, g", 64.0, None), filled(), Affine::translate(vec2(12.0, 80.0)));
         let drawn = vector.render(260, 120, &ColorSpace::srgb()).to_rgba8();
         let chain = with_fonts(|library| library.chain(&options));
         let mut painted = TileLayer::new(260, 120);
-        crate::text::set(&chain, "Daub, g", &options, vec2(12.0, 80.0)).paint(&chain, [0.0, 0.0, 0.0, 1.0], true, &mut painted);
+        crate::text::set(&chain, "Specks, g", &options, vec2(12.0, 80.0)).paint(&chain, [0.0, 0.0, 0.0, 1.0], true, &mut painted);
         let painted = painted.to_rgba8();
         let ink = |pixels: &[u8]| pixels.chunks_exact(4).map(|p| p[3] as f32 / 255.0).sum::<f32>();
         let worst = drawn.chunks_exact(4).zip(painted.chunks_exact(4)).map(|(a, b)| (a[3] as i32 - b[3] as i32).abs()).max().unwrap();
@@ -1439,13 +1439,16 @@ mod tests {
         assert_eq!(vector.hit(vec2(8.0, 40.0), 5.0), Some(1));
         // Hard-edged, every pixel is inked or it is not.
         let hard = TextOptions { size: 64.0, antialias: false, ..TextOptions::default() };
-        let vector =
-            one(Kind::Text(TextObject { text: "Daub".into(), options: hard, along: None }), filled(), Affine::translate(vec2(12.0, 80.0)));
+        let vector = one(
+            Kind::Text(TextObject { text: "Specks".into(), options: hard, along: None }),
+            filled(),
+            Affine::translate(vec2(12.0, 80.0)),
+        );
         let drawn = vector.render(260, 120, &ColorSpace::srgb()).to_rgba8();
         assert!(drawn.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255) && ink(&drawn) > 1000.0);
         // Scaled by its matrix, the same letters take the more room.
-        let twice = one(words("Daub", 64.0, None), filled(), Affine::scale(2.0, 2.0));
-        let once = one(words("Daub", 64.0, None), filled(), Affine::IDENTITY);
+        let twice = one(words("Specks", 64.0, None), filled(), Affine::scale(2.0, 2.0));
+        let once = one(words("Specks", 64.0, None), filled(), Affine::IDENTITY);
         let (big, small) = (reach(&twice, 1).0, reach(&once, 1).0);
         assert!(((big[2] - big[0]) - 2.0 * (small[2] - small[0])).abs() < 0.5, "{big:?} {small:?}");
     }

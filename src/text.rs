@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 thread_local! {
     /// The fonts there are. Looking them up takes a moment, so it waits
-    /// until they are first wanted. (Under test there are only Daub's
+    /// until they are first wanted. (Under test there are only Specks'
     /// own: the same on every machine.)
     static FONTS: RefCell<Library> = RefCell::new(Library::with(!cfg!(test)));
 }
@@ -26,7 +26,7 @@ pub fn with_fonts<R>(f: impl FnOnce(&mut Library) -> R) -> R {
     FONTS.with(|library| f(&mut library.borrow_mut()))
 }
 
-/// Fonts that come with Daub, so that there is always something to set
+/// Fonts that come with Specks, so that there is always something to set
 /// text in: the first is what a new text is set in.
 pub const BUILT_IN: [&str; 2] = ["Ubuntu Light", "Hack"];
 
@@ -100,13 +100,13 @@ struct FaceEntry {
     info: fontique::FontInfo,
 }
 
-/// The fonts there are to set text in: the system's, and Daub's own.
+/// The fonts there are to set text in: the system's, and Specks' own.
 pub struct Library {
     collection: fontique::Collection,
     families: Vec<String>,
     faces: HashMap<String, Vec<FaceEntry>>,
     loaded: HashMap<(String, String), Option<FontArc>>,
-    /// Daub's own fonts, which stand in for letters a font lacks.
+    /// Specks' own fonts, which stand in for letters a font lacks.
     own: [FontArc; 3],
 }
 
@@ -142,27 +142,27 @@ fn face_label(info: &fontique::FontInfo) -> String {
 }
 
 impl Library {
-    /// Daub's own fonts only: the same on every machine.
+    /// Specks' own fonts only: the same on every machine.
     #[cfg(test)]
     pub fn own() -> Self {
         Self::with(false)
     }
 
-    /// Daub's own fonts, and the system's if they are asked for.
+    /// Specks' own fonts, and the system's if they are asked for.
     fn with(system_fonts: bool) -> Self {
         let mut collection = fontique::Collection::new(fontique::CollectionOptions { shared: false, system_fonts });
         let mut families: Vec<String> =
             collection.family_names().map(str::to_owned).filter(|name| !BUILT_IN.contains(&name.as_str())).collect();
         families.sort_by_key(|name| name.to_lowercase());
         families.dedup();
-        // Daub's own come first: they are what is there on every machine.
+        // Specks' own come first: they are what is there on every machine.
         families.splice(0..0, BUILT_IN.map(str::to_owned));
         let own = [epaint_default_fonts::UBUNTU_LIGHT, epaint_default_fonts::HACK_REGULAR, epaint_default_fonts::NOTO_EMOJI_REGULAR]
-            .map(|data| FontArc::new(FontRef::try_from_slice(data).expect("the fonts Daub is built with are sound")));
+            .map(|data| FontArc::new(FontRef::try_from_slice(data).expect("the fonts Specks is built with are sound")));
         Self { collection, families, faces: HashMap::new(), loaded: HashMap::new(), own }
     }
 
-    /// Family names: Daub's own first, then the system's in order.
+    /// Family names: Specks' own first, then the system's in order.
     pub fn families(&self) -> &[String] {
         &self.families
     }
@@ -194,7 +194,7 @@ impl Library {
         &self.faces[family]
     }
 
-    /// What the fonts of a family are called. Daub's own, and a family
+    /// What the fonts of a family are called. Specks' own, and a family
     /// that is not there, have the one.
     pub fn faces(&mut self, family: &str) -> Vec<String> {
         let labels: Vec<String> = self.entries(family).iter().map(|e| e.label.clone()).collect();
@@ -209,7 +209,7 @@ impl Library {
     }
 
     /// The font to draw with. One that cannot be found or read is stood
-    /// in for by Daub's own.
+    /// in for by Specks' own.
     pub fn font(&mut self, family: &str, face: &str) -> FontArc {
         if let Some(at) = BUILT_IN.iter().position(|name| *name == family) {
             return self.own[at].clone();
@@ -232,7 +232,7 @@ impl Library {
     }
 
     /// The fonts to look for a letter in, in turn: the chosen one, then
-    /// Daub's own for what it lacks.
+    /// Specks' own for what it lacks.
     pub fn chain(&mut self, options: &TextOptions) -> Vec<FontArc> {
         let mut chain = vec![self.font(&options.family, &options.face)];
         chain.extend(self.own.iter().cloned());

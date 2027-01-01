@@ -1,4 +1,4 @@
-//! Daub — a paint program for pens and tablets, built on egui.
+//! Specks — a paint program for pens and tablets, built on egui.
 
 // No console window behind the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -37,9 +37,9 @@ use eframe::egui;
 use std::path::PathBuf;
 
 const HELP: &str = "\
-Daub — a paint program for pens and tablets
+Specks — a paint program for pens and tablets
 
-Usage: daub [OPTIONS] [FILES…]
+Usage: specks [OPTIONS] [FILES…]
 
 Options:
       --renderer <wgpu|glow>  Graphics back-end (default: wgpu, falling back to glow)
@@ -86,7 +86,7 @@ fn parse_args() -> Result<Cli, String> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("daub {}", env!("CARGO_PKG_VERSION"));
+                println!("specks {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--no-tablet" => cli.tablet = tablet::BackendChoice::Off,
@@ -123,8 +123,8 @@ fn run(renderer: eframe::Renderer, cli: &Cli, saved: &settings::Settings) -> efr
     // The window opens the way it was left.
     let window = &saved.window;
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Daub")
-        .with_app_id("daub")
+        .with_title("Specks")
+        .with_app_id("specks")
         .with_inner_size(window.size)
         .with_min_inner_size(settings::MIN_WINDOW)
         .with_maximized(window.maximized)
@@ -145,21 +145,21 @@ fn run(renderer: eframe::Renderer, cli: &Cli, saved: &settings::Settings) -> efr
         saved: saved.clone(),
         files: cli.files.clone(),
     };
-    eframe::run_native("daub", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, app_options)))))
+    eframe::run_native("specks", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, app_options)))))
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,daub=info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,specks=info")).init();
     let cli = match parse_args() {
         Ok(cli) => cli,
         Err(e) => {
-            eprintln!("daub: {e}");
+            eprintln!("specks: {e}");
             std::process::exit(2);
         }
     };
     if let Some(path) = &cli.brush_sheet {
         if let Err(e) = brush_sheet(path) {
-            eprintln!("daub: cannot write {}: {e}", path.display());
+            eprintln!("specks: cannot write {}: {e}", path.display());
             std::process::exit(1);
         }
         return;
@@ -182,14 +182,14 @@ fn main() {
     match result {
         Ok(()) => {}
         Err(eframe::Error::WinitEventLoop(e)) => {
-            eprintln!("daub: the connection to the display server failed: {e}");
+            eprintln!("specks: the connection to the display server failed: {e}");
             if matches!(cli.tablet, tablet::BackendChoice::Auto) {
-                eprintln!("      If this happens with a tablet plugged in, `daub --no-tablet` starts without reading the pen directly.");
+                eprintln!("      If this happens with a tablet plugged in, `specks --no-tablet` starts without reading the pen directly.");
             }
             std::process::exit(1);
         }
         Err(e) => {
-            eprintln!("daub: could not start the graphics system: {e}");
+            eprintln!("specks: could not start the graphics system: {e}");
             std::process::exit(1);
         }
     }

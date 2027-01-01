@@ -280,15 +280,15 @@ struct OraLayer {
     blend: BlendMode,
     alpha_lock: bool,
     selected: bool,
-    /// The mask and whether it is switched on: something only Daub writes.
+    /// The mask and whether it is switched on: something only Specks writes.
     mask: Option<(OraPicture, bool)>,
-    /// Where the layer's shapes are written down: also only Daub's.
+    /// Where the layer's shapes are written down: also only Specks'.
     vector: Option<String>,
     /// The layer is the same in every frame.
     still: bool,
 }
 
-/// What Daub keeps in an OpenRaster file beside what the format has a place
+/// What Specks keeps in an OpenRaster file beside what the format has a place
 /// for: frames and tiles. Other programs see the frame that was showing.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 #[serde(default)]
@@ -367,11 +367,22 @@ impl SavedMap {
     }
 }
 
+/// What the program's own attributes start with in an OpenRaster file. It
+/// was called Daub until 2027, and files from then are as good as ever.
+const OWN_PREFIXES: [&str; 2] = ["specks", "daub"];
+
+/// An attribute that only this program writes.
+fn own_attribute<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    OWN_PREFIXES.iter().find_map(|prefix| node.attribute(format!("{prefix}-{name}").as_str()))
+}
+
 /// Collect the rows of a stack element, top first. Groups nested deeper
 /// than the layer list goes are folded into the deepest group there is.
 fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLayer>) {
     for child in node.children().filter(|n| n.is_element()) {
         let attr = |name: &str| child.attribute(name);
+        let own = |name: &str| own_attribute(child, name);
+        let own_number = |name: &str| own(name).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
         let number = |name: &str| attr(name).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
         let stack = match child.tag_name().name() {
             "stack" => true,
@@ -402,12 +413,12 @@ fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLay
             blend: BlendMode::from_svg_name(attr("composite-op").unwrap_or("svg:src-over")),
             alpha_lock: attr("alpha-lock") == Some("true"),
             selected: attr("selected") == Some("true"),
-            mask: attr("daub-mask-src").map(|src| {
-                let picture = OraPicture { src: src.to_owned(), x: number("daub-mask-x"), y: number("daub-mask-y") };
-                (picture, attr("daub-mask") != Some("off"))
+            mask: own("mask-src").map(|src| {
+                let picture = OraPicture { src: src.to_owned(), x: own_number("mask-x"), y: own_number("mask-y") };
+                (picture, own("mask") != Some("off"))
             }),
-            vector: attr("daub-vector-src").filter(|_| !stack).map(str::to_owned),
-            still: attr("daub-still") == Some("true"),
+            vector: own("vector-src").filter(|_| !stack).map(str::to_owned),
+            still: own("still") == Some("true"),
         });
         if stack {
             collect_layers(child, depth + 1, out);
@@ -463,7 +474,7 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         })
         .collect();
     // Frames and tiles, as long as they are about the layers there are.
-    let extras = root.attribute("daub-extras").and_then(|name| {
+    let extras = own_attribute(root, "extras").and_then(|name| {
         let mut text = String::new();
         zip.by_name(name).ok()?.read_to_string(&mut text).ok()?;
         serde_json::from_str::<Extras>(&text).map_err(|e| log::warn!("the frames and tiles cannot be read ({e})")).ok()
@@ -808,7 +819,7 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     }
     let mut stack = String::new();
     stack.push_str("<?xml version='1.0' encoding='UTF-8'?>\n");
-    let link = if has_extras { " daub-extras=\"data/daub.json\"" } else { "" };
+    let link = if has_extras { " specks-extras=\"data/specks.json\"" } else { "" };
     stack.push_str(&format!("<image version=\"0.0.3\" w=\"{}\" h=\"{}\" xres=\"72\" yres=\"72\"{link}>\n  <stack>\n", st.width, st.height));
     // How many groups are open as the rows go by, top first.
     let mut open = 0;
@@ -835,17 +846,17 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
             attrs.push_str(&format!(" src=\"{name}\" x=\"{}\" y=\"{}\"", rect.x0, rect.y0));
         }
         // OpenRaster has no shapes either. Other programs get the layer
-        // as the paint it is; Daub reads the shapes back from beside it.
+        // as the paint it is; Specks reads the shapes back from beside it.
         if let Some(vector) = &layer.vector {
             let name = format!("data/layer{index}.json");
             shapes.push((name.clone(), serde_json::to_vec(vector.as_ref()).map_err(|e| e.to_string())?));
-            attrs.push_str(&format!(" daub-vector-src=\"{name}\""));
+            attrs.push_str(&format!(" specks-vector-src=\"{name}\""));
         }
         if layer.alpha_lock {
             attrs.push_str(" alpha-lock=\"true\"");
         }
         if layer.still {
-            attrs.push_str(" daub-still=\"true\"");
+            attrs.push_str(" specks-still=\"true\"");
         }
         if index == st.active {
             attrs.push_str(" selected=\"true\"");
@@ -855,8 +866,8 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         if let Some(mask) = &layer.mask {
             let name = format!("data/layer{index}-mask.png");
             let rect = picture(&name, &mask.pixels, false)?;
-            attrs.push_str(&format!(" daub-mask-src=\"{name}\" daub-mask-x=\"{}\" daub-mask-y=\"{}\"", rect.x0, rect.y0));
-            attrs.push_str(if mask.on { " daub-mask=\"on\"" } else { " daub-mask=\"off\"" });
+            attrs.push_str(&format!(" specks-mask-src=\"{name}\" specks-mask-x=\"{}\" specks-mask-y=\"{}\"", rect.x0, rect.y0));
+            attrs.push_str(if mask.on { " specks-mask=\"on\"" } else { " specks-mask=\"off\"" });
         }
         let indent = "  ".repeat(open as usize + 2);
         if layer.group.is_some() {
@@ -867,7 +878,7 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         }
     }
     if has_extras {
-        shapes.push(("data/daub.json".to_owned(), serde_json::to_vec(&extras).map_err(|e| e.to_string())?));
+        shapes.push(("data/specks.json".to_owned(), serde_json::to_vec(&extras).map_err(|e| e.to_string())?));
     }
     close(&mut stack, &mut open, 0);
     stack.push_str("  </stack>\n</image>\n");
@@ -908,7 +919,7 @@ mod tests {
     use crate::selection::{SelectOp, Selection};
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("daub-io-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("specks-io-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
     }
@@ -985,6 +996,40 @@ mod tests {
         let set = back.state.tilesets[0].id;
         assert!(back.state.layers.iter().filter_map(|l| l.map.as_ref()).all(|m| m.tileset == set));
         assert!(!back.is_modified());
+    }
+
+    #[test]
+    fn files_from_before_the_new_name_still_open_whole() {
+        let mut doc = Document::new(1, "old", 32, 16, None);
+        doc.active_layer_mut().pixels.put(3, 4, [65535; 4]);
+        doc.add_frame(true);
+        doc.add_mask();
+        doc.add_vector_layer();
+        doc.active_layer_mut().blend = BlendMode::Subtract;
+        let (path, old) = (scratch("named-new.ora"), scratch("named-old.ora"));
+        save(&doc, &path).unwrap();
+        // The same file the way it was written then.
+        let mut from = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut to = zip::ZipWriter::new(std::fs::File::create(&old).unwrap());
+        for i in 0..from.len() {
+            let mut entry = from.by_index(i).unwrap();
+            let name = entry.name().unwrap().replace("specks", "daub");
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            if name.ends_with("xml") {
+                bytes = String::from_utf8(bytes).unwrap().replace("specks", "daub").into_bytes();
+            }
+            to.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            to.write_all(&bytes).unwrap();
+        }
+        to.finish().unwrap();
+        let back = load(&old, 2).unwrap();
+        assert_eq!(back.state.frames.len(), 2);
+        assert!(back.state.layers[0].mask.is_some() && back.state.layers[1].vector.is_some());
+        assert_eq!(back.state.layers[1].blend, BlendMode::Subtract);
+        for path in [path, old] {
+            std::fs::remove_file(path).ok();
+        }
     }
 
     #[test]
@@ -1122,7 +1167,7 @@ mod tests {
         assert!(zip.by_name("data/layer2.png").is_ok() && zip.by_name("data/layer2.json").is_ok());
         let mut xml = String::new();
         zip.by_name("stack.xml").unwrap().read_to_string(&mut xml).unwrap();
-        assert!(xml.contains("src=\"data/layer2.png\"") && xml.contains("daub-vector-src=\"data/layer2.json\""), "{xml}");
+        assert!(xml.contains("src=\"data/layer2.png\"") && xml.contains("specks-vector-src=\"data/layer2.json\""), "{xml}");
 
         // Shapes that cannot be read leave the paint they were saved with.
         let broken = scratch("shapes-broken.ora");

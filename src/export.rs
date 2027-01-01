@@ -253,7 +253,7 @@ fn describe(state: &DocState, order: &[usize], places: &[IRect], size: (i32, i32
     json!({
         "frames": frames,
         "meta": {
-            "app": "Daub",
+            "app": "Specks",
             "version": env!("CARGO_PKG_VERSION"),
             "image": file_name(path),
             "format": "RGBA8888",
@@ -398,7 +398,7 @@ mod tests {
     use crate::color::{Px, Rgba};
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("daub-export-test-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("specks-export-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

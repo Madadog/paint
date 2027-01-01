@@ -88,7 +88,7 @@ impl BlendMode {
             BlendMode::Difference => "svg:difference",
             BlendMode::Exclusion => "svg:exclusion",
             BlendMode::Add => "svg:plus",
-            BlendMode::Subtract => "daub:subtract",
+            BlendMode::Subtract => "specks:subtract",
             BlendMode::Hue => "svg:hue",
             BlendMode::Saturation => "svg:saturation",
             BlendMode::Color => "svg:color",
@@ -97,6 +97,8 @@ impl BlendMode {
     }
 
     pub fn from_svg_name(s: &str) -> BlendMode {
+        // What files called it when the program was called Daub.
+        let s = if s == "daub:subtract" { BlendMode::Subtract.svg_name() } else { s };
         BlendMode::ALL.into_iter().find(|m| m.svg_name() == s).unwrap_or(BlendMode::Normal)
     }
 }

@@ -512,7 +512,7 @@ impl App {
         let mut filter = std::mem::take(&mut self.ui.font_filter);
 
         let faces = with_fonts(|library| {
-            let family = egui::ComboBox::from_id_salt("daub-text-family")
+            let family = egui::ComboBox::from_id_salt("specks-text-family")
                 .selected_text(&options.family)
                 .width(190.0)
                 .height(420.0)
@@ -545,13 +545,13 @@ impl App {
             if family.inner.is_none() {
                 filter.clear();
             }
-            family.response.on_hover_text("The font. The first two come with Daub; the rest are the ones on this computer.");
+            family.response.on_hover_text("The font. The first two come with Specks; the rest are the ones on this computer.");
             // The same weight and slope in the new family, if it has them.
             options.face = library.nearest_face(&options.family, &options.face);
             library.faces(&options.family)
         });
         ui.add_enabled_ui(faces.len() > 1, |ui| {
-            egui::ComboBox::from_id_salt("daub-text-face").selected_text(&options.face).width(110.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("specks-text-face").selected_text(&options.face).width(110.0).show_ui(ui, |ui| {
                 for face in &faces {
                     ui.selectable_value(&mut options.face, face.clone(), face);
                 }
@@ -602,7 +602,7 @@ impl App {
         // Ctrl+Enter and Esc settle the text; the box would otherwise
         // take the one for a new line and the other for losing interest.
         let (mut apply, mut cancel) = (false, false);
-        let box_id = egui::Id::unique("daub-text-box");
+        let box_id = egui::Id::unique("specks-text-box");
         if ctx.memory(|m| m.has_focus(box_id)) {
             ctx.input_mut(|i| {
                 apply = i.consume_key(Modifiers::COMMAND, Key::Enter);
@@ -613,7 +613,7 @@ impl App {
         let hint = if s.place.along.is_some() { "Drag on the image to slide it" } else { "Drag on the image to move it" };
         let at = self.mdi_rect.right_top() + vec2(-340.0, 16.0);
         egui::Window::new("Text")
-            .id(egui::Id::unique("daub-text"))
+            .id(egui::Id::unique("specks-text"))
             .order(egui::Order::Foreground)
             .default_pos(at)
             .collapsible(false)

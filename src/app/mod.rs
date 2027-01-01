@@ -148,7 +148,7 @@ pub enum Cmd {
     RepeatEffect,
     Cut,
     Copy,
-    /// Paste what Daub copied, or failing that ask the system clipboard.
+    /// Paste what Specks copied, or failing that ask the system clipboard.
     Paste,
     /// The system delivered a paste (Ctrl+V, or the answer to that request).
     Pasted,
@@ -371,7 +371,7 @@ fn prints_match(a: &[egui::Color32], b: &[egui::Color32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.to_array().iter().zip(q.to_array()).all(|(x, y)| x.abs_diff(y) <= 8))
 }
 
-/// Where the built-in path box starts out: the folder Daub was run from.
+/// Where the built-in path box starts out: the folder Specks was run from.
 fn start_folder() -> PathBuf {
     std::env::current_dir().unwrap_or_default()
 }
@@ -1800,7 +1800,7 @@ impl App {
         self.clipboard = Some(clip);
     }
 
-    /// Paste as a new layer: Daub's own copy at full quality if that is what
+    /// Paste as a new layer: Specks' own copy at full quality if that is what
     /// the system clipboard holds (or it holds nothing we can use), else the
     /// picture another program put there.
     fn paste(&mut self, ctx: &egui::Context, may_ask: bool) {
@@ -2171,8 +2171,8 @@ impl App {
 
     fn window_title(&self) -> String {
         match self.active_doc() {
-            Some(d) => format!("{}{} – Daub", d.name, if d.is_modified() { "*" } else { "" }),
-            None => "Daub".to_owned(),
+            Some(d) => format!("{}{} – Specks", d.name, if d.is_modified() { "*" } else { "" }),
+            None => "Specks".to_owned(),
         }
     }
 }

@@ -59,7 +59,7 @@ pub enum Tool {
 }
 
 /// The toolbox keeps painting, drawing with shapes and drawing by the pixel
-/// apart, a tab each. With the pixel tab showing, Daub is in pixel mode:
+/// apart, a tab each. With the pixel tab showing, Specks is in pixel mode:
 /// selections, transforms and text keep to whole pixels too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ToolTab {

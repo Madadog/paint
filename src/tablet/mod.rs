@@ -289,7 +289,7 @@ impl Tablet {
         for ev in self.scratch.drain(..) {
             self.event_count += 1;
             self.pen.last_seen = now;
-            // `RUST_LOG=daub=debug` shows what the pen is saying, less the stream of positions.
+            // `RUST_LOG=specks=debug` shows what the pen is saying, less the stream of positions.
             if !matches!(ev, PenEvent::Move { .. }) {
                 log::debug!("pen: {ev:?} at {:?}", self.pen.pos);
             }

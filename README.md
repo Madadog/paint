@@ -1,8 +1,8 @@
-# Daub
+# Specks
 
 A paint program for pens and tablets, written in Rust with [egui](https://github.com/emilk/egui).
 
-![Daub with two images open in three views, a selection, and the triangle colour picker](docs/screenshot.png)
+![Specks with two images open in three views, a selection, and the triangle colour picker](docs/screenshot.png)
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
@@ -64,7 +64,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 288 tests
+cargo test                       # 290 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -72,7 +72,7 @@ Wayland and graphics libraries are loaded at run time, so it uses whatever the
 system provides — X11 or Wayland, Vulkan or OpenGL.
 
 ```
-daub [OPTIONS] [FILES…]
+specks [OPTIONS] [FILES…]
   --renderer <wgpu|glow>   graphics back-end (default wgpu, falls back to glow)
   --no-tablet              don't read the pen directly; treat it as a mouse
   --simple-dialogs         ask for file names in a plain box, not the system dialog
@@ -105,8 +105,8 @@ tilt → tip stretch. Without a tablet, strokes are drawn at full pressure and
 the speed settings still apply.
 
 On Wayland a pen has its own cursor, separate from the mouse pointer's, and
-what compositors show for it varies; Daub hides it and draws a small ring at
-the pen's position instead (plus the brush outline over an image). Where Daub
+what compositors show for it varies; Specks hides it and draws a small ring at
+the pen's position instead (plus the brush outline over an image). Where Specks
 draws its own title bar (GNOME), the pen is ignored over it: move and resize
 the window with the mouse or the keyboard.
 
@@ -131,8 +131,8 @@ the window with the mouse or the keyboard.
 >   that asks AppKit for them has never met a Mac or a pen.
 >
 > If the pen misbehaves, `--no-tablet` falls back to plain pointer input, and
-> `RUST_LOG=daub=debug` prints what the pen reports (arriving, leaving, tip and
-> button changes) to the terminal. On start-up Daub prints the back-end it chose
+> `RUST_LOG=specks=debug` prints what the pen reports (arriving, leaving, tip and
+> button changes) to the terminal. On start-up Specks prints the back-end it chose
 > (and, on X11, the pen devices it found).
 
 ## Brush engines
@@ -463,7 +463,7 @@ The tool bar sets how it looks, and the text on the image follows every
 change, the colour included:
 
 - the **font** — the list has a box to find one by name; the first two,
-  Ubuntu Light and Hack, come with Daub, and the rest are the fonts on the
+  Ubuntu Light and Hack, come with Specks, and the rest are the fonts on the
   computer — and which of the family's faces (Bold, Italic…);
 - the **size**, in pixels: the height of the font's em square, as in other
   programs;
@@ -514,7 +514,7 @@ not painted, and appears as a dashed line while the Vector tab's tools or the
 Text tool are in use.
 
 Letters are set one after another, left to right, with the font's kerning;
-letters the font does not have are borrowed from Daub's own (which have
+letters the font does not have are borrowed from Specks' own (which have
 plain symbols and emoji in outline). There is no shaping, so scripts whose
 letters join or reorder, and right-to-left text, come out as separate
 letters.
@@ -644,11 +644,11 @@ though its figures are no longer the published ones.
 ### Palettes
 
 Below the picker are the colours used lately and a **palette**: click a swatch
-for the foreground colour, right-click for the background. Daub's own palette
+for the foreground colour, right-click for the background. Specks' own palette
 is always there; **Edit** beside its name makes palettes of your own.
 
 - **New Palette** starts an empty one, **Duplicate** copies the one showing —
-  the way to get a version of Daub's palette you can change.
+  the way to get a version of Specks' palette you can change.
 - In a palette of your own, **+** adds the foreground colour, **−** removes
   the swatch last clicked, and **Set** changes that swatch to the foreground
   colour.
@@ -665,7 +665,7 @@ every command and tool with its keys: click one and press the new key, use
 **+** to give a command a second key, right-click a key to remove it. A key
 that was in use moves to its new job, and the window says who lost it. Menus
 and tool tips always show the keys as they are now. Only Ctrl+X / C / V stay
-put (the system turns them into cut, copy and paste before Daub sees them),
+put (the system turns them into cut, copy and paste before Specks sees them),
 and mouse and pen gestures are fixed.
 
 | | |
@@ -718,13 +718,13 @@ and mouse and pen gestures are fixed.
 
 ## Settings
 
-Daub keeps one file, written a moment after something in it changes:
+Specks keeps one file, written a moment after something in it changes:
 
 | | |
 |---|---|
-| Linux | `$XDG_CONFIG_HOME/daub/settings.json`, usually `~/.config/daub/settings.json` |
-| Windows | `%APPDATA%\daub\settings.json` |
-| macOS | `~/Library/Application Support/daub/settings.json` |
+| Linux | `$XDG_CONFIG_HOME/specks/settings.json`, usually `~/.config/specks/settings.json` |
+| Windows | `%APPDATA%\specks\settings.json` |
+| macOS | `~/Library/Application Support/specks/settings.json` |
 
 It holds the keyboard shortcuts you changed, the brush and eraser as you left
 them, brushes saved to **My brushes**, the colours and recent colours, your
@@ -733,8 +733,12 @@ curve and button assignments, the recently used files (**File ▸ Open
 Recent**), and how the window was left: its size, whether it was maximised,
 which panels were showing, how tall the layer list and the timeline were, and whether image
 windows fill the work area. On Linux under X11 the window also comes back
-where it was; elsewhere the system places it. It is plain JSON and safe to edit or delete; a part Daub cannot
+where it was; elsewhere the system places it. It is plain JSON and safe to edit or delete; a part Specks cannot
 make sense of is ignored rather than taking the rest with it.
+
+Until 2027 the program was called Daub. Images saved by it open as they always
+did, and its settings (in a `daub` folder beside the one above) are taken over
+the first time Specks starts.
 
 ## Colour spaces
 
@@ -802,7 +806,7 @@ What to know about it:
 
 ### The screen
 
-Daub does not ask the system what the screen can show. It takes the screen
+Specks does not ask the system what the screen can show. It takes the screen
 to be sRGB until told otherwise in **View ▸ Screen Colours…**, which offers
 sRGB, Display P3, Adobe RGB and Rec. 2020, or reads the screen's own ICC
 profile from a file (the system's display settings say which one is in use).
@@ -822,7 +826,7 @@ or too vivid, but nothing in an image or a file changes.
 ## Files
 
 Saving picks the format from the file name. Only `.ora` keeps layers; the
-other formats save the flattened picture (JPEG on a white background), and Daub
+other formats save the flattened picture (JPEG on a white background), and Specks
 says so when layers were dropped. `.ora` and `.gif` keep the frames of an
 animation; anything else holds the one showing, so Save asks for a name rather
 than write that over a sheet or an animation. Animated GIF, WebP and PNG files
@@ -837,7 +841,7 @@ three digits), and anything else is kept as it is. The pattern to begin with is
 `YYYY-MM-DD-Untitled`. A name that is taken, by an open image or a file saved
 lately, gets the next free number.
 
-Daub paints with 16 bits to each channel, and files get 8 unless the image
+Specks paints with 16 bits to each channel, and files get 8 unless the image
 says otherwise: tick **Image ▸ 16 Bits per Channel in Files** and its PNG,
 TIFF and OpenRaster files keep all 16 — for gradients that must not band,
 and for pictures that will be adjusted further elsewhere. The other formats
@@ -848,20 +852,20 @@ any other, so it can be undone. Images outside sRGB always keep 16 bits
 where the file can hold them (see Colour spaces).
 
 Groups are OpenRaster's own stacks, so they open as groups in other
-programs and theirs open as groups here. OpenRaster has no masks: Daub
-keeps them in the file in a way only Daub reads, so another program shows
+programs and theirs open as groups here. OpenRaster has no masks: Specks
+keeps them in the file in a way only Specks reads, so another program shows
 those layers unmasked — though the flattened picture every `.ora` carries
 is right.
 
 OpenRaster has no shapes either. A layer of shapes is saved as the paint it
-shows, which is what other programs open, with the shapes beside it for Daub
+shows, which is what other programs open, with the shapes beside it for Specks
 to read back; saved as anything else, shapes are flattened with the rest.
 Text among the shapes is saved with the name of its font. On a computer
 without that font the layer looks as it was saved until something on it is
-changed; from then on that text is set in Daub's own font.
+changed; from then on that text is set in Specks' own font.
 
 Frames, tags, tilesets and maps are kept beside the layers in the same way:
-Daub reads them back, and another program opens the frame that was showing.
+Specks reads them back, and another program opens the frame that was showing.
 
 ## How the code is laid out
 
@@ -905,15 +909,15 @@ vendor/octotablet/ the pen library for Wayland and Windows, with fixes (see VEND
 ```
 
 To try the pen path without a tablet, build with `--features sim-pen` and set
-`DAUB_PEN_SCRIPT` to a script of pen movements; `src/tablet/sim.rs` describes
+`SPECKS_PEN_SCRIPT` to a script of pen movements; `src/tablet/sim.rs` describes
 the format.
 
 ## Not there yet
 
-- Moving or resizing the window with the pen on Wayland desktops where Daub
+- Moving or resizing the window with the pen on Wayland desktops where Specks
   draws its own title bar.
 - Waking up for the pen on Wayland and Windows. Pen events there do not wake
-  the interface by themselves, so Daub looks for them about eight times a
+  the interface by themselves, so Specks looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Warping by a mesh or by brush (the transform tool keeps flat sheets flat).

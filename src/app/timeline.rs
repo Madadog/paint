@@ -318,7 +318,7 @@ impl App {
             }
             let image = egui::ColorImage::from_rgba_unmultiplied([d.width() as usize, d.height() as usize], &rgba);
             let options = egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR };
-            let texture = ctx.load_texture(format!("daub-onion-{away}"), image, options);
+            let texture = ctx.load_texture(format!("specks-onion-{away}"), image, options);
             self.skins.push(OnionSkin { doc: id, revision, frame, away, tinted: onion.tinted, texture });
         }
     }
@@ -342,7 +342,7 @@ impl App {
         if !self.timeline_wanted() {
             return;
         }
-        let panel = egui::Panel::bottom("daub-timeline").resizable(true).default_size(self.ui.timeline_height).min_size(90.0);
+        let panel = egui::Panel::bottom("specks-timeline").resizable(true).default_size(self.ui.timeline_height).min_size(90.0);
         let shown = panel.show(ui, |ui| {
             ui.add_space(2.0);
             self.timeline_bar(ui);
@@ -411,7 +411,7 @@ impl App {
             let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             egui::containers::menu::MenuButton::new("⚙").config(config).ui(ui, |ui| {
                 ui.set_min_width(200.0);
-                egui::Grid::new("daub-onion").num_columns(2).show(ui, |ui| {
+                egui::Grid::new("specks-onion").num_columns(2).show(ui, |ui| {
                     ui.label("Frames before");
                     ui.add(egui::Slider::new(&mut onion.before, 0..=MAX_ONION));
                     ui.end_row();
@@ -451,7 +451,7 @@ impl App {
         }
         let head = TAGS + NUMBERS;
         let size = vec2(NAMES + count as f32 * CELL.x + 8.0, head + rows.len() as f32 * CELL.y);
-        let scroll = egui::ScrollArea::both().auto_shrink(false).id_salt("daub-timeline-grid");
+        let scroll = egui::ScrollArea::both().auto_shrink(false).id_salt("specks-timeline-grid");
         // Keep the current frame in sight when it changes.
         let follow = self.ui.frame_seen != (id, now);
         self.ui.frame_seen = (id, now);
@@ -693,11 +693,11 @@ impl App {
         let Some(di) = self.doc_index(t.doc).filter(|&di| t.index < self.docs[di].doc.state.tags.len()) else { return };
         let count = self.docs[di].doc.state.frames.len();
         let (mut result, mut delete) = (None, false);
-        egui::Modal::new(egui::Id::unique("daub-tag")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-tag")).show(ctx, |ui| {
             ui.set_width(280.0);
             ui.heading("Tag");
             ui.add_space(6.0);
-            egui::Grid::new("daub-tag-fields").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("specks-tag-fields").num_columns(2).show(ui, |ui| {
                 ui.label("Name");
                 let mut edit = egui::TextEdit::singleline(&mut t.tag.name).desired_width(170.0).show(ui);
                 if std::mem::take(&mut t.focus) {
@@ -718,7 +718,7 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("Plays");
-                egui::ComboBox::from_id_salt("daub-tag-direction").selected_text(t.tag.direction.name()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("specks-tag-direction").selected_text(t.tag.direction.name()).show_ui(ui, |ui| {
                     for direction in Direction::ALL {
                         ui.selectable_value(&mut t.tag.direction, direction, direction.name());
                     }
@@ -752,13 +752,13 @@ impl App {
         let (w, h) = (self.docs[di].doc.width(), self.docs[di].doc.height());
         let mut result = None;
         let mut most = 0;
-        egui::Modal::new(egui::Id::unique("daub-sheet")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-sheet")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("Cut Sheet Into Frames");
             ui.label(RichText::new(format!("The image is {w} × {h} px. Its frames are read in rows from the top left.")).weak());
             ui.add_space(6.0);
             let (mut columns, mut rows) = ((w / s.w).max(1), (h / s.h).max(1));
-            egui::Grid::new("daub-sheet-fields").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("specks-sheet-fields").num_columns(2).show(ui, |ui| {
                 ui.label("Frame size");
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut s.w).range(1..=w).suffix(" px"));
@@ -811,7 +811,7 @@ impl App {
         let Some(di) = self.doc_index(e.doc) else { return };
         let d = &self.docs[di].doc;
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("daub-export")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-export")).show(ctx, |ui| {
             ui.set_width(330.0);
             ui.heading("Export Animation");
             ui.add_space(6.0);
@@ -820,11 +820,11 @@ impl App {
                 ui.radio_value(&mut what.file, file, file.name()).on_hover_text(file.hint());
             }
             ui.add_space(6.0);
-            egui::Grid::new("daub-export-fields").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("specks-export-fields").num_columns(2).show(ui, |ui| {
                 if !d.state.tags.is_empty() {
                     ui.label("Frames");
                     let name = what.tag.and_then(|t| d.state.tags.get(t)).map_or("All", |t| t.name.as_str());
-                    egui::ComboBox::from_id_salt("daub-export-tag").selected_text(name).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("specks-export-tag").selected_text(name).show_ui(ui, |ui| {
                         ui.selectable_value(&mut what.tag, None, "All");
                         for (i, tag) in d.state.tags.iter().enumerate() {
                             ui.selectable_value(&mut what.tag, Some(i), &tag.name);

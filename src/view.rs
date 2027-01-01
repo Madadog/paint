@@ -112,7 +112,7 @@ impl View {
 
     /// The egui id of this view's window.
     pub fn window_id(&self) -> egui::Id {
-        egui::Id::unique(("daub-view", self.id))
+        egui::Id::unique(("specks-view", self.id))
     }
 
     pub fn layer_id(&self) -> egui::LayerId {
@@ -270,7 +270,7 @@ pub fn checker_texture(ctx: &egui::Context) -> egui::TextureHandle {
         wrap_mode: egui::TextureWrapMode::Repeat,
         mipmap_mode: None,
     };
-    ctx.load_texture("daub-checker", image, options)
+    ctx.load_texture("specks-checker", image, options)
 }
 
 /// A piece of a texture on a quadrilateral, its corners going round from
@@ -402,7 +402,7 @@ pub fn ants_texture(ctx: &egui::Context) -> egui::TextureHandle {
         wrap_mode: egui::TextureWrapMode::Repeat,
         mipmap_mode: None,
     };
-    ctx.load_texture("daub-ants", image, options)
+    ctx.load_texture("specks-ants", image, options)
 }
 
 /// Draw the boundary of a selection as "marching ants": a black-and-white

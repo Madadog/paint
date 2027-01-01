@@ -1546,7 +1546,7 @@ impl App {
         if !(self.tablet.drives_pointer() && self.tablet.pen.in_range) {
             return;
         }
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("daub-pen-cursor")));
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("specks-pen-cursor")));
         let p = self.tablet.pen.pos;
         painter.circle_stroke(p, 3.0, egui::Stroke::new(3.0, Color32::from_black_alpha(170)));
         painter.circle_stroke(p, 3.0, egui::Stroke::new(1.2, Color32::WHITE));

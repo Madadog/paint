@@ -39,7 +39,7 @@ nothing (`zwp_tablet_tool_v2.set_cursor` with no surface).
 
 A tablet tool has a cursor separate from the mouse pointer's, which the client
 is expected to set. What shows when it does not differs between compositors
-(nothing at all on some), so Daub draws the pen cursor itself and this makes
+(nothing at all on some), so Specks draws the pen cursor itself and this makes
 sure there is exactly one.
 
 ## Tests

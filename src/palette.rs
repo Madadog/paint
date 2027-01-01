@@ -14,7 +14,7 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// The palette Daub comes with: greys, three rings of hues, and some
+    /// The palette Specks comes with: greys, three rings of hues, and some
     /// earths and skin tones.
     pub fn builtin() -> Palette {
         let mut colors: Vec<Rgba> = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].iter().map(|&v| Rgba::rgb(v, v, v)).collect();
@@ -26,7 +26,7 @@ impl Palette {
         for (r, g, b) in [(84, 52, 34), (133, 87, 53), (181, 128, 84), (222, 172, 128), (242, 208, 176), (252, 232, 214)] {
             colors.push(Rgba::from_u8(r, g, b));
         }
-        Palette { name: "Daub".to_owned(), colors }
+        Palette { name: "Specks".to_owned(), colors }
     }
 
     /// Read a palette from the text of a file: a GIMP palette, or any text

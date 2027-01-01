@@ -252,7 +252,7 @@ impl App {
         let recent = self.recent_files.clone();
         let mut forget_recent = false;
 
-        egui::Panel::top("daub-menu").show(ui, |ui| {
+        egui::Panel::top("specks-menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if item(ui, true, "New…", key(Action::New)) {
@@ -558,7 +558,7 @@ impl App {
                     if item(ui, true, "Keyboard Shortcuts…", key(Action::Shortcuts)) {
                         self.dialogs.shortcuts = true;
                     }
-                    if item(ui, true, "About Daub", "") {
+                    if item(ui, true, "About Specks", "") {
                         self.dialogs.about = true;
                     }
                 });
@@ -615,7 +615,7 @@ impl App {
 
     pub(super) fn tool_options(&mut self, ui: &mut egui::Ui) {
         let tool = self.tools.tool;
-        egui::Panel::top("daub-tool-options").show(ui, |ui| {
+        egui::Panel::top("specks-tool-options").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(26.0);
                 ui.spacing_mut().slider_width = 110.0;
@@ -685,7 +685,7 @@ impl App {
                         Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => self.vector_options(ui),
                         Tool::Gradient => {
                             let o = &mut self.tools.gradient;
-                            egui::ComboBox::from_id_salt("daub-gradient-shape").selected_text(o.shape.name()).width(84.0).show_ui(
+                            egui::ComboBox::from_id_salt("specks-gradient-shape").selected_text(o.shape.name()).width(84.0).show_ui(
                                 ui,
                                 |ui| {
                                     for shape in gradient::Shape::ALL {
@@ -701,7 +701,7 @@ impl App {
                                 Fade::Saved => self.ui.gradients[self.ui.gradient].name.as_str(),
                                 fade => fade.name(),
                             };
-                            egui::ComboBox::from_id_salt("daub-gradient-fade").selected_text(name).width(170.0).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("specks-gradient-fade").selected_text(name).width(170.0).show_ui(ui, |ui| {
                                 for fade in [Fade::ToBackground, Fade::ToTransparent] {
                                     ui.selectable_value(&mut o.fade, fade, fade.name());
                                 }
@@ -728,7 +728,7 @@ impl App {
                                 }
                             }
                             ui.checkbox(&mut o.reverse, "Reverse").on_hover_text("Start with what the gradient would otherwise end in");
-                            egui::ComboBox::from_id_salt("daub-gradient-repeat").selected_text(o.repeat.name()).width(96.0).show_ui(
+                            egui::ComboBox::from_id_salt("specks-gradient-repeat").selected_text(o.repeat.name()).width(96.0).show_ui(
                                 ui,
                                 |ui| {
                                     for repeat in gradient::Repeat::ALL {
@@ -738,7 +738,7 @@ impl App {
                             );
                             ui.separator();
                             ui.label("Blend");
-                            egui::ComboBox::from_id_salt("daub-gradient-mix").selected_text(o.mix.name()).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("specks-gradient-mix").selected_text(o.mix.name()).show_ui(ui, |ui| {
                                 for mix in gradient::Mix::ALL {
                                     ui.selectable_value(&mut o.mix, mix, mix.name()).on_hover_text(mix.description());
                                 }
@@ -761,7 +761,7 @@ impl App {
 
     pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
         let ppp = ui.ctx().pixels_per_point();
-        egui::Panel::bottom("daub-status").show(ui, |ui| {
+        egui::Panel::bottom("specks-status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(20.0);
                 if let Some(vi) = self.active_view_index() {
@@ -847,7 +847,7 @@ impl App {
         // column of the palette.
         let mut frame = egui::Frame::side_top_panel(ui.style());
         frame.inner_margin.right = 1;
-        egui::Panel::left("daub-tools").resizable(false).exact_size(196.0).frame(frame).show(ui, |ui| {
+        egui::Panel::left("specks-tools").resizable(false).exact_size(196.0).frame(frame).show(ui, |ui| {
             ui.spacing_mut().scroll.bar_width = 6.0;
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.set_max_width(180.0);
@@ -868,7 +868,7 @@ impl App {
                     }
                 });
                 ui.separator();
-                egui::Grid::new(("daub-toolbox", self.ui.tool_tab)).num_columns(2).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+                egui::Grid::new(("specks-toolbox", self.ui.tool_tab)).num_columns(2).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
                     // The longest names must not push the columns apart.
                     ui.spacing_mut().button_padding.x = 2.0;
                     for (i, tool) in self.ui.tool_tab.tools().iter().copied().enumerate() {
@@ -1005,7 +1005,7 @@ impl App {
         let mut chosen = None;
         ui.horizontal(|ui| {
             let name = if own { self.ui.palettes[index - 1].name.as_str() } else { builtin.name.as_str() };
-            egui::ComboBox::from_id_salt("daub-palette").selected_text(name).width(128.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("specks-palette").selected_text(name).width(128.0).show_ui(ui, |ui| {
                 if ui.selectable_label(!own, &builtin.name).clicked() {
                     change = Some(PaletteChange::Choose(0));
                 }
@@ -1144,10 +1144,10 @@ impl App {
     // -------------------------------------------------------------- right
 
     pub(super) fn right_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::right("daub-right").resizable(false).exact_size(292.0).show(ui, |ui| {
+        egui::Panel::right("specks-right").resizable(false).exact_size(292.0).show(ui, |ui| {
             // Layers take the lower part; brushes get the rest.
             let wanted = self.ui.layers_height;
-            let layers = egui::Panel::bottom("daub-layers").resizable(true).default_size(wanted).min_size(150.0).show(ui, |ui| {
+            let layers = egui::Panel::bottom("specks-layers").resizable(true).default_size(wanted).min_size(150.0).show(ui, |ui| {
                 self.layers_panel(ui);
             });
             self.ui.layers_height = layers.response.rect.height();
@@ -1292,7 +1292,7 @@ impl App {
                     tex.set(image, egui::TextureOptions::LINEAR);
                     tex
                 }
-                None => ctx.load_texture("daub-brush-preview", image, egui::TextureOptions::LINEAR),
+                None => ctx.load_texture("specks-brush-preview", image, egui::TextureOptions::LINEAR),
             };
             self.ui.preview = Some((brush, ink, tex));
         }
@@ -1495,7 +1495,7 @@ impl App {
             let (w, h) = ((THUMB.x * 2.0) as i32, (THUMB.y * 2.0) as i32);
             let doc = render_preview(brush, w, h, INK, PAPER, true);
             let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &flatten_rgba8(doc.source()));
-            let tex = ctx.load_texture(format!("daub-thumb-{}", brush.name), image, egui::TextureOptions::LINEAR);
+            let tex = ctx.load_texture(format!("specks-thumb-{}", brush.name), image, egui::TextureOptions::LINEAR);
             self.ui.thumbs.insert(brush.name.clone(), tex);
         }
     }

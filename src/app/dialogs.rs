@@ -49,7 +49,7 @@ impl NewImage {
 }
 
 /// What keeping 16 bits per channel in files means, for tool tips.
-pub const DEEP_HINT: &str = "Daub always paints with 16 bits to each channel. Ticked, PNG, TIFF and OpenRaster files of the image keep them all, for smooth gradients and for work that will be adjusted further; unticked they get 8, which is smaller and what every program reads. Other types of file hold 8 either way.";
+pub const DEEP_HINT: &str = "Specks always paints with 16 bits to each channel. Ticked, PNG, TIFF and OpenRaster files of the image keep them all, for smooth gradients and for work that will be adjusted further; unticked they get 8, which is smaller and what every program reads. Other types of file hold 8 either way.";
 
 /// Changing an image's colour space.
 pub struct SpaceDialog {
@@ -649,7 +649,7 @@ impl App {
         let Some(mut d) = self.dialogs.new_image.take() else { return };
         let pixel = self.pixel_mode();
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("daub-new-image")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-new-image")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("New Image");
             ui.add_space(6.0);
@@ -696,7 +696,7 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Colour space");
-                egui::ComboBox::from_id_salt("daub-new-space").selected_text(d.space.name()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("specks-new-space").selected_text(d.space.name()).show_ui(ui, |ui| {
                     for standard in Standard::ALL {
                         ui.selectable_value(&mut d.space, standard, standard.name()).on_hover_text(standard.description());
                     }
@@ -736,7 +736,7 @@ impl App {
     fn canvas_size_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.canvas_size.take() else { return };
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("daub-canvas-size")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-canvas-size")).show(ctx, |ui| {
             ui.set_width(280.0);
             ui.heading("Canvas Size");
             ui.label(RichText::new(format!("Currently {} × {} px. The image is not scaled.", d.old.0, d.old.1)).weak());
@@ -785,7 +785,7 @@ impl App {
         let Some(mut d) = self.dialogs.scale_image.take() else { return };
         let mut result = None;
         let mut filter = d.filter;
-        egui::Modal::new(egui::Id::unique("daub-scale-image")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-scale-image")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("Scale Image");
             ui.label(
@@ -827,7 +827,7 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Method");
-                egui::ComboBox::from_id_salt("daub-scale-method").selected_text(filter.name()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("specks-scale-method").selected_text(filter.name()).show_ui(ui, |ui| {
                     for f in Filter::ALL {
                         ui.selectable_value(&mut filter, f, f.name()).on_hover_text(f.description());
                     }
@@ -871,7 +871,7 @@ impl App {
         } else {
             // Off to the side and without the usual dimming: the image is
             // what there is to look at.
-            let id = egui::Id::unique("daub-effect");
+            let id = egui::Id::unique("specks-effect");
             let area = egui::Modal::default_area(id).anchor(egui::Align2::RIGHT_TOP, vec2(-8.0, 62.0));
             egui::Modal::new(id).area(area).backdrop_color(Color32::TRANSPARENT).show(ctx, |ui| {
                 ui.set_width(276.0);
@@ -939,7 +939,7 @@ impl App {
         let Some(d) = self.dialogs.reshape.take() else { return };
         let a = &mut self.dialogs.reshape_amounts;
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("daub-reshape")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-reshape")).show(ctx, |ui| {
             ui.set_width(280.0);
             let (heading, about, ok) = match d.kind {
                 ReshapeKind::Grow => ("Grow Selection", "Take in everything this close to the selection.", "Grow"),
@@ -992,7 +992,7 @@ impl App {
         let Some(di) = self.doc_index(r.doc) else { return };
         let palette = self.current_palette().into_owned();
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("daub-reduce")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-reduce")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("Reduce Colours");
             ui.label(RichText::new("Every pixel gets one of a few colours, and is there wholly or not at all.").weak());
@@ -1054,14 +1054,14 @@ impl App {
         let native = !self.simple_dialogs;
         let mut result = None;
         let mut browse = false;
-        egui::Modal::new(egui::Id::unique("daub-color-space")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-color-space")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Colour Space");
             ui.label(format!("This image is in {}.", current.name()));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.radio_value(&mut d.use_loaded, false, "Change to");
-                egui::ComboBox::from_id_salt("daub-space").selected_text(d.standard.name()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("specks-space").selected_text(d.standard.name()).show_ui(ui, |ui| {
                     for standard in Standard::ALL {
                         if ui.selectable_value(&mut d.standard, standard, standard.name()).on_hover_text(standard.description()).clicked() {
                             d.use_loaded = false;
@@ -1131,7 +1131,7 @@ impl App {
         let native = !self.simple_dialogs;
         let mut result = None;
         let mut browse = false;
-        egui::Modal::new(egui::Id::unique("daub-screen")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-screen")).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.heading("Screen Colours");
             ui.label("The colours this screen shows. Images, the colour pickers and the swatches are converted to them.");
@@ -1166,7 +1166,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Daub cannot ask the system what the screen is. Change this only if the screen shows more than sRGB and nothing else \
+                    "Specks cannot ask the system what the screen is. Change this only if the screen shows more than sRGB and nothing else \
                      is converting for it: if the pure colours of an sRGB picture look stronger here than in a colour-managed program, \
                      that is the case. If they look the same, the system is already converting, and this should stay at sRGB.",
                 )
@@ -1198,7 +1198,7 @@ impl App {
     fn names_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.names.take() else { return };
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("daub-names")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-names")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading("Names of New Images");
             ui.label("What an image is called, and its file, until you give it a name of its own.");
@@ -1249,7 +1249,7 @@ impl App {
     fn path_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.path.take() else { return };
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("daub-path")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-path")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading(d.purpose.title());
             ui.label(RichText::new("File path").weak());
@@ -1325,7 +1325,7 @@ impl App {
             Cancel,
         }
         let mut choice = None;
-        egui::Modal::new(egui::Id::unique("daub-unsaved")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-unsaved")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.heading("Unsaved Changes");
             ui.label(format!("“{name}” has changes that have not been saved."));
@@ -1368,7 +1368,7 @@ impl App {
     fn error_dialog(&mut self, ctx: &egui::Context) {
         let Some(message) = self.dialogs.error.clone() else { return };
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("daub-error")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("specks-error")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Something Went Wrong");
             ui.label(&message);
@@ -1824,7 +1824,7 @@ impl App {
             return;
         }
         let at = self.mdi_rect.center() - vec2(180.0, 120.0);
-        egui::Window::new("About Daub")
+        egui::Window::new("About Specks")
             .order(ABOVE_IMAGES)
             .open(&mut open)
             .resizable(false)
@@ -1832,7 +1832,7 @@ impl App {
             .default_width(340.0)
             .default_pos(at)
             .show(ctx, |ui| {
-                ui.heading(format!("Daub {}", env!("CARGO_PKG_VERSION")));
+                ui.heading(format!("Specks {}", env!("CARGO_PKG_VERSION")));
                 ui.label("A paint program for pens and tablets.");
                 ui.add_space(6.0);
                 ui.label(

@@ -64,7 +64,7 @@ impl Shortcut {
         }
         let clipboard = self.command && !self.shift && !self.alt && matches!(self.key, Key::C | Key::X | Key::V);
         if clipboard || matches!(self.key, Key::Copy | Key::Cut | Key::Paste) {
-            Some("belongs to the clipboard: the system turns it into cut, copy or paste before Daub sees the key")
+            Some("belongs to the clipboard: the system turns it into cut, copy or paste before Specks sees the key")
         } else if self.is_typing() && self.key == Key::Space {
             Some("is held down to pan, zoom and rotate the view")
         } else {
@@ -662,7 +662,7 @@ impl Action {
         }
     }
 
-    /// The clipboard's own keys reach Daub as cut, copy and paste requests
+    /// The clipboard's own keys reach Specks as cut, copy and paste requests
     /// rather than as key presses, so they cannot be moved or removed.
     /// (Other keys can still be added.)
     pub fn fixed(self) -> Option<Shortcut> {

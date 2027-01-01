@@ -1,6 +1,6 @@
 //! A scripted pen, for exercising the pen path without a tablet.
 //!
-//! Only built with the `sim-pen` feature. `DAUB_PEN_SCRIPT=<file>` then
+//! Only built with the `sim-pen` feature. `SPECKS_PEN_SCRIPT=<file>` then
 //! replaces the real back-end with one that plays the file back in real
 //! time, behaving like the Wayland one: it is the only source of pointer
 //! events for the pen. One step per line, positions in window points:
@@ -29,7 +29,7 @@ pub struct SimBackend {
 
 impl SimBackend {
     pub fn from_env() -> Option<Result<Self, String>> {
-        let path = std::env::var_os("DAUB_PEN_SCRIPT")?;
+        let path = std::env::var_os("SPECKS_PEN_SCRIPT")?;
         Some(std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display())).and_then(|text| Self::parse(&text)))
     }
 
