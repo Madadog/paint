@@ -1,8 +1,8 @@
 # Vendored octotablet
 
 This is [octotablet](https://github.com/Fuzzyzilla/octotablet) 0.1.0 as published
-on crates.io (MIT, see `LICENSE.txt`), with three changes to its Wayland
-back-end (and an `allow(dead_code)` to keep the build quiet). The examples and
+on crates.io (MIT, see `LICENSE.txt`), with changes to its
+Wayland and Windows back-ends (and an `allow(dead_code)` to keep the build quiet). The examples and
 their development dependencies are left out. Changed places are marked
 `Vendored:` in the source.
 
@@ -42,15 +42,31 @@ is expected to set. What shows when it does not differs between compositors
 (nothing at all on some), so Specks draws the pen cursor itself and this makes
 sure there is exactly one.
 
+### 4. Say when there is something to pump for
+
+`src/builder.rs`, `src/platform/wl/mod.rs`, `src/platform/ink/`: the builder
+takes a `waker`, which is called, from any thread, whenever events arrive.
+
+Upstream has to be polled. A program that otherwise only draws when something
+happens then either redraws all the time or notices the pen late. On Wayland a
+thread reads the connection along with the window's own event loop (libwayland
+lets several do so) and the event queue calls the waker; on Windows the plug-in
+does as it adds events to the shared frame.
+
+### 5. Barrel buttons are let go of on Windows
+
+`src/platform/ink/com_impl.rs`: `StylusButtonUp` reported the button as pressed.
+
 ## Tests
 
 `src/tablet/wayland_tests.rs` in the main crate runs the back-end against a
 mock compositor: the version 2 crash, pen input (position, pressure, tilt,
-eraser, buttons, timing), and both of the other changes.
+eraser, buttons, timing), the other surfaces, the cursor, and the waker. What
+is done for Windows is compiled there but has no test.
 
 ## Dropping this
 
 When upstream releases a version that binds safely, the first change is no
-longer needed; the other two would have to be offered upstream or kept. To
+longer needed; the others would have to be offered upstream or kept. To
 return to the published crate, delete this directory and the
 `[patch.crates-io]` entry in the top-level `Cargo.toml`.

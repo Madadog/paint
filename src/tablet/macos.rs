@@ -151,7 +151,7 @@ impl Reader {
 #[cfg(target_os = "macos")]
 mod appkit {
     use super::{Note, Reader, Tip};
-    use crate::tablet::{Backend, PenEvent, PointScale};
+    use crate::tablet::{Backend, Bell, PenEvent, PointScale};
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -161,6 +161,7 @@ mod appkit {
     use std::cell::{Cell, RefCell};
     use std::ptr::NonNull;
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Duration;
 
     pub struct MacBackend {
@@ -173,7 +174,7 @@ mod appkit {
     }
 
     impl MacBackend {
-        pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+        pub fn new(cc: &eframe::CreationContext<'_>, bell: &Arc<Bell>) -> Result<Self, String> {
             if MainThreadMarker::new().is_none() {
                 return Err("not on the main thread".to_owned());
             }
@@ -190,7 +191,7 @@ mod appkit {
             let window = unsafe { window.windowNumber() };
 
             let heard = Rc::new(RefCell::new(Vec::new()));
-            let (queue, ctx) = (heard.clone(), cc.egui_ctx.clone());
+            let (queue, bell) = (heard.clone(), bell.clone());
             // Whether every report is being asked for, not the latest of several.
             let every = Cell::new(false);
             let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
@@ -199,7 +200,7 @@ mod appkit {
                     let pen = match note {
                         Note::Near { entering, .. } => {
                             // Nothing else tells egui of a pen coming or going.
-                            ctx.request_repaint();
+                            bell.ring();
                             Some(entering)
                         }
                         Note::Point { .. } => Some(true),

@@ -2690,6 +2690,7 @@ dependencies = [
  "cfg_aliases",
  "enum_dispatch",
  "raw-window-handle",
+ "rustix 1.1.6",
  "smallvec",
  "strum",
  "thiserror 1.0.69",

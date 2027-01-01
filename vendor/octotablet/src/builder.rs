@@ -21,16 +21,22 @@ impl From<raw_window_handle::HandleError> for BuildError {
     }
 }
 
+/// Vendored: what to call when there is something to [`Manager::pump`] for.
+pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Pre-construction configuration for a [`Manager`].
 // Not every integration will use every field, leaving some "unread" on some targets.
 #[allow(unused)]
 pub struct Builder {
     pub(crate) emulate_tool_from_mouse: bool,
+    // Vendored: told of every arrival of events.
+    pub(crate) waker: Option<Waker>,
 }
 impl Default for Builder {
     fn default() -> Self {
         Self {
             emulate_tool_from_mouse: true,
+            waker: None,
         }
     }
 }
@@ -53,6 +59,16 @@ impl Builder {
     pub fn emulate_tool_from_mouse(self, emulate: bool) -> Self {
         Self {
             emulate_tool_from_mouse: emulate,
+            ..self
+        }
+    }
+    /// Vendored: call this whenever events arrive, so that [`Manager::pump`] need not be called
+    /// except after that (and once after building). It may be called from any thread, and must
+    /// neither block nor call back into the [`Manager`].
+    #[must_use]
+    pub fn waker(self, waker: Waker) -> Self {
+        Self {
+            waker: Some(waker),
             ..self
         }
     }

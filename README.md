@@ -95,7 +95,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 436 tests
+cargo test                       # 437 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1285,10 +1285,6 @@ the format.
 
 - Moving or resizing the window with the pen on Wayland desktops where Specks
   draws its own title bar.
-- Waking up for the pen on Wayland and Windows. Pen events there do not wake
-  the interface by themselves, so Specks looks for them about eight times a
-  second while idle (and every frame once a pen is near), redrawing each time.
-  On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Text in Photoshop files as text.
 - CMYK images, HDR, and telling a Wayland desktop that a window's colours go
   beyond sRGB.

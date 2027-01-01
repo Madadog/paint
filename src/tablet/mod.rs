@@ -31,6 +31,8 @@ mod x11;
 
 use eframe::egui::{self, Pos2, Vec2};
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Conversion factors from back-end coordinates to egui points.
@@ -70,6 +72,27 @@ pub enum PenEvent {
     Button { index: u8, pressed: bool },
 }
 
+/// What a back-end rings when the pen has done something, from whatever
+/// thread it hears of it, so that a frame comes round to ask it.
+pub struct Bell {
+    ctx: egui::Context,
+    /// Rung since the back-end was last asked.
+    rung: AtomicBool,
+}
+
+impl Bell {
+    fn new(ctx: &egui::Context) -> Arc<Self> {
+        Arc::new(Self { ctx: ctx.clone(), rung: AtomicBool::new(false) })
+    }
+
+    // A platform without a back-end never does.
+    #[allow(dead_code)]
+    pub fn ring(&self) {
+        self.rung.store(true, Ordering::SeqCst);
+        self.ctx.request_repaint();
+    }
+}
+
 pub trait Backend {
     fn name(&self) -> &'static str;
     /// True if the windowing layer delivers no pointer events for the pen,
@@ -78,8 +101,8 @@ pub trait Backend {
     fn poll(&mut self, scale: PointScale, out: &mut Vec<PenEvent>);
     /// Human-readable list of detected devices.
     fn devices(&self) -> Vec<String>;
-    /// How often to poll when nothing else wakes the UI; `None` if the
-    /// back-end requests repaints itself.
+    /// How long to wait before asking again if nothing else wakes the
+    /// interface; `None` if the bell is enough.
     fn poll_interval(&self, pen_near: bool) -> Option<Duration>;
 }
 
@@ -177,6 +200,7 @@ impl PenButtonAction {
 }
 
 pub struct Tablet {
+    bell: Arc<Bell>,
     backend: Option<Box<dyn Backend>>,
     /// Why no back-end is running, if none is.
     pub status: String,
@@ -198,9 +222,10 @@ const HISTORY_LEN: usize = 240;
 
 impl Tablet {
     pub fn new(cc: &eframe::CreationContext<'_>, choice: BackendChoice) -> Self {
+        let bell = Bell::new(&cc.egui_ctx);
         let (backend, status) = match choice {
             BackendChoice::Off => (None, "disabled on the command line".to_owned()),
-            BackendChoice::Auto => create_backend(cc),
+            BackendChoice::Auto => create_backend(cc, &bell),
         };
         if let Some(b) = &backend {
             log::info!("tablet back-end: {}", b.name());
@@ -208,6 +233,7 @@ impl Tablet {
             log::info!("no tablet back-end: {status}");
         }
         Self {
+            bell,
             backend,
             status,
             pen: PenState::default(),
@@ -226,6 +252,7 @@ impl Tablet {
     #[cfg(test)]
     pub fn disabled() -> Self {
         Self {
+            bell: Bell::new(&egui::Context::default()),
             backend: None,
             status: "not available".to_owned(),
             pen: PenState::default(),
@@ -276,6 +303,8 @@ impl Tablet {
         let now = raw.time.unwrap_or(0.0);
 
         self.scratch.clear();
+        // Before asking: what comes in while it answers may have been missed.
+        self.bell.rung.store(false, Ordering::SeqCst);
         backend.poll(scale, &mut self.scratch);
         let drives = backend.drives_pointer();
         // Modifier state as of this frame: last frame's, plus any change queued now.
@@ -386,14 +415,16 @@ impl Tablet {
         self.wake_after = self.backend.as_ref().and_then(|b| b.poll_interval(self.pen.in_range || self.pen.down));
     }
 
-    /// Keep the UI ticking for a back-end that has to be polled. Call
-    /// during the frame, every frame: a repaint asked for from
+    /// Have another frame if there is news already, or after a while for a
+    /// back-end that has to be polled. Call during the frame, every frame: a repaint asked for from
     /// `raw_input_hook`, before the frame has begun, can be lost (egui
     /// forgets it when the frame starts unless eframe has acted on it by
     /// then, which it does not if the frame before asked for a repaint too
     /// or this one takes two passes) — and with it all later polls.
     pub fn keep_polling(&self, ctx: &egui::Context) {
-        if let Some(interval) = self.wake_after {
+        if self.bell.rung.load(Ordering::SeqCst) {
+            ctx.request_repaint();
+        } else if let Some(interval) = self.wake_after {
             ctx.request_repaint_after(interval);
         }
     }
@@ -404,7 +435,7 @@ fn pointer_button(pos: Pos2, button: egui::PointerButton, pressed: bool, modifie
 }
 
 #[allow(unused_variables)]
-fn create_backend(cc: &eframe::CreationContext<'_>) -> (Option<Box<dyn Backend>>, String) {
+fn create_backend(cc: &eframe::CreationContext<'_>, bell: &Arc<Bell>) -> (Option<Box<dyn Backend>>, String) {
     #[allow(unused_imports)]
     use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     #[cfg(feature = "sim-pen")]
@@ -420,22 +451,22 @@ fn create_backend(cc: &eframe::CreationContext<'_>) -> (Option<Box<dyn Backend>>
     };
     match display {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))]
-        RawDisplayHandle::Wayland(_) => match octo::OctoBackend::new(cc, true) {
+        RawDisplayHandle::Wayland(_) => match octo::OctoBackend::new(cc, true, bell) {
             Ok(b) => (Some(Box::new(b)), String::new()),
             Err(e) => (None, format!("Wayland tablet protocol unavailable: {e}")),
         },
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))]
-        RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_) => match x11::X11Backend::new(cc) {
+        RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_) => match x11::X11Backend::new(cc, bell) {
             Ok(b) => (Some(Box::new(b)), String::new()),
             Err(e) => (None, format!("XInput2 unavailable: {e}")),
         },
         #[cfg(target_os = "windows")]
-        RawDisplayHandle::Windows(_) => match octo::OctoBackend::new(cc, false) {
+        RawDisplayHandle::Windows(_) => match octo::OctoBackend::new(cc, false, bell) {
             Ok(b) => (Some(Box::new(b)), String::new()),
             Err(e) => (None, format!("Windows Ink unavailable: {e}")),
         },
         #[cfg(target_os = "macos")]
-        RawDisplayHandle::AppKit(_) => match macos::MacBackend::new(cc) {
+        RawDisplayHandle::AppKit(_) => match macos::MacBackend::new(cc, bell) {
             Ok(b) => (Some(Box::new(b)), String::new()),
             Err(e) => (None, format!("macOS tablet events unavailable: {e}")),
         },

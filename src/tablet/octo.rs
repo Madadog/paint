@@ -1,11 +1,12 @@
 //! Pen input through `octotablet`: the Wayland tablet protocol and Windows Ink.
 
-use super::{Backend, PenEvent, PointScale};
+use super::{Backend, Bell, PenEvent, PointScale};
 use eframe::egui::{pos2, vec2};
 use octotablet::events::{Event, FrameTimestamp, ToolEvent};
 use octotablet::tool::{ButtonID, Tool, Type};
 use octotablet::{Manager, builder::Builder};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct OctoBackend {
@@ -20,18 +21,24 @@ pub struct OctoBackend {
 impl OctoBackend {
     /// `drives_pointer`: whether this is the only source of pointer events
     /// for the pen (true on Wayland, false on Windows).
-    pub fn new(cc: &eframe::CreationContext<'_>, drives_pointer: bool) -> Result<Self, String> {
+    pub fn new(cc: &eframe::CreationContext<'_>, drives_pointer: bool, bell: &Arc<Bell>) -> Result<Self, String> {
         // SAFETY: the manager borrows the display connection without a
         // lifetime. `Tablet::shutdown` drops it in `App::on_exit`, before
         // eframe tears the window and display down.
-        unsafe { Self::from_handles(cc, drives_pointer) }
+        unsafe { Self::from_handles(cc, drives_pointer, bell) }
     }
 
     /// # Safety
     /// The display and window behind `handles` must outlive the back-end.
-    pub unsafe fn from_handles(handles: impl HasDisplayHandle + HasWindowHandle, drives_pointer: bool) -> Result<Self, String> {
+    pub unsafe fn from_handles(
+        handles: impl HasDisplayHandle + HasWindowHandle,
+        drives_pointer: bool,
+        bell: &Arc<Bell>,
+    ) -> Result<Self, String> {
+        let bell = bell.clone();
+        let builder = Builder::new().emulate_tool_from_mouse(false).waker(Arc::new(move || bell.ring()));
         // SAFETY: passed on to the caller.
-        let manager = unsafe { Builder::new().emulate_tool_from_mouse(false).build_raw(handles) }.map_err(|e| e.to_string())?;
+        let manager = unsafe { builder.build_raw(handles) }.map_err(|e| e.to_string())?;
         Ok(Self { manager, drives_pointer, buttons: Vec::new(), current: None })
     }
 }
@@ -165,8 +172,8 @@ impl Backend for OctoBackend {
     }
 
     fn poll_interval(&self, pen_near: bool) -> Option<Duration> {
-        // Tablet events arrive on their own queue and do not wake egui, so
-        // poll: every frame while a pen is about, lazily otherwise.
-        Some(Duration::from_millis(if pen_near { 6 } else { 120 }))
+        // The library says when there is something to hear. Only a pen that
+        // goes without saying so has to be looked after (see `Tablet::pump`).
+        (pen_near && !self.drives_pointer).then_some(Duration::from_millis(500))
     }
 }

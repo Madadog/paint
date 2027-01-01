@@ -8,7 +8,7 @@
 //! compositor, down to the bytes on the socket.
 
 use super::octo::OctoBackend;
-use super::{Backend, PenEvent, PointScale};
+use super::{Backend, Bell, PenEvent, PointScale};
 use eframe::egui::{Pos2, pos2, vec2};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
@@ -251,6 +251,7 @@ type Script = Box<dyn FnOnce(&mut Compositor) + Send>;
 struct Rig {
     // Dropped in this order: the back-end must go before the connection.
     backend: OctoBackend,
+    bell: Arc<Bell>,
     queue: wayland_client::EventQueue<Windowing>,
     _window: wayland_client::protocol::wl_surface::WlSurface,
     _titlebar: wayland_client::protocol::wl_surface::WlSurface,
@@ -323,10 +324,11 @@ impl Rig {
                 surface: NonNull::new(window.id().as_ptr().cast()).ok_or("no wl_surface")?,
             };
             // SAFETY: `Rig` drops the back-end before the window and the connection.
-            let backend = unsafe { OctoBackend::from_handles(handles, true) }.map_err(|e| format!("cannot build: {e}"))?;
-            Ok::<_, String>((backend, queue, window, titlebar, conn))
+            let bell = Bell::new(&eframe::egui::Context::default());
+            let backend = unsafe { OctoBackend::from_handles(handles, true, &bell) }.map_err(|e| format!("cannot build: {e}"))?;
+            Ok::<_, String>((backend, bell, queue, window, titlebar, conn))
         })();
-        let (backend, queue, window, titlebar, conn) = match built {
+        let (backend, bell, queue, window, titlebar, conn) = match built {
             Ok(parts) => parts,
             Err(e) => {
                 stop.store(true, Ordering::SeqCst);
@@ -334,7 +336,8 @@ impl Rig {
                 return Err(e);
             }
         };
-        let mut rig = Rig { backend, queue, _window: window, _titlebar: titlebar, _conn: conn, seen, scripts, stop, server: Some(server) };
+        let mut rig =
+            Rig { backend, bell, queue, _window: window, _titlebar: titlebar, _conn: conn, seen, scripts, stop, server: Some(server) };
         // The window's own event loop reads the socket; the back-end only
         // looks at what has arrived. A few rounds settle registry → bind →
         // tablet seat → descriptions of the tablet and its tools.
@@ -345,11 +348,16 @@ impl Rig {
         Ok(rig)
     }
 
-    /// Have the compositor do something, then collect what the back-end makes of it.
-    fn send(&mut self, script: impl FnOnce(&mut Compositor) + Send + 'static) -> Vec<PenEvent> {
+    /// Have the compositor do something.
+    fn tell(&mut self, script: impl FnOnce(&mut Compositor) + Send + 'static) {
         let (done, wait) = mpsc::channel();
         self.scripts.send((Box::new(script), done)).unwrap();
         wait.recv_timeout(Duration::from_secs(10)).expect("the compositor thread is alive");
+    }
+
+    /// The same, then collect what the back-end makes of it.
+    fn send(&mut self, script: impl FnOnce(&mut Compositor) + Send + 'static) -> Vec<PenEvent> {
+        self.tell(script);
         self.poll().expect("the connection survives")
     }
 
@@ -629,4 +637,61 @@ fn a_pen_over_another_surface_of_the_program_is_ignored() {
     let seen = rig.finish();
     // And only there is its cursor taken over.
     assert_eq!(*seen.cursors.lock().unwrap(), [(24, false)]);
+}
+
+/// The program sleeps while nothing happens, and only the back-end can know
+/// that the pen has done something: nothing of it is for the window.
+#[test]
+fn the_pen_rings_while_the_program_sleeps() {
+    let Some(rig) = Rig::start(1) else { return };
+    let mut rig = rig.unwrap();
+    let rings = |bell: &Bell| {
+        let from = std::time::Instant::now();
+        while !bell.rung.load(Ordering::SeqCst) {
+            if from.elapsed() > Duration::from_secs(10) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    };
+    let ask = |rig: &mut Rig| {
+        rig.bell.rung.store(false, Ordering::SeqCst);
+        let mut out = Vec::new();
+        rig.backend.poll(SCALE, &mut out);
+        out
+    };
+    // All is quiet, and stays so.
+    ask(&mut rig);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!rig.bell.rung.load(Ordering::SeqCst), "it rang for nothing");
+
+    // From here on nobody but the back-end reads what the compositor sends.
+    for i in 0..200 {
+        rig.tell(move |c| {
+            let pen = c.pen();
+            if i == 0 {
+                pen.proximity_in(1, c.tablet(), &c.surfaces[0]);
+            }
+            pen.motion(i as f64, 0.0);
+            pen.frame(i);
+        });
+        let mut heard = Vec::new();
+        while heard.is_empty() {
+            assert!(rings(&rig.bell), "the pen went unheard");
+            heard = ask(&mut rig);
+        }
+        assert!(matches!(heard.last(), Some(PenEvent::Move { pos, .. }) if pos.x == 2.0 * i as f32), "{heard:?}");
+    }
+
+    // With the window reading as well, neither holds the other up.
+    for i in 0..200 {
+        let events = rig.send(move |c| {
+            let pen = c.pen();
+            pen.motion(i as f64, 5.0);
+            pen.frame(300 + i);
+        });
+        assert!(events.len() <= 1, "{events:?}");
+    }
+    rig.finish();
 }

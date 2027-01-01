@@ -6,8 +6,8 @@
 //! valuators of every device that has a pressure axis. A background thread
 //! blocks on the connection and wakes egui when something arrives.
 
-use super::{Backend, PenEvent, PointScale};
-use eframe::egui::{self, pos2, vec2};
+use super::{Backend, Bell, PenEvent, PointScale};
+use eframe::egui::{pos2, vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -121,7 +121,7 @@ fn tilt_component(axis: Axis, value: f64) -> f32 {
 }
 
 impl X11Backend {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+    pub fn new(cc: &eframe::CreationContext<'_>, bell: &Arc<Bell>) -> Result<Self, String> {
         let window: Window = match cc.window_handle().map_err(|e| e.to_string())?.as_raw() {
             RawWindowHandle::Xlib(h) => h.window as Window,
             RawWindowHandle::Xcb(h) => h.window.get(),
@@ -147,16 +147,16 @@ impl X11Backend {
         let devices = Arc::new(Mutex::new(query_pens(&conn)));
         let (tx, rx) = channel();
         let thread_devices = devices.clone();
-        let ctx = cc.egui_ctx.clone();
+        let bell = bell.clone();
         std::thread::Builder::new()
             .name("x11-tablet".to_owned())
-            .spawn(move || reader(conn, thread_devices, tx, ctx))
+            .spawn(move || reader(conn, thread_devices, tx, &bell))
             .map_err(|e| e.to_string())?;
         Ok(Self { rx, devices, current: None })
     }
 }
 
-fn reader(conn: RustConnection, devices: Arc<Mutex<HashMap<u16, PenDevice>>>, tx: Sender<Msg>, ctx: egui::Context) {
+fn reader(conn: RustConnection, devices: Arc<Mutex<HashMap<u16, PenDevice>>>, tx: Sender<Msg>, bell: &Bell) {
     loop {
         let event = match conn.wait_for_event() {
             Ok(e) => e,
@@ -222,7 +222,7 @@ fn reader(conn: RustConnection, devices: Arc<Mutex<HashMap<u16, PenDevice>>>, tx
         {
             return;
         }
-        ctx.request_repaint();
+        bell.ring();
     }
 }
 

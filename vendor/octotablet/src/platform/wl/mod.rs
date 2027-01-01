@@ -26,10 +26,99 @@ use crate::{
 use super::InternalID;
 pub struct Manager {
     _display: wayland_client::protocol::wl_display::WlDisplay,
-    _conn: wayland_client::Connection,
+    conn: wayland_client::Connection,
+    /// Vendored: what reads the socket and tells of news, if anyone wants telling.
+    reader: Option<Reader>,
     queue: wayland_client::EventQueue<TabletState>,
     _qh: wayland_client::QueueHandle<TabletState>,
     state: TabletState,
+}
+
+/// Vendored: a thread that reads what the compositor sends whenever there is something, along with
+/// whoever else reads from the connection, which libwayland is made for. Events for our queue are
+/// put in it as they are read, and that calls the `waker`.
+struct Reader {
+    waker: std::task::Waker,
+    /// Closing this end of the pair ends the thread.
+    stop: Option<std::os::unix::net::UnixStream>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct Call(crate::builder::Waker);
+impl std::task::Wake for Call {
+    fn wake(self: std::sync::Arc<Self>) {
+        (self.0)();
+    }
+}
+
+impl Reader {
+    fn start(conn: Connection, waker: crate::builder::Waker) -> std::io::Result<Self> {
+        let (stop, stopped) = std::os::unix::net::UnixStream::pair()?;
+        let call = waker.clone();
+        let thread = std::thread::Builder::new()
+            .name("wayland-tablet".to_owned())
+            .spawn(move || {
+                read_events(&conn, &stopped);
+                // Whatever ended it, the next pump is to find out.
+                call();
+            })?;
+        Ok(Self {
+            waker: std::sync::Arc::new(Call(waker)).into(),
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Read until the connection breaks or the other end of `stopped` is closed.
+fn read_events(conn: &Connection, stopped: &std::os::unix::net::UnixStream) {
+    use rustix::event::{poll, PollFd, PollFlags};
+    loop {
+        // While this is held, others that read wait for us to read or to let go of it.
+        let Some(guard) = conn.prepare_read() else {
+            // Something has been read by another and is waiting to be handed on.
+            if conn.backend().dispatch_inner_queue().is_err() {
+                return;
+            }
+            continue;
+        };
+        let (news, stop) = {
+            let socket = guard.connection_fd();
+            let mut fds = [
+                PollFd::new(&socket, PollFlags::IN),
+                PollFd::new(stopped, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Ok(_) => (!fds[0].revents().is_empty(), !fds[1].revents().is_empty()),
+                Err(rustix::io::Errno::INTR) => (false, false),
+                Err(_) => return,
+            }
+        };
+        if stop {
+            return;
+        }
+        if news {
+            match guard.read() {
+                Ok(_) => {}
+                // Another reader was faster.
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 mod pad_impl;
@@ -45,7 +134,7 @@ impl Manager {
     /// connection (window decorations drawn as subsurfaces, for one) are then ignored, as their
     /// positions are relative to a surface the caller knows nothing about.
     pub(crate) unsafe fn build_wayland_display(
-        _: crate::builder::Builder,
+        opts: crate::builder::Builder,
         wl_display: *mut (),
         wl_surface: Option<*mut ()>,
     ) -> Manager {
@@ -67,9 +156,14 @@ impl Manager {
                 .ok()
                 .map(|id| id.protocol_id())
         });
+        // Vendored: without the thread, pumping often enough still works.
+        let reader = opts
+            .waker
+            .and_then(|waker| Reader::start(conn.clone(), waker).ok());
         Manager {
             _display: display,
-            _conn: conn,
+            conn,
+            reader,
             queue,
             _qh: qh,
             state: TabletState {
@@ -83,6 +177,18 @@ impl super::PlatformImpl for Manager {
     #[allow(clippy::missing_errors_doc)]
     fn pump(&mut self) -> Result<(), crate::PumpError> {
         self.state.cleanup_start();
+        // Vendored: the same, and asks to be told of what comes after.
+        if let Some(reader) = &self.reader {
+            let mut cx = std::task::Context::from_waker(&reader.waker);
+            if let std::task::Poll::Ready(Err(e)) =
+                self.queue.poll_dispatch_pending(&mut cx, &mut self.state)
+            {
+                return Err(e.into());
+            }
+            // What handling them had to ask of the compositor should not wait for other business.
+            let _ = self.conn.flush();
+            return Ok(());
+        }
         self.queue.dispatch_pending(&mut self.state)?;
         Ok(())
     }

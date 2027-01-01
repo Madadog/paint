@@ -7,7 +7,6 @@ use windows::Win32::UI::TabletPC as tablet_pc;
 
 use super::{fetch_himetric_to_logical_pixel, ButtonID, Plugin, StylusPhase};
 
-use std::sync::PoisonError;
 
 /// Don't allow Rust panics to propogate accross FFI boundaries, that's UB!
 /// Instead, set the poison bit and return an Err.
@@ -80,7 +79,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
                 if rts != Some(&self.rts) {
                     return Err(E_INVALIDARG.into());
                 }
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
 
                 // Get the full ID of this (sid aint enough!)
                 let Some(tool) = lock.get_tool(sid) else {
@@ -152,7 +151,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
                         _ => return Err(E_INVALIDARG.into()),
                     }
                 };
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
                 for &tcid in tcids {
                     unsafe {
                         let tablet = self.rts.GetTabletFromTabletContextId(tcid)?;
@@ -200,7 +199,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
 
                 // This is not an optional field, according to spec.
                 let stylus_info = unsafe { stylus_info.as_ref() }.ok_or(E_POINTER)?;
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
 
                 // Delegate!
                 // We don't have specific states for Up/Down transitions, those are handled
@@ -246,7 +245,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
 
                 // This is not an optional field, according to spec.
                 let stylus_info = unsafe { stylus_info.as_ref() }.ok_or(E_POINTER)?;
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
                 // Delegate!
                 // We don't have specific states for Up/Down transitions, those are handled
                 // implicitly but observing previous state and new state.
@@ -276,7 +275,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
                 }
                 let button_guid = unsafe { *button_guid };
 
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
                 let Some(tool) = lock.get_tool(sid) else {
                     return Ok(());
                 };
@@ -314,7 +313,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
                 }
                 let button_guid = unsafe { *button_guid };
 
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
                 let Some(tool) = lock.get_tool(sid) else {
                     return Ok(());
                 };
@@ -324,7 +323,8 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
                     tool,
                     event: crate::events::raw::ToolEvent::Button {
                         button_id: ButtonID(button_guid).into(),
-                        pressed: true,
+                        // Vendored: was `true`.
+                        pressed: false,
                     },
                 });
 
@@ -384,7 +384,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
 
                 // This is not an optional field, according to spec.
                 let stylus_info = unsafe { stylus_info.as_ref() }.ok_or(E_POINTER)?;
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
                 // Delegate!
                 lock.handle_packets(
                     &self.rts,
@@ -436,7 +436,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
 
                 // This is not an optional field, according to spec.
                 let stylus_info = unsafe { stylus_info.as_ref() }.ok_or(E_POINTER)?;
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
 
                 // Delegate!
                 lock.handle_packets(
@@ -473,7 +473,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
 
                 let tcid = unsafe { rts.GetTabletContextIdFromTablet(tablet) }?;
 
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
                 unsafe { lock.append_tablet(&self.rts, tablet, tcid) };
 
                 poison.disarm();
@@ -493,7 +493,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
                 // Poison section - we need to set our internal tablet array to match RTS or bad stuff happens.
                 let poison = self.poison_on_drop()?;
 
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
                 let _ = lock
                     // IMPORTANT! use this method to handle all the bookkeeping. `tablet_idx`
                     // is not a direct subscript into self.raw_tablets!
@@ -513,7 +513,7 @@ impl tablet_pc::IStylusPlugin_Impl for Plugin {
             {
                 // Called on DPI change, need to re-fetch the conversion factor from HIMETRIC to logical pixels.
                 self.poison_bail()?;
-                let mut lock = self.shared_frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut lock = self.lock_frame();
                 lock.himetric_to_logical_pixel = unsafe { fetch_himetric_to_logical_pixel(lock.hwnd) };
 
                 Ok(())

@@ -564,8 +564,49 @@ struct Plugin {
     poisoned: sync::Arc<sync::atomic::AtomicBool>,
     shared_frame: sync::Arc<sync::Mutex<DataFrame>>,
     marshaler: std::rc::Rc<std::cell::OnceCell<com::Marshal::IMarshal>>,
+    /// Vendored: told when something has been added to the frame.
+    waker: Option<crate::builder::Waker>,
+}
+/// Vendored: the shared frame, held. Once let go of, the waker is called if there are new events.
+struct HeldFrame<'a> {
+    frame: Option<sync::MutexGuard<'a, DataFrame>>,
+    had: usize,
+    waker: Option<&'a crate::builder::Waker>,
+}
+impl std::ops::Deref for HeldFrame<'_> {
+    type Target = DataFrame;
+    fn deref(&self) -> &DataFrame {
+        // Unwrap OK - only taken on drop.
+        self.frame.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for HeldFrame<'_> {
+    fn deref_mut(&mut self) -> &mut DataFrame {
+        self.frame.as_mut().unwrap()
+    }
+}
+impl Drop for HeldFrame<'_> {
+    fn drop(&mut self) {
+        let news = self.events.len() > self.had;
+        self.frame = None;
+        if let (true, Some(waker)) = (news, self.waker) {
+            waker();
+        }
+    }
 }
 impl Plugin {
+    /// Vendored: lock the shared frame, to add to it.
+    fn lock_frame(&self) -> HeldFrame<'_> {
+        let frame = self
+            .shared_frame
+            .lock()
+            .unwrap_or_else(sync::PoisonError::into_inner);
+        HeldFrame {
+            had: frame.events.len(),
+            frame: Some(frame),
+            waker: self.waker.as_ref(),
+        }
+    }
     /// Create an object to set the poison flag, requesting a reset from the outside through the [`Manager`]
     /// if not disarmed. This is useful for methods where success is required for upholding an invariant but
     /// where success is unfortunately not guaranteed. Returns an `Err(E_FAIL)` if already poisoned.
@@ -654,6 +695,7 @@ impl Manager {
                 poisoned: poisoned.clone(),
                 shared_frame: shared_frame.clone(),
                 marshaler: inner_marshaler.clone(),
+                waker: opts.waker.clone(),
             });
 
             // Create a concretely typed marshaler, insert it into the plugin so that it may
@@ -693,6 +735,7 @@ impl Manager {
             {
                 let crate::builder::Builder {
                     emulate_tool_from_mouse,
+                    waker: _,
                 } = opts;
 
                 rts.SetAllTabletsMode(emulate_tool_from_mouse)?;

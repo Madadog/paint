@@ -24,6 +24,7 @@ smallvec = "1.13.1"
 wayland-backend = { version = "0.3.3", features = ["client_system"], optional = true }
 wayland-client = { version = "0.31.2", optional = true }
 wayland-protocols = { version = "0.31.2", features = ["client", "unstable"], optional = true }
+rustix = { version = "1.0.2", default-features = false, features = ["std", "event"], optional = true }
 
 # Windows Ink `RealTimeStylus`.
 [target.'cfg(any(docsrs, target_os = "windows"))'.dependencies.windows]
@@ -39,7 +40,7 @@ features = [
 
 [features]
 default = ["wayland-tablet-unstable-v2", "windows-ink"]
-wayland-tablet-unstable-v2 = ["wayland-backend", "wayland-client", "wayland-protocols"]
+wayland-tablet-unstable-v2 = ["wayland-backend", "wayland-client", "wayland-protocols", "rustix"]
 windows-ink = ["windows"]
 
 [build-dependencies]
