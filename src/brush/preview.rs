@@ -37,7 +37,7 @@ pub fn render_preview(brush: &Brush, w: i32, h: i32, ink: Rgba, paper: Rgba, sca
         brush.size = brush.size.min(h as f32 * 0.42);
     }
     // Engines that work on existing paint need some to work on.
-    let needs_paint = brush.engine.is_direct() || brush.erase || brush.engine == EngineKind::Clone;
+    let needs_paint = brush.is_direct() || brush.erase || brush.engine == EngineKind::Clone;
     if needs_paint {
         let layer = &mut doc.active_layer_mut().pixels;
         let stripes = [Rgba::from_u8(214, 73, 51), Rgba::from_u8(245, 189, 65), Rgba::from_u8(52, 120, 198), Rgba::from_u8(46, 46, 52)];

@@ -64,7 +64,7 @@ impl App {
                 ui.close();
             }
             let hand = &self.tools.brush;
-            let can = !hand.engine.is_direct();
+            let can = !hand.is_direct();
             let text = format!("The brush in hand: {}", hand.name);
             let pick =
                 ui.add_enabled(can, egui::Button::new(text)).on_disabled_hover_text("This brush only works on paint that is there already");

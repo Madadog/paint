@@ -1,6 +1,6 @@
 //! The built-in brush library.
 
-use super::{Brush, EngineKind, Push, Rotation, SketchMode, Tip};
+use super::{Aim, Brush, Crossing, EngineKind, Link, Mark, Paints, Push, Rotation, SketchMode, Tip};
 use crate::blend::BlendMode;
 
 pub struct Preset {
@@ -67,6 +67,7 @@ pub fn catalog() -> Vec<Preset> {
             ..base("Marker", Stamp)
         },
     );
+    add("Draw", Brush { size: 20.0, smoothing: 0.3, ..base("Fill outline", Fill) });
     add("Draw", Brush { size: 1.0, smoothing: 0.0, ..base("Pixel", Pixel) });
 
     // ---- Painting ----
@@ -158,6 +159,21 @@ pub fn catalog() -> Vec<Preset> {
             grain: 0.45,
             grain_scale: 2.0,
             ..base("Watercolour", Stamp)
+        },
+    );
+    add(
+        "Paint",
+        Brush {
+            size: 60.0,
+            hardness: 0.55,
+            flow: 0.35,
+            opacity: 0.7,
+            spacing: 0.06,
+            size_pressure: 0.4,
+            flow_pressure: 0.4,
+            wet_edge: 1.0,
+            blend: BlendMode::Multiply,
+            ..base("Wet edges", Stamp)
         },
     );
     add(
@@ -306,6 +322,37 @@ pub fn catalog() -> Vec<Preset> {
     add("Sketch", sketch("Shaded", SketchMode::Shaded, 60.0, 0.4, 100.0));
     add("Sketch", sketch("Web", SketchMode::Web, 90.0, 0.45, 60.0));
     add("Sketch", sketch("Fur", SketchMode::Fur, 50.0, 0.5, 60.0));
+    add(
+        "Sketch",
+        Brush { size: 1.5, gap: 6.0, reach: 150.0, strength: 0.35, size_pressure: 0.3, flow_pressure: 0.5, ..base("Ribbon", Curve) },
+    );
+    add(
+        "Sketch",
+        Brush { size: 20.0, fibre_width: 1.0, bristles: 50, flow: 0.3, pull: 1.0, fan: 5.0, swing: 0.75, ..base("Threads", Thread) },
+    );
+
+    // ---- Patterns ----
+    let link = |to: Aim| vec![Link { to, ..Link::default() }];
+    add(
+        "Pattern",
+        Brush { size: 60.0, hardness: 1.0, angle: -45.0, gap: 8.0, fibre_width: 2.5, size_pressure: 0.8, ..base("Hatching", Hatch) },
+    );
+    add(
+        "Pattern",
+        Brush {
+            size: 70.0,
+            hardness: 0.4,
+            angle: 45.0,
+            gap: 9.0,
+            fibre_width: 4.0,
+            spacing: 0.15,
+            crossing: Crossing::Square,
+            links: link(Aim::Line),
+            ..base("Cross-hatching", Hatch)
+        },
+    );
+    add("Pattern", Brush { size: 10.0, hardness: 1.0, mark: Mark::Round, size_pressure: 1.0, ..base("Halftone", Grid) });
+    add("Pattern", Brush { size: 16.0, mark: Mark::Square, from_image: true, ..base("Pixelate", Grid) });
 
     // ---- Effects ----
     add(
@@ -326,7 +373,12 @@ pub fn catalog() -> Vec<Preset> {
         },
     );
     add("Effect", Brush { size: 60.0, hardness: 0.3, strength: 0.6, flow_pressure: 0.5, ..base("Blur", Blur) });
+    add("Effect", Brush { size: 60.0, hardness: 0.3, strength: 0.5, flow_pressure: 0.5, ..base("Sharpen", Sharpen) });
     add("Effect", Brush { size: 44.0, hardness: 0.5, spacing: 0.08, ..base("Clone stamp", Clone) });
+    add(
+        "Effect",
+        Brush { size: 40.0, hardness: 0.6, spacing: 0.05, flow_pressure: 0.5, paints: Paints::Normals, ..base("Normal map", Stamp) },
+    );
     for (name, push, strength) in
         [("Push", Push::Along, 0.9), ("Grow", Push::Grow, 0.4), ("Shrink", Push::Shrink, 0.4), ("Twirl", Push::TwirlRight, 0.5)]
     {

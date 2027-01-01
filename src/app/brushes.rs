@@ -7,8 +7,8 @@ use super::{App, Cmd, dialogs};
 use crate::brush::preview::render_preview;
 use crate::brush::sets::{self, Found, Kind, Library};
 use crate::brush::{
-    Aim, Brush, EngineKind, GrainMode, Link, Meld, Paper, Push, Rotation, ScatterWay, Second, Sensor, SketchMode, Spread, Tip, TipColour,
-    own,
+    Aim, Brush, Crossing, EngineKind, GrainMode, Link, Mark, Meld, Paints, Paper, Push, Rotation, ScatterWay, Second, Sensor, SketchMode,
+    Spread, Tip, TipColour, own,
 };
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
@@ -27,7 +27,14 @@ const INK: Rgba = Rgba::rgb(0.12, 0.12, 0.14);
 pub(super) type Read = Vec<(PathBuf, Result<Vec<Found>, String>)>;
 
 /// A choice of a few, with what it is for beside it.
-fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, salt: &str, label: &str, value: &mut T, all: &[T], name: fn(T) -> &'static str) {
+fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    salt: &str,
+    label: &str,
+    value: &mut T,
+    all: &[T],
+    name: fn(T) -> &'static str,
+) -> egui::Response {
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt(salt).selected_text(name(*value)).width(130.0).show_ui(ui, |ui| {
             for v in all {
@@ -35,7 +42,8 @@ fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, salt: &str, label: &str, value
             }
         });
         ui.label(label);
-    });
+    })
+    .response
 }
 
 fn links_ui(ui: &mut egui::Ui, links: &mut Vec<Link>) {
@@ -469,7 +477,7 @@ impl App {
         ui.add_space(4.0);
 
         let engine = brush.engine;
-        let direct = engine.is_direct();
+        let direct = brush.is_direct();
         // Engines that stamp a tip shape.
         let dabs = matches!(
             engine,
@@ -478,6 +486,8 @@ impl App {
                 | EngineKind::Smudge
                 | EngineKind::Mixer
                 | EngineKind::Blur
+                | EngineKind::Sharpen
+                | EngineKind::Hatch
                 | EngineKind::Warp
                 | EngineKind::Clone
         );
@@ -493,7 +503,7 @@ impl App {
                 percent(ui, &mut brush.opacity, "Opacity")
                     .on_hover_text("The most a single stroke can cover, however much it overlaps itself");
             }
-            if !matches!(engine, EngineKind::Smudge | EngineKind::Blur | EngineKind::Warp) {
+            if !matches!(engine, EngineKind::Smudge | EngineKind::Blur | EngineKind::Sharpen | EngineKind::Warp) {
                 percent(ui, &mut brush.flow, "Flow").on_hover_text("Paint laid down by each dab; low values build up gradually");
             }
             percent(ui, &mut brush.smoothing, "Smoothing").on_hover_text("Steadies the line; higher values lag further behind the pen");
@@ -503,6 +513,7 @@ impl App {
                     ui.label("Blend mode");
                 });
                 ui.checkbox(&mut brush.erase, "Erase").on_hover_text("Remove paint instead of adding it");
+                percent(ui, &mut brush.wet_edge, "Wet edges").on_hover_text("Paint runs to the edges of the stroke and thins within");
             }
         });
 
@@ -532,7 +543,43 @@ impl App {
                 ui.add(Slider::new(&mut brush.density, 1.0..=200.0).logarithmic(true).text("Density"));
                 ui.add(Slider::new(&mut brush.fibre_width, 0.5..=6.0).text("Line width").suffix(" px"));
             }),
-            EngineKind::Smudge | EngineKind::Blur => section(ui, engine.name(), true, &mut |ui| {
+            EngineKind::Hatch => section(ui, "Lines", true, &mut |ui| {
+                ui.add(Slider::new(&mut brush.gap, 2.0..=100.0).logarithmic(true).text("Apart").suffix(" px"));
+                ui.add(Slider::new(&mut brush.fibre_width, 0.5..=50.0).logarithmic(true).text("Line width").suffix(" px"));
+                choice(ui, "crossing", "Lines", &mut brush.crossing, &Crossing::ALL, Crossing::name);
+                if brush.links.iter().any(|l| l.to == Aim::Gap) {
+                    ui.add(Slider::new(&mut brush.divide, 1..=7).text("Steps"))
+                        .on_hover_text("How many steps there are from far apart to close, each half the one before");
+                }
+            }),
+            EngineKind::Grid => section(ui, "Grid", true, &mut |ui| {
+                choice(ui, "grid-mark", "Marks", &mut brush.mark, &Mark::ALL, Mark::name);
+                ui.add(Slider::new(&mut brush.divide, 1..=16).text("Across a cell"))
+                    .on_hover_text("How many marks there are across each cell");
+                ui.add(Slider::new(&mut brush.roundness, 0.1..=1.0).text("Height")).on_hover_text("Of a cell, against its width");
+                percent(ui, &mut brush.margin, "Bare").on_hover_text("How much of each cell is left round the mark");
+                if brush.mark == Mark::Line {
+                    ui.add(Slider::new(&mut brush.fibre_width, 0.5..=20.0).text("Line width").suffix(" px"));
+                }
+                ui.checkbox(&mut brush.from_image, "Colours from the image")
+                    .on_hover_text("Each mark takes the colour the image has there, which makes the image coarse");
+            }),
+            EngineKind::Curve => section(ui, "Curves", true, &mut |ui| {
+                ui.add(Slider::new(&mut brush.reach, 20.0..=1000.0).logarithmic(true).text("Go back").suffix(" px"));
+                ui.add(Slider::new(&mut brush.gap, 2.0..=50.0).logarithmic(true).text("Apart").suffix(" px"));
+                percent(ui, &mut brush.strength, "Curves").on_hover_text("How much they cover, beside the stroke itself");
+                ui.checkbox(&mut brush.taut, "Taut").on_hover_text("They keep closer to the straight line");
+                ui.checkbox(&mut brush.spine, "Draw the stroke too");
+            }),
+            EngineKind::Thread => section(ui, "Threads", true, &mut |ui| {
+                ui.add(Slider::new(&mut brush.bristles, 1..=400).logarithmic(true).text("Threads"));
+                ui.add(Slider::new(&mut brush.fibre_width, 0.5..=8.0).text("Line width").suffix(" px"));
+                ui.add(Slider::new(&mut brush.pull, 0.05..=20.0).logarithmic(true).text("Pull"))
+                    .on_hover_text("How firmly they follow the pen");
+                ui.add(Slider::new(&mut brush.fan, 1.0..=20.0).logarithmic(true).text("Fan")).on_hover_text("How much they differ in that");
+                percent(ui, &mut brush.swing, "Swing").on_hover_text("How far they go on past the pen and back");
+            }),
+            EngineKind::Smudge | EngineKind::Blur | EngineKind::Sharpen => section(ui, engine.name(), true, &mut |ui| {
                 percent(ui, &mut brush.strength, "Strength");
                 if engine == EngineKind::Smudge {
                     percent(ui, &mut brush.paint, "Own colour").on_hover_text("How much of the colour in hand the brush adds");
@@ -586,7 +633,7 @@ impl App {
                         ui.label("Turns with");
                     });
                 }
-                if matches!(engine, EngineKind::Stamp | EngineKind::Smudge) {
+                if matches!(engine, EngineKind::Stamp | EngineKind::Smudge | EngineKind::Hatch) {
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("brush-tip").selected_text(brush.tip.name()).show_ui(ui, |ui| {
                             for tip in Tip::ALL {
@@ -639,9 +686,11 @@ impl App {
             }
         });
 
-        if matches!(engine, EngineKind::Stamp | EngineKind::Bristle | EngineKind::Spray) {
+        let stamps = matches!(engine, EngineKind::Stamp | EngineKind::Hatch);
+        let figures = matches!(engine, EngineKind::Grid | EngineKind::Curve | EngineKind::Thread);
+        if stamps || figures || matches!(engine, EngineKind::Bristle | EngineKind::Spray) {
             section(ui, "Randomness", false, &mut |ui| {
-                if engine == EngineKind::Stamp {
+                if stamps {
                     percent(ui, &mut brush.jitter_size, "Size");
                     percent(ui, &mut brush.jitter_angle, "Angle");
                     ui.add(Slider::new(&mut brush.scatter, 0.0..=10.0).logarithmic(true).smallest_positive(0.01).text("Scatter"));
@@ -654,14 +703,16 @@ impl App {
                 percent(ui, &mut brush.jitter_hue, "Hue");
                 percent(ui, &mut brush.jitter_sat, "Saturation");
                 percent(ui, &mut brush.jitter_val, "Brightness");
-                if engine == EngineKind::Stamp {
+                if stamps {
                     percent(ui, &mut brush.speckle, "Speckle").on_hover_text("How many of a dab's pixels are left out");
                     percent(ui, &mut brush.roughness, "Roughness").on_hover_text("How unevenly the others are painted");
                 }
             });
         }
-        if matches!(engine, EngineKind::Stamp | EngineKind::Smudge) {
+        if stamps || figures || engine == EngineKind::Smudge {
             section(ui, "Moved by the pen and chance", !brush.links.is_empty(), &mut |ui| links_ui(ui, &mut brush.links));
+        }
+        if stamps || engine == EngineKind::Smudge {
             section(ui, "Paper texture", false, &mut |ui| {
                 percent(ui, &mut brush.grain, "Depth").on_hover_text("How strongly the paper's tooth shows through light strokes");
                 ui.add(Slider::new(&mut brush.grain_scale, 0.1..=8.0).logarithmic(true).text("Scale"));
@@ -680,6 +731,8 @@ impl App {
             });
         }
         if engine == EngineKind::Stamp {
+            choice(ui, "brush-paints", "Paints", &mut brush.paints, &Paints::ALL, Paints::name)
+                .on_hover_text("A normal map says which way a surface faces, for the light in games. It faces as the pen leans, or the way the stroke goes if the tip turns with that.");
             section(ui, "Second brush", brush.second.is_some(), &mut |ui| second_ui(ui, &mut brush.second, library));
             ui.checkbox(&mut brush.hold, "Go on while held still").on_hover_text("Keep painting while the pen does not move");
             if brush.hold {

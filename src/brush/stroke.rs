@@ -47,14 +47,37 @@ struct Going<'a> {
     next: &'a [StrokePoint],
 }
 
-/// What the first brush laid down, less what the second leaves of it.
-fn put_together(out: &mut TileLayer, first: &TileLayer, second: &TileLayer, (meld, opacity): (Meld, f32), dirty: IRect) {
+/// What the brushes have laid down before it is worked into what shows.
+struct Apart {
+    first: TileLayer,
+    /// What the second brush has, and how it takes away from the first.
+    second: Option<(TileLayer, Meld, f32)>,
+    wet_edge: f32,
+}
+
+/// How much wet paint there is where a brush has laid down so much: most
+/// of it has run to where the stroke is thin.
+fn run_out(a: f32, wet: f32) -> f32 {
+    const RIM: f32 = 0.45;
+    let t = ((a - RIM) / (1.0 - RIM)).clamp(0.0, 1.0);
+    let run = (a / RIM).min(1.0) * 0.9 * (1.0 - 0.5 * t * t * (3.0 - 2.0 * t));
+    a + (run - a) * wet
+}
+
+fn put_together(out: &mut TileLayer, apart: &Apart, dirty: IRect) {
     out.for_each_tile_mut(dirty, |tile, r| {
         let (tx, ty) = (r.x0.div_euclid(TILE), r.y0.div_euclid(TILE));
-        let (Some(a), other) = (first.tile(tx, ty), second.tile(tx, ty)) else { return };
+        let Some(a) = apart.first.tile(tx, ty) else { return };
+        let second = apart.second.as_ref().map(|(layer, meld, opacity)| (layer.tile(tx, ty), *meld, *opacity));
         for i in 0..TILE_AREA {
             let paint = px_to_f(a[i]);
-            let left = meld.apply(paint[3], other.map_or(0.0, |o| o[i][3] as f32 / 65535.0 * opacity));
+            let mut left = paint[3];
+            if let Some((other, meld, opacity)) = second {
+                left = meld.apply(left, other.map_or(0.0, |o| o[i][3] as f32 / 65535.0 * opacity));
+            }
+            if apart.wet_edge > 0.0 {
+                left = run_out(left, apart.wet_edge);
+            }
             let k = if paint[3] > 0.0 { left / paint[3] } else { 0.0 };
             tile[i] = f_to_px(paint.map(|v| v * k));
         }
@@ -74,9 +97,8 @@ pub struct Stroke {
     rng: Rng,
     snapshot: TileLayer,
     bent: super::warp::Bent,
-    /// What the first and the second brush have laid down each, before
-    /// they are put together, and how they are.
-    apart: Option<(Box<[TileLayer; 2]>, Meld, f32)>,
+    outlines: Vec<Vec<Vec2>>,
+    apart: Option<Box<Apart>>,
     dirty: IRect,
     t0: f64,
     zoom: f32,
@@ -86,7 +108,7 @@ impl Stroke {
     /// Begin a stroke on the document's active layer.
     pub fn begin(doc: &mut Document, params: StrokeParams, first: RawSample) -> Stroke {
         let StrokeParams { brush, color, zoom, seed, erase, clone_source, mut symmetry } = params;
-        let direct = brush.engine.is_direct();
+        let direct = brush.is_direct();
         let erase = (erase || brush.erase) && !direct;
         let mode = if erase { StrokeMode::Erase } else { StrokeMode::Paint(brush.blend) };
         let label = if erase { "Erase" } else { brush.engine.name() };
@@ -98,7 +120,9 @@ impl Stroke {
             symmetry.push(Arm::SAME);
         }
         let blank = || TileLayer::new(doc.state.width, doc.state.height);
-        let apart = brush.second.as_ref().filter(|_| !direct).map(|s| (Box::new([blank(), blank()]), s.meld, s.brush.opacity));
+        let second = brush.second.as_ref().filter(|_| !direct).map(|s| (blank(), s.meld, s.brush.opacity));
+        let wet_edge = if direct { 0.0 } else { brush.wet_edge.clamp(0.0, 1.0) };
+        let apart = (second.is_some() || wet_edge > 0.0).then(|| Box::new(Apart { first: blank(), second, wet_edge }));
         let limbs = symmetry
             .into_iter()
             .map(|map| {
@@ -129,6 +153,7 @@ impl Stroke {
             rng: Rng::new(seed),
             snapshot,
             bent: Default::default(),
+            outlines: Vec::new(),
             apart,
             dirty: IRect::EMPTY,
             t0: first.time,
@@ -144,9 +169,9 @@ impl Stroke {
         let Some(overlay) = doc.overlay.as_mut().filter(|o| o.serial() == self.id) else { return };
         let Some(layer) = doc.state.layers.get_mut(overlay.layer).and_then(|l| l.picture_mut(overlay.on_mask)) else { return };
         let (first, mut other) = match &mut self.apart {
-            Some((apart, ..)) => {
-                let [a, b] = &mut **apart;
-                (a, Some(b))
+            Some(apart) => {
+                let Apart { first, second, .. } = &mut **apart;
+                (first, second.as_mut().map(|s| &mut s.0))
             }
             None => (&mut overlay.buf, None),
         };
@@ -155,6 +180,7 @@ impl Stroke {
             buf: first,
             snapshot: &self.snapshot,
             bent: &mut self.bent,
+            outlines: &mut self.outlines,
             clip,
             dirty: IRect::EMPTY,
             rng: &mut self.rng,
@@ -178,8 +204,8 @@ impl Stroke {
             limb.scratch.clear();
         }
         let dirty = cx.dirty;
-        if let Some((apart, meld, opacity)) = &self.apart {
-            put_together(&mut overlay.buf, &apart[0], &apart[1], (*meld, *opacity), dirty.intersect(clip));
+        if let Some(apart) = &self.apart {
+            put_together(&mut overlay.buf, apart, dirty.intersect(clip));
         }
         // Indirect brushes are held to the selection when their buffer is
         // merged; direct ones have just edited the layer and are held here.
@@ -208,6 +234,7 @@ impl Stroke {
                 engine.segment(cx, brush, last, p);
                 last = p;
             }
+            engine.settle(cx, brush);
         });
     }
 
@@ -756,5 +783,18 @@ mod tests {
         let symmetry = plain.symmetry_arms();
         paint_path(&mut plain, StrokeParams { symmetry, ..params(brush) }, &line(120.0, 100.0, 130.0, 100.0));
         assert!(a(&plain, 125, 100) > 0.9 && a(&plain, 80, 145) == 0.0);
+    }
+
+    #[test]
+    fn wet_paint_runs_to_the_edges() {
+        let mut brush = presets::by_name("Soft round").unwrap();
+        (brush.size, brush.flow, brush.wet_edge, brush.smoothing) = (60.0, 1.0, 1.0, 0.0);
+        (brush.size_pressure, brush.flow_pressure, brush.opacity) = (0.0, 0.0, 1.0);
+        let mut doc = Document::new(1, "t", 200, 100, None);
+        let samples: Vec<RawSample> = (0..40).map(|i| RawSample::new(20.0 + i as f32 * 4.0, 50.0, 1.0, i as f64 * 0.01)).collect();
+        paint_path(&mut doc, params(brush), &samples);
+        let down: Vec<f32> = (20..50).map(|y| px_f(&doc, 100, y)[3]).collect();
+        let rim = down.iter().copied().fold(0.0, f32::max);
+        assert!(rim > 0.8 && down[29] < 0.55 && down[0] < 0.2, "{down:?}");
     }
 }

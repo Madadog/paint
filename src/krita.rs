@@ -5,7 +5,8 @@
 use crate::brush::own::{Cover, OwnTip, Paper, Picture};
 use crate::brush::sets::Found;
 use crate::brush::{
-    Aim, Brush, EngineKind, GrainMode, Link, Meld, Push, Rotation, ScatterWay, Second, Sensor, SketchMode, Spread, Tip, TipColour,
+    Aim, Brush, Crossing, EngineKind, GrainMode, Link, Mark, Meld, Paints, Push, Rotation, ScatterWay, Second, Sensor, SketchMode, Spread,
+    Tip, TipColour,
 };
 use crate::curve::Curve;
 use std::collections::HashMap;
@@ -318,15 +319,18 @@ pub fn read_preset(bytes: &[u8], fallback: &str, stock: &mut Stock) -> Result<(B
         "filter" if p.get("Filter/id").is_some_and(|id| id.contains("blur")) => {
             Brush { engine: EngineKind::Blur, strength: 0.6, ..stamp(p, stock, &mut notes) }
         }
-        "filter" => return Err("brushes that paint with a filter".to_owned()),
-        "hatchingbrush" => return Err("hatching brushes".to_owned()),
-        "curvebrush" => return Err("curve brushes".to_owned()),
+        "filter" if p.get("Filter/id").is_some_and(|id| id.contains("sharp")) => {
+            Brush { engine: EngineKind::Sharpen, strength: 0.5, ..stamp(p, stock, &mut notes) }
+        }
+        "filter" => return Err("brushes that paint with a filter other than blurring and sharpening".to_owned()),
+        "hatchingbrush" => hatching(p, stock, &mut notes),
+        "curvebrush" => curves(p, stock, &mut notes),
         "deformbrush" => deform(p, &mut notes)?,
-        "gridbrush" => return Err("grid brushes".to_owned()),
-        "particlebrush" => return Err("particle brushes".to_owned()),
+        "gridbrush" => grid(p),
+        "particlebrush" => particles(p),
         "dynabrush" => return Err("dynamic brushes".to_owned()),
-        "experimentbrush" => return Err("shape brushes".to_owned()),
-        "tangentnormal" => return Err("normal map brushes".to_owned()),
+        "experimentbrush" => outline(p, &mut notes),
+        "tangentnormal" => normals(p, stock, &mut notes),
         other => return Err(format!("an engine called “{other}”")),
     };
     brush.name = name.trim_end_matches(".kpp").replace('_', " ").trim().to_owned();
@@ -922,9 +926,144 @@ fn spray(p: Params<'_>, stock: &mut Stock, notes: &mut Vec<String>) -> Brush {
     if let Some(size) = p.opt("Size") {
         size.link(&mut b, Aim::Size);
     }
+    coloured(&mut b, p);
+    b
+}
+
+fn hatching(p: Params<'_>, stock: &mut Stock, notes: &mut Vec<String>) -> Brush {
+    let num = |name: &str, or: f32| p.num(&format!("Hatching/{name}")).unwrap_or(or);
+    let yes = |name: &str| p.yes(&format!("Hatching/bool_{name}")) == Some(true);
+    let mut b = Brush {
+        engine: EngineKind::Hatch,
+        rotation: Rotation::Fixed,
+        angle: num("angle", -60.0),
+        gap: num("separation", 6.0).clamp(1.0, 500.0),
+        // Krita draws them about half as thick as it says.
+        fibre_width: (num("thickness", 6.0) * 0.5).clamp(0.2, 200.0),
+        divide: num("separationintervals", 2.0).clamp(1.0, 7.0) as u32,
+        crossing: match () {
+            _ if yes("perpendicular") => Crossing::Square,
+            _ if yes("minusthenplus") || yes("plusthenminus") => Crossing::Thrice,
+            _ if yes("moirepattern") => Crossing::Turning,
+            _ => Crossing::None,
+        },
+        ..stamp(p, stock, notes)
+    };
+    if let Some(o) = p.opt("Thickness") {
+        b.fibre_width *= o.strength;
+        o.link(&mut b, Aim::Line);
+    }
+    for (name, to) in [("Separation", Aim::Gap), ("Crosshatching", Aim::Cross)] {
+        if let Some(o) = p.opt(name) {
+            o.link(&mut b, to);
+        }
+    }
+    if let Some(o) = p.opt("Angle") {
+        o.shift(&mut b, Aim::Angle);
+    }
+    b
+}
+
+/// How far the pen goes, more or less, between two of the places that
+/// Krita's curves are counted in.
+const PLACE: f32 = 6.0;
+
+fn curves(p: Params<'_>, stock: &mut Stock, notes: &mut Vec<String>) -> Brush {
+    let num = |name: &str, or: f32| p.num(&format!("Curve/{name}")).unwrap_or(or);
+    let yes = |name: &str| p.yes(&format!("Curve/{name}")) == Some(true);
+    let mut b = Brush {
+        engine: EngineKind::Curve,
+        size: num("lineWidth", 1.0).max(1.0),
+        gap: PLACE,
+        reach: (num("strokeHistorySize", 30.0) * PLACE).clamp(12.0, 2000.0),
+        spine: yes("makeConnection"),
+        taut: yes("smoothing"),
+        strength: num("curvesOpacity", 1.0).clamp(0.0, 1.0),
+        ..stamp(p, stock, notes)
+    };
+    for (name, to) in [("Line width", Aim::Size), ("Curves opacity", Aim::Strength)] {
+        if let Some(o) = p.opt(name) {
+            o.link(&mut b, to);
+        }
+    }
+    b
+}
+
+/// What several engines do with the colour in hand.
+fn coloured(b: &mut Brush, p: Params<'_>) {
     if p.yes("ColorOption/useRandomHSV") == Some(true) {
         [b.jitter_hue, b.jitter_sat, b.jitter_val] = [("hue", 180.0), ("saturation", 100.0), ("value", 100.0)]
-            .map(|(n, all)| (num(&format!("ColorOption/{n}"), 0.0).abs() / all).min(1.0));
+            .map(|(n, all)| (p.num(&format!("ColorOption/{n}")).unwrap_or(0.0).abs() / all).min(1.0));
+    }
+    if p.yes("ColorOption/useRandomOpacity") == Some(true) {
+        b.jitter_flow = 1.0;
+    }
+    b.from_image = p.yes("ColorOption/sampleInputColor") == Some(true);
+}
+
+fn grid(p: Params<'_>) -> Brush {
+    let num = |name: &str, or: f32| p.num(&format!("Grid/{name}")).unwrap_or(or);
+    let scale = num("scale", 1.0);
+    let (wide, high) = ((num("gridWidth", 25.0) * scale).max(1.0), (num("gridHeight", 25.0) * scale).max(1.0));
+    let divide = num("divisionLevel", 1.0).clamp(1.0, 32.0).round();
+    let shape = p.num("GridShape/shape").unwrap_or(0.0) as i32;
+    let bare = (num("horizontalBorder", 0.0) / wide + num("verticalBorder", 0.0) / high) * scale * divide;
+    let mut b = Brush {
+        engine: EngineKind::Grid,
+        size: wide,
+        roundness: (high / wide).clamp(0.05, 1.0),
+        hardness: 1.0,
+        divide: divide as u32,
+        mark: match shape {
+            0 => Mark::Round,
+            2 => Mark::Line,
+            _ => Mark::Square,
+        },
+        // The last two are a pixel each.
+        margin: if shape > 2 { 1.0 - divide / wide } else { bare }.clamp(0.0, 0.95),
+        ..Default::default()
+    };
+    coloured(&mut b, p);
+    b
+}
+
+fn particles(p: Params<'_>) -> Brush {
+    let num = |name: &str, or: f32| p.num(&format!("Particle/{name}")).unwrap_or(or);
+    let (count, turns) = (num("count", 50.0).clamp(1.0, 400.0), num("iterations", 10.0).clamp(1.0, 200.0));
+    let scale = (num("scaleX", 1.0) + num("scaleY", 1.0)) * 0.5;
+    Brush {
+        engine: EngineKind::Thread,
+        size: 1.0,
+        fibre_width: 1.0,
+        bristles: count as u32,
+        // Found by laying the strokes of both side by side.
+        pull: ((turns / 16.0).powi(3) * scale).clamp(0.001, 100.0),
+        fan: 1.0 + count / turns,
+        swing: ((num("gravity", 0.99).clamp(0.0, 1.0).powf(turns / 16.0) - 0.75) / 0.25).clamp(0.0, 1.0),
+        flow: (1.0 - (1.0 - 1.7 * num("weight", 0.2)).clamp(0.0, 1.0).powf(2.5)).clamp(0.02, 1.0),
+        ..Default::default()
+    }
+}
+
+fn outline(p: Params<'_>, notes: &mut Vec<String>) -> Brush {
+    let yes = |name: &str| p.yes(&format!("Experiment/{name}")) == Some(true);
+    if yes("displacementEnabled") || yes("speedEnabled") {
+        notes.push("the outline is not pushed about".to_owned());
+    }
+    let flow = p.always("Opacity").strength.clamp(0.0, 1.0);
+    Brush { engine: EngineKind::Fill, flow, cut: if yes("hardEdge") { 0.5 } else { 0.0 }, ..Default::default() }
+}
+
+fn normals(p: Params<'_>, stock: &mut Stock, notes: &mut Vec<String>) -> Brush {
+    let mut b = stamp(p, stock, notes);
+    // Which of left, right, down, up, away and towards each colour is.
+    let down = p.num("Tangent/swizzleGreen") == Some(3.0);
+    b.paints = if down { Paints::NormalsDown } else { Paints::Normals };
+    if p.num("Tangent/directionType") == Some(1.0) {
+        b.rotation = Rotation::Direction;
+    }
+    if p.num("Tangent/swizzleRed").unwrap_or(0.0) != 0.0 || p.num("Tangent/swizzleBlue").unwrap_or(4.0) != 4.0 {
+        notes.push("its normals have red to the right and blue towards you".to_owned());
     }
     b
 }
@@ -995,7 +1134,7 @@ mod tests {
         );
         let dot = "<Brush type=\"gbr_brush\" filename=\"dot.gbr\" spacing=\"0.3\" scale=\"2\" angle=\"0\" ColorAsMask=\"1\"/>";
         let stamp = kpp("", "colorsmudge", &[("brush_definition", dot), ("CompositeOp", "erase")]);
-        let hatching = kpp("Hatch", "hatchingbrush", &[]);
+        let dyna = kpp("Dyna", "dynabrush", &[]);
         let gbr = crate::gimp::tests::gbr(20, 10, 200);
         let meta = b"<?xml version=\"1.0\"?><m:meta xmlns:m=\"m\" xmlns:dc=\"dc\"><dc:title>My set</dc:title></m:meta>";
         let files: [(&str, &[u8]); 5] = [
@@ -1003,11 +1142,11 @@ mod tests {
             ("brushes/dot.gbr", &gbr),
             ("paintoppresets/b_round.kpp", &round),
             ("paintoppresets/c_stamp.kpp", &stamp),
-            ("paintoppresets/d_hatch.kpp", &hatching),
+            ("paintoppresets/d_dyna.kpp", &dyna),
         ];
         let found = read_bundle(&bundle(&files), "file", Stock::default()).unwrap();
         assert_eq!(found.name, "My set");
-        assert_eq!(found.notes, ["Left out: d hatch (hatching brushes)"]);
+        assert_eq!(found.notes, ["Left out: d dyna (dynamic brushes)"]);
         let [a, b] = &found.brushes[..] else { panic!() };
         assert_eq!((&*a.name, a.size, a.roundness, a.spacing, a.opacity, a.flow), ("b) Round one", 60.0, 0.5, 0.2, 0.8, 0.5));
         assert_eq!((a.size_pressure, a.blend), (0.75, crate::blend::BlendMode::Multiply));
@@ -1053,5 +1192,35 @@ mod tests {
         }
         assert!(read_bundle(b"PK nothing", "x", Stock::default()).is_err());
         assert!(read_bundle(&bundle(&[("meta.xml", b"<a/>")]), "x", Stock::default()).is_err());
+    }
+
+    #[test]
+    fn engines_that_draw_figures_come_over() {
+        let read = |engine: &str, params: &[(&str, &str)]| read_preset(&kpp("x", engine, params), "x", &mut Stock::default()).unwrap().0;
+        let b = read(
+            "hatchingbrush",
+            &[
+                ("Hatching/separation", "12"),
+                ("Hatching/thickness", "20"),
+                ("Hatching/angle", "45"),
+                ("Hatching/bool_perpendicular", "true"),
+                ("PressureThickness", "true"),
+                ("ThicknessSensor", &curve("0,0;1,1;")),
+            ],
+        );
+        assert_eq!((b.engine, b.gap, b.fibre_width, b.angle, b.crossing), (EngineKind::Hatch, 12.0, 10.0, 45.0, Crossing::Square));
+        assert!(b.links.iter().any(|l| l.to == Aim::Line && l.from == Sensor::Pressure));
+        let b = read(
+            "gridbrush",
+            &[("Grid/gridWidth", "20"), ("Grid/gridHeight", "10"), ("GridShape/shape", "1"), ("ColorOption/sampleInputColor", "true")],
+        );
+        assert_eq!((b.engine, b.size, b.roundness, b.mark, b.from_image), (EngineKind::Grid, 20.0, 0.5, Mark::Square, true));
+        let b = read("curvebrush", &[("Curve/lineWidth", "4"), ("Curve/strokeHistorySize", "10"), ("Curve/makeConnection", "true")]);
+        assert_eq!((b.engine, b.size, b.reach, b.spine, b.taut), (EngineKind::Curve, 4.0, 60.0, true, false));
+        let b = read("particlebrush", &[("Particle/count", "32"), ("Particle/iterations", "16"), ("Particle/gravity", "1")]);
+        assert_eq!((b.engine, b.bristles, b.pull, b.fan, b.swing), (EngineKind::Thread, 32, 1.0, 3.0, 1.0));
+        assert_eq!(read("experimentbrush", &[]).engine, EngineKind::Fill);
+        assert_eq!(read("tangentnormal", &[("Tangent/swizzleGreen", "3")]).paints, Paints::NormalsDown);
+        assert_eq!(read("filter", &[("Filter/id", "unsharp")]).engine, EngineKind::Sharpen);
     }
 }

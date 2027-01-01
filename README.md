@@ -6,7 +6,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
-- **Thirteen brush engines** behind 39 ready-made brushes, every setting editable.
+- **Nineteen brush engines** behind 49 ready-made brushes, every setting editable.
 - **Brushes of other programs** — Krita's bundles and presets, Photoshop's
   `.abr` and GIMP's brushes come in with their settings, as sets that can be
   searched, renamed and passed on.
@@ -93,7 +93,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 401 tests
+cargo test                       # 408 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -170,23 +170,35 @@ the window with the mouse or the keyboard.
 
 | Engine | What it does | Presets |
 |---|---|---|
-| Stamp | Stamps a tip along the stroke — round, textured or shaped, with scatter, jitter and paper grain | Pencil, Soft graphite, Marker, Hard round, Soft round, Watercolour, Chalk, Charcoal, Rake, Sponge, Splatter, Leaves, Sparkles, Hard eraser, Soft eraser |
+| Stamp | Stamps a tip along the stroke — round, textured or shaped, with scatter, jitter and paper grain | Pencil, Soft graphite, Marker, Hard round, Soft round, Watercolour, Chalk, Charcoal, Rake, Sponge, Splatter, Leaves, Sparkles, Wet edges, Normal map, Hard eraser, Soft eraser |
 | Airbrush | Sprays continuously: linger to build up | Airbrush |
 | Ink | Sharp, pressure-tapered lines with even opacity | Ink pen, Fine liner, Brush pen |
 | Calligraphy | A flat nib held at a fixed angle | Calligraphy |
 | Bristle | Separate hairs that leave streaks; press harder to engage more | Flat bristle, Round bristle, Dry brush |
 | Spray | Scatters particles inside the brush area | Spray paint, Speckle |
 | Sketch | Joins up with nearby earlier points for shading, webbing and fur | Sketchy, Shaded, Web, Fur |
+| Curves | From each place of the stroke a curve goes back to an earlier one | Ribbon |
+| Threads | Threads pulled along behind the pen as if on springs | Threads |
+| Hatching | Ruled lines, one way or crossed, that stay where they are on the image so that strokes join up | Hatching, Cross-hatching |
+| Grid | Marks in the cells of a grid, larger the harder you press; or the image made coarse | Halftone, Pixelate |
+| Fill outline | Fills what you draw round, as you draw | Fill outline |
 | Pixel | Aliased pixels for pixel art | Pixel |
 | Smudge | Smears the paint already on the layer | Smudge |
 | Mixer | Picks colour up from the canvas and blends it with the brush colour | Wet oil, Blender |
 | Blur | Softens what is under the brush | Blur |
+| Sharpen | Brings out edges and detail, up to a point however often you go over them | Sharpen |
 | Warp | Pushes the picture about without smearing it: along with the pen, outwards, inwards, or round | Push, Grow, Shrink, Twirl |
 | Clone | Paints with pixels from elsewhere in the image (Ctrl-click sets the source) | Clone stamp |
 
 `docs/brush-sheet.png` shows a stroke of every preset. Edit any brush in the
 **Brush settings** tab — the preview at the top redraws as you change it — and
 **Save** adds it to **My brushes**.
+
+**Wet edges**, among a brush's basics, lets the paint of a stroke run to its
+edges and thin within, as watercolour does. A stamping brush can also paint **A
+normal map** instead of the colour in hand: which way a surface faces, for the
+light in games, taken from how the pen leans, or from the way the stroke goes
+if the tip turns with that.
 
 **Warping by brush.** The Warp brushes bend the picture as if it were on
 rubber. **Push** takes it along with the pen; **Grow**, **Shrink** and
@@ -221,15 +233,13 @@ renamed, removed, and exported to a file (`.speckbrushes`) for another computer.
 
 | | What comes over |
 |---|---|
-| **Krita** (`.bundle`, `.kpp`) | Pixel, colour smudge, sketch, bristle, spray, quick (marker), clone, blur and distort (deform) brushes, with their tips, patterns, masking brush, and what pressure, speed, tilt and the rest do through their curves. Of the 117 brushes that come with Krita 4 and 5, 110 do. Presets that use Krita's own tips find them if Krita is installed |
-| **Photoshop** (`.abr`, any version) | Tips, shape dynamics, scattering, texture, dual brush, colour dynamics, transfer, noise, build-up, and the tool's mode, opacity and flow; mixer, smudge and eraser brushes too. Groups become sets |
+| **Krita** (`.bundle`, `.kpp`) | All its engines but dynamic brushes and filters other than blurring and sharpening: pixel, colour smudge, sketch, bristle, spray, hatching, curve, grid, particle, shape, normal map, quick (marker), clone and distort (deform) brushes, with their tips, patterns, masking brush, and what pressure, speed, tilt and the rest do through their curves. All 117 brushes that come with Krita 4 and 5 do. Presets that use Krita's own tips find them if Krita is installed |
+| **Photoshop** (`.abr`, any version) | Tips, shape dynamics, scattering, texture, dual brush, colour dynamics, transfer, noise, wet edges, build-up, and the tool's mode, opacity and flow; mixer, smudge and eraser brushes too. Groups become sets |
 | **GIMP** (`.gbr`, `.gih`) | The tip, or all tips of a pipe and how they take turns, and the spacing |
 
 They are played by Specks's own engines, so they come close rather than being
 the same to the pixel; most of Krita's are hard to tell apart. What a file
-holds that has no counterpart is listed after the import: Krita's hatching,
-grid, curve, particle, shape and filter brushes, and wet edges in
-Photoshop's.
+holds that has no counterpart is listed after the import.
 
 ## Working with windows
 
@@ -1206,8 +1216,6 @@ the format.
   what a window's colours are: the screen's space is set by hand (see Colour
   spaces). No HDR, no soft-proofing, and no CMYK images.
 - More for pixel art: terrains on isometric and hexagonal grids.
-- More for brushes: Krita's grid, curve, hatching and particle engines, and
-  Photoshop's wet edges.
 
 ## Licence
 

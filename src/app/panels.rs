@@ -673,10 +673,10 @@ impl App {
                     } else {
                         bar_percent(ui, "Opacity", &mut brush.opacity);
                     }
-                    if !brush.engine.is_direct() {
+                    if !brush.is_direct() {
                         bar_percent(ui, "Flow", &mut brush.flow);
                     }
-                    if tool != Tool::Eraser && !brush.engine.is_direct() {
+                    if tool != Tool::Eraser && !brush.is_direct() {
                         ui.label("Mode");
                         blend_combo(ui, "brush-blend-top", &mut brush.blend);
                     }

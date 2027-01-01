@@ -2062,7 +2062,7 @@ impl App {
                 ui.label("A paint program for pens and tablets.");
                 ui.add_space(6.0);
                 ui.label(
-                    "Thirteen brush engines, layers with blend modes, 16-bit colour, and any number of images and views side by side. \
+                    "Nineteen brush engines, layers with blend modes, 16-bit colour, and any number of images and views side by side. \
                  Layered images are saved as OpenRaster (.ora), which Krita, GIMP and MyPaint can open.",
                 );
                 ui.add_space(6.0);

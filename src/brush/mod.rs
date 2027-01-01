@@ -1,6 +1,7 @@
 //! Brushes: settings, the engine interface and the preset library.
 
 pub mod engines;
+pub mod figures;
 pub mod links;
 pub mod meld;
 pub mod own;
@@ -18,6 +19,7 @@ use crate::color::{Rgba, Rng};
 use crate::colorspace::ColorSpace;
 use crate::curve::Curve;
 use crate::tiles::{IRect, TileLayer};
+pub use figures::{Crossing, Mark};
 pub use links::{Aim, Link, Sensor};
 pub use meld::Meld;
 pub use own::{OwnTip, Paper};
@@ -56,10 +58,22 @@ pub enum EngineKind {
     Warp,
     /// Copies from another part of the layer.
     Clone,
+    /// Ruled lines that stay put under the dabs that show them.
+    Hatch,
+    /// Marks in the cells of a grid.
+    Grid,
+    /// Curves that bow across the stroke.
+    Curve,
+    /// Threads drawn along behind the pen.
+    Thread,
+    /// The inside of what the stroke goes round.
+    Fill,
+    /// Brings out what is under the brush.
+    Sharpen,
 }
 
 impl EngineKind {
-    pub const ALL: [EngineKind; 13] = [
+    pub const ALL: [EngineKind; 19] = [
         EngineKind::Stamp,
         EngineKind::Airbrush,
         EngineKind::Ink,
@@ -67,10 +81,16 @@ impl EngineKind {
         EngineKind::Bristle,
         EngineKind::Spray,
         EngineKind::Sketch,
+        EngineKind::Curve,
+        EngineKind::Thread,
+        EngineKind::Hatch,
+        EngineKind::Grid,
+        EngineKind::Fill,
         EngineKind::Pixel,
         EngineKind::Smudge,
         EngineKind::Mixer,
         EngineKind::Blur,
+        EngineKind::Sharpen,
         EngineKind::Warp,
         EngineKind::Clone,
     ];
@@ -90,6 +110,12 @@ impl EngineKind {
             EngineKind::Blur => "Blur",
             EngineKind::Warp => "Warp",
             EngineKind::Clone => "Clone",
+            EngineKind::Hatch => "Hatching",
+            EngineKind::Grid => "Grid",
+            EngineKind::Curve => "Curves",
+            EngineKind::Thread => "Threads",
+            EngineKind::Fill => "Fill outline",
+            EngineKind::Sharpen => "Sharpen",
         }
     }
 
@@ -108,13 +134,19 @@ impl EngineKind {
             EngineKind::Blur => "Blurs the layer under the brush.",
             EngineKind::Warp => "Pushes the picture about under the brush without smearing it.",
             EngineKind::Clone => "Paints with pixels from elsewhere. Ctrl-click sets the source.",
+            EngineKind::Hatch => "Ruled lines that stay where they are on the image, so that strokes join up.",
+            EngineKind::Grid => "Puts marks into the cells of a grid, or makes the image coarse.",
+            EngineKind::Curve => "Curves from each place of the stroke back to an earlier one.",
+            EngineKind::Thread => "Threads that are pulled along behind the pen and swing out.",
+            EngineKind::Fill => "Fills what you draw round, as you draw.",
+            EngineKind::Sharpen => "Brings out edges and detail under the brush.",
         }
     }
 
     /// Direct engines edit the layer's pixels in place instead of depositing
     /// into the stroke buffer, so stroke opacity and erasing do not apply.
     pub fn is_direct(self) -> bool {
-        matches!(self, EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur | EngineKind::Warp)
+        matches!(self, EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur | EngineKind::Sharpen | EngineKind::Warp)
     }
 }
 
@@ -181,6 +213,30 @@ impl TipColour {
             TipColour::Paint => "The colour in hand",
             TipColour::Own => "Its own colours",
             TipColour::Light => "Its light and shade",
+        }
+    }
+}
+
+/// What a stroke is painted with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Paints {
+    /// The colour in hand.
+    #[default]
+    Colour,
+    /// Which way a surface faces, as games keep it: red is right, green up.
+    Normals,
+    /// The same with green down.
+    NormalsDown,
+}
+
+impl Paints {
+    pub const ALL: [Paints; 3] = [Paints::Colour, Paints::Normals, Paints::NormalsDown];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Paints::Colour => "The colour in hand",
+            Paints::Normals => "A normal map",
+            Paints::NormalsDown => "A normal map, green down",
         }
     }
 }
@@ -387,6 +443,37 @@ pub struct Brush {
     pub wetness: f32,
     /// Wet mix: how quickly the brush takes on the colour beneath it.
     pub pickup: f32,
+
+    /// Paint gathers at the edges of the stroke and thins within.
+    pub wet_edge: f32,
+    /// What a stamping brush paints.
+    pub paints: Paints,
+    /// Hatching: from one line to the next. Curves: from the start of one
+    /// to that of the next. In pixels.
+    pub gap: f32,
+    /// How the ruled lines cross.
+    pub crossing: Crossing,
+    /// Grid: how many marks there are across a cell. Hatching: how many
+    /// steps a linked gap has.
+    pub divide: u32,
+    /// What is in the cells of a grid.
+    pub mark: Mark,
+    /// How much of a cell is left bare round the mark.
+    pub margin: f32,
+    /// The marks take their colours from the image.
+    pub from_image: bool,
+    /// Curves: how far back along the stroke they go, in pixels.
+    pub reach: f32,
+    /// They keep closer to the straight line.
+    pub taut: bool,
+    /// Draw the stroke itself too.
+    pub spine: bool,
+    /// Threads: how firmly the slackest is pulled along,
+    pub pull: f32,
+    /// how many times as firmly the tightest is,
+    pub fan: f32,
+    /// and how much they swing.
+    pub swing: f32,
 }
 
 impl Default for Brush {
@@ -447,6 +534,20 @@ impl Default for Brush {
             dull: false,
             wetness: 0.6,
             pickup: 0.3,
+            wet_edge: 0.0,
+            paints: Paints::Colour,
+            gap: 8.0,
+            crossing: Crossing::None,
+            divide: 1,
+            mark: Mark::Round,
+            margin: 0.0,
+            from_image: false,
+            reach: 120.0,
+            taut: false,
+            spine: true,
+            pull: 1.0,
+            fan: 4.0,
+            swing: 0.7,
         }
     }
 }
@@ -544,6 +645,12 @@ impl Brush {
         (self.spacing * of * self.link(Aim::Spacing, p)).max(0.5)
     }
 
+    /// Whether it changes the layer's pixels in place; see
+    /// [`EngineKind::is_direct`].
+    pub fn is_direct(&self) -> bool {
+        self.engine.is_direct() || self.engine == EngineKind::Grid && self.from_image
+    }
+
     pub fn clamp_size(&mut self) {
         self.size = self.size.clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
     }
@@ -559,6 +666,8 @@ pub struct PaintCtx<'a> {
     pub snapshot: &'a TileLayer,
     /// Where the warp engine has pushed the picture in this stroke.
     pub bent: &'a mut warp::Bent,
+    /// What the strokes of a filling brush go round.
+    pub outlines: &'a mut Vec<Vec<eframe::egui::Vec2>>,
     /// The canvas rectangle; nothing may be drawn outside it.
     pub clip: IRect,
     /// Accumulates everything this call touched.
@@ -578,6 +687,8 @@ pub trait Engine: Send {
     fn begin(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint);
     /// The pen moved along a short straight piece.
     fn segment(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, a: &StrokePoint, b: &StrokePoint);
+    /// All the pieces there are for now have been given.
+    fn settle(&mut self, _cx: &mut PaintCtx<'_>, _brush: &Brush) {}
     /// Time passed with the pen resting at `p`.
     fn tick(&mut self, _cx: &mut PaintCtx<'_>, _brush: &Brush, _p: &StrokePoint, _dt: f32) {}
     /// The pen lifted.
@@ -587,7 +698,7 @@ pub trait Engine: Send {
 pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {
     use engines::*;
     match kind {
-        EngineKind::Stamp => Box::new(StampEngine::default()),
+        EngineKind::Stamp | EngineKind::Hatch => Box::new(StampEngine::default()),
         EngineKind::Airbrush => Box::new(AirbrushEngine::default()),
         EngineKind::Ink => Box::new(InkEngine),
         EngineKind::Calligraphy => Box::new(CalligraphyEngine::default()),
@@ -597,8 +708,12 @@ pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {
         EngineKind::Pixel => Box::new(PixelEngine::default()),
         EngineKind::Smudge => Box::new(SmudgeEngine::default()),
         EngineKind::Mixer => Box::new(MixerEngine::default()),
-        EngineKind::Blur => Box::new(BlurEngine::default()),
+        EngineKind::Blur | EngineKind::Sharpen => Box::new(BlurEngine::default()),
         EngineKind::Warp => Box::new(warp::WarpEngine::default()),
         EngineKind::Clone => Box::new(CloneEngine::default()),
+        EngineKind::Grid => Box::new(figures::GridEngine::default()),
+        EngineKind::Curve => Box::new(figures::CurveEngine::default()),
+        EngineKind::Thread => Box::new(figures::ThreadEngine::default()),
+        EngineKind::Fill => Box::new(figures::FillEngine::default()),
     }
 }

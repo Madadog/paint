@@ -468,7 +468,7 @@ fn brush_of(o: &Object, stock: &Stock, notes: &mut Vec<String>) -> Brush {
     }
     (b.hold, b.rate) = (o.is("Rpt"), 30.0);
     if o.is("Wtdg") {
-        notes.push("its wet edges are left out".to_owned());
+        b.wet_edge = 1.0;
     }
     if let Some(tool) = o.object("toolOptions") {
         let whole = |name: &str| tool.number(name).map(|v| (v / 100.0).clamp(0.0, 1.0));

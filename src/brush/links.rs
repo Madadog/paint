@@ -84,10 +84,16 @@ pub enum Aim {
     Paint,
     /// How readily a pixel is painted whole, for brushes with a hard edge.
     Edge,
+    /// How thick ruled lines are,
+    Line,
+    /// how close, in steps of twice and half as far,
+    Gap,
+    /// and how many ways they go, or how far round they turn.
+    Cross,
 }
 
 impl Aim {
-    pub const ALL: [Aim; 15] = [
+    pub const ALL: [Aim; 18] = [
         Aim::Size,
         Aim::Opacity,
         Aim::Flow,
@@ -103,6 +109,9 @@ impl Aim {
         Aim::Strength,
         Aim::Paint,
         Aim::Edge,
+        Aim::Line,
+        Aim::Gap,
+        Aim::Cross,
     ];
 
     pub fn name(self) -> &'static str {
@@ -122,6 +131,9 @@ impl Aim {
             Aim::Strength => "Smudging",
             Aim::Paint => "Own colour",
             Aim::Edge => "Hard edge",
+            Aim::Line => "Line width",
+            Aim::Gap => "Closeness of lines",
+            Aim::Cross => "Crossing of lines",
         }
     }
 }

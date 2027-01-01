@@ -284,7 +284,7 @@ pub fn raise(px: &mut Px, color: Pf, a: f32) {
 
 /// Coverage of a one-pixel box filter by a band of half-width `r` at distance `d >= 0`.
 #[inline(always)]
-fn band_coverage(d: f32, r: f32) -> f32 {
+pub(super) fn band_coverage(d: f32, r: f32) -> f32 {
     ((d + 0.5).min(r) - (d - 0.5).max(-r)).clamp(0.0, 1.0)
 }
 

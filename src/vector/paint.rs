@@ -235,7 +235,7 @@ impl LineBrush {
     /// The brush as it draws lines, unless it is one that only works on
     /// what is there already.
     pub fn of(brush: &Brush, taper: bool) -> Option<LineBrush> {
-        if brush.engine.is_direct() {
+        if brush.is_direct() {
             return None;
         }
         Some(LineBrush { brush: Arc::new(Brush { erase: false, blend: BlendMode::Normal, smoothing: 0.0, ..brush.clone() }), taper })

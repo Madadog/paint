@@ -1,5 +1,6 @@
 //! The brush engines.
 
+use super::figures::Ruled;
 use super::links::shift;
 use super::path::Spacer;
 use super::raster::{
@@ -7,7 +8,9 @@ use super::raster::{
     for_each_tint_px, raise,
 };
 use super::tips::{Tip, library};
-use super::{Aim, Brush, Engine, GrainMode, PaintCtx, ScatterWay, SketchMode, Spread, StrokePoint, TipColour};
+use super::{
+    Aim, Brush, Engine, EngineKind, GrainMode, PaintCtx, Paints, Rotation, ScatterWay, SketchMode, Spread, StrokePoint, TipColour,
+};
 use crate::color::{PF_ZERO, Pf, Rgba, Rng, f_to_px, lerp_pf, px_to_f};
 use crate::colorspace::ColorSpace;
 use crate::tiles::{IRect, tile_index};
@@ -16,7 +19,7 @@ use std::f32::consts::PI;
 
 /// How far chance and the links move a dab's hue (in turns), saturation
 /// and brightness.
-fn colour_shift(brush: &Brush, p: &StrokePoint, rng: &mut Rng) -> Option<[f32; 3]> {
+pub(super) fn colour_shift(brush: &Brush, p: &StrokePoint, rng: &mut Rng) -> Option<[f32; 3]> {
     let linked = |to| shift(&brush.links, to, p);
     let plain = brush.jitter_hue <= 0.0 && brush.jitter_sat <= 0.0 && brush.jitter_val <= 0.0;
     if plain && !brush.links.iter().any(|l| matches!(l.to, Aim::Hue | Aim::Saturation | Aim::Brightness)) {
@@ -29,7 +32,7 @@ fn colour_shift(brush: &Brush, p: &StrokePoint, rng: &mut Rng) -> Option<[f32; 3
     ])
 }
 
-fn shifted(color: Rgba, by: Option<[f32; 3]>) -> Rgba {
+pub(super) fn shifted(color: Rgba, by: Option<[f32; 3]>) -> Rgba {
     let Some([dh, ds, dv]) = by else { return color };
     let [h, s, v] = color.to_hsv();
     Rgba { a: color.a, ..Rgba::from_hsv([h + dh, (s + ds).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0)]) }
@@ -113,6 +116,17 @@ fn scattered(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) -> Vec2 {
             }
 }
 
+/// The colour that says which way a surface faces: as the pen leans, or as
+/// the stroke goes for a brush that turns with it, the more the firmer.
+fn facing(brush: &Brush, p: &StrokePoint, down: bool) -> Rgba {
+    let lean = if brush.rotation == Rotation::Direction { Vec2::angled(p.dir) * p.pressure * 0.9 } else { p.tilt };
+    let lean = if lean.length() > 1.0 { lean.normalized() } else { lean };
+    let y = if down { lean.y } else { -lean.y };
+    let towards = (1.0 - lean.length_sq()).max(0.0).sqrt();
+    let [r, g, b] = [lean.x, y, towards].map(|v| v * 0.5 + 0.5);
+    Rgba { r, g, b, a: 1.0 }
+}
+
 /// The dabs at one place of a stroke, the `n`th.
 fn stamp(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, n: usize) {
     stamp_dab(cx, brush, p, n);
@@ -128,7 +142,9 @@ fn stamp_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, n: usize) {
         radius *= 1.0 - brush.jitter_size * cx.rng.f32();
     }
     let mut pos = scattered(cx, brush, p);
-    let mut angle = brush.angle_at(p);
+    // The angle of a hatching brush is that of its lines.
+    let ruled = (brush.engine == EngineKind::Hatch).then(|| Ruled::at(brush, p));
+    let mut angle = if ruled.is_some() { 0.0 } else { brush.angle_at(p) };
     if brush.jitter_angle > 0.0 {
         angle += cx.rng.signed() * brush.jitter_angle * PI;
     }
@@ -149,7 +165,11 @@ fn stamp_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, n: usize) {
         radius = width * 0.5;
     }
     let by = colour_shift(brush, p, cx.rng);
-    let color = shifted(cx.color, by).premul(1.0);
+    let color = match brush.paints {
+        Paints::Colour => shifted(cx.color, by),
+        way => facing(brush, p, way == Paints::NormalsDown),
+    };
+    let color = color.premul(1.0);
     let (tip, tint) = brush.tip_at(p, n);
     let falloff = brush.falloff.as_ref().map(|c| c.table(FALLOFF));
     let dab = Dab {
@@ -169,6 +189,12 @@ fn stamp_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, n: usize) {
     let (built_in, seed) = (&library().grain, cx.rng.next_u64() as u32);
     let taken = |m: f32, x: i32, y: i32| {
         let mut m = m;
+        if let Some(ruled) = &ruled {
+            m *= ruled.cover(x, y);
+            if m <= 0.0 {
+                return 0.0;
+            }
+        }
         if brush.speckle > 0.0 || brush.roughness > 0.0 {
             let lot = |n: u32| super::links::lot(seed ^ x as u32, n.wrapping_add(y as u32));
             if lot(0) < brush.speckle {
@@ -874,7 +900,8 @@ impl Engine for MixerEngine {
 
 // ----------------------------------------------------------------- blur
 
-/// Blends the layer towards a box-blurred copy of itself under the brush.
+/// Blends the layer towards a box-blurred copy of itself under the brush,
+/// or, to sharpen it, as far the other way from what it was before.
 #[derive(Default)]
 pub struct BlurEngine {
     spacer: Spacer,
@@ -883,6 +910,7 @@ pub struct BlurEngine {
     tmp: Vec<Pf>,
     blurred: Vec<Pf>,
     mask: Vec<f32>,
+    before: Vec<Pf>,
 }
 
 /// One separable box-blur pass of radius `k` over a `w`×`h` buffer.
@@ -920,13 +948,25 @@ fn box_blur(src: &[Pf], tmp: &mut Vec<Pf>, dst: &mut Vec<Pf>, w: usize, h: usize
 impl BlurEngine {
     fn dab(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
         let radius = brush.radius_at(p);
-        let k = ((radius * 0.25).round() as i32).clamp(1, 16);
+        let sharpen = brush.engine == EngineKind::Sharpen;
+        let k = if sharpen { ((radius * 0.06).round() as i32).clamp(1, 4) } else { ((radius * 0.25).round() as i32).clamp(1, 16) };
         let shape = Dab::round(p.pos.x, p.pos.y, radius, brush.hardness.min(0.6));
         let rect = shape.bounds();
         let padded = rect.expand(k);
         cx.layer.read_rect(padded, &mut self.cur);
         let (w, h) = (padded.width() as usize, padded.height() as usize);
-        box_blur(&self.cur, &mut self.tmp, &mut self.blurred, w, h, k as usize);
+        if sharpen {
+            // From what was there at first: going over it again goes on
+            // towards the same.
+            cx.snapshot.read_rect(padded, &mut self.before);
+            box_blur(&self.before, &mut self.tmp, &mut self.blurred, w, h, k as usize);
+            for (b, was) in self.blurred.iter_mut().zip(&self.before) {
+                let a = (was[3] + (was[3] - b[3]) * 1.5).clamp(0.0, 1.0);
+                *b = std::array::from_fn(|i| if i == 3 { a } else { (was[i] + (was[i] - b[i]) * 1.5).clamp(0.0, a) });
+            }
+        } else {
+            box_blur(&self.cur, &mut self.tmp, &mut self.blurred, w, h, k as usize);
+        }
         dab_mask(&shape, padded, &mut self.mask);
         let strength = (brush.strength * (1.0 - brush.flow_pressure * (1.0 - p.pressure))).clamp(0.0, 1.0);
         for ((cur, blurred), m) in self.cur.iter_mut().zip(&self.blurred).zip(&self.mask) {
