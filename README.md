@@ -277,9 +277,9 @@ Click the layer's name to paint on the layer again.
 Shift+click the mask's picture to switch it off and on. **Select From
 Mask** turns what shows into a selection, **Apply Mask** removes for good
 what the mask hides, and **Delete Mask** throws the mask away and shows
-the whole layer. Merging a layer down works its mask in. Move and
-Transform act on whichever of the two is being painted on: the layer and
-its mask do not move together.
+the whole layer. Merging a layer down works its mask in. **Move** takes a
+layer and its mask along together, or the mask alone while that is being
+painted on; **Transform** changes whichever of the two is.
 
 **Clipping.** **Layer ▸ Clip to Layer Below** (or **Clip** above the list)
 shows a layer only where the one under it has paint: shading that cannot run
@@ -1200,8 +1200,8 @@ the format.
   emoji in colour, hyphens, and text in Photoshop files as text.
 - More for shapes: groups that stay together, copying shapes from one image to
   another, patterns as fills, dashed outlines, and corners that are not round.
-- Moving a layer and its mask together. Colour balance, selective colour and
-  a mixer of channels among the adjustments.
+- Colour balance, selective colour and a mixer of channels among the
+  adjustments.
 - Finding out the screen's colour profile by itself, or telling the system
   what a window's colours are: the screen's space is set by hand (see Colour
   spaces). No HDR, no soft-proofing, and no CMYK images.

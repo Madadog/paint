@@ -71,7 +71,8 @@ Options:
   -h, --help                  Show this help
   -V, --version               Show the version
 
-Files may be PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI or layered OpenRaster (.ora).";
+Files may be PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI, layered OpenRaster (.ora),
+Photoshop (.psd), SVG, Aseprite (.aseprite) or Tiled's maps (.tmx, .tmj).";
 
 struct Cli {
     renderer: Option<eframe::Renderer>,

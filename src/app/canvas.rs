@@ -127,10 +127,13 @@ struct Lifted {
 }
 
 /// Whether the Move tool takes whole layers: when several are picked, or one
-/// that has no paint, or whose paint is that of its shapes.
+/// that has no paint, or whose paint is that of its shapes, or that has a
+/// mask to go along.
 fn moves_rows(d: &Document) -> bool {
     let layer = d.active_layer();
-    d.selection().is_none() && !(d.editing_mask() && d.edit_mask) && (d.several() || layer.group.is_some() || layer.vector.is_some())
+    d.selection().is_none()
+        && !(d.editing_mask() && d.edit_mask)
+        && (d.several() || layer.group.is_some() || layer.vector.is_some() || layer.mask.is_some())
 }
 
 pub struct MoveDrag {
