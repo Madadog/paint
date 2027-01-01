@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Specks
+GenericName=Paint Program
+Comment=Paint, draw and make pixel art
+Exec=specks %F
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+MimeType=image/openraster;image/png;image/jpeg;image/webp;image/bmp;image/gif;image/tiff;image/x-tga;image/qoi;
+StartupWMClass=specks
