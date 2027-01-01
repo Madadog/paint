@@ -12,7 +12,7 @@ use crate::selection::{Mask, SelectOp, Selection};
 use crate::text::TextOptions;
 use crate::tilemap::{Block, TileEditing};
 use crate::tiles::IRect;
-use crate::vector::Style;
+use crate::vector::{LineBrush, Style};
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -377,11 +377,15 @@ pub struct VectorOptions {
     pub outline: bool,
     /// The outline's width, in pixels.
     pub width: f32,
+    /// Draw the outline with the brush in hand rather than as a plain line.
+    pub brush: bool,
+    /// Let that brush press lightly at both ends.
+    pub taper: bool,
 }
 
 impl Default for VectorOptions {
     fn default() -> Self {
-        Self { fill: true, outline: false, width: 4.0 }
+        Self { fill: true, outline: false, width: 4.0, brush: false, taper: false }
     }
 }
 
@@ -545,6 +549,15 @@ impl Default for ToolState {
 }
 
 impl ToolState {
+    /// How the next shape is painted.
+    pub fn shape_style(&self) -> Style {
+        let mut style = self.vector.style(self.fg, self.bg);
+        if self.vector.brush && style.stroke.is_some() {
+            style.brush = LineBrush::of(&self.brush, self.vector.taper);
+        }
+        style
+    }
+
     /// The brush the current tool paints with.
     pub fn active_brush(&self) -> &Brush {
         if self.tool == Tool::Eraser { &self.eraser } else { &self.brush }
@@ -704,6 +717,7 @@ pub fn wand_area(doc: &Document, x: i32, y: i32, opt: &SelectOptions) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::Paint;
 
     #[test]
     fn selection_tools_mark_out_their_areas() {
@@ -770,12 +784,15 @@ mod tests {
     #[test]
     fn a_new_shape_takes_the_foreground_colour() {
         let (fg, bg) = (Rgba::rgb(1.0, 0.0, 0.0), Rgba::WHITE);
-        let style = |fill, outline| VectorOptions { fill, outline, width: 3.0 }.style(fg, bg);
-        assert_eq!((style(true, false).fill(), style(true, false).stroke()), (Some(fg), None));
-        assert_eq!((style(false, true).fill(), style(false, true).stroke()), (None, Some(fg)));
-        assert_eq!((style(true, true).fill(), style(true, true).stroke()), (Some(fg), Some(bg)));
+        let style = |fill, outline| {
+            let style = VectorOptions { fill, outline, width: 3.0, ..VectorOptions::default() }.style(fg, bg);
+            (style.fill.as_ref().map(Paint::colour), style.stroke().map(Paint::colour))
+        };
+        assert_eq!(style(true, false), (Some(fg), None));
+        assert_eq!(style(false, true), (None, Some(fg)));
+        assert_eq!(style(true, true), (Some(fg), Some(bg)));
         // Neither would be nothing at all.
-        assert_eq!((style(false, false).fill(), style(false, false).stroke()), (None, Some(fg)));
+        assert_eq!(style(false, false), (None, Some(fg)));
     }
 
     #[test]

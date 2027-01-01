@@ -1339,7 +1339,7 @@ mod tests {
             let options = TextOptions { size: 14.0, ..TextOptions::default() };
             let ink = Style::new(Some(Rgba::BLACK), None, 1.0);
             let text = |text: &str, along| Kind::Text(TextObject { along, ..TextObject::new(text, options.clone()) });
-            v.add(text("Hi\nthere", None), ink, Affine::translate(vec2(4.0, 60.0)));
+            v.add(text("Hi\nthere", None), ink.clone(), Affine::translate(vec2(4.0, 60.0)));
             v.add(text("Round", Some(Along { path: oval, offset: 30.0 })), ink, Affine::IDENTITY);
         });
         let path = scratch("shapes.ora");

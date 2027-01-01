@@ -386,7 +386,7 @@ impl Gradient {
 
     /// The colour at a point.
     #[inline]
-    fn colour(&self, x: f32, y: f32) -> Pf {
+    pub fn colour(&self, x: f32, y: f32) -> Pf {
         self.ramp.at(self.repeat.wrap(self.along(x, y)))
     }
 

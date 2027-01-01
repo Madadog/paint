@@ -1889,18 +1889,20 @@ impl Document {
         // Shapes hold colours, not numbers: theirs are changed to the
         // colours their numbers now stand for, as the paint's are.
         let old = self.state.space.clone();
-        let reread = |c: &mut Option<[f32; 4]>| {
-            if let Some([r, g, b, a]) = *c {
-                let now = space.color_to_srgb(old.color_from_srgb(Rgba { r, g, b, a }));
-                *c = Some([now.r, now.g, now.b, a]);
-            }
+        let reread = |c: &mut [f32; 4]| {
+            let [r, g, b, a] = *c;
+            let now = space.color_to_srgb(old.color_from_srgb(Rgba { r, g, b, a }));
+            *c = [now.r, now.g, now.b, a];
         };
         let frame = self.state.frame;
         for layer in self.state.layers.iter_mut().filter(|l| l.vector.is_some()) {
             layer.each_cel(frame, |cel| {
                 for object in cel.vector.iter_mut().flat_map(|v| &mut Arc::make_mut(v).objects) {
-                    reread(&mut object.style.fill);
-                    reread(&mut object.style.stroke);
+                    for paint in [&mut object.style.fill, &mut object.style.stroke].into_iter().flatten() {
+                        paint.each_colour(reread);
+                    }
+                    let looks = object.text_mut().map(|t| &mut t.words.looks);
+                    looks.into_iter().flatten().filter_map(|s| s.look.color.as_mut()).for_each(reread);
                 }
             });
         }
@@ -2774,7 +2776,7 @@ mod tests {
         assert!(p3[1] > 10_000 && p3[0] < 65_000, "{p3:?}");
         assert!(d.assign_space(ColorSpace::srgb()));
         // Told the numbers mean sRGB after all, the shape is the colour they are there.
-        let now = d.vector_of(id).unwrap().objects[0].style.fill().unwrap();
+        let now = d.vector_of(id).unwrap().objects[0].style.fill.as_ref().unwrap().colour();
         assert!(now.r > 0.9 && now.g > 0.15, "{now:?}");
         d.undo();
         d.undo();

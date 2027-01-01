@@ -684,7 +684,7 @@ mod tests {
     fn text_of(d: &Document, layer: u64, object: u64) -> (TextObject, Style, usize) {
         let v = d.vector_of(layer).unwrap();
         let o = v.get(object).unwrap();
-        (o.text().unwrap().clone(), o.style, v.objects.len())
+        (o.text().unwrap().clone(), o.style.clone(), v.objects.len())
     }
 
     #[test]
@@ -710,7 +710,7 @@ mod tests {
         assert_eq!(d.undo_label(), Some("Text"));
         let (text, style, count) = text_of(&d, layer, object);
         assert_eq!((text.words.text.as_str(), count), ("Hello\nthere", 1));
-        assert_eq!(style.fill(), Some(Rgba::BLACK));
+        assert_eq!(style.fill, Some(Rgba::BLACK.into()));
         // One step back and the layer is gone; forward and it is there.
         assert!(d.undo());
         assert_eq!(d.state.layers.len(), 1);
@@ -798,7 +798,7 @@ mod tests {
         assert_eq!(s.apply(&mut d), Some((layer, object)));
         let (text, style, count) = text_of(&d, layer, object);
         assert_eq!((text.words.text.as_str(), text.options.size, count), ("Hello there", 60.0, 1));
-        assert_eq!(style.fill(), Some(Rgba::BLACK));
+        assert_eq!(style.fill, Some(Rgba::BLACK.into()));
         let long = d.active_layer().pixels.content_bounds();
         assert!(long.width() > short.width() * 2 && long.height() > short.height(), "{short:?} {long:?}");
         assert_eq!((d.undo_depth(), d.undo_label()), (2, Some("Edit text")));
@@ -819,7 +819,7 @@ mod tests {
         set(&mut s, red, |_| {});
         s.show(&mut d, false);
         s.apply(&mut d);
-        assert_eq!(text_of(&d, layer, object).1.fill(), Some(red));
+        assert_eq!(text_of(&d, layer, object).1.fill, Some(red.into()));
         assert_eq!(d.undo_depth(), 3);
         // Given up, it is as it was.
         let mut s = Session::edit(&mut d, layer, object, red).unwrap();

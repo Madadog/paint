@@ -37,7 +37,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Shapes that stay shapes** — a **Vector** tab in the toolbox, apart from
   the painting tools, draws paths, boxes and ovals that can be picked up
   again at any time: moved, scaled, turned, recoloured, and reshaped node by
-  node.
+  node; added together and cut out of one another; painted with gradients, and
+  outlined with any brush.
 - **Text that stays text** — typed straight onto the image, in any font on the
   computer and any script, with parts of it in other fonts, sizes and
   colours, wrapped in a box or set along a path. Click it again later to
@@ -86,7 +87,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 366 tests
+cargo test                       # 378 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -493,9 +494,26 @@ outline is in the background colour, so that it stands out from the fill; the
 little squares in the tool bar show what the next shape will get. For a
 shape that is picked, the same tool bar shows what it has: tick or untick the
 fill and the outline, click a square to give that part the foreground
-colour, and set the outline's width. Outlines have round joins and ends. A
+colour, and set the outline's width. Outlines have round joins and ends. The
+square next to it paints that part with the gradient tool's gradient. A
 path with neither fill nor outline is not painted at all: it is a guide,
 shown dashed while these tools are in use.
+
+**Gradients.** On a layer of shapes the **Gradient** tool (`N`) paints the
+shape you drag over, from where the drag begins to where it ends, with the
+colours, kind and repeat set in the tool bar. If several are picked it runs
+across all of them. A shape that has only an outline gets it there, and **Alt**
+puts it on the outline of any other. From then on it is the shape's own and
+moves, scales and turns with it. Pick the shape and the tool shows the
+gradient's ends: drag one to lay it differently. A radial one has a third, which
+makes an oval of it.
+
+**Brushed outlines.** The list beside the outline's width says what it is drawn
+with: a plain line, or **the brush in hand**, whichever the brush tool has, with
+its tip, texture and scatter. The outline is drawn afresh whenever the shape
+changes, always the same way. *Lighter at the ends* has the brush press gently
+where a line begins and ends. Smudging, mixing, blurring and cloning brushes
+need paint to work on and cannot draw outlines.
 
 **Arrange.** A click picks the shape under the pointer — the active layer's
 if there is one there, else the topmost — and makes its layer the active
@@ -514,6 +532,26 @@ arrow keys nudge by a pixel (ten with **Shift**), **Del** removes the shape,
 and the tool bar has **Raise**, **Lower** and **Duplicate**. **Esc** lets go
 of the shape.
 
+**Several at once.** **Shift**+click picks another shape as well, or lets go of
+one; a drag from an empty place picks all that lie wholly inside the box it
+draws; **Ctrl+A** picks every shape on the layer. They then have one frame, and
+are moved, scaled, turned, recoloured, raised and removed together. **Line up**
+puts their edges or middles in line, or makes the gaps between them even; a
+shape that is picked alone is lined up with the image.
+
+**Combine** makes one shape of them, painted like the lowest:
+
+| | |
+|---|---|
+| Add together | all that any of them covers |
+| Cut out of the lowest | the lowest, less whatever the others cover |
+| Keep the overlap | what every one of them covers |
+| Leave out the overlap | what one covers and the other does not |
+| Join ends | one path of several open ones, each joined to the next by the nearest ends |
+
+Curves stay curves, with no more nodes than it takes. Text can be combined too,
+and is a shape from then on.
+
 A text is a shape like the rest: its frame is the box round its lines, and
 scaling or turning it does not blur it. Double-click it, or press **Edit
 text** in the tool bar, to take it up with the Text tool. A text set along a
@@ -529,8 +567,9 @@ drag one and the other stays in line with it (**Shift** makes them the same
 length too, **Alt** moves the one alone and makes a corner of the node).
 Double-click the line to put a node there without changing the shape;
 double-click a node to switch it between corner and smooth. **Del** removes
-the node, and the tool bar opens or closes the path, or reverses the way it
-runs. Boxes and ovals are paths too: an oval is four smooth nodes.
+the node, **Cut here** cuts the path at it (a closed path is opened there, an
+open one becomes two), and the tool bar opens or closes the path, or reverses
+the way it runs. Boxes and ovals are paths too: an oval is four smooth nodes.
 
 **Pen.** Click to put down corners; press and drag to pull a curve out of
 the node instead. The line from the last node follows the pointer to show
@@ -1027,7 +1066,7 @@ opens, and when one is saved.
 | | Opened | Saved |
 |---|---|---|
 | **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold; nearly, and it says so, for exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects, colour balance, selective colour, photo filters and channel mixers are left out. Not CMYK, Lab or 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
-| **SVG** | Paths, boxes, ovals, lines, text, pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on. Gradients become one colour each, and outlines get round corners and ends; filters, patterns, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks |
+| **SVG** | Paths, boxes, ovals, lines, text, pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients included. Outlines get round corners and ends; filters, patterns, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
 
 A shape of several lines, such as a letter or a ring, comes from an SVG as one
@@ -1064,7 +1103,8 @@ src/
   symmetry.rs      mirror lines and turns for painting in several places at once
   text/            the system's fonts, what a text says and how its parts look, setting it
                    in lines: shaping, directions, wrapping; its outlines, where the caret goes
-  vector.rs        shapes that stay shapes: paths, text, matrices, outlines, the rasteriser
+  vector/          shapes that stay shapes: paths, text, matrices; their paint, gradients
+                   and brushes; the rasteriser; adding, cutting and joining; several at once
   filters.rs       filters and colour adjustments
   tones.rs         curves and gradient maps
   resample.rs      scaling layers; placing pixels at another size and angle
@@ -1109,8 +1149,8 @@ the format.
 - Warping by a mesh or by brush (the transform tool keeps flat sheets flat).
 - More for text: lines that run from top to bottom, fonts whose weight slides,
   emoji in colour, hyphens, and text in Photoshop files as text.
-- More for shapes: picking several at once, joining and cutting paths, and
-  gradients and brushes on fills and outlines.
+- More for shapes: groups that stay together, copying shapes from one image to
+  another, patterns as fills, dashed outlines, and corners that are not round.
 - Moving a layer and its mask together. Colour balance, selective colour and
   a mixer of channels among the adjustments.
 - Finding out the screen's colour profile by itself, or telling the system

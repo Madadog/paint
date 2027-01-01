@@ -12,10 +12,20 @@
 //! of its own coordinates, or along a path of the same layer, each letter
 //! turned to the way the path runs under it.
 
-use crate::color::{Pf, Rgba};
+mod combine;
+mod edges;
+mod paint;
+mod several;
+
+pub use combine::Combine;
+pub use edges::Edges;
+pub use paint::{LineBrush, Paint, Style, Wash, numbers, rgba};
+pub use several::Align;
+
 use crate::colorspace::ColorSpace;
 use crate::text::{Letter, Setting, TextOptions, Words, with_fonts};
-use crate::tiles::{IRect, TileLayer};
+use crate::tiles::TileLayer;
+use edges::stroke;
 use eframe::egui::{Vec2, vec2};
 use serde::{Deserialize, Serialize};
 
@@ -487,47 +497,6 @@ fn upright(letter: &Letter) -> Lines {
 
 // ----------------------------------------------------------------- objects
 
-/// How a shape is painted. Colours are held as the pickers give them:
-/// sRGB numbers that may run past 0 and 1 for colours sRGB has not got.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Style {
-    pub fill: Option<[f32; 4]>,
-    pub stroke: Option<[f32; 4]>,
-    /// The outline's width, in the object's own units.
-    pub width: f32,
-}
-
-impl Default for Style {
-    fn default() -> Self {
-        Self { fill: Some([0.0, 0.0, 0.0, 1.0]), stroke: None, width: 4.0 }
-    }
-}
-
-/// A colour from the numbers a style holds it as.
-pub fn rgba(c: [f32; 4]) -> Rgba {
-    Rgba { r: c[0], g: c[1], b: c[2], a: c[3] }
-}
-
-/// The numbers a style holds a colour as.
-pub fn numbers(c: Rgba) -> [f32; 4] {
-    [c.r, c.g, c.b, c.a]
-}
-
-impl Style {
-    pub fn new(fill: Option<Rgba>, stroke: Option<Rgba>, width: f32) -> Style {
-        Style { fill: fill.map(numbers), stroke: stroke.map(numbers), width }
-    }
-
-    pub fn fill(&self) -> Option<Rgba> {
-        self.fill.map(rgba)
-    }
-
-    pub fn stroke(&self) -> Option<Rgba> {
-        self.stroke.filter(|_| self.width > 0.05).map(rgba)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     Path(Path),
@@ -736,27 +705,16 @@ impl Vector {
     }
 
     /// Make of an object of several lines one for each, where it lay.
-    /// Gives the topmost.
-    pub fn take_apart(&mut self, id: u64) -> Option<u64> {
-        let at = self.objects.iter().position(|o| o.id == id)?;
-        let Kind::Joined(paths) = &self.objects[at].kind else { return None };
-        let (paths, style, matrix) = (paths.clone(), self.objects[at].style, self.objects[at].matrix);
+    /// Gives them, lowest first.
+    pub fn take_apart(&mut self, id: u64) -> Vec<u64> {
+        let Some(at) = self.objects.iter().position(|o| o.id == id) else { return Vec::new() };
+        let Kind::Joined(paths) = &self.objects[at].kind else { return Vec::new() };
+        let (paths, style, matrix) = (paths.clone(), self.objects[at].style.clone(), self.objects[at].matrix);
         let first = self.next_id + 1;
         self.next_id += paths.len() as u64;
-        let parts = paths.into_iter().zip(first..).map(|(path, id)| Object { id, matrix, style, kind: Kind::Path(path) });
+        let parts = paths.into_iter().zip(first..).map(|(path, id)| Object { id, matrix, style: style.clone(), kind: Kind::Path(path) });
         self.objects.splice(at..=at, parts);
-        Some(self.next_id)
-    }
-
-    /// Move an object one place up or down the pile. False at the end of it.
-    pub fn reorder(&mut self, id: u64, up: bool) -> bool {
-        let Some(at) = self.objects.iter().position(|o| o.id == id) else { return false };
-        let to = if up { at + 1 } else { at.wrapping_sub(1) };
-        if to >= self.objects.len() {
-            return false;
-        }
-        self.objects.swap(at, to);
-        true
+        (first..=self.next_id).collect()
     }
 
     /// Run a path the other way. Text set along it keeps its place on the
@@ -925,299 +883,41 @@ impl Vector {
             let (parts, matrix) = self.parts(object, TOLERANCE);
             // Text can ask for hard edges: every pixel inked or not.
             let hard = object.text().is_some_and(|text| !text.options.antialias);
-            for (color, lines) in &parts {
-                let Some(color) = object.style.fill().map(|all| color.map_or(all, rgba)) else { continue };
-                let mut edges = Edges::default();
-                for (line, _) in lines {
-                    let mapped: Vec<Vec2> = line.iter().map(|p| matrix.apply(*p)).collect();
-                    edges.polygon(&mapped);
+            let style = &object.style;
+            if let Some(fill) = &style.fill {
+                let all = fill.ink(&matrix, space);
+                for (color, lines) in &parts {
+                    let mut edges = Edges::default();
+                    for (line, _) in lines {
+                        let mapped: Vec<Vec2> = line.iter().map(|p| matrix.apply(*p)).collect();
+                        edges.polygon(&mapped);
+                    }
+                    let own = color.map(|c| Paint::Flat(c).ink(&matrix, space));
+                    edges.paint(&mut out, own.as_ref().unwrap_or(&all), hard);
                 }
-                edges.paint(&mut out, paint_of(color, space), hard);
             }
-            if let Some(color) = object.style.stroke() {
-                let mut edges = Edges::default();
-                for (line, closed) in parts.iter().flat_map(|p| &p.1) {
-                    stroke(line, *closed, object.style.width * 0.5, &matrix, &mut edges);
+            if let Some(ink) = style.stroke() {
+                let lines = parts.into_iter().flat_map(|p| p.1);
+                if let Some(brush) = &style.brush {
+                    paint::brushed(&mut out, &lines.collect(), &matrix, style.width, brush, ink, space, object.id);
+                } else {
+                    let mut edges = Edges::default();
+                    for (line, closed) in lines {
+                        stroke(&line, closed, style.width * 0.5, &matrix, &mut edges);
+                    }
+                    edges.paint(&mut out, &ink.ink(&matrix, space), hard);
                 }
-                edges.paint(&mut out, paint_of(color, space), hard);
             }
         }
         out
     }
 }
 
-/// A picker's colour as paint for an image: premultiplied, in its numbers.
-fn paint_of(color: Rgba, space: &ColorSpace) -> Pf {
-    let alpha = color.a.clamp(0.0, 1.0);
-    space.color_from_srgb(Rgba { a: 1.0, ..color }).premul(alpha)
-}
-
-// ------------------------------------------------------------ outlines
-
-/// The outline of a line drawn `2 × half` wide with round joins and ends,
-/// as polygons that all wind the same way so that filling them fills
-/// their union. Worked out in the object's own coordinates and then put
-/// through its matrix, so a squashed object has a squashed outline.
-fn stroke(line: &[Vec2], closed: bool, half: f32, matrix: &Affine, out: &mut Edges) {
-    // Runs of one point twice over have no direction.
-    let mut points: Vec<Vec2> = Vec::with_capacity(line.len());
-    for p in line {
-        if points.last().is_none_or(|q| (*p - *q).length_sq() > 1e-10) {
-            points.push(*p);
-        }
-    }
-    if closed && points.len() > 1 && (points[0] - points[points.len() - 1]).length_sq() <= 1e-10 {
-        points.pop();
-    }
-    let tolerance = TOLERANCE / matrix.stretch().max(1e-3);
-    // The angle a piece of arc may span and stay within the tolerance.
-    let step = 2.0 * (1.0 - (tolerance / half.max(tolerance)).min(1.0)).acos().max(0.05);
-    let mut emit = |polygon: &[Vec2]| {
-        let mapped: Vec<Vec2> = polygon.iter().map(|p| matrix.apply(*p)).collect();
-        out.polygon_wound(&mapped);
-    };
-    // Part of a disc about `c`, from the direction of `from` round by `sweep`.
-    let fan = |c: Vec2, from: Vec2, sweep: f32, emit: &mut dyn FnMut(&[Vec2])| {
-        let pieces = ((sweep.abs() / step).ceil() as usize).max(1);
-        let mut polygon = vec![c];
-        for k in 0..=pieces {
-            let (s, co) = (sweep * k as f32 / pieces as f32).sin_cos();
-            polygon.push(c + vec2(from.x * co - from.y * s, from.x * s + from.y * co));
-        }
-        emit(&polygon);
-    };
-    let n = points.len();
-    if n == 0 {
-        return;
-    }
-    if n == 1 {
-        return fan(points[0], vec2(half, 0.0), std::f32::consts::TAU, &mut emit);
-    }
-    let pieces = if closed { n } else { n - 1 };
-    let side = |i: usize| {
-        let d = (points[(i + 1) % n] - points[i]).normalized();
-        vec2(-d.y, d.x) * half
-    };
-    for i in 0..pieces {
-        let (p, q, s) = (points[i], points[(i + 1) % n], side(i));
-        emit(&[p + s, q + s, q - s, p - s]);
-    }
-    // Where two pieces meet, the wedge between them on the outer side.
-    let joins = if closed { 0..n } else { 1..n - 1 };
-    for i in joins {
-        let (s0, s1) = (side((i + n - 1) % n), side(i));
-        let turn = cross(s0, s1).atan2(s0.dot(s1));
-        if turn.abs() < 1e-3 {
-            continue;
-        }
-        // Turning one way leaves the gap on the other side.
-        let from = if turn > 0.0 { -s0 } else { s0 };
-        fan(points[i], from, turn, &mut emit);
-    }
-    if !closed {
-        let half_turn = std::f32::consts::PI;
-        fan(points[0], side(0), half_turn, &mut emit);
-        fan(points[n - 1], -side(n - 2), half_turn, &mut emit);
-    }
-}
-
-// ----------------------------------------------------------- rasteriser
-
-/// The edges of shapes to fill: directed straight pieces, in pixels.
-/// Where edges wind round a point more one way than the other, it is
-/// inside.
-#[derive(Default)]
-pub struct Edges {
-    edges: Vec<[Vec2; 2]>,
-}
-
-/// Rows worked at a time, to keep the working memory small.
-const BAND: i32 = 64;
-
-impl Edges {
-    /// Add a closed outline, wound as it is given.
-    pub fn polygon(&mut self, points: &[Vec2]) {
-        let n = points.len();
-        if n < 3 {
-            return;
-        }
-        for i in 0..n {
-            self.edges.push([points[i], points[(i + 1) % n]]);
-        }
-    }
-
-    /// Add a closed outline wound one way whatever way it is given, so
-    /// that overlapping ones add up instead of cancelling.
-    fn polygon_wound(&mut self, points: &[Vec2]) {
-        let n = points.len();
-        let area: f32 = (0..n).map(|i| cross(points[i], points[(i + 1) % n])).sum();
-        if area >= 0.0 {
-            self.polygon(points);
-        } else {
-            let reversed: Vec<Vec2> = points.iter().rev().copied().collect();
-            self.polygon(&reversed);
-        }
-    }
-
-    /// The whole pixels the shapes touch.
-    fn bounds(&self) -> IRect {
-        let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-        for p in self.edges.iter().flatten() {
-            if p.x.is_finite() && p.y.is_finite() {
-                b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
-            }
-        }
-        if b[0] > b[2] { IRect::EMPTY } else { IRect::covering(b[0], b[1], b[2], b[3]) }
-    }
-
-    /// How much of each pixel of `area` is inside, a row at a time:
-    /// `row(y, cover)` gets the row's pixels from left to right.
-    pub fn cover(&self, area: IRect, mut row: impl FnMut(i32, &[f32])) {
-        if area.is_empty() {
-            return;
-        }
-        let w = area.width() as usize;
-        let stride = w + 2;
-        let bands = ((area.height() + BAND - 1) / BAND) as usize;
-        // Which edges cross which band.
-        let mut crossing: Vec<Vec<u32>> = vec![Vec::new(); bands];
-        for (i, [a, b]) in self.edges.iter().enumerate() {
-            if !(a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) || a.y == b.y {
-                continue;
-            }
-            let (top, bottom) = (a.y.min(b.y) - area.y0 as f32, a.y.max(b.y) - area.y0 as f32);
-            if bottom <= 0.0 || top >= area.height() as f32 {
-                continue;
-            }
-            let first = (top.max(0.0) as i32 / BAND) as usize;
-            let last = (((bottom.ceil() as i32 - 1).max(0)) / BAND) as usize;
-            for band in crossing.iter_mut().take(last.min(bands - 1) + 1).skip(first) {
-                band.push(i as u32);
-            }
-        }
-        let mut acc = vec![0.0_f32; stride * BAND as usize];
-        let mut cover = vec![0.0_f32; w];
-        for (band, edges) in crossing.iter().enumerate() {
-            let y0 = area.y0 + band as i32 * BAND;
-            let rows = (area.y1 - y0).min(BAND) as usize;
-            if edges.is_empty() {
-                continue;
-            }
-            acc[..stride * rows].fill(0.0);
-            let origin = vec2(area.x0 as f32, y0 as f32);
-            for &i in edges {
-                let [a, b] = self.edges[i as usize];
-                accumulate(&mut acc, stride, rows, a - origin, b - origin);
-            }
-            for r in 0..rows {
-                let mut sum = 0.0;
-                for (c, a) in cover.iter_mut().zip(&acc[r * stride..]) {
-                    sum += a;
-                    *c = sum.abs().min(1.0);
-                }
-                row(y0 + r as i32, &cover);
-            }
-        }
-    }
-
-    /// Lay a colour over a layer wherever the shapes are, and say where
-    /// that was.
-    pub fn paint(&self, out: &mut TileLayer, color: Pf, hard: bool) -> IRect {
-        let area = self.bounds().intersect(out.bounds());
-        if area.is_empty() || color[3] <= 0.0 {
-            return IRect::EMPTY;
-        }
-        let mut pixels: Vec<Pf> = Vec::new();
-        self.cover(area, |y, cover| {
-            let Some(first) = cover.iter().position(|c| *c > 0.0) else { return };
-            let last = cover.iter().rposition(|c| *c > 0.0).unwrap_or(first);
-            let rect = IRect::new(area.x0 + first as i32, y, area.x0 + last as i32 + 1, y + 1);
-            out.read_rect(rect, &mut pixels);
-            for (p, c) in pixels.iter_mut().zip(&cover[first..=last]) {
-                let c = if hard { (*c >= 0.5) as u8 as f32 } else { *c };
-                let keep = 1.0 - color[3] * c;
-                *p = [color[0] * c + p[0] * keep, color[1] * c + p[1] * keep, color[2] * c + p[2] * keep, color[3] * c + p[3] * keep];
-            }
-            out.write_rect(rect, &pixels, rect);
-        });
-        out.compact(area);
-        area
-    }
-}
-
-/// Add one edge's share to the running sums of a band of rows. Each row
-/// of `acc` holds, pixel by pixel, the change in how much is inside from
-/// the pixel before: summing along a row gives the cover. `a` and `b` are
-/// in pixels from the band's top left; a row is `stride - 2` pixels wide.
-fn accumulate(acc: &mut [f32], stride: usize, rows: usize, a: Vec2, b: Vec2) {
-    let (dir, a, b) = if a.y < b.y { (1.0, a, b) } else { (-1.0, b, a) };
-    let (top, bottom) = (a.y.max(0.0), b.y.min(rows as f32));
-    if top >= bottom {
-        return;
-    }
-    let w = (stride - 2) as f32;
-    let slope = (b.x - a.x) / (b.y - a.y);
-    let mut x = a.x + (top - a.y) * slope;
-    for r in (top as usize)..(bottom.ceil() as usize).min(rows) {
-        let dy = ((r + 1) as f32).min(bottom) - (r as f32).max(top);
-        let next = x + slope * dy;
-        let row = &mut acc[r * stride..(r + 1) * stride];
-        let (mut left, mut right) = if x < next { (x, next) } else { (next, x) };
-        let mut d = dy * dir;
-        x = next;
-        // What lies left of the row counts for every pixel of it; what
-        // lies right of it for none.
-        if right <= 0.0 {
-            row[0] += d;
-            continue;
-        }
-        if left >= w {
-            continue;
-        }
-        let span = right - left;
-        if left < 0.0 {
-            let part = d * (-left / span);
-            row[0] += part;
-            d -= part;
-            left = 0.0;
-        }
-        if right > w {
-            d -= d * ((right - w) / span);
-            right = w;
-        }
-        let (first, last) = (left.floor(), right.ceil());
-        let (i, j) = (first as usize, last as usize);
-        if j <= i + 1 {
-            // Within one pixel: it is inside to the right of the edge.
-            let mid = 0.5 * (left + right) - first;
-            row[i] += d - d * mid;
-            row[i + 1] += d * mid;
-        } else {
-            let s = 1.0 / (right - left);
-            let from = left - first;
-            let a0 = 0.5 * s * (1.0 - from) * (1.0 - from);
-            let to = right - last + 1.0;
-            let am = 0.5 * s * to * to;
-            row[i] += d * a0;
-            if j == i + 2 {
-                row[i + 1] += d * (1.0 - a0 - am);
-            } else {
-                let a1 = s * (1.5 - from);
-                row[i + 1] += d * (a1 - a0);
-                for cell in &mut row[i + 2..j - 1] {
-                    *cell += d * s;
-                }
-                let a2 = a1 + (j - i - 3) as f32 * s;
-                row[j - 1] += d * (1.0 - a2 - am);
-            }
-            row[j] += d * am;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::Rgba;
+    use crate::tiles::IRect;
 
     fn alpha(layer: &TileLayer, x: i32, y: i32) -> f32 {
         layer.get(x, y)[3] as f32 / 65535.0
@@ -1383,7 +1083,7 @@ mod tests {
         let p3 = vector.render(80, 40, &ColorSpace::standard(crate::colorspace::Standard::DisplayP3));
         assert!(p3.get(10, 10)[1] > 10_000);
         // The pile can be reordered, added to and taken from.
-        assert!(vector.reorder(top, false) && !vector.reorder(top, false));
+        assert!(vector.reorder_all(&[top], false) && !vector.reorder_all(&[top], false));
         assert_eq!(vector.render(80, 40, &ColorSpace::srgb()).get(30, 10), [65535, 0, 0, 65535]);
         let copy = vector.duplicate(top).unwrap();
         assert_eq!((vector.objects.len(), vector.objects[2].id), (3, copy));

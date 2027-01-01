@@ -815,7 +815,8 @@ impl App {
                 return;
             }
             // Layers can be moved whatever they are made of.
-            let whole = tool == Tool::Move && moves_rows(&self.docs[di].doc);
+            let d = &self.docs[di].doc;
+            let whole = tool == Tool::Move && moves_rows(d) || tool == Tool::Gradient && d.active_vector().is_some();
             if !whole && !self.can_edit() {
                 return;
             }
@@ -967,6 +968,7 @@ impl App {
                     self.drag = Drag::Transform { view, button };
                 }
             }
+            Tool::Gradient if self.docs[di].doc.active_vector().is_some() => self.wash_press(view, di, &t, pos, button, modifiers),
             Tool::Gradient => {
                 self.drag = Drag::Gradient(Box::new(GradientDrag { view, doc, button, start: at, end: at, moved_at: now, shown: None }));
             }
@@ -1002,7 +1004,7 @@ impl App {
             }
             Tool::Text => self.text_press(view, di, &t, pos, button, modifiers),
             Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => {
-                self.vector_press(view, di, &t, pos, button, double);
+                self.vector_press(view, di, &t, pos, button, double, modifiers);
             }
             Tool::Tiles => self.tiles_press(view, di, at, button, modifiers, pen_eraser),
             Tool::Pencil

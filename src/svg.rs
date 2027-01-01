@@ -1,19 +1,21 @@
 //! SVG, the drawings of the web and of Inkscape: read into layers of shapes,
 //! and written from them.
 //!
-//! What has no counterpart here comes as near as it can (a gradient as its
-//! middle colour) or is left out (filters, patterns), and the person is told.
+//! What has no counterpart here comes as near as it can (a round gradient
+//! that sets off from beside its middle) or is left out (filters, patterns), and the person is told.
 //! Layers go as the groups that Inkscape takes for layers; those that hold
 //! paint go as pictures inside the file.
 
 use crate::base64;
 use crate::blend::BlendMode;
 use crate::color::{PX_ZERO, Pf, Rgba, f_to_px, px_to_f};
+use crate::colorspace::ColorSpace;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH, mask_cover};
+use crate::gradient::{self, Mix, Ramp, Repeat, Stop};
 use crate::text::words as letters;
 use crate::text::{Align, BUILT_IN, SIZES, TextOptions, Words, with_fonts};
 use crate::tiles::{IRect, TileLayer};
-use crate::vector::{Affine, Kind, Node, Path, Side, Style, TextObject, Vector};
+use crate::vector::{Affine, Kind, Node, Object, Paint, Path, Side, Style, TextObject, Vector, Wash, numbers};
 use eframe::egui::{Vec2, vec2};
 use roxmltree::Node as Xml;
 use std::collections::{BTreeSet, HashMap};
@@ -397,10 +399,19 @@ fn make_holes(paths: &mut [Path]) {
 // ----------------------------------------------------------------- styles
 
 /// How things are painted, handed down from what they lie in.
+/// What a thing is painted with.
+#[derive(Clone, PartialEq)]
+enum Ink {
+    Flat(Rgba),
+    /// A gradient, and whether it is laid out by the box round the thing:
+    /// the box is then one unit wide and one high.
+    Wash(Wash, bool),
+}
+
 #[derive(Clone)]
 struct Look {
-    fill: Option<Rgba>,
-    stroke: Option<Rgba>,
+    fill: Option<Ink>,
+    stroke: Option<Ink>,
     fill_opacity: f32,
     stroke_opacity: f32,
     opacity: f32,
@@ -428,7 +439,7 @@ struct Run {
 impl Default for Look {
     fn default() -> Self {
         Self {
-            fill: Some(Rgba::BLACK),
+            fill: Some(Ink::Flat(Rgba::BLACK)),
             stroke: None,
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
@@ -664,42 +675,87 @@ impl<'a, 'i> Reader<'a, 'i> {
         out
     }
 
-    fn paint(&mut self, s: &str, look: &Look) -> Option<Rgba> {
+    /// The colours of a gradient, in order.
+    fn stops(&self, node: Xml<'a, 'i>, look: &Look) -> Vec<Stop> {
+        let mut stops: Vec<Stop> = Vec::new();
+        for stop in node.children().filter(|c| c.tag_name().name() == "stop") {
+            let (mut c, mut a, mut at) = (Rgba::BLACK, 1.0, 0.0);
+            for (name, value) in self.sets(stop) {
+                match name.as_str() {
+                    "stop-color" => c = if value.trim() == "currentColor" { look.colour } else { colour(&value).unwrap_or(c) },
+                    "stop-opacity" => a = length(&value, 1.0).unwrap_or(1.0),
+                    "offset" => at = length(&value, 1.0).unwrap_or(0.0),
+                    _ => {}
+                }
+            }
+            // None comes before the one before it.
+            let least = stops.last().map_or(0.0, |s| s.at);
+            stops.push(Stop { at: at.clamp(0.0, 1.0).max(least), colour: Rgba { a: c.a * a, ..c } });
+        }
+        stops
+    }
+
+    /// A gradient from the element that describes it. What that does not
+    /// say, the one it links to does, and so on.
+    fn gradient(&mut self, node: Xml<'a, 'i>, look: &Look) -> Option<Ink> {
+        let mut chain = vec![node];
+        for _ in 0..8 {
+            let next = link(chain[chain.len() - 1]).and_then(|l| self.ids.get(l.trim_start_matches('#')).copied());
+            let Some(next) = next.filter(|n| n.tag_name().name().ends_with("Gradient")) else { break };
+            chain.push(next);
+        }
+        let stops = chain.iter().map(|n| self.stops(*n, look)).find(|s| !s.is_empty())?;
+        let last = stops[stops.len() - 1].colour;
+        if stops.len() == 1 {
+            return Some(Ink::Flat(last));
+        }
+        let set = |name: &str| chain.iter().find_map(|n| n.attribute(name));
+        let by_box = set("gradientUnits") != Some("userSpaceOnUse");
+        let whole = if by_box { vec2(1.0, 1.0) } else { self.plane };
+        let far = |name: &str, whole: f32, or: f32| set(name).and_then(|v| length(v, whole)).unwrap_or(or * whole);
+        let repeat = match set("spreadMethod") {
+            Some("repeat") => Repeat::Again,
+            Some("reflect") => Repeat::BackAndForth,
+            _ => Repeat::Once,
+        };
+        let round = node.tag_name().name() == "radialGradient";
+        let (from, to) = if round {
+            let r = far("r", if by_box { 1.0 } else { self.plane.length() / 2f32.sqrt() }, 0.5);
+            let from = vec2(far("cx", whole.x, 0.5), far("cy", whole.y, 0.5));
+            let focus = vec2(far("fx", whole.x, from.x / whole.x), far("fy", whole.y, from.y / whole.y));
+            if (focus - from).length() > r * 0.01 {
+                self.lost.insert("a round gradient set off from beside its middle, and sets off from the middle now");
+            }
+            (from, from + vec2(r, 0.0))
+        } else {
+            (vec2(far("x1", whole.x, 0.0), far("y1", whole.y, 0.0)), vec2(far("x2", whole.x, 1.0), far("y2", whole.y, 0.0)))
+        };
+        if (to - from).length() < 1e-6 {
+            return Some(Ink::Flat(last));
+        }
+        let shape = if round { gradient::Shape::Radial } else { gradient::Shape::Linear };
+        let mut wash = Wash::new(shape, repeat, Mix::Plain, &stops, from, to);
+        wash.map = wash.map.then(&set("gradientTransform").map_or(Affine::IDENTITY, matrix));
+        Some(Ink::Wash(wash, by_box))
+    }
+
+    fn paint(&mut self, s: &str, look: &Look) -> Option<Ink> {
         let s = s.trim();
         if let Some(rest) = s.strip_prefix("url(") {
             let (name, other) = rest.split_once(')').unwrap_or((rest, ""));
             let name = name.trim_matches(['"', '\'', ' ']).trim_start_matches('#');
-            let mut stops = Vec::new();
-            let mut at = self.ids.get(name).copied();
-            let gradient = at.is_some_and(|n| n.tag_name().name().ends_with("Gradient"));
-            for _ in 0..8 {
-                let Some(n) = at.filter(|_| stops.is_empty()) else { break };
-                for stop in n.children().filter(|c| c.tag_name().name() == "stop") {
-                    let (mut c, mut a) = (Rgba::BLACK, 1.0);
-                    for (name, value) in self.sets(stop) {
-                        match name.as_str() {
-                            "stop-color" => c = if value.trim() == "currentColor" { look.colour } else { colour(&value).unwrap_or(c) },
-                            "stop-opacity" => a = length(&value, 1.0).unwrap_or(1.0),
-                            _ => {}
-                        }
-                    }
-                    stops.push(Rgba { a: c.a * a, ..c });
-                }
-                at = link(n).and_then(|l| self.ids.get(l.trim_start_matches('#')).copied());
-            }
-            if gradient && !stops.is_empty() {
-                self.lost.insert("gradients are one colour each now");
-                let n = stops.len() as f32;
-                let mean = |f: fn(&Rgba) -> f32| stops.iter().map(f).sum::<f32>() / n;
-                return Some(Rgba { r: mean(|c| c.r), g: mean(|c| c.g), b: mean(|c| c.b), a: mean(|c| c.a) });
+            let node = self.ids.get(name).copied();
+            if let Some(node) = node.filter(|n| n.tag_name().name().ends_with("Gradient")) {
+                // One with no colours paints nothing.
+                return self.gradient(node, look);
             }
             self.lost.insert("patterns were left out");
             return if other.trim().is_empty() { None } else { self.paint(other, look) };
         }
         match s {
             "none" => None,
-            "currentColor" | "currentcolor" => Some(look.colour),
-            _ => colour(s),
+            "currentColor" | "currentcolor" => Some(Ink::Flat(look.colour)),
+            _ => colour(s).map(Ink::Flat),
         }
     }
 
@@ -908,14 +964,41 @@ impl<'a, 'i> Reader<'a, 'i> {
         }
     }
 
-    fn style(&self, look: &Look) -> Option<Style> {
-        let solid = |c: Option<Rgba>, a: f32| c.map(|c| Rgba { a: c.a * a * look.opacity, ..c }).filter(|c| c.a > 0.0);
-        let (fill, stroke) = (solid(look.fill, look.fill_opacity), solid(look.stroke, look.stroke_opacity).filter(|_| look.width > 0.0));
-        (fill.is_some() || stroke.is_some()).then(|| Style::new(fill, stroke, look.width))
+    /// How a thing is painted. `frame` is the box round it in its own
+    /// coordinates, and `own` takes those to the ones its look is given in.
+    fn style(&self, look: &Look, own: &Affine, frame: impl Fn() -> Option<[f32; 4]>) -> Option<Style> {
+        let solid = |ink: &Option<Ink>, a: f32| -> Option<Paint> {
+            let a = a * look.opacity;
+            let paint = match ink.as_ref()? {
+                Ink::Flat(c) => Paint::from(Rgba { a: c.a * a, ..*c }),
+                Ink::Wash(wash, by_box) => {
+                    let mut wash = wash.clone();
+                    wash.stops.iter_mut().for_each(|s| s.1[3] *= a);
+                    let boxed = |[x0, y0, x1, y1]: [f32; 4]| Affine([x1 - x0, 0.0, 0.0, y1 - y0, x0, y0]);
+                    let map = if *by_box { frame().map(boxed) } else { own.inverse() };
+                    match map.map(|m| wash.map.then(&m)).filter(|m| m.inverse().is_some()) {
+                        Some(map) => Paint::Wash(Wash { map, ..wash }),
+                        // A box with no breadth has no room for one.
+                        None => Paint::from(wash.mean()),
+                    }
+                }
+            };
+            let seen = match &paint {
+                Paint::Flat(c) => c[3] > 0.0,
+                Paint::Wash(wash) => wash.stops.iter().any(|s| s.1[3] > 0.0),
+            };
+            seen.then_some(paint)
+        };
+        let (fill, stroke) = (solid(&look.fill, look.fill_opacity), solid(&look.stroke, look.stroke_opacity).filter(|_| look.width > 0.0));
+        (fill.is_some() || stroke.is_some()).then(|| Style { fill, stroke, width: look.width, brush: None })
     }
 
-    fn add(&mut self, kind: Kind, m: &Affine, look: &Look, depth: u8) {
-        let Some(mut style) = self.style(look) else { return };
+    /// Put a thing on the image. `own` takes its coordinates to those its
+    /// look is given in, and `m` takes those to the image's.
+    fn add(&mut self, kind: Kind, own: &Affine, m: &Affine, look: &Look, depth: u8) {
+        let object = Object { id: 0, matrix: Affine::IDENTITY, style: Style::default(), kind };
+        let Some(mut style) = self.style(look, own, || object.frame().map(|f| f.own)) else { return };
+        let (kind, m) = (object.kind, &own.then(m));
         if self.shapes >= MOST {
             self.lost.insert("there are more shapes than can be read");
             return;
@@ -931,12 +1014,12 @@ impl<'a, 'i> Reader<'a, 'i> {
             return;
         }
         if paths.len() == 1 {
-            return self.add(Kind::Path(paths.remove(0)), m, look, depth);
+            return self.add(Kind::Path(paths.remove(0)), &Affine::IDENTITY, m, look, depth);
         }
         if look.even_odd {
             make_holes(&mut paths);
         }
-        self.add(Kind::Joined(paths), m, look, depth);
+        self.add(Kind::Joined(paths), &Affine::IDENTITY, m, look, depth);
     }
 
     /// Gather what a text says, each stretch that says where it goes as a
@@ -1012,11 +1095,13 @@ impl<'a, 'i> Reader<'a, 'i> {
             let Look { underline, strike, align, .. } = look;
             let spacing = look.spacing / k;
             let options = TextOptions { family, face, size, align, spacing, underline, strike, ..TextOptions::default() };
-            let (base, fill) = (options.look(), self.style(&look).and_then(|s| s.fill));
+            let (base, whole) = (options.look(), look.clone());
             let mut words = Words::default();
             for (look, text) in pieces {
                 let (family, face) = self.font(&look);
-                let color = self.style(&look).and_then(|s| s.fill).filter(|c| Some(*c) != fill);
+                // Parts of a text have one colour each, where it is not the whole's.
+                let same = look.fill == whole.fill && look.fill_opacity * look.opacity == whole.fill_opacity * whole.opacity;
+                let color = self.style(&look, &Affine::IDENTITY, || None).filter(|_| !same).and_then(|s| Some(numbers(s.fill?.colour())));
                 let Look { underline, strike, .. } = look;
                 let own = letters::Look { family, face, size: look.size / k, spacing: look.spacing / k, underline, strike, color };
                 let from = words.text.len();
@@ -1027,8 +1112,8 @@ impl<'a, 'i> Reader<'a, 'i> {
             if words.text.is_empty() {
                 continue;
             }
-            let m = Affine::scale(k, k).then(&Affine::translate(at)).then(m);
-            self.add(Kind::Text(TextObject::new(words, options)), &m, &look, depth);
+            let own = Affine::scale(k, k).then(&Affine::translate(at));
+            self.add(Kind::Text(TextObject::new(words, options)), &own, m, &look, depth);
         }
     }
 
@@ -1154,21 +1239,89 @@ fn path_data(path: &Path) -> String {
     out
 }
 
-fn paint_attributes(style: &Style) -> String {
-    let one = |name: &str, c: Option<Rgba>| match c {
-        None => format!(" {name}=\"none\""),
-        Some(c) => {
-            let [r, g, b] = [c.r, c.g, c.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-            let solid = if c.a < 0.9995 { format!(" {name}-opacity=\"{}\"", short(c.a)) } else { String::new() };
-            format!(" {name}=\"#{r:02x}{g:02x}{b:02x}\"{solid}")
-        }
-    };
-    let mut out = one("fill", style.fill());
-    if style.stroke().is_some() {
-        out += &one("stroke", style.stroke());
-        _ = write!(out, " stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"", short(style.width));
+/// A gradient as an element of its own, for paint to name.
+fn gradient_element(wash: &Wash, id: &str) -> String {
+    let mut stops = wash.stops();
+    if wash.mix == Mix::Perceptual {
+        // Drawings mix plainly: with enough colours on the way it comes to
+        // the same.
+        let ramp = Ramp::from_stops(&stops, wash.mix, &ColorSpace::srgb());
+        const BETWEEN: usize = 8;
+        let between = |p: &[Stop]| {
+            let (a, b) = (p[0], p[1]);
+            let at = move |k: usize| a.at + (b.at - a.at) * k as f32 / BETWEEN as f32;
+            let none = if a.colour == b.colour || b.at - a.at < 1e-3 { 0 } else { BETWEEN };
+            (1..none).map(at).collect::<Vec<f32>>()
+        };
+        let more: Vec<f32> = stops.windows(2).flat_map(between).collect();
+        stops.extend(more.into_iter().map(|at| Stop { at, colour: Rgba::from_premul(ramp.at(at)) }));
+        stops.sort_by(|a, b| a.at.total_cmp(&b.at));
     }
+    let round = wash.shape == gradient::Shape::Radial;
+    let mut x1 = 0.0;
+    if wash.shape == gradient::Shape::Reflected {
+        // The same again behind the start, which is then in the middle.
+        x1 = -1.0;
+        let behind: Vec<Stop> = stops.iter().rev().map(|s| Stop { at: 0.5 - s.at * 0.5, ..*s }).collect();
+        stops.iter_mut().for_each(|s| s.at = 0.5 + s.at * 0.5);
+        stops.splice(0..0, behind);
+    }
+    let (tag, places) = match round {
+        true => ("radialGradient", "cx=\"0\" cy=\"0\" r=\"1\"".to_owned()),
+        false => ("linearGradient", format!("x1=\"{x1}\" y1=\"0\" x2=\"1\" y2=\"0\"")),
+    };
+    let spread = match wash.repeat {
+        Repeat::Once => "",
+        Repeat::Again => " spreadMethod=\"repeat\"",
+        Repeat::BackAndForth => " spreadMethod=\"reflect\"",
+    };
+    let [a, b, c, d, e, f] = wash.map.0;
+    let mut out = format!(
+        "<defs><{tag} id=\"{id}\" gradientUnits=\"userSpaceOnUse\" {places}{spread} gradientTransform=\"matrix({a} {b} {c} {d} {} {})\">",
+        short(e),
+        short(f)
+    );
+    for Stop { at, colour } in stops {
+        let solid = if colour.a < 0.9995 { format!(" stop-opacity=\"{}\"", short(colour.a)) } else { String::new() };
+        _ = write!(out, "<stop offset=\"{}\" stop-color=\"{}\"{solid}/>", short(at), colour_name(colour));
+    }
+    _ = writeln!(out, "</{tag}></defs>");
     out
+}
+
+fn colour_name(c: Rgba) -> String {
+    let [r, g, b] = [c.r, c.g, c.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// How a shape is painted, as attributes. Its gradients go into `out`.
+fn paint_attributes(style: &Style, out: &mut String, lost: &mut BTreeSet<&'static str>) -> String {
+    let mut one = |name: &str, paint: Option<&Paint>| {
+        if let Some(Paint::Wash(wash)) = paint {
+            if wash.shape == gradient::Shape::Reflected && wash.repeat == Repeat::Again {
+                lost.insert("a mirrored gradient that repeats runs back and forth instead");
+            }
+            if wash.shape != gradient::Shape::Conical {
+                // No two begin at the same place in the file.
+                let id = format!("paint{}", out.len());
+                out.push_str(&gradient_element(wash, &id));
+                return format!(" {name}=\"url(#{id})\"");
+            }
+            lost.insert("gradients that go round a point are one colour each, for drawings have none");
+        }
+        let Some(c) = paint.map(Paint::colour) else { return format!(" {name}=\"none\"") };
+        let solid = if c.a < 0.9995 { format!(" {name}-opacity=\"{}\"", short(c.a)) } else { String::new() };
+        format!(" {name}=\"{}\"{solid}", colour_name(c))
+    };
+    let mut said = one("fill", style.fill.as_ref());
+    if style.stroke().is_some() {
+        said += &one("stroke", style.stroke());
+        _ = write!(said, " stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"", short(style.width));
+        if style.brush.is_some() {
+            lost.insert("outlines drawn with a brush went as plain ones");
+        }
+    }
+    said
 }
 
 fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) {
@@ -1202,17 +1355,20 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
             format!(" transform=\"matrix({a} {b} {c} {e} {} {})\"", short(x), short(y))
         };
         if object.style.fill.is_none() || coloured.iter().all(|p| p.0.is_none()) {
-            _ = writeln!(out, "<path{label}{} d=\"{d}\"{m}/>", paint_attributes(&object.style));
+            let paint = paint_attributes(&object.style, out, lost);
+            _ = writeln!(out, "<path{label}{paint} d=\"{d}\"{m}/>");
             continue;
         }
         _ = writeln!(out, "<g{label}{m}>");
         for (color, d) in &coloured {
-            let style = Style { fill: color.or(object.style.fill), stroke: None, ..object.style };
-            _ = writeln!(out, "<path{} d=\"{d}\"/>", paint_attributes(&style));
+            let style = Style { fill: color.map(Paint::Flat).or_else(|| object.style.fill.clone()), stroke: None, ..object.style.clone() };
+            let paint = paint_attributes(&style, out, lost);
+            _ = writeln!(out, "<path{paint} d=\"{d}\"/>");
         }
         // The outlines go over all of them.
         if object.style.stroke().is_some() {
-            _ = writeln!(out, "<path{} d=\"{d}\"/>", paint_attributes(&Style { fill: None, ..object.style }));
+            let paint = paint_attributes(&Style { fill: None, ..object.style.clone() }, out, lost);
+            _ = writeln!(out, "<path{paint} d=\"{d}\"/>");
         }
         out.push_str("</g>\n");
     }
@@ -1433,14 +1589,14 @@ mod tests {
         let id = d.active_layer().id;
         let style = Style::new(Some(Rgba::from_u8(20, 120, 220)), Some(Rgba::BLACK), 3.0);
         d.edit_vector(id, "s", |v| {
-            v.add(Kind::Path(Path::ellipse(vec2(10.0, 10.0), vec2(50.0, 40.0))), style, Affine::rotate(0.2));
+            v.add(Kind::Path(Path::ellipse(vec2(10.0, 10.0), vec2(50.0, 40.0))), style.clone(), Affine::rotate(0.2));
             v.add(
                 Kind::Joined(vec![Path::rect(vec2(50.0, 30.0), vec2(75.0, 55.0)), {
                     let mut hole = Path::rect(vec2(55.0, 35.0), vec2(70.0, 50.0));
                     hole.reverse();
                     hole
                 }]),
-                style,
+                style.clone(),
                 Affine::IDENTITY,
             );
             v.add(
@@ -1468,6 +1624,71 @@ mod tests {
                 at(&back, x, y)
             );
         }
+    }
+
+    #[test]
+    fn gradients_come_and_go() {
+        let text = format!(
+            "<svg xmlns='{SVG}' xmlns:xlink='{XLINK}' width='100' height='100'>\
+             <linearGradient id='c'><stop stop-color='red'/><stop offset='100%' stop-color='blue' stop-opacity='.5'/></linearGradient>\
+             <linearGradient id='a' xlink:href='#c'/>\
+             <radialGradient id='b' href='#c' gradientUnits='userSpaceOnUse' cx='75' cy='50' r='20' gradientTransform='matrix(1 0 0 2 0 -50)'/>\
+             <linearGradient id='one'><stop stop-color='lime'/></linearGradient>\
+             <rect fill='url(#a)' width='40' height='50'/>\
+             <rect fill='url(#b)' x='50' width='50' height='100'/>\
+             <rect fill='url(#one)' y='60' width='40' height='40' opacity='.5'/>\
+             </svg>"
+        );
+        let (d, note) = open(&text);
+        assert_eq!(note, None);
+        let near = |p: [u8; 4], q: [u8; 4]| assert!(p.iter().zip(q).all(|(a, b)| a.abs_diff(b) <= 5), "{p:?} {q:?}");
+        // Across the box from side to side, and the same all the way down.
+        near(at(&d, 0, 5), [252, 0, 3, 253]);
+        near(at(&d, 20, 45), [126, 0, 129, 191]);
+        near(at(&d, 39, 30), [3, 0, 252, 129]);
+        // Round one middle, twice as far down as across.
+        near(at(&d, 75, 50), [251, 0, 4, 252]);
+        near(at(&d, 85, 50), at(&d, 75, 70));
+        near(at(&d, 97, 50), [0, 0, 255, 128]);
+        near(at(&d, 20, 80), [0, 255, 0, 128]);
+
+        // All that gradients can be goes out, and looks the same on its way back.
+        let mut d = Document::new(1, "t", 120, 90, None);
+        d.add_vector_layer();
+        let id = d.active_layer().id;
+        use crate::gradient::Shape;
+        let all = [
+            (Shape::Linear, Repeat::Once, Mix::Plain),
+            (Shape::Linear, Repeat::BackAndForth, Mix::Perceptual),
+            (Shape::Radial, Repeat::Again, Mix::Perceptual),
+            (Shape::Radial, Repeat::Once, Mix::Plain),
+            (Shape::Reflected, Repeat::Once, Mix::Perceptual),
+            (Shape::Reflected, Repeat::BackAndForth, Mix::Plain),
+        ];
+        d.edit_vector(id, "s", |v| {
+            for (i, (shape, repeat, mix)) in all.into_iter().enumerate() {
+                let (x, y) = ((i % 3) as f32 * 40.0, (i / 3) as f32 * 45.0);
+                let stops = [(0.0, 0xf0_40_20_ff), (0.3, 0x20_a0_f0_ff), (1.0, 0xf8_f0_60_80)].map(|(at, c): (f32, u32)| {
+                    let [r, g, b, a] = c.to_be_bytes().map(|v| v as f32 / 255.0);
+                    Stop { at, colour: Rgba { r, g, b, a } }
+                });
+                let wash = Wash::new(shape, repeat, mix, &stops, vec2(x + 18.0, y + 20.0), vec2(x + 30.0, y + 26.0));
+                let style = Style { fill: Some(Paint::Wash(wash)), ..Style::default() };
+                v.add(Kind::Path(Path::rect(vec2(x + 2.0, y + 2.0), vec2(x + 36.0, y + 40.0))), style, Affine::IDENTITY);
+            }
+        });
+        let (text, note) = write(&d, &crate::io::encode_picture).unwrap();
+        assert_eq!(note, None);
+        let (back, _) = open(&text);
+        let (mut worst, mut sum) = (0, 0);
+        for (x, y) in (0..90).flat_map(|y| (0..120).map(move |x| (x, y))) {
+            for (a, b) in at(&d, x, y).iter().zip(at(&back, x, y)) {
+                worst = worst.max(a.abs_diff(b));
+                sum += a.abs_diff(b) as u32;
+            }
+        }
+        // Where one starts again there is an edge, that may fall a hair aside.
+        assert!(sum < 120 * 90 * 4 / 2, "{worst} at worst, {sum} in all");
     }
 
     #[test]

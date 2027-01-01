@@ -9,14 +9,20 @@
 //! pointer first really moves; a path drawn with the pen is one step
 //! however many nodes it has.
 
+mod asks;
+mod bar;
+mod show;
+mod wash;
+
+pub(super) use show::{dot, guides, line, outline, path_marks};
+
 use super::canvas::Drag;
-use super::transform::resize_icon;
 use super::{App, ViewId};
-use crate::color::Rgba;
 use crate::document::{DocId, Document};
-use crate::tools::{OUTLINE_WIDTHS, Tool, constrain_shape};
-use crate::vector::{Affine, Along, Frame, HANDLES, Kind, Node, Object, Path, Side, Vector, numbers};
+use crate::tools::{Tool, constrain_shape};
+use crate::vector::{Affine, Along, Frame, HANDLES, Kind, Node, Object, Path, Side, Vector, Wash};
 use crate::view::ViewTransform;
+use asks::Ask;
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, RichText, Sense, Vec2, vec2};
 use std::sync::Arc;
 
@@ -35,6 +41,14 @@ pub struct Picked {
     pub layer: u64,
     pub object: u64,
     pub node: Option<usize>,
+}
+
+/// Shapes picked besides the one in `App::picked`, which says whose
+/// company they are: once another shape is picked, they are forgotten.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Company {
+    of: (DocId, u64, u64),
+    more: Vec<u64>,
 }
 
 /// A path the pen is in the middle of drawing.
@@ -68,6 +82,21 @@ enum Grip {
     Handle(usize, Side),
     /// A new box or oval being dragged out.
     Shape(Tool),
+    /// A box drawn round the shapes to pick.
+    Around {
+        /// Those picked already stay so.
+        add: bool,
+    },
+    /// A gradient being laid over the picked shapes: on their outlines, or
+    /// inside them.
+    Lay {
+        line: bool,
+    },
+    /// One of the ends of a gradient that is there.
+    Pull {
+        line: bool,
+        end: usize,
+    },
     /// The node the pen has just put down: dragging pulls its control
     /// points out.
     Pen,
@@ -79,6 +108,8 @@ pub struct VectorDrag {
     pub button: PointerButton,
     layer: u64,
     object: u64,
+    /// The shapes that are dragged together: this one among them.
+    group: Vec<u64>,
     grip: Grip,
     /// Where on the image the pointer went down, and where it is now.
     from: Vec2,
@@ -89,6 +120,8 @@ pub struct VectorDrag {
     stepped: bool,
     /// The pointer has gone far enough to be dragging.
     moved: bool,
+    /// A gradient being laid, in the image's coordinates.
+    wash: Option<Wash>,
 }
 
 impl VectorDrag {
@@ -98,26 +131,6 @@ impl VectorDrag {
         // A hand that only trembles is clicking, not dragging.
         self.moved |= (at - self.from).length() * zoom > 3.0;
     }
-}
-
-/// What the buttons of the option bar ask for.
-#[derive(Clone, Copy, PartialEq)]
-enum Ask {
-    Raise,
-    Lower,
-    Duplicate,
-    Delete,
-    /// Take the picked text up with the text tool.
-    EditText,
-    /// Set a text that runs along a path in straight lines again.
-    OffPath,
-    ToggleSmooth,
-    DeleteNode,
-    ToggleClosed,
-    /// Run the picked path the other way.
-    Reverse,
-    /// Make a shape of each line of the picked one.
-    TakeApart,
 }
 
 /// The picked shape, if it is in this image and still there.
@@ -187,6 +200,28 @@ fn grip_at(frame: &Frame, t: &ViewTransform, pos: Pos2) -> Option<Grip> {
     (0..8).find(|&i| (t.doc_to_screen(frame.point(HANDLES[i][0], HANDLES[i][1])) - pos).length() <= REACH).map(Grip::Scale)
 }
 
+/// The turn that takes the pointer round a frame's middle from one place
+/// to another: in steps of 15 degrees if `stepped`.
+fn turned(frame: &Frame, from: Vec2, to: Vec2, stepped: bool) -> Affine {
+    let centre = frame.centre();
+    let mut angle = (to - centre).angle() - (from - centre).angle();
+    if stepped {
+        let step = std::f32::consts::PI / 12.0;
+        angle = (angle / step).round() * step;
+    }
+    Affine::about(centre, Affine::rotate(angle))
+}
+
+/// A way gone, kept to the direction it has gone further in, across or up
+/// and down, if `kept`.
+fn one_way(by: Vec2, kept: bool) -> Vec2 {
+    match kept {
+        true if by.x.abs() >= by.y.abs() => vec2(by.x, 0.0),
+        true => vec2(0.0, by.y),
+        false => by,
+    }
+}
+
 /// What of a picked path is at a place on the screen.
 enum NodeHit {
     Handle(usize, Side),
@@ -225,70 +260,37 @@ fn node_at(object: &Object, picked: Option<usize>, t: &ViewTransform, pos: Pos2)
     near(on_line).then_some(NodeHit::Line(segment, along))
 }
 
-fn square(painter: &egui::Painter, at: Pos2, half: f32, fill: Color32) {
-    let rect = Rect::from_center_size(at, Vec2::splat(half * 2.0));
-    painter.rect_filled(rect.expand(1.0), 0.0, Color32::from_black_alpha(190));
-    painter.rect_filled(rect, 0.0, fill);
-}
-
-pub(super) fn dot(painter: &egui::Painter, at: Pos2, radius: f32, fill: Color32) {
-    painter.circle_filled(at, radius + 1.0, Color32::from_black_alpha(190));
-    painter.circle_filled(at, radius, fill);
-}
-
-/// A line that shows on anything: light on a dark edge.
-pub(super) fn line(painter: &egui::Painter, points: Vec<Pos2>, closed: bool, color: Color32) {
-    for (width, color) in [(3.0, Color32::from_black_alpha(110)), (1.0, color)] {
-        let stroke = egui::Stroke::new(width, color);
-        painter.add(if closed { egui::Shape::closed_line(points.clone(), stroke) } else { egui::Shape::line(points.clone(), stroke) });
-    }
-}
-
-/// Draw an object's lines as they lie on the image.
-pub(super) fn outline(painter: &egui::Painter, t: &ViewTransform, vector: &Vector, object: &Object, color: Color32) {
-    for (points, closed) in vector.lines(object) {
-        line(painter, points.iter().map(|q| t.doc_to_screen(*q)).collect(), closed, color);
-    }
-}
-
-/// Show the paths that are not painted, having neither fill nor outline,
-/// on a canvas: as dashed lines, to be found and worked on.
-pub(super) fn guides(painter: &egui::Painter, t: &ViewTransform, d: &Document) {
-    for (index, layer) in d.state.layers.iter().enumerate() {
-        let Some(vector) = layer.vector.as_ref().filter(|_| d.state.shown(index)) else { continue };
-        for object in &vector.objects {
-            if object.path().is_none() || object.style.fill().is_some() || object.style.stroke().is_some() {
-                continue;
-            }
-            for (points, closed) in vector.lines(object) {
-                let mut points: Vec<Pos2> = points.iter().map(|q| t.doc_to_screen(*q)).collect();
-                points.extend(points.first().copied().filter(|_| closed));
-                for (width, color) in [(3.0, Color32::from_black_alpha(60)), (1.0, ACCENT.gamma_multiply(0.85))] {
-                    painter.extend(egui::Shape::dashed_line(&points, egui::Stroke::new(width, color), 5.0, 4.0));
-                }
-            }
-        }
-    }
-}
-
-/// Mark a text that runs along a path: the path, and the place on it the
-/// text is set from.
-pub(super) fn path_marks(painter: &egui::Painter, t: &ViewTransform, vector: &Vector, text: &Object) {
-    let Some((host, ..)) = vector.host(text) else { return };
-    outline(painter, t, vector, host, ACCENT);
-    if let Some((rail, matrix, offset)) = vector.rail(text)
-        && let Some((at, _)) = rail.at(offset)
-    {
-        dot(painter, t.doc_to_screen(matrix.apply(at)), 3.5, Color32::WHITE);
-    }
-}
-
-/// The box an outline's width is set in.
-fn width_box(value: &mut f32) -> egui::DragValue<'_> {
-    egui::DragValue::new(value).range(OUTLINE_WIDTHS).speed(0.1).max_decimals(1).suffix(" px")
-}
-
 impl App {
+    /// The picked shapes' ids, the one in `picked` first. Empty if nothing
+    /// is picked.
+    pub(super) fn picks(&self) -> Vec<u64> {
+        let Some(p) = self.picked else { return Vec::new() };
+        let mut out = vec![p.object];
+        if self.company.of == (p.doc, p.layer, p.object) {
+            let vector = self.docs.iter().find(|e| e.doc.id == p.doc).and_then(|e| e.doc.vector_of(p.layer));
+            out.extend(self.company.more.iter().filter(|id| vector.is_some_and(|v| v.get(**id).is_some())));
+        }
+        out
+    }
+
+    /// Pick these shapes of a layer, the last of them foremost.
+    fn pick_all(&mut self, doc: DocId, layer: u64, mut ids: Vec<u64>) {
+        let Some(object) = ids.pop() else { return self.picked = None };
+        self.company = Company { of: (doc, layer, object), more: ids };
+        self.picked = Some(Picked { doc, layer, object, node: None });
+    }
+
+    /// Pick every shape on the active layer. False if it has none.
+    pub(super) fn vector_pick_all(&mut self) -> bool {
+        let Some(di) = self.active_doc_index().filter(|_| self.tools.tool == Tool::Arrange) else { return false };
+        let d = &self.docs[di].doc;
+        let Some(vector) = d.active_vector() else { return false };
+        let ids: Vec<u64> = vector.objects.iter().map(|o| o.id).collect();
+        let (doc, layer) = (d.id, d.active_layer().id);
+        self.pick_all(doc, layer, ids);
+        true
+    }
+
     /// Twice a frame, before anything reads the image: the pick is of a
     /// shape on the active layer, and the pen's path belongs to the pen
     /// and to the image as the pen left it.
@@ -335,12 +337,25 @@ impl App {
     }
 
     /// A press with one of the vector tools on a canvas.
-    pub(super) fn vector_press(&mut self, view: ViewId, di: usize, t: &ViewTransform, pos: Pos2, button: PointerButton, double: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn vector_press(
+        &mut self,
+        view: ViewId,
+        di: usize,
+        t: &ViewTransform,
+        pos: Pos2,
+        button: PointerButton,
+        double: bool,
+        modifiers: Modifiers,
+    ) {
         let tool = self.tools.tool;
         let at = t.screen_to_doc(pos);
         let doc = self.docs[di].doc.id;
         let hold = |layer: u64, object: u64, grip: Grip, before: Arc<Vector>, stepped: bool| {
-            Drag::Vector(Box::new(VectorDrag { view, doc, button, layer, object, grip, from: at, at, before, stepped, moved: false }))
+            let group = vec![object];
+            let drag =
+                VectorDrag { view, doc, button, layer, object, group, grip, from: at, at, before, stepped, moved: false, wash: None };
+            Drag::Vector(Box::new(drag))
         };
         match tool {
             Tool::ShapeBox | Tool::ShapeOval => {
@@ -357,7 +372,7 @@ impl App {
                     if !self.can_draw_shapes(di) {
                         return;
                     }
-                    let style = self.tools.vector.style(self.tools.fg, self.tools.bg);
+                    let style = self.tools.shape_style();
                     let d = &mut self.docs[di].doc;
                     d.checkpoint("Draw path");
                     let layer = shape_layer(d);
@@ -399,29 +414,54 @@ impl App {
             }
             Tool::Arrange => {
                 let d = &self.docs[di].doc;
-                // The handles of the picked shape's frame lie over other shapes.
-                if let Some((p, v, o)) = picked_object(self.picked, d)
-                    && let Some(grip) = v.frame(o).and_then(|frame| grip_at(&frame, t, pos))
+                let picks = self.picks();
+                let together = |mut drag: Drag, ids: Vec<u64>| {
+                    if let Drag::Vector(g) = &mut drag {
+                        g.group = ids;
+                    }
+                    drag
+                };
+                // The handles of the picked shapes' frame lie over other shapes.
+                if let Some((p, v, _)) = picked_object(self.picked, d)
+                    && let Some(grip) = v.frame_of(&picks).and_then(|frame| grip_at(&frame, t, pos))
                 {
                     let before = d.vector_of(p.layer).cloned().unwrap_or_default();
-                    self.drag = hold(p.layer, p.object, grip, before, false);
+                    self.drag = together(hold(p.layer, p.object, grip, before, false), picks);
                     return;
                 }
-                match shape_at(d, at, 4.0 / t.zoom) {
-                    Some((index, object)) => {
-                        let layer = d.state.layers[index].id;
-                        let before = d.state.layers[index].vector.clone().unwrap_or_default();
-                        let text = before.get(object).is_some_and(|o| o.text().is_some());
-                        activate(&mut self.docs[di].doc, index);
-                        self.picked = Some(Picked { doc, layer, object, node: None });
-                        if double && text {
-                            // Twice on a text is to change what it says.
-                            self.vector_ask(Ask::EditText);
-                        } else {
-                            self.drag = hold(layer, object, Grip::Move, before, false);
-                        }
+                let Some((index, object)) = shape_at(d, at, 4.0 / t.zoom) else {
+                    // From nothing at all, a box round what is to be picked.
+                    if !modifiers.shift {
+                        self.picked = None;
                     }
-                    None => self.picked = None,
+                    self.drag = hold(0, 0, Grip::Around { add: modifiers.shift }, Arc::default(), false);
+                    return;
+                };
+                let layer = d.state.layers[index].id;
+                let before = d.state.layers[index].vector.clone().unwrap_or_default();
+                let text = before.get(object).is_some_and(|o| o.text().is_some());
+                activate(&mut self.docs[di].doc, index);
+                let mut ids = picks;
+                let here = self.picked.is_some_and(|p| (p.doc, p.layer) == (doc, layer));
+                if modifiers.shift && here {
+                    // One more, or one fewer.
+                    if let Some(i) = ids.iter().position(|id| *id == object) {
+                        ids.remove(i);
+                        return self.pick_all(doc, layer, ids);
+                    }
+                    ids.push(object);
+                    self.pick_all(doc, layer, ids.clone());
+                } else if here && ids.len() > 1 && ids.contains(&object) && !double {
+                    // All of them move. If they do not, it was a click on one.
+                } else {
+                    ids = vec![object];
+                    self.pick_all(doc, layer, ids.clone());
+                }
+                if double && text {
+                    // Twice on a text is to change what it says.
+                    self.vector_ask(Ask::EditText);
+                } else {
+                    self.drag = together(hold(layer, object, Grip::Move, before, false), ids);
                 }
             }
             Tool::Nodes => {
@@ -467,10 +507,13 @@ impl App {
 
     /// Bring the image up to date with a drag, as the keys held now have it.
     fn vector_apply(&mut self, g: &mut VectorDrag, di: usize, modifiers: Modifiers) {
-        if !g.moved {
+        if !g.moved || matches!(g.grip, Grip::Around { .. }) {
             return;
         }
-        let style = self.tools.vector.style(self.tools.fg, self.tools.bg);
+        if matches!(g.grip, Grip::Lay { .. } | Grip::Pull { .. }) {
+            return self.wash_apply(g, di, modifiers);
+        }
+        let style = self.tools.shape_style();
         let from_centre = self.tools.shape_from_center || modifiers.alt;
         let d = &mut self.docs[di].doc;
         if let Grip::Shape(tool) = g.grip
@@ -494,6 +537,16 @@ impl App {
             let path = if tool == Tool::ShapeOval { Path::ellipse(a, b) } else { Path::rect(a, b) };
             g.object = next.add(Kind::Path(path), style, Affine::IDENTITY);
             tool.name()
+        } else if g.group.len() > 1 && matches!(g.grip, Grip::Move | Grip::Scale(_) | Grip::Turn) {
+            // All of them go through one map of the image.
+            let Some(frame) = g.before.frame_of(&g.group) else { return };
+            let (map, label) = match g.grip {
+                Grip::Scale(handle) => (frame.pulled(handle, g.from, g.at, modifiers.shift, modifiers.alt), "Scale shapes"),
+                Grip::Turn => (turned(&frame, g.from, g.at, modifiers.shift), "Turn shapes"),
+                _ => (Affine::translate(one_way(delta, modifiers.shift)), "Move shapes"),
+            };
+            next.apply(&g.group, &map);
+            label
         } else {
             let Some(object) = next.get_mut(g.object) else { return };
             // The way the pointer has gone, in the shape's own coordinates.
@@ -506,13 +559,7 @@ impl App {
                     "Move text along path"
                 }
                 Grip::Move => {
-                    // Shift keeps to the way it has gone further: across, or up and down.
-                    let by = match modifiers.shift {
-                        true if delta.x.abs() >= delta.y.abs() => vec2(delta.x, 0.0),
-                        true => vec2(0.0, delta.y),
-                        false => delta,
-                    };
-                    object.matrix = object.matrix.then(&Affine::translate(by));
+                    object.matrix = object.matrix.then(&Affine::translate(one_way(delta, modifiers.shift)));
                     "Move shape"
                 }
                 Grip::Scale(handle) => {
@@ -523,13 +570,7 @@ impl App {
                 }
                 Grip::Turn => {
                     if let Some(frame) = object.frame() {
-                        let centre = frame.centre();
-                        let mut angle = (g.at - centre).angle() - (g.from - centre).angle();
-                        if modifiers.shift {
-                            let step = std::f32::consts::PI / 12.0;
-                            angle = (angle / step).round() * step;
-                        }
-                        object.matrix = object.matrix.then(&Affine::about(centre, Affine::rotate(angle)));
+                        object.matrix = object.matrix.then(&turned(&frame, g.from, g.at, modifiers.shift));
                     }
                     "Turn shape"
                 }
@@ -558,7 +599,7 @@ impl App {
                     }
                     "Draw path"
                 }
-                Grip::Shape(tool) => tool.name(),
+                Grip::Shape(_) | Grip::Around { .. } | Grip::Lay { .. } | Grip::Pull { .. } => return,
             }
         };
         if !g.stepped {
@@ -579,6 +620,13 @@ impl App {
 
     pub(super) fn vector_release(&mut self, mut g: VectorDrag, di: usize, modifiers: Modifiers) {
         self.vector_apply(&mut g, di, modifiers);
+        match g.grip {
+            Grip::Around { add } if g.moved => return self.pick_around(&g, di, add),
+            // A click on one of several picks that one.
+            Grip::Move if !g.moved && !modifiers.shift => self.pick_all(g.doc, g.layer, vec![g.object]),
+            Grip::Lay { .. } if !g.moved => self.notify("Drag over the shape to say where the gradient starts and ends."),
+            _ => {}
+        }
         let Grip::Shape(_) = g.grip else { return };
         if !g.stepped {
             return self.notify("Drag to draw the shape.");
@@ -592,6 +640,21 @@ impl App {
         self.picked = Some(Picked { doc: g.doc, layer: g.layer, object: g.object, node: None });
         let color = self.tools.fg;
         self.tools.remember_color(color);
+    }
+
+    /// Pick what lies within the box that was drawn: on the active layer,
+    /// or else on the topmost that has something there.
+    fn pick_around(&mut self, g: &VectorDrag, di: usize, add: bool) {
+        let d = &self.docs[di].doc;
+        let found = on_shown_shapes(d, |vector| Some(vector.within(g.from, g.at)).filter(|ids| !ids.is_empty()));
+        let Some((index, mut ids)) = found else { return };
+        let layer = d.state.layers[index].id;
+        if add && self.picked.is_some_and(|p| (p.doc, p.layer) == (g.doc, layer)) {
+            let more = self.picks().into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>();
+            ids.splice(0..0, more);
+        }
+        activate(&mut self.docs[di].doc, index);
+        self.pick_all(g.doc, layer, ids);
     }
 
     /// The drag was given up: the shapes are as they were when it began.
@@ -711,6 +774,12 @@ impl App {
         }
         let Some(di) = self.doc_index(p.doc) else { return };
         let node = p.node.filter(|_| tool == Tool::Nodes);
+        let picks = self.picks();
+        if picks.len() > 1 && node.is_none() {
+            let key = 0x6e75_6467_ffff_0000 ^ p.object;
+            self.docs[di].doc.edit_vector_coalesced(p.layer, "Move shapes", key, |v| v.apply(&picks, &Affine::translate(by)));
+            return;
+        }
         let label = if node.is_some() { "Move node" } else { "Move shape" };
         let key = 0x6e75_6467_0000_0000 ^ (p.object << 8) ^ node.map_or(0, |i| i as u64 + 1);
         self.docs[di].doc.edit_vector_coalesced(p.layer, label, key, |v| {
@@ -747,406 +816,12 @@ impl App {
         self.vector_ask(if node.is_some() { Ask::DeleteNode } else { Ask::Delete });
         true
     }
-
-    /// Do one of the things the option bar's buttons ask of the picked shape.
-    fn vector_ask(&mut self, ask: Ask) {
-        let Some(p) = self.picked else { return };
-        let Some(di) = self.doc_index(p.doc) else { return };
-        let d = &mut self.docs[di].doc;
-        let id = p.object;
-        match ask {
-            Ask::Raise | Ask::Lower => {
-                let up = ask == Ask::Raise;
-                d.edit_vector(p.layer, if up { "Raise shape" } else { "Lower shape" }, |v| {
-                    v.reorder(id, up);
-                });
-            }
-            Ask::TakeApart => {
-                let mut top = None;
-                d.edit_vector(p.layer, "Take apart", |v| top = v.take_apart(id));
-                self.picked = top.map(|object| Picked { object, node: None, ..p });
-            }
-            Ask::Duplicate => {
-                let mut copy = None;
-                d.edit_vector(p.layer, "Duplicate shape", |v| {
-                    copy = v.duplicate(id);
-                    // A little aside, so that it can be seen to be there:
-                    // further along its path, if it is a text on one.
-                    let on_path = copy.and_then(|copy| v.get(copy)).is_some_and(|o| v.host(o).is_some());
-                    if let Some(o) = copy.and_then(|copy| v.get_mut(copy)) {
-                        o.matrix = o.matrix.then(&Affine::translate(vec2(12.0, 12.0)));
-                        if let Some(along) = o.text_mut().and_then(|text| text.along.as_mut()).filter(|_| on_path) {
-                            along.offset += 24.0;
-                        }
-                    }
-                });
-                if let Some(object) = copy {
-                    self.picked = Some(Picked { object, node: None, ..p });
-                }
-            }
-            Ask::Delete => {
-                d.edit_vector(p.layer, "Delete shape", |v| {
-                    v.remove(id);
-                });
-                self.picked = None;
-            }
-            Ask::EditText => {
-                self.tools.tool = Tool::Text;
-                self.text_edit(di, p.layer, id);
-            }
-            Ask::OffPath => {
-                d.edit_vector(p.layer, "Take text off path", |v| {
-                    // It is set down where it started on the path.
-                    let start = v.get(id).and_then(|o| v.rail(o)).and_then(|(rail, matrix, offset)| Some(matrix.apply(rail.at(offset)?.0)));
-                    if let Some(o) = v.get_mut(id) {
-                        if let Some(start) = start {
-                            o.matrix = o.matrix.then(&Affine::translate((start - o.matrix.apply(Vec2::ZERO)).round()));
-                        }
-                        if let Some(text) = o.text_mut() {
-                            text.along = None;
-                        }
-                    }
-                });
-            }
-            Ask::DeleteNode => {
-                let Some(i) = p.node else { return };
-                // A path of two nodes cannot lose one and be a path: it goes whole.
-                let mut whole = false;
-                d.edit_vector(p.layer, "Delete node", |v| {
-                    whole = !v.get_mut(id).and_then(Object::path_mut).is_some_and(|path| path.remove(i));
-                    if whole {
-                        v.remove(id);
-                    }
-                });
-                self.picked = (!whole).then_some(Picked { node: None, ..p });
-            }
-            Ask::ToggleSmooth => {
-                let Some(i) = p.node else { return };
-                let smooth = d.vector_of(p.layer).and_then(|v| v.get(id)?.path()?.nodes.get(i).map(|n| n.is_corner())).unwrap_or(false);
-                d.edit_vector(p.layer, if smooth { "Smooth node" } else { "Corner node" }, |v| {
-                    if let Some(path) = v.get_mut(id).and_then(Object::path_mut).filter(|path| i < path.nodes.len()) {
-                        path.toggle_smooth(i);
-                    }
-                });
-            }
-            Ask::ToggleClosed => {
-                let closed = d.vector_of(p.layer).and_then(|v| Some(v.get(id)?.path()?.closed)).unwrap_or(false);
-                d.edit_vector(p.layer, if closed { "Open path" } else { "Close path" }, |v| {
-                    if let Some(path) = v.get_mut(id).and_then(Object::path_mut) {
-                        path.closed = !closed;
-                    }
-                });
-            }
-            Ask::Reverse => {
-                d.edit_vector(p.layer, "Reverse path", |v| {
-                    v.reverse(id);
-                });
-                // The nodes are numbered from the other end now.
-                self.picked = Some(Picked { node: None, ..p });
-            }
-        }
-    }
-
-    // ---------------------------------------------------------- interface
-
-    /// A little square of a colour, or of none.
-    fn color_chip(&self, ui: &mut egui::Ui, color: Option<Rgba>, sense: Sense) -> egui::Response {
-        let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), sense);
-        let painter = ui.painter();
-        match color {
-            Some(c) => {
-                painter.rect_filled(rect, 2.0, self.on_screen(c));
-            }
-            None => {
-                // Nothing there: a box with a stroke through it.
-                painter.rect_filled(rect, 2.0, Color32::from_gray(60));
-                painter.line_segment([rect.left_bottom(), rect.right_top()], egui::Stroke::new(1.5, Color32::from_rgb(220, 70, 70)));
-            }
-        }
-        let edge = if response.hovered() && sense.senses_click() { Color32::WHITE } else { Color32::from_black_alpha(160) };
-        painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-        response
-    }
-
-    /// The vector tools' part of the option bar.
-    pub(super) fn vector_options(&mut self, ui: &mut egui::Ui) {
-        let tool = self.tools.tool;
-        let (fg, bg) = (self.tools.fg, self.tools.bg);
-        if tool.draws_shape() {
-            // How the next shape will be painted.
-            let was = self.tools.vector;
-            let mut o = was;
-            let style = o.style(fg, bg);
-            ui.checkbox(&mut o.fill, "Fill").on_hover_text("Fill new shapes with the foreground colour");
-            self.color_chip(ui, style.fill(), Sense::hover());
-            ui.checkbox(&mut o.outline, "Outline").on_hover_text(
-                "Draw a line round new shapes: in the foreground colour, or in the background colour if the shape is filled as well",
-            );
-            self.color_chip(ui, style.stroke(), Sense::hover());
-            ui.add_enabled(style.stroke().is_some(), width_box(&mut o.width)).on_hover_text("How wide the outline is");
-            // A shape is filled or outlined or both: taking one away leaves the other.
-            if !o.fill && !o.outline {
-                if was.fill {
-                    o.outline = true;
-                } else {
-                    o.fill = true;
-                }
-            }
-            self.tools.vector = o;
-            ui.separator();
-            if tool == Tool::Pen {
-                let drawing = self.pen.is_some();
-                let finish = ui.add_enabled(drawing, egui::Button::new("Finish")).on_hover_text("End the path here  (Enter)").clicked();
-                let cancel = ui.add_enabled(drawing, egui::Button::new("Cancel")).on_hover_text("Give the path up  (Esc)").clicked();
-                if finish {
-                    self.pen_finish();
-                } else if cancel {
-                    self.pen_cancel();
-                }
-            } else {
-                ui.checkbox(&mut self.tools.shape_from_center, "From centre")
-                    .on_hover_text("Draw shapes outwards from where the drag began  (Alt)");
-            }
-            return;
-        }
-
-        // The shape that is picked, and what can be done with it.
-        let picked = self.active_doc_index().and_then(|di| picked_object(self.picked, &self.docs[di].doc).map(|(p, v, o)| (di, p, v, o)));
-        let Some((di, p, v, o)) = picked else {
-            let hint = if tool == Tool::Nodes { "Click a path to work on its nodes" } else { "Click a shape to pick it" };
-            ui.label(RichText::new(hint).weak());
-            return;
-        };
-        let was = o.style;
-        let text = o.text().map(|_| v.host(o).is_some());
-        let path = o.path().map(|path| (path.closed, path.nodes.len()));
-        let joined = matches!(o.kind, Kind::Joined(_));
-        let node = p.node.and_then(|i| o.path()?.nodes.get(i).copied());
-        let mut style = was;
-        let mut ask = None;
-
-        let mut fill = was.fill.is_some();
-        ui.checkbox(&mut fill, "Fill");
-        let chip = self.color_chip(ui, was.fill(), Sense::click());
-        if chip.on_hover_text("Click to fill the shape with the foreground colour").clicked() {
-            style.fill = Some(numbers(fg));
-        } else if fill != was.fill.is_some() {
-            style.fill = fill.then(|| numbers(fg));
-        }
-        let mut outline = was.stroke.is_some();
-        ui.checkbox(&mut outline, "Outline");
-        let chip = self.color_chip(ui, was.stroke.map(crate::vector::rgba), Sense::click());
-        if chip.on_hover_text("Click to outline the shape in the foreground colour").clicked() {
-            style.stroke = Some(numbers(fg));
-        } else if outline != was.stroke.is_some() {
-            style.stroke = outline.then(|| numbers(fg));
-        }
-        ui.add_enabled(style.stroke.is_some(), width_box(&mut style.width)).on_hover_text("How wide the outline is");
-        if style.fill.is_none() && style.stroke.is_none() {
-            if text.is_some() {
-                // Letters are filled or outlined: taking the one away leaves
-                // the other, in the colour they had.
-                if was.fill.is_some() {
-                    style.stroke = was.fill;
-                } else {
-                    style.fill = was.stroke;
-                }
-            } else {
-                ui.label(RichText::new("not painted").weak()).on_hover_text(
-                    "With neither, the path is not painted. It shows as a dashed line while these tools or the text tool are in use: \
-                     a guide, or a line for text to run along.",
-                );
-            }
-        }
-        ui.separator();
-        if ui.button("Raise").on_hover_text("Put the shape over the one above it").clicked() {
-            ask = Some(Ask::Raise);
-        }
-        if ui.button("Lower").on_hover_text("Put the shape under the one below it").clicked() {
-            ask = Some(Ask::Lower);
-        }
-        if ui.button("Duplicate").on_hover_text("Another of the same, a little aside").clicked() {
-            ask = Some(Ask::Duplicate);
-        }
-        if ui.button("Delete").on_hover_text("Take the shape away  (Del)").clicked() {
-            ask = Some(Ask::Delete);
-        }
-        if joined {
-            ui.separator();
-            let tip = "Make a shape of each of its lines, whose nodes can be worked on. Holes are filled then.";
-            if ui.button("Take apart").on_hover_text(tip).clicked() {
-                ask = Some(Ask::TakeApart);
-            }
-        }
-        if let Some(on_path) = text {
-            ui.separator();
-            if ui.button("Edit text").on_hover_text("Change what the text says and how it is set  (double-click it)").clicked() {
-                ask = Some(Ask::EditText);
-            }
-            if on_path && ui.button("Off the path").on_hover_text("Set the text in straight lines again").clicked() {
-                ask = Some(Ask::OffPath);
-            }
-        }
-        if tool == Tool::Nodes
-            && let Some((closed, count)) = path
-        {
-            ui.separator();
-            if let Some(node) = node {
-                let plain = node.is_corner() && node.before == [0.0; 2] && node.after == [0.0; 2];
-                let (text, tip) = if plain {
-                    ("Make smooth", "Run the path through the node in a curve  (double-click the node)")
-                } else {
-                    ("Make corner", "Let the path turn a corner at the node  (double-click the node)")
-                };
-                if ui.button(text).on_hover_text(tip).clicked() {
-                    ask = Some(Ask::ToggleSmooth);
-                }
-                if ui.button("Delete node").on_hover_text("Take the node off the path  (Del)").clicked() {
-                    ask = Some(Ask::DeleteNode);
-                }
-            } else {
-                ui.label(RichText::new(format!("{count} nodes")).weak());
-            }
-            let (text, tip) = if closed {
-                ("Open path", "Take away the side that joins the last node to the first")
-            } else {
-                ("Close path", "Join the last node to the first")
-            };
-            if ui.button(text).on_hover_text(tip).clicked() {
-                ask = Some(Ask::ToggleClosed);
-            }
-            if ui.button("Reverse").on_hover_text("Run the path the other way: text set along it changes sides").clicked() {
-                ask = Some(Ask::Reverse);
-            }
-        }
-
-        if style != was {
-            // One step for a number dragged, another for each thing changed.
-            let what =
-                (style.fill != was.fill) as u64 | ((style.stroke != was.stroke) as u64) << 1 | ((style.width != was.width) as u64) << 2;
-            let key = 0x7374_796c_0000_0000 ^ (p.object << 8) ^ what;
-            self.docs[di].doc.edit_vector_coalesced(p.layer, "Shape style", key, |v| {
-                if let Some(o) = v.get_mut(p.object) {
-                    o.style = style;
-                }
-            });
-        }
-        if let Some(ask) = ask {
-            self.vector_ask(ask);
-        }
-    }
-
-    /// Draw what the vector tools have in hand on a canvas showing `doc`:
-    /// the picked shape's frame or its nodes, and the path the pen is on.
-    /// Gives the cursor for where the pointer is, if a vector tool is in use.
-    pub(super) fn vector_overlay(
-        &self,
-        painter: &egui::Painter,
-        t: &ViewTransform,
-        doc: DocId,
-        pointer: Option<Pos2>,
-    ) -> Option<CursorIcon> {
-        let tool = self.tools.tool;
-        if !tool.is_vector() {
-            return None;
-        }
-        let d = &self.docs[self.doc_index(doc)?].doc;
-        guides(painter, t, d);
-        let picked = picked_object(self.picked, d);
-        let dragging = !self.drag.is_none();
-        match tool {
-            Tool::Arrange => {
-                let mut icon = None;
-                if let Some((_, v, o)) = picked
-                    && v.host(o).is_some()
-                {
-                    // It has no frame: it goes where its path goes.
-                    path_marks(painter, t, v, o);
-                }
-                if let Some((_, v, o)) = picked
-                    && let Some(frame) = v.frame(o)
-                {
-                    line(painter, frame.corners().map(|c| t.doc_to_screen(c)).to_vec(), true, ACCENT);
-                    let (top, knob) = knob(&frame, t);
-                    line(painter, vec![top, knob], false, ACCENT);
-                    dot(painter, knob, 4.0, Color32::WHITE);
-                    for [u, v] in HANDLES {
-                        square(painter, t.doc_to_screen(frame.point(u, v)), 3.5, Color32::WHITE);
-                    }
-                    let held = match &self.drag {
-                        Drag::Vector(g) if g.doc == doc => Some(g.grip),
-                        _ => None,
-                    };
-                    icon = match held.or_else(|| pointer.and_then(|pos| grip_at(&frame, t, pos))) {
-                        Some(Grip::Turn) => Some(CursorIcon::Alias),
-                        Some(Grip::Scale(i)) => {
-                            let pull = t.doc_to_screen(frame.point(HANDLES[i][0], HANDLES[i][1])) - t.doc_to_screen(frame.centre());
-                            Some(resize_icon(pull))
-                        }
-                        Some(Grip::Move) => Some(CursorIcon::Move),
-                        _ => None,
-                    };
-                }
-                if icon.is_none()
-                    && !dragging
-                    && let Some(pos) = pointer
-                    && shape_at(d, t.screen_to_doc(pos), 4.0 / t.zoom).is_some()
-                {
-                    icon = Some(CursorIcon::Move);
-                }
-                icon.or(Some(CursorIcon::Default))
-            }
-            Tool::Nodes | Tool::Pen => {
-                if let Some((p, v, o)) =
-                    picked.filter(|(p, ..)| tool == Tool::Nodes || self.pen.as_ref().is_some_and(|pen| pen.object == p.object))
-                    && let Some(path) = o.path()
-                {
-                    let on_screen = |own: Vec2| t.doc_to_screen(o.matrix.apply(own));
-                    outline(painter, t, v, o, ACCENT);
-                    // What a click would add: the curve from the last node to the pointer.
-                    if tool == Tool::Pen
-                        && !dragging
-                        && let Some(pos) = pointer
-                        && let Some(last) = path.nodes.last()
-                    {
-                        let (a, b, c) = (on_screen(last.pos()), on_screen(last.pos() + last.handle(Side::After)), pos);
-                        let curve: Vec<Pos2> = (0..=24)
-                            .map(|k| {
-                                let s = k as f32 / 24.0;
-                                let u = 1.0 - s;
-                                (a.to_vec2() * (u * u * u) + b.to_vec2() * (3.0 * u * u * s) + c.to_vec2() * (3.0 * u * s * s + s * s * s))
-                                    .to_pos2()
-                            })
-                            .collect();
-                        painter.add(egui::Shape::line(curve, egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.8))));
-                    }
-                    // The control points of the node in hand.
-                    if let Some(node) = p.node.and_then(|i| path.nodes.get(i)) {
-                        for side in [Side::Before, Side::After] {
-                            let handle = node.handle(side);
-                            if handle != Vec2::ZERO {
-                                let (from, to) = (on_screen(node.pos()), on_screen(node.pos() + handle));
-                                painter.line_segment([from, to], egui::Stroke::new(1.0, ACCENT));
-                                dot(painter, to, 3.0, ACCENT);
-                            }
-                        }
-                    }
-                    for (i, node) in path.nodes.iter().enumerate() {
-                        let fill = if p.node == Some(i) { ACCENT } else { Color32::WHITE };
-                        let at = on_screen(node.pos());
-                        if node.is_corner() { square(painter, at, 3.0, fill) } else { dot(painter, at, 3.5, fill) }
-                    }
-                }
-                Some(if tool == Tool::Pen { CursorIcon::Crosshair } else { CursorIcon::Default })
-            }
-            _ => Some(CursorIcon::Crosshair),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::Rgba;
     use crate::vector::Style;
     use crate::view::View;
 
@@ -1163,7 +838,7 @@ mod tests {
         let layer = d.active_layer().id;
         d.edit_vector(layer, "draw", |v| {
             for path in paths {
-                v.add(Kind::Path(path.clone()), style, Affine::IDENTITY);
+                v.add(Kind::Path(path.clone()), style.clone(), Affine::IDENTITY);
             }
         });
         layer
@@ -1173,7 +848,7 @@ mod tests {
     fn the_shape_under_the_pointer_is_the_active_layers_or_the_topmost() {
         let filled = Style::default();
         let mut d = Document::new(1, "t", 200, 100, Some(Rgba::WHITE));
-        let low = shapes(&mut d, filled, &[Path::rect(vec2(10.0, 10.0), vec2(90.0, 90.0))]);
+        let low = shapes(&mut d, filled.clone(), &[Path::rect(vec2(10.0, 10.0), vec2(90.0, 90.0))]);
         let high =
             shapes(&mut d, filled, &[Path::rect(vec2(50.0, 10.0), vec2(150.0, 90.0)), Path::rect(vec2(120.0, 10.0), vec2(190.0, 90.0))]);
         let layer_of = |d: &Document, at: Vec2| shape_at(d, at, 1.0).map(|(index, object)| (d.state.layers[index].id, object));

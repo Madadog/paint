@@ -344,6 +344,8 @@ pub struct App {
     /// The shape the vector tools have picked, and the path the pen is
     /// in the middle of drawing.
     picked: Option<vector::Picked>,
+    /// The shapes picked along with it.
+    company: vector::Company,
     pen: Option<vector::PenPath>,
     /// When and where the pointer last went down on a canvas, to tell a
     /// double click.
@@ -522,6 +524,7 @@ impl App {
             text: None,
             text_clip: None,
             picked: None,
+            company: Default::default(),
             pen: None,
             last_press: None,
             transform_frames: HashMap::new(),
@@ -1763,7 +1766,12 @@ impl App {
                     self.notify("Select the area to keep first");
                 }
             }
-            Cmd::SelectAll => self.edit_doc(|d| d.select_all()),
+            Cmd::SelectAll => {
+                // While shapes are being arranged, all is all the shapes.
+                if !self.vector_pick_all() {
+                    self.edit_doc(|d| d.select_all());
+                }
+            }
             Cmd::Deselect => self.edit_doc(|d| {
                 d.deselect();
             }),

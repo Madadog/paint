@@ -8,7 +8,7 @@ use crate::document::{DocId, Document, StrokeMode, Target};
 use crate::selection::{MaskTile, Selection};
 use crate::text::{Look, Setting, TextOptions, Words, with_fonts};
 use crate::tiles::{IRect, TILE_AREA, TILE_SHIFT, TileLayer};
-use crate::vector::{Affine, Along, Kind, Object, Rail, Style, TextObject, Vector, numbers};
+use crate::vector::{Affine, Along, Kind, Object, Paint, Rail, Style, TextObject, Vector, numbers};
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
 use std::ops::Range;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ struct Shown {
     words: Words,
     place: Place,
     options: TextOptions,
-    fill: Option<[f32; 4]>,
+    fill: Option<Paint>,
 }
 
 /// What becomes of a text.
@@ -83,7 +83,7 @@ pub enum Edit {
 struct Snap {
     words: Words,
     options: TextOptions,
-    fill: Option<[f32; 4]>,
+    fill: Option<Paint>,
     place: Place,
     caret: usize,
     anchor: usize,
@@ -110,7 +110,7 @@ pub struct Session {
     pub words: Words,
     /// How it is set, and how the letters look that have no look of their own.
     pub options: TextOptions,
-    fill: Option<[f32; 4]>,
+    fill: Option<Paint>,
     pub place: Place,
     /// Where the next letter goes, and the other end of what is picked.
     caret: usize,
@@ -150,7 +150,7 @@ impl Session {
             words,
             seen: options.clone(),
             options,
-            fill: Some(numbers(fg)),
+            fill: Some(fg.into()),
             place,
             caret,
             anchor: caret,
@@ -204,7 +204,7 @@ impl Session {
         let before = d.vector_of(layer)?.clone();
         let o = before.get(object)?;
         let TextObject { words, options, along, width } = o.text()?.clone();
-        let (place, fill) = (Place { matrix: o.matrix, along, width }, o.style.fill);
+        let (place, fill) = (Place { matrix: o.matrix, along, width }, o.style.fill.clone());
         d.checkpoint("Edit text");
         let mode = Mode::Shape { layer, object, before, existing: true, own_layer: false };
         let mut s = Session::new(d, mode, words, options, fg, place);
@@ -256,11 +256,11 @@ impl Session {
     pub fn show(&mut self, d: &mut Document, pixels: bool) {
         let mut object = self.object();
         object.options.antialias &= !pixels;
-        let want = Shown { words: self.words.clone(), place: self.place, options: object.options.clone(), fill: self.fill };
+        let want = Shown { words: self.words.clone(), place: self.place, options: object.options.clone(), fill: self.fill.clone() };
         if self.shown.as_ref() == Some(&want) {
             return;
         }
-        let style = Style { fill: self.fill, stroke: None, width: 1.0 };
+        let style = Style { fill: self.fill.clone(), ..Style::default() };
         match &mut self.mode {
             Mode::Paint { target, original, selection, lock, area } => {
                 let mut ink = Vector::default();
@@ -296,7 +296,7 @@ impl Session {
                     let Some(o) = next.get_mut(*id) else { return };
                     o.kind = Kind::Text(object);
                     o.matrix = self.place.matrix;
-                    o.style.fill = self.fill;
+                    o.style.fill = self.fill.clone();
                 } else {
                     next.add(Kind::Text(object), style, self.place.matrix);
                 }
@@ -368,7 +368,7 @@ impl Session {
     // ------------------------------------------------- taking steps back
 
     fn snap(&self) -> Snap {
-        let (words, options, fill, place) = (self.words.clone(), self.options.clone(), self.fill, self.place);
+        let (words, options, fill, place) = (self.words.clone(), self.options.clone(), self.fill.clone(), self.place);
         Snap { words, options, fill, place, caret: self.caret, anchor: self.anchor }
     }
 
@@ -595,7 +595,7 @@ impl Session {
             change(&mut base);
             self.options.set_look(&base);
             if let Some(color) = base.color {
-                self.fill = Some(color);
+                self.fill = Some(Paint::Flat(color));
                 self.words.looks.iter_mut().for_each(|s| s.look.color = None);
             }
             self.words.tidy(&self.options.look());
