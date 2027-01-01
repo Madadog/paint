@@ -10,6 +10,7 @@ mod crop;
 mod curves;
 mod dialogs;
 mod effects;
+mod filters;
 mod find;
 mod harmony;
 mod histogram;
@@ -2655,6 +2656,10 @@ impl App {
             }
             Action::ProofColors => {
                 self.toggle_proof();
+                return;
+            }
+            Action::LayerFilters => {
+                self.dialogs.filters.open = !self.dialogs.filters.open;
                 return;
             }
             Action::LayerEffects => {

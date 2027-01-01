@@ -30,6 +30,7 @@ struct Seen {
     opacity: f32,
     blend: BlendMode,
     style: Option<Arc<Style>>,
+    live: Option<Arc<crate::live::Live>>,
     adjust: Option<Effect>,
     visible: bool,
     locked: bool,
@@ -46,6 +47,7 @@ impl Seen {
             opacity: l.opacity,
             blend: l.blend,
             style: l.style.clone(),
+            live: l.live.clone(),
             adjust: l.adjust.clone(),
             visible: l.visible,
             locked: l.locked,
@@ -123,6 +125,9 @@ impl Recorder {
         }
         if now.style != was.style {
             self.add(doc, Step::Style(now.style.unwrap_or_default()));
+        }
+        if now.live != was.live {
+            self.add(doc, Step::Filters(now.live.map_or_else(Vec::new, |l| l.list.clone())));
         }
         if let Some(effect) = now.adjust.filter(|_| doc.active_layer().adjust != was.adjust) {
             self.add(doc, Step::SetAdjust(effect));
@@ -710,7 +715,7 @@ fn start(routine: Routine, files: Vec<PathBuf>, output: Output, ctx: egui::Conte
 fn settable(step: &Step) -> bool {
     match step {
         Step::Effect(e) | Step::Adjust(e) | Step::SetAdjust(e) => e.kind().has_options(),
-        Step::Plain(_) | Step::Style(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => false,
+        Step::Plain(_) | Step::Style(_) | Step::Filters(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => false,
         _ => true,
     }
 }
@@ -781,7 +786,7 @@ fn settings(ui: &mut egui::Ui, step: &mut Step, aids: Aids) {
             how_selected(ui, op);
         }
         Step::Ppi(ppi) => drop(ui.add(DragValue::new(ppi).range(crate::paper::RANGE).suffix(" to an inch"))),
-        Step::Plain(_) | Step::Style(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => {}
+        Step::Plain(_) | Step::Style(_) | Step::Filters(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => {}
     }
 }
 

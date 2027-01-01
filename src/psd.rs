@@ -1062,12 +1062,15 @@ fn block(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
 
 /// The image as a file, and what there is to say about what it has not.
 pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
-    let st = &doc.state;
+    let (st, had_filters) = &doc.state.without_live();
     if st.width.max(st.height) > LONGEST {
         return Err(format!("a .psd file holds no more than {LONGEST} pixels each way"));
     }
     let deep = st.deep;
     let mut lost: Vec<&str> = Vec::new();
+    if *had_filters {
+        lost.push("filters on layers went as part of their paint");
+    }
     let mut w = Writer { deep, space: st.space.clone(), size: vec2(st.width as f32, st.height as f32), ..Writer::default() };
     let mut open = 0;
     for layer in &st.layers {

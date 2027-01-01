@@ -20,6 +20,7 @@ use crate::grid::Grid;
 use crate::ground::Ground;
 use crate::indexed::{self, Indexed};
 use crate::kept::Kept;
+use crate::live::Live;
 use crate::looks::Style;
 use crate::palette::Palette;
 use crate::rulers::{self, Ruler};
@@ -400,6 +401,7 @@ struct OraLayer {
     adjust: Option<Effect>,
     clip: bool,
     style: Option<Arc<Style>>,
+    live: Option<Arc<Live>>,
 }
 
 /// What Specks keeps in an OpenRaster file beside what the format has a place
@@ -593,6 +595,10 @@ fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLay
                 let style = serde_json::from_str::<Style>(text).map_err(|e| log::warn!("layer effects cannot be read ({e})")).ok()?;
                 Some(Arc::new(style.checked()))
             }),
+            live: own("filters").and_then(|text| {
+                let live = serde_json::from_str::<Live>(text).map_err(|e| log::warn!("a layer's filters cannot be read ({e})")).ok()?;
+                Some(Arc::new(live.checked()))
+            }),
         });
         if stack {
             collect_layers(child, depth + 1, out);
@@ -737,6 +743,7 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         layer.still = l.still;
         layer.clip = l.clip;
         layer.style.clone_from(&l.style);
+        layer.live.clone_from(&l.live);
         if l.adjust.is_some() {
             (layer.adjust, layer.vector) = (l.adjust.clone(), None);
             layer.pixels.clear();
@@ -1197,6 +1204,10 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
             let text = serde_json::to_string(style.as_ref()).map_err(|e| e.to_string())?;
             attrs.push_str(&format!(" specks-effects=\"{}\"", xml_escape(&text)));
         }
+        if let Some(live) = &layer.live {
+            let text = serde_json::to_string(live.as_ref()).map_err(|e| e.to_string())?;
+            attrs.push_str(&format!(" specks-filters=\"{}\"", xml_escape(&text)));
+        }
         if index == st.active {
             attrs.push_str(" selected=\"true\"");
         }
@@ -1306,12 +1317,15 @@ mod tests {
         let looks = LookKind::ALL.map(|k| Look { spread: 0.3, colour: Rgba::from_u8(12, 200, 99), ..Look::new(k) }).to_vec();
         let style = Style { looks, fill: 0.5, on: false };
         doc.set_style(style.clone());
+        let filters = vec![crate::live::LiveFilter { much: 0.4, ..crate::live::LiveFilter::new(Effect::Blur { radius: 2.5 }) }];
+        doc.set_live(filters.clone());
         let path = std::env::temp_dir().join(format!("specks-effects-{}.ora", std::process::id()));
         save(&doc, &path).unwrap();
         let back = load(&path, 2).unwrap();
         std::fs::remove_file(&path).ok();
         let kept: Vec<_> = back.state.layers.iter().map(|l| l.style.as_deref().cloned()).collect();
         assert_eq!(kept, [None, Some(style)]);
+        assert_eq!(back.active_layer().live.as_ref().unwrap().list, filters);
     }
 
     #[test]

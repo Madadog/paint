@@ -15,6 +15,7 @@ use crate::filters::{self, Effect};
 use crate::gradient::{Fade, MAX_STOPS, Mix, Stop, Stops};
 use crate::keymap::{self, Action};
 use crate::likeness::{Cast, Likeness};
+use crate::live::LiveFilter;
 use crate::mixing::{Balance, Inks, Mixer};
 use crate::noise::Scan;
 use crate::paper::{self, Measure, Unit};
@@ -268,6 +269,9 @@ pub struct EffectDialog {
     /// The effect the picture shows at the moment, if any.
     shown: Option<Effect>,
     preview: bool,
+    /// It is to stay on the layer, to be changed later; none where nothing
+    /// can.
+    stay: Option<bool>,
     /// How long working it out took last time, in seconds.
     cost: f64,
     /// How much of the picture is at each brightness, for levels and curves.
@@ -294,6 +298,7 @@ impl EffectDialog {
             lock: doc.target_lock(),
             shown: None,
             preview: true,
+            stay: (!doc.editing_mask() && doc.active_layer().has_paint()).then_some(false),
             cost: 0.0,
             histograms,
         })
@@ -1071,6 +1076,7 @@ pub struct Dialogs {
     pub interface: bool,
     pub overview: super::overview::Overview,
     pub histogram: super::histogram::Histogram,
+    pub filters: super::filters::FiltersWindow,
     pub harmony: super::harmony::Harmony,
     pub keys: KeyEditor,
     pub gradients: GradientEditor,
@@ -1293,6 +1299,7 @@ impl App {
         self.pad_window(ctx);
         self.harmony_window(ctx);
         self.histogram_window(ctx);
+        self.filters_window(ctx);
         self.about_window(ctx);
         self.find_window(ctx);
         self.paint_pen_cursor(ctx);
@@ -1619,6 +1626,10 @@ impl App {
                             }
                         }
                     });
+                    if let Some(stay) = &mut d.stay {
+                        let hint = "The paint stays as it is, and is shown through the filter, which can be set differently or taken off at any time: Layer ▸ Filters on the Layer. It works on all of the layer, whatever is selected.";
+                        ui.checkbox(stay, "Keep it changeable").on_hover_text(hint);
+                    }
                     // The keys are for the dialog in front, if there is one.
                     if !waits {
                         result = confirm_row(ui, "Apply");
@@ -1644,6 +1655,16 @@ impl App {
             doc.damage(rect);
         };
         match result {
+            Some(true) if d.stay == Some(true) => {
+                show(doc, d.original);
+                if doc.add_live(LiveFilter::new(d.effect.clone())) {
+                    self.dialogs.filters.at = doc.active_layer().live.as_ref().map_or(0, |l| l.list.len() - 1);
+                    self.notify("The filter stays on the layer: Layer ▸ Filters on the Layer changes it");
+                } else {
+                    self.notify("There are as many filters on the layer as there can be");
+                }
+                self.effects.insert(d.effect.kind(), d.effect.clone());
+            }
             Some(true) => {
                 // What is on show will do if it is what was asked for.
                 let pixels = match (&d.shown, doc.picture(target)) {

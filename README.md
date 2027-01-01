@@ -34,7 +34,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Filters and adjustments** — brightness, hue, levels, curves, exposure,
   vibrance, colour balance, selective colour, a channel mixer, photo filters,
   black and white, gradient maps, blurs of four
-  kinds, sharpen, noise reduction, cleaning scans, clouds and more, shown on the image while you move the sliders.
+  kinds, sharpen, noise reduction, cleaning scans, clouds and more, shown on the image while you move the sliders,
+  and any of them kept on the layer to be changed later.
 - **Transform, warp and scale** — a frame with handles moves, scales, turns and
   flips the selection or a whole layer, pulls it into perspective by its
   corners, or bends it by a mesh, shown live; brushes push, swell, shrink and
@@ -137,7 +138,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 599 tests
+cargo test                       # 603 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -644,6 +645,19 @@ settings opens a small box at the side so the image stays in view, and the
 image shows the result as the sliders move; untick **Preview** to see it as it
 was. **Apply** makes it one undo step, and **Filter ▸ Repeat** (Ctrl+`F`)
 does the last one again with the same settings.
+
+Tick **Keep it changeable** and the filter stays on the layer instead: the paint
+is kept as it is and shown through it. **Layer ▸ Filters on the Layer**, or a
+click on **filters** in the layer's row, lists those there are. Each can be set
+differently, switched off, made weaker, moved up or down the list, which is the
+order they work in, or taken off, whenever you like. What is painted there goes
+through them as you paint, shapes and text stay shapes and text, and the
+layer's mask hides what they have made. They work on all of the layer, whatever
+is selected. Those that look at the whole picture (radial blur, taking out noise,
+cleaning a page, offset) catch up when the pen is lifted, which takes a moment on
+a large image. **To Paint** makes them part of the paint; merging the layer and
+applying its mask do too. They are kept in `.ora` files; in `.psd` and `.svg` files
+they are part of the paint.
 
 - **Brightness and contrast**, **Hue and saturation** (Ctrl+`U`), and
   **Levels** (Ctrl+`L`), which shows how the layer's tones are spread and
@@ -1678,6 +1692,7 @@ src/
   quickmask.rs     painting the selection
   range.rs         selecting by colour
   composite.rs     layer stack → display pixels at any level of detail
+  live.rs          filters that stay on a layer
   looks.rs         layer effects: shadows, glows, outlines
   veil.rs          gradients and pictures laid over a layer
   relief.rs        bevels: a slope and the light on it

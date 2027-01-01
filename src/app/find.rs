@@ -78,6 +78,7 @@ fn also(what: &What) -> &'static str {
             Action::SaveForPrint => "cmyk pdf",
             Action::ExportCopy => "web jpeg png webp quality compress save as",
             Action::ColorSpace => "profile icc convert",
+            Action::LayerFilters => "smart filters live non-destructive blur sharpen",
             Action::LayerEffects => "layer style shadow glow stroke outline bevel",
             Action::LayerClip => "clipping mask",
             Action::MaskAdd => "layer mask",

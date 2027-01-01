@@ -1590,9 +1590,12 @@ pub fn write_shapes(vector: &Vector, w: i32, h: i32) -> String {
 /// The image as a drawing, and what there is to say about what it has not.
 /// `encode` makes a picture file of part of a layer.
 pub fn write(doc: &Document, encode: Encode) -> Result<(String, Option<String>), String> {
-    let st = &doc.state;
+    let (st, had_filters) = &doc.state.without_live();
     let (w, h) = (st.width, st.height);
     let mut lost = BTreeSet::new();
+    if *had_filters {
+        lost.insert("filters on layers went as part of their paint");
+    }
     let convert = st.space.to_srgb();
     let picture = |pixels: &TileLayer, rect: IRect| -> Result<String, String> {
         let converted = convert.as_ref().map(|c| c.layer(pixels));

@@ -28,16 +28,29 @@ pub struct Work<'a> {
     pub state: &'a DocState,
     pub overlay: Option<&'a StrokeOverlay>,
     pub memo: Memo,
+    /// The paint of layers that have filters, as those make it, with the
+    /// stroke on it. Nothing at all if no layer has any.
+    live: Vec<Option<TileLayer>>,
 }
 
 impl<'a> Work<'a> {
     pub fn new(src: Source<'a>) -> Self {
-        Self { state: src.state, overlay: src.overlay, memo: Memo::default() }
+        let st = src.state;
+        let filtered = |(i, l): (usize, &crate::document::Layer)| {
+            let live = l.live_on().filter(|_| l.visible)?;
+            Some(live.of(&l.pixels, src.overlay.filter(|ov| ov.layer == i && !ov.on_mask), &st.space))
+        };
+        let any = st.layers.iter().any(|l| l.live_on().is_some());
+        let live = if any { st.layers.iter().enumerate().map(filtered).collect() } else { Vec::new() };
+        Self { state: st, overlay: src.overlay, memo: Memo::default(), live }
     }
 
     /// A tile of a row's paint, or of its mask, with the stroke on it if there
     /// is one. `merged` is where the two go to become one.
     fn tile<'b>(&'b self, index: usize, mask: bool, tx: i32, ty: i32, merged: &'b mut Option<Box<TileData>>) -> Option<&'b TileData> {
+        if let Some(Some(live)) = self.live.get(index).filter(|_| !mask) {
+            return live.tile(tx, ty);
+        }
         let layer = &self.state.layers[index];
         let picture = if mask { layer.mask_on()? } else { &layer.pixels };
         let tile = picture.tile(tx, ty);
@@ -429,8 +442,8 @@ pub fn sample_merged(src: Source<'_>, x: i32, y: i32) -> Pf {
     if x < 0 || y < 0 || x >= st.width || y >= st.height {
         return PF_ZERO;
     }
-    if st.layers.iter().any(|l| l.visible && l.style_on().is_some()) {
-        // Effects look at more than one pixel.
+    if st.layers.iter().any(|l| l.visible && (l.style_on().is_some() || l.live_on().is_some())) {
+        // Effects and filters look at more than one pixel.
         let mut acc = Box::new([PF_ZERO; TILE_AREA]);
         composite_cell(&Work::new(src), x >> TILE_SHIFT, y >> TILE_SHIFT, &mut acc);
         return acc[crate::tiles::tile_index(x, y)];

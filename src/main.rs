@@ -42,6 +42,7 @@ mod krita;
 mod layers;
 mod likeness;
 mod lineup;
+mod live;
 mod looks;
 mod mend;
 mod mesh;

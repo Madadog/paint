@@ -508,6 +508,9 @@ impl App {
                     if item(ui, has_doc, "Layer Effects…", key(Action::LayerEffects)) {
                         self.act(Action::LayerEffects);
                     }
+                    if item(ui, has_doc, "Filters on the Layer…", key(Action::LayerFilters)) {
+                        self.act(Action::LayerFilters);
+                    }
                     ui.separator();
                     mask_items(ui, row, has_doc, &key, &mut cmds);
                     ui.separator();
@@ -1708,6 +1711,17 @@ impl App {
                                 if resp.clicked() && !busy {
                                     click(doc, index);
                                     self.dialogs.effects.open = true;
+                                }
+                            }
+                            if let Some(live) = &doc.state.layers[index].live {
+                                let text = RichText::new("filters").small();
+                                let text = if live.is_on() { text.strong() } else { text.weak().strikethrough() };
+                                let names: Vec<&str> = live.list.iter().filter(|f| f.on).map(|f| f.effect.name()).collect();
+                                let hint = format!("Shown through: {}. Click to set them.", names.join(", "));
+                                let resp = ui.add(egui::Label::new(text).selectable(false).sense(Sense::click())).on_hover_text(hint);
+                                if resp.clicked() && !busy {
+                                    click(doc, index);
+                                    self.dialogs.filters.open = true;
                                 }
                             }
                             if doc.state.layers[index].map.is_some() {

@@ -8,6 +8,7 @@ use crate::composite::flatten_to_layer;
 use crate::document::Document;
 use crate::filters::{Effect, EffectKind};
 use crate::io;
+use crate::live::LiveFilter;
 use crate::looks::Style;
 use crate::mend::{self, Near};
 use crate::range::ColourRange;
@@ -124,6 +125,8 @@ pub enum Step {
     Opacity(f32),
     Blend(BlendMode),
     Style(Arc<Style>),
+    /// The filters that stay on the layer.
+    Filters(Vec<LiveFilter>),
     /// Go to another layer, so many rows further up.
     Pick(i32),
     MoveLayer(i32),
@@ -173,6 +176,8 @@ impl Step {
             Step::Fill([r, g, b, _]) => format!("Fill with {}", Rgba::rgb(*r, *g, *b).hex()),
             Step::Opacity(v) => format!("Layer opacity {:.0}%", v * 100.0),
             Step::Blend(m) => format!("Layer mode {}", m.name()),
+            Step::Filters(list) if list.is_empty() => "No filters on the layer".to_owned(),
+            Step::Filters(list) => format!("Filters on the layer: {}", list.iter().map(|f| f.effect.name()).collect::<Vec<_>>().join(", ")),
             Step::Style(s) if s.looks.is_empty() => "No layer effects".to_owned(),
             Step::Style(s) => format!("Layer effects: {}", s.looks.iter().map(|l| l.kind.name()).collect::<Vec<_>>().join(", ")),
             Step::Pick(n) | Step::MoveLayer(n) => {
@@ -215,6 +220,7 @@ impl Step {
             (Opacity(_), Opacity(_))
                 | (Blend(_), Blend(_))
                 | (Style(_), Style(_))
+                | (Filters(_), Filters(_))
                 | (Pick(_), Pick(_))
                 | (Show(_), Show(_))
                 | (Lock(_), Lock(_))
@@ -324,6 +330,13 @@ impl Step {
                 doc.checkpoint("Blend mode");
                 doc.active_layer_mut().blend = *mode;
                 doc.damage_all();
+                Ok(())
+            }
+            Step::Filters(list) => {
+                if !doc.active_layer().has_paint() {
+                    return Err(NO_PAINT);
+                }
+                doc.set_live(list.clone());
                 Ok(())
             }
             Step::Style(style) => {
@@ -701,6 +714,7 @@ mod tests {
         steps.extend([Step::Reshape(Reshape::Grow(1)), Step::Reshape(Reshape::Feather(1.0)), Step::Reshape(Reshape::Border(1))]);
         steps.extend([Step::Pick(1), Step::MoveLayer(1), Step::Panels(Page::for_image(40, 30))]);
         steps.extend(EffectKind::ADJUSTMENTS.iter().map(|k| Step::Adjust(k.start())));
+        steps.extend(EffectKind::ALL.iter().map(|k| Step::Filters(vec![LiveFilter::new(k.start())])));
         steps.extend(LookKind::ALL.map(|k| Step::Style(Arc::new(Style { looks: vec![Look::new(k)], ..Style::default() }))));
         let range = ColourRange { has: vec![[1.0, 0.5, 0.2]], not: vec![[0.1; 3]], ..ColourRange::default() };
         steps.push(Step::Colours { range, op: SelectOp::Replace, layer: false });

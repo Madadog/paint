@@ -460,6 +460,41 @@ impl Effect {
         matches!(self.kind(), Blur | MotionBlur | RadialBlur | LensBlur | Sharpen | Median | Scan | Pixelate | Clouds | Offset)
     }
 
+    /// How far off paint can be that what the effect makes of a place depends
+    /// on, or none if all of the picture has a say.
+    pub fn reach(&self) -> Option<i32> {
+        let tamed = |v: f32| v.clamp(0.0, FURTHEST);
+        Some(match *self {
+            Effect::Blur { radius } | Effect::Sharpen { radius, .. } | Effect::HighPass { radius } => {
+                (tamed(radius) * 3.0).ceil() as i32 + 1
+            }
+            Effect::Pixelate { size } => size.clamp(1, 4096) as i32,
+            Effect::MotionBlur { length, .. } => (tamed(length) / 2.0).ceil() as i32 + 1,
+            Effect::LensBlur { radius, .. } => tamed(radius).ceil() as i32 + 1,
+            Effect::Median { radius } => radius.min(100) as i32,
+            Effect::RadialBlur { .. } | Effect::Calm { .. } | Effect::Scan(_) | Effect::Offset { .. } => return None,
+            _ => 0,
+        })
+    }
+
+    /// The same for a picture so many times as large.
+    pub fn scaled(&self, by: f32) -> Effect {
+        let mut out = self.clone();
+        let whole = |v: u32| (v as f32 * by).round().max(1.0) as u32;
+        match &mut out {
+            Effect::Blur { radius } | Effect::Sharpen { radius, .. } | Effect::HighPass { radius } | Effect::LensBlur { radius, .. } => {
+                *radius *= by
+            }
+            Effect::MotionBlur { length, .. } => *length *= by,
+            Effect::Clouds { size, .. } => *size *= by,
+            Effect::Pixelate { size } => *size = whole(*size),
+            Effect::Median { radius } => *radius = whole(*radius),
+            Effect::Screentone(tone) => tone.spacing *= by,
+            _ => {}
+        }
+        out
+    }
+
     /// As [`Effect::apply`], for a layer that may have its transparency
     /// locked: then paint changes colour, but none appears and none goes.
     pub fn apply_for(&self, layer: &TileLayer, space: &ColorSpace, sel: Option<&Selection>, alpha_lock: bool) -> TileLayer {

@@ -16,6 +16,7 @@ use crate::indexed::Indexed;
 use crate::kept::Kept;
 use crate::layers::Picks;
 use crate::likeness::Cast;
+use crate::live::{self, Live, LiveFilter};
 use crate::looks::{self, Style};
 use crate::paper;
 use crate::resample::{self, Filter};
@@ -100,6 +101,8 @@ pub struct Layer {
     pub cels: Vec<Cel>,
     /// Shadows, outlines and the like, made from what the row shows.
     pub style: Option<Arc<Style>>,
+    /// What the layer's paint is shown through.
+    pub live: Option<Arc<Live>>,
     /// The row is the selection being painted, and the row to go back to
     /// after has this id: see `quickmask.rs`.
     pub quick: Option<u64>,
@@ -587,6 +590,7 @@ impl Document {
             still: false,
             cels: Vec::new(),
             style: None,
+            live: None,
             quick: None,
         });
         self.state.active = self.state.layers.len() - 1;
@@ -703,7 +707,7 @@ impl Document {
     pub fn take_damage(&mut self) -> Damage {
         let mut rect = self.damage;
         // A stroke changes one layer, and other things may change any.
-        let reach = self.overlay.as_ref().map_or_else(|| self.state.reach(), |ov| self.state.reach_of(ov.layer));
+        let reach = self.overlay.as_ref().map_or_else(|| self.state.reach(), |ov| self.state.reach_of(ov.layer, true));
         if !rect.is_empty() {
             let boxes = looks::boxes(&self.state, self.overlay.as_ref());
             if boxes != self.boxes {
@@ -928,6 +932,7 @@ impl Document {
                 || a.clip != b.clip
                 || a.adjust != b.adjust
                 || a.style != b.style
+                || a.live != b.live
                 || !same_mask
                 || !same_group
             {
@@ -1107,6 +1112,7 @@ impl Document {
             still: false,
             cels: Vec::new(),
             style: None,
+            live: None,
             quick: None,
         }
     }
@@ -1256,6 +1262,66 @@ impl Document {
         });
     }
 
+    /// Give the picked layers other filters to be shown through; with nothing
+    /// in the list, none. Calls in quick succession are one undo step.
+    pub fn set_live(&mut self, list: Vec<LiveFilter>) -> bool {
+        let live = (!list.is_empty()).then(|| Arc::new(Live::new(list).checked()));
+        let layer = self.active_layer();
+        if !layer.has_paint() || layer.live == live {
+            return false;
+        }
+        let key = layer.id ^ 0xF1_0000_0000;
+        self.checkpoint_coalesced("Filters on the layer", key);
+        self.for_picked(|l| {
+            if l.has_paint() {
+                // Each keeps what it has made for itself.
+                l.live = live.as_ref().map(|f| Arc::new(Live::new(f.list.clone())));
+            }
+        });
+        true
+    }
+
+    /// Show the picked layers through one filter more.
+    pub fn add_live(&mut self, filter: LiveFilter) -> bool {
+        let layer = self.active_layer();
+        if !layer.has_paint() || layer.live.as_ref().is_some_and(|l| l.list.len() >= live::MOST) {
+            return false;
+        }
+        self.checkpoint(filter.effect.name());
+        self.for_picked(|l| {
+            if l.has_paint() {
+                let mut list = l.live.as_ref().map_or_else(Vec::new, |f| f.list.clone());
+                list.push(filter.clone());
+                l.live = Some(Arc::new(Live::new(list).checked()));
+            }
+        });
+        true
+    }
+
+    /// Make what the active layer's filters do part of its paint.
+    pub fn bake_live(&mut self) -> bool {
+        let row = self.state.active.min(self.state.layers.len() - 1);
+        let layer = &self.state.layers[row];
+        if layer.live.is_none() || !layer.has_paint() || self.locked() {
+            return false;
+        }
+        self.checkpoint("Filters to paint");
+        self.bake_live_of(row);
+        self.damage_all();
+        self.keep_all_to_palette();
+        true
+    }
+
+    fn bake_live_of(&mut self, row: usize) {
+        if self.state.layers[row].live_on().is_some() {
+            let made = self.state.compose_frames(row..row + 1, |st| st.layers[row].filtered(&st.space));
+            let layer = &mut self.state.layers[row];
+            (layer.vector, layer.map) = (None, None);
+            (layer.pixels, layer.cels) = made;
+        }
+        self.state.layers[row].live = None;
+    }
+
     /// Make the active layer's effects part of its paint.
     pub fn bake_style(&mut self) -> bool {
         let row = self.state.active.min(self.state.layers.len() - 1);
@@ -1269,7 +1335,7 @@ impl Document {
             st.flattened(vec![alone])
         });
         let layer = &mut self.state.layers[row];
-        (layer.vector, layer.map, layer.mask, layer.style) = (None, None, None, None);
+        (layer.vector, layer.map, layer.mask, layer.style, layer.live) = (None, None, None, None, None);
         (layer.pixels, layer.cels) = (pixels, cels);
         self.edit_mask = false;
         self.damage_all();
@@ -1582,7 +1648,7 @@ impl Document {
         self.checkpoint("Merge down");
         let (pixels, cels) = self.state.compose_frames(top - 1..top + 1, |st| {
             let (upper, lower) = (&st.layers[top], &st.layers[top - 1]);
-            if upper.style.is_none() && lower.style.is_none() {
+            if [upper, lower].iter().all(|l| l.style.is_none() && l.live.is_none()) {
                 return merged(upper, lower, &st.space);
             }
             let lower = Layer { opacity: 1.0, blend: BlendMode::Normal, clip: false, visible: true, depth: 0, ..lower.clone() };
@@ -1596,7 +1662,7 @@ impl Document {
         (lower.vector, lower.map) = (None, None);
         // Masks are worked into the paint: the two layers' paint becomes
         // one, which neither mask would suit.
-        (lower.mask, lower.style) = (None, None);
+        (lower.mask, lower.style, lower.live) = (None, None, None);
         lower.still = still;
         (lower.pixels, lower.cels) = (pixels, cels);
         self.state.active = top - 1;
@@ -1653,6 +1719,10 @@ impl Document {
         }
         self.checkpoint("Apply mask");
         let frame = self.state.frame;
+        // The mask hides what the filters have made.
+        if self.active_layer().has_paint() {
+            self.bake_live_of(self.state.active);
+        }
         let layer = self.active_layer_mut();
         if let Some(mask) = layer.mask.take() {
             layer.each_cel(frame, |cel| {
@@ -2097,7 +2167,9 @@ impl Document {
             |s| resample::scale_selection(s, w, h, filter),
         );
         for layer in &mut self.state.layers {
-            layer.style = layer.style.take().map(|s| Arc::new(s.scaled((across * down).sqrt())));
+            let by = (across * down).sqrt();
+            layer.style = layer.style.take().map(|s| Arc::new(s.scaled(by)));
+            layer.live = layer.live.take().map(|l| Arc::new(l.scaled(by)));
         }
         self.keep_all_to_palette();
         true
