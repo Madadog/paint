@@ -284,10 +284,6 @@ impl App {
             _ if modifiers.alt => Laying::Pick,
             TileMode::Box => Laying::Box { erase: pen_eraser },
             TileMode::Erase => Laying::Nothing,
-            TileMode::Terrain if !map.grid.is_square() => {
-                self.notify("Terrains need a grid of boxes");
-                return;
-            }
             TileMode::Terrain if pen_eraser || modifiers.shift => Laying::Terrain(None),
             TileMode::Terrain => match self.tools.terrain.filter(|(set, _)| *set == map.tileset) {
                 Some((_, n)) => Laying::Terrain(Some(n)),

@@ -93,7 +93,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 408 tests
+cargo test                       # 410 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -826,7 +826,9 @@ the modes of **Place tiles**) and each cell gets the tile that joins up with its
 neighbours, which change to suit. **New** beside **Terrains** makes all 47 tiles
 of one out of a single tile or out of five you have drawn, to be gone over by
 hand afterwards; for tiles made elsewhere, mark on each which sides and corners
-it joins. They are for grids of boxes.
+it joins. Diamonds work as boxes do, and blocks that are taller than their cells
+keep their walls; hexagons join at sides alone, which makes 64 tiles out of one
+or four.
 
 Tilesets come in and go out as pictures, and **Pixel ▸ Export Tilemap for
 Tiled…** writes a `.tmj` map with its tiles beside it, terrains included.
@@ -1215,7 +1217,8 @@ the format.
 - Finding out the screen's colour profile by itself, or telling the system
   what a window's colours are: the screen's space is set by hand (see Colour
   spaces). No HDR, no soft-proofing, and no CMYK images.
-- More for pixel art: terrains on isometric and hexagonal grids.
+- More for pixel art: terrains that go over into each other, such as grass into
+  sand.
 
 ## Licence
 

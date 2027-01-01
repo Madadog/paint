@@ -30,6 +30,26 @@ pub struct Grid {
     pub lean: Lean,
 }
 
+/// Which way the eight neighbours of a cell lie, clockwise. On boxes the
+/// first is the one above, and every other one meets it at a corner. On
+/// diamonds and hexagons it is the one up and to the right. The Tiled map
+/// editor goes round the same way.
+pub fn around(lean: Lean) -> [(i32, i32); 8] {
+    match lean {
+        Lean::Square => [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)],
+        _ => [(1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1)],
+    }
+}
+
+/// Which of the neighbours share a side with a cell, as bits.
+pub fn sides(lean: Lean) -> u8 {
+    match lean {
+        Lean::Rows(side) if side > 0 => 0b0111_0111,
+        Lean::Columns(side) if side > 0 => 0b1101_1101,
+        _ => 0b0101_0101,
+    }
+}
+
 /// A side for hexagons of this breadth: about half, and such that the pixels
 /// come out even.
 pub fn fair_side(across: i32) -> i32 {
@@ -222,6 +242,25 @@ impl Laid {
             out.iter_mut().for_each(|p| *p = (p.1, p.0));
         }
         out
+    }
+
+    /// The eight cells round one, in the order of the [`around`] of its grid:
+    /// on hexagons, two of them do not touch it.
+    pub fn around(&self, c: i32, r: i32) -> [(i32, i32); 8] {
+        if self.grid.is_square() {
+            return around(Lean::Square).map(|(x, y)| (c + x, r + y));
+        }
+        // One step slantwise: right or left, up or down.
+        let step = |(c, r): (i32, i32), right: bool, down: bool| {
+            let on = self.pushed_at(c, r);
+            let (x, y) = (if right { 1 } else { -1 }, if down { 1 } else { -1 });
+            match self.grid.lean {
+                Lean::Columns(_) => (c + x, if on == down { r + y } else { r }),
+                _ => (if on == right { c + x } else { c }, r + y),
+            }
+        };
+        let [ur, dr, dl, ul] = [(true, false), (true, true), (false, true), (false, false)].map(|(x, y)| step((c, r), x, y));
+        [ur, step(dr, true, false), dr, step(dl, true, true), dl, step(ul, false, true), ul, step(ur, false, false)]
     }
 
     /// Where cells picked up together go when they are put down again: the

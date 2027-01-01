@@ -218,7 +218,7 @@ enum Change {
 #[derive(Clone, Copy)]
 enum TerrainChange {
     Outlined,
-    Quarters,
+    Pieces,
     Starter,
     Empty,
     Delete(usize),
@@ -228,7 +228,7 @@ enum TerrainChange {
 impl TerrainChange {
     /// Whether what it makes can be painted with at once.
     fn lays(self) -> bool {
-        matches!(self, TerrainChange::Outlined | TerrainChange::Quarters)
+        matches!(self, TerrainChange::Outlined | TerrainChange::Pieces)
     }
 }
 
@@ -541,14 +541,36 @@ impl App {
         hand: Option<&Block>,
     ) -> Option<TerrainChange> {
         let mut change = None;
-        let five = hand.is_some_and(|b| b.cells.iter().filter(|c| c.tile().is_some()).count() == 5);
+        let lean = set.laid_on().lean;
+        let hexagons = crate::grid::sides(lean).count_ones() == 6;
+        let need = terrain::pieces(lean).len();
+        let enough = hand.is_some_and(|b| b.cells.iter().filter(|c| c.tile().is_some()).count() == need);
+        // What the tiles to start from have to join.
+        let order = match lean {
+            crate::grid::Lean::Square => {
+                "In order: one on its own, one joined above and below, one joined left and right, one joined to all four sides but at no corner, and one joined all round. The other 42 are made from quarters of them."
+            }
+            _ if !hexagons => {
+                "In order: one on its own, one joined at the upper right and lower left, one joined at the lower right and upper left, one joined to all four sides but at no corner, and one joined all round. The other 42 are made from quarters of them."
+            }
+            crate::grid::Lean::Rows(_) => {
+                "In order: one on its own, one joined at the upper right, lower right and left, one joined at the other three sides, and one joined all round. The other 60 are made from pieces of them."
+            }
+            crate::grid::Lean::Columns(_) => {
+                "In order: one on its own, one joined above, at the lower right and lower left, one joined at the other three sides, and one joined all round. The other 60 are made from pieces of them."
+            }
+        };
+        let (from, to) = match need {
+            4 => ("From Four Picked Tiles", "Four Tiles to Draw Over"),
+            _ => ("From Five Picked Tiles", "Five Tiles to Draw Over"),
+        };
         ui.horizontal(|ui| {
             ui.label("Terrains").on_hover_text("Tiles that choose themselves to join up as you paint with the tile tool's Terrain mode");
             ui.menu_button("New", |ui| {
                 for (enabled, text, tip, what) in [
                     (tile.is_some(), "From the Picked Tile", "Fills with the tile and draws a line in the foreground colour round the edge of it all", TerrainChange::Outlined),
-                    (five, "From Five Picked Tiles", "In order: one on its own, one joined above and below, one joined left and right, one joined to all four sides but at no corner, and one joined all round. The other 42 are made from quarters of them.", TerrainChange::Quarters),
-                    (true, "Five Tiles to Draw Over", "Adds the five tiles that a terrain can be made from, in the foreground and background colours. Draw on them, then pick all five.", TerrainChange::Starter),
+                    (enough, from, order, TerrainChange::Pieces),
+                    (true, to, "Adds the tiles that a terrain can be made from, in the foreground and background colours. Draw on them, then pick them all.", TerrainChange::Starter),
                     (true, "Empty", "For tiles you have: pick each and mark what it joins", TerrainChange::Empty),
                 ] {
                     if ui.add_enabled(enabled, egui::Button::new(text)).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
@@ -603,14 +625,17 @@ impl App {
                     |(x, y): (i32, i32)| Rect::from_min_size(rect.min + vec2((x + 1) as f32, (y + 1) as f32) * 18.0, vec2(17.0, 17.0));
                 let (yes, no) = (ui.visuals().selection.bg_fill, ui.visuals().widgets.inactive.bg_fill);
                 ui.painter().rect_filled(place((0, 0)), 2.0, if joins.is_some() { Color32::WHITE } else { no });
-                for (bit, side) in terrain::AROUND.into_iter().enumerate() {
+                let around = crate::grid::around(lean);
+                // Hexagons have nothing to join at two of the places.
+                let counts = |bit: usize| !hexagons || crate::grid::sides(lean) >> bit & 1 != 0;
+                for (bit, side) in around.into_iter().enumerate().filter(|(bit, _)| counts(*bit)) {
                     let on = joins.is_some_and(|j| j >> bit & 1 != 0);
                     ui.painter().rect_filled(place(side), 2.0, if on { yes } else { no });
                 }
                 if resp.clicked()
                     && let Some(at) = resp.interact_pointer_pos()
                 {
-                    let bit = terrain::AROUND.into_iter().position(|side| place(side).contains(at));
+                    let bit = around.into_iter().enumerate().position(|(bit, side)| counts(bit) && place(side).contains(at));
                     change = Some(TerrainChange::Joins(
                         n,
                         match (bit, joins) {
@@ -621,6 +646,7 @@ impl App {
                     ));
                 }
                 let text = match joins {
+                    Some(_) if hexagons => "The sides where the picked tile joins on. The middle takes it out of the terrain.",
                     Some(_) => "The sides and corners where the picked tile joins on. The middle takes it out of the terrain.",
                     None => "The picked tile is not in this terrain. Click where it joins on to put it in.",
                 };
@@ -646,18 +672,18 @@ impl App {
                 return;
             }
             (TerrainChange::Starter, _) => {
-                let tiles = terrain::starter(set.w, set.h, bg, fg);
+                let tiles = terrain::starter(set.laid_on(), set.w, set.h, bg, fg);
                 let count = set.tiles.len();
                 doc.add_tiles(id, tiles);
-                let cells = (count..count + 5).map(Cell::of).collect();
-                self.tools.block = Block { tileset: id, w: 5, h: 1, cells, pushed: false };
+                let made = terrain::pieces(set.laid_on().lean).len();
+                let cells = (count..count + made).map(Cell::of).collect();
+                self.tools.block = Block { tileset: id, w: made as i32, h: 1, cells, pushed: false };
                 return;
             }
             (TerrainChange::Outlined, Some(tile)) if terrain::usable(&set.tiles[tile]) => terrain::Made::Outlined { tile, line: fg },
-            (TerrainChange::Quarters, _) => {
+            (TerrainChange::Pieces, _) => {
                 let tiles: Vec<usize> = hand.iter().flat_map(|b| &b.cells).filter_map(|c| c.tile()).collect();
-                let Ok(tiles) = tiles.try_into() else { return };
-                terrain::Made::Quarters(tiles)
+                terrain::Made::Pieces(tiles)
             }
             (TerrainChange::Empty, _) => terrain::Made::Empty,
             _ => {

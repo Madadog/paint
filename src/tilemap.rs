@@ -1189,7 +1189,8 @@ impl Document {
             if tile < set.tiles.len() {
                 set.tiles[tile] = (0..set.w * set.h).map(|i| set.pixel(cell, i % set.w, i / set.w)).collect();
             }
-            set.terrains.iter_mut().for_each(|t| t.turn(tile, cell));
+            let lean = set.laid_on().lean;
+            set.terrains.iter_mut().for_each(|t| t.turn(tile, cell, lean));
             (0..set.tiles.len()).map(Some).collect()
         })
     }
