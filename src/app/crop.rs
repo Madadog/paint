@@ -203,20 +203,19 @@ impl App {
         }
         let canvas = canvas_size(c.canvas);
         if let (true, Hold::Corner(_) | Hold::Side(_) | Hold::Move) = (self.crop.aslant, g.hold) {
-            let mut quad = c.quad;
-            for (i, corner) in quad.iter_mut().enumerate() {
-                let goes = match g.hold {
-                    Hold::Corner(n) => i == n,
-                    Hold::Side(n) => i == n || i == (n + 1) % 4,
-                    _ => true,
-                };
-                if goes {
-                    *corner += g.at - g.from;
-                    if self.crop.inside {
-                        *corner = corner.clamp(Vec2::ZERO, canvas);
-                    }
+            let goes = |i: usize| match g.hold {
+                Hold::Corner(n) => i == n,
+                Hold::Side(n) => i == n || i == (n + 1) % 4,
+                _ => true,
+            };
+            let mut by = g.at - g.from;
+            if self.crop.inside {
+                // All that goes stops when the first of it is at an edge.
+                for corner in (0..4).filter(|i| goes(*i)).map(|i| c.quad[i]) {
+                    by = by.clamp((-corner).min(Vec2::ZERO), (canvas - corner).max(Vec2::ZERO));
                 }
             }
+            let quad: Quad = std::array::from_fn(|i| if goes(i) { c.quad[i] + by } else { c.quad[i] });
             // It stays as it last was where it would fold over.
             if sound(&quad) {
                 self.crop.at = Some(Cropping { quad, size: None, fresh: false, ..c });

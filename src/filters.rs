@@ -482,6 +482,8 @@ impl Effect {
                 }
             });
         }
+        // Steps and images come from files too, where a size may be anything.
+        let tamed = |v: f32| v.clamp(0.0, FURTHEST);
         match *self {
             Effect::Noise { amount, coloured, seed } => map_tiles(layer, sel, false, |tx, ty, src, dst| {
                 let (ox, oy) = ((tx << TILE_SHIFT) as u32, (ty << TILE_SHIFT) as u32);
@@ -496,11 +498,13 @@ impl Effect {
                 }
             }),
             Effect::Blur { radius } => {
-                let reach = (radius.max(0.0) * 3.0).ceil() as i32 + 1;
+                let radius = tamed(radius);
+                let reach = (radius * 3.0).ceil() as i32 + 1;
                 filter_area(layer, sel, reach, reach, |block, _| gaussian(&mut block.px, block.w as usize, block.h as usize, radius))
             }
             Effect::Sharpen { amount, radius, threshold } => {
-                let reach = (radius.max(0.0) * 3.0).ceil() as i32 + 1;
+                let radius = tamed(radius);
+                let reach = (radius * 3.0).ceil() as i32 + 1;
                 filter_area(layer, sel, 0, reach, |block, _| {
                     let mut soft = block.px.clone();
                     gaussian(&mut soft, block.w as usize, block.h as usize, radius);
@@ -509,7 +513,7 @@ impl Effect {
                         // All channels by the same share, so that none of them
                         // changes the colour by itself.
                         let most = off.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-                        let enough = threshold * 65535.0;
+                        let enough = threshold.max(0.0) * 65535.0;
                         let share = if most <= enough { 0.0 } else { amount * (1.0 - enough / most) };
                         let v: [f32; 4] = std::array::from_fn(|c| p[c] as f32 + share * off[c]);
                         let alpha = v[3].clamp(0.0, 65535.0);
@@ -526,7 +530,8 @@ impl Effect {
                 filter_area(&alone, sel, size, size, |block, origin| mosaic(block, origin, size, layer.bounds()))
             }
             Effect::MotionBlur { length, angle } => {
-                let reach = (length.max(0.0) / 2.0).ceil() as i32 + 1;
+                let length = tamed(length);
+                let reach = (length / 2.0).ceil() as i32 + 1;
                 filter_area(layer, sel, reach, reach, |block, _| blurs::motion(block, length, angle.to_radians()))
             }
             Effect::RadialBlur { zoom, amount, centre } => {
@@ -538,24 +543,30 @@ impl Effect {
                 })
             }
             Effect::LensBlur { radius, blades, turn, glow } => {
-                let reach = radius.max(0.0).ceil() as i32 + 1;
-                let opening = blurs::Opening { radius, blades, turn: turn.to_radians() };
-                filter_area(layer, sel, reach, reach, |block, _| blurs::lens(block, opening, glow))
+                let radius = tamed(radius);
+                let reach = radius.ceil() as i32 + 1;
+                let opening = blurs::Opening { radius, blades: blades.min(64), turn: turn.to_radians() };
+                filter_area(layer, sel, reach, reach, |block, _| blurs::lens(block, opening, glow.clamp(0.0, 4.0)))
             }
             Effect::HighPass { radius } => {
-                let reach = (radius.max(0.0) * 3.0).ceil() as i32 + 1;
+                let radius = tamed(radius);
+                let reach = (radius * 3.0).ceil() as i32 + 1;
                 filter_area(layer, sel, 0, reach, |block, _| blurs::high_pass(block, radius))
             }
             Effect::Median { radius } => {
                 let radius = radius.min(100) as i32;
                 filter_area(layer, sel, radius, radius, |block, _| blurs::median(block, radius))
             }
-            Effect::Calm { light, colour } => filter_area(layer, sel, 0, noise::REACH, |block, _| noise::calm(block, light, colour)),
+            Effect::Calm { light, colour } => filter_area(layer, sel, 0, noise::REACH, |block, _| {
+                noise::as_seen(block, space.is_linear(), |block| noise::calm(block, light, colour))
+            }),
             // All of the page tells what its paper is like.
-            Effect::Scan(how) => filter_area(layer, sel, 0, layer.width().max(layer.height()), |block, _| noise::clean(block, how)),
+            Effect::Scan(how) => filter_area(layer, sel, 0, layer.width().max(layer.height()), |block, _| {
+                noise::as_seen(block, space.is_linear(), |block| noise::clean(block, how))
+            }),
             Effect::Offset { across, down } => {
                 let (w, h) = (layer.width(), layer.height());
-                let (dx, dy) = ((across * w as f32).round() as i32, (down * h as f32).round() as i32);
+                let (dx, dy) = ((across.fract() * w as f32).round() as i32, (down.fract() * h as f32).round() as i32);
                 fill_tiles(
                     layer,
                     sel,
@@ -577,6 +588,9 @@ impl Effect {
         }
     }
 }
+
+/// Filters look no further than about so many pixels.
+const FURTHEST: f32 = 4096.0;
 
 /// Where the pixel at `i` in a tile is in the image.
 #[inline]

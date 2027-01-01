@@ -6,7 +6,7 @@ use crate::colorspace::{ColorSpace, Standard};
 use crate::comic::Page;
 use crate::composite::flatten_to_layer;
 use crate::document::Document;
-use crate::filters::Effect;
+use crate::filters::{Effect, EffectKind};
 use crate::io;
 use crate::looks::Style;
 use crate::mend::{self, Near};
@@ -247,6 +247,11 @@ impl Step {
         if changes && doc.picks_locked() {
             return Err(LOCKED);
         }
+        if let Step::Adjust(e) | Step::SetAdjust(e) = self
+            && !EffectKind::ADJUSTMENTS.contains(&e.kind())
+        {
+            return Err("a layer cannot do that");
+        }
         match self {
             Step::Plain(plain) => {
                 match plain {
@@ -322,7 +327,7 @@ impl Step {
                 if doc.active_layer().adjust.is_some() {
                     return Err(NO_PAINT);
                 }
-                doc.set_style((**style).clone());
+                doc.set_style((**style).clone().checked());
                 Ok(())
             }
             Step::Pick(by) => {
@@ -343,10 +348,16 @@ impl Step {
                 Ok(())
             }
             Step::Margins([left, top, right, bottom]) => {
-                let (w, h) = (doc.width() + left + right, doc.height() + top + bottom);
+                let side = |a: i32, b: &i32, c: &i32| i64::from(a) + i64::from(*b) + i64::from(*c);
+                let (w, h) = (side(doc.width(), left, right), side(doc.height(), top, bottom));
                 if w < 1 || h < 1 {
                     return Err("nothing would be left of the canvas");
                 }
+                let most = MOST as i64;
+                if w > most || h > most || [left, top].iter().any(|v| i64::from(**v).abs() > most) {
+                    return Err("the canvas would be too large");
+                }
+                let (w, h) = (w as i32, h as i32);
                 doc.resize_canvas(w, h, *left, *top);
                 Ok(())
             }
@@ -651,5 +662,64 @@ mod tests {
         ] {
             assert_eq!(to.of((600, 400)), size);
         }
+    }
+
+    #[test]
+    fn wild_numbers_in_a_file_do_no_harm() {
+        use crate::looks::{Look, LookKind};
+        use serde_json::Value;
+        /// With the number at `at` of all there are put in place of another.
+        fn with(v: &mut Value, at: &mut usize, new: &Value) -> bool {
+            match v {
+                Value::Number(_) if *at == 0 => {
+                    *v = new.clone();
+                    true
+                }
+                Value::Number(_) => {
+                    *at -= 1;
+                    false
+                }
+                Value::Array(all) => all.iter_mut().any(|v| with(v, at, new)),
+                Value::Object(all) => all.values_mut().any(|v| with(v, at, new)),
+                _ => false,
+            }
+        }
+        let wild = [1e30, -1e30, 1e9, -1e9, 70_000.0, 0.0, -1.0, 1e-30].map(|v| serde_json::json!(v));
+        let whole = [i64::from(i32::MAX), i64::from(i32::MIN), i64::from(u32::MAX), 255, 0].map(|v| serde_json::json!(v));
+        let mut steps: Vec<Step> = EffectKind::ALL.iter().map(|k| Step::Effect(k.start())).collect();
+        steps.extend([Step::Margins([1; 4]), Step::Opacity(1.0)]);
+        steps.extend([Step::Reshape(Reshape::Grow(1)), Step::Reshape(Reshape::Feather(1.0)), Step::Reshape(Reshape::Border(1))]);
+        steps.extend([Step::Pick(1), Step::MoveLayer(1), Step::Panels(Page::for_image(40, 30))]);
+        steps.extend(EffectKind::ADJUSTMENTS.iter().map(|k| Step::Adjust(k.start())));
+        steps.extend(LookKind::ALL.map(|k| Step::Style(Arc::new(Style { looks: vec![Look::new(k)], ..Style::default() }))));
+        let range = ColourRange { has: vec![[1.0, 0.5, 0.2]], not: vec![[0.1; 3]], ..ColourRange::default() };
+        steps.push(Step::Colours { range, op: SelectOp::Replace, layer: false });
+        let mut bad = Vec::new();
+        for step in steps {
+            let plain = serde_json::to_value(&step).unwrap();
+            for place in 0.. {
+                let mut any = false;
+                for new in wild.iter().chain(&whole) {
+                    let (mut odd, mut at) = (plain.clone(), place);
+                    any |= with(&mut odd, &mut at, new);
+                    let Ok(step) = serde_json::from_value::<Step>(odd) else { continue };
+                    let took = std::time::Instant::now();
+                    let done = std::panic::catch_unwind(|| {
+                        let mut doc = crate::document::Document::new(1, "a", 40, 30, Some(Rgba::WHITE));
+                        doc.fill_layer(Rgba::rgb(0.9, 0.3, 0.1));
+                        doc.select_all();
+                        let _ = step.play(&mut doc);
+                        flatten_to_layer(doc.source());
+                    });
+                    if done.is_err() || took.elapsed().as_secs() >= 2 {
+                        bad.push(format!("{step:?} {:?}", took.elapsed()));
+                    }
+                }
+                if !any {
+                    break;
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }

@@ -192,7 +192,9 @@ impl App {
         }
         if let Some(p) = resp.interact_pointer_pos().filter(|p| p.distance(rect.center()) > 4.0) {
             let hue = ((p - rect.center()).angle() / TAU + 0.25).rem_euclid(1.0);
-            let c = harmony::from_lch([own[0], own[1], hue]);
+            // Of a black, a white or a grey no hue would show.
+            let [light, chroma] = if own[1] < 0.03 { [0.65, 0.15] } else { [own[0], own[1]] };
+            let c = harmony::from_lch([light, chroma, hue]);
             self.set_fg(c);
             (set.of, set.taken) = (self.tools.fg, self.tools.fg);
         }

@@ -684,11 +684,13 @@ impl Selection {
     }
 
     pub fn reshaped(&self, change: Reshape) -> Selection {
+        // Steps come from files too, and may say anything.
+        const MOST: i32 = 4096;
         match change {
-            Reshape::Grow(r) => self.grown(r),
-            Reshape::Shrink { by, from_edges } => self.shrunk(by, from_edges),
-            Reshape::Feather(radius) => self.feathered(radius),
-            Reshape::Border(width) => self.border(width),
+            Reshape::Grow(r) => self.grown(r.min(MOST)),
+            Reshape::Shrink { by, from_edges } => self.shrunk(by.min(MOST), from_edges),
+            Reshape::Feather(radius) => self.feathered(radius.min(MOST as f32)),
+            Reshape::Border(width) => self.border(width.min(MOST)),
         }
     }
 

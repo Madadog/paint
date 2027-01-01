@@ -4,7 +4,7 @@
 //! Both work on a dense block of premultiplied pixels, whose edge pixels
 //! stand for everything beyond them.
 
-use crate::color::Px;
+use crate::color::{Px, linear_to_srgb, srgb_to_linear};
 use crate::filters::{luma, premultiplied};
 use crate::resample::Dense;
 use rayon::prelude::*;
@@ -18,6 +18,20 @@ const PAD: usize = PATCH + SEARCH as usize;
 pub const REACH: i32 = PAD as i32;
 /// Rows done at a time.
 const BAND: usize = 32;
+
+/// Have `f` see numbers that go by how light things look, also those of an
+/// image whose numbers are amounts of light.
+pub fn as_seen(block: &mut Dense, linear: bool, f: impl FnOnce(&mut Dense)) {
+    if !linear {
+        return f(block);
+    }
+    let change = |block: &mut Dense, by: fn(f32) -> f32| {
+        block.px.par_iter_mut().filter(|p| p[3] > 0).for_each(|p| *p = premultiplied(straight(p).map(by), p[3]));
+    };
+    change(block, linear_to_srgb);
+    f(block);
+    change(block, srgb_to_linear);
+}
 
 fn straight(p: &Px) -> [f32; 3] {
     let a = p[3].max(1) as f32;
@@ -401,6 +415,12 @@ mod tests {
         let mut b = block(300, 240, page);
         clean(&mut b, Scan { clear: true, ..Scan::default() });
         assert_eq!((at(&b, 5, 5)[3], at(&b, 5, 20)), (0, [0, 0, 0, 65535]));
+        // And the same where the numbers are amounts of light.
+        let (mut a, mut b) = (block(300, 240, page), block(300, 240, |x, y| (page(x, y).0.map(srgb_to_linear), 1.0)));
+        clean(&mut a, Scan::default());
+        as_seen(&mut b, true, |b| clean(b, Scan::default()));
+        let same = |a: &Px, b: &Px| straight(a).iter().zip(straight(b)).all(|(a, b)| (a - linear_to_srgb(b)).abs() < 0.01);
+        assert!(a.px.iter().zip(&b.px).all(|(a, b)| same(a, b)));
         clean(&mut Dense { w: 0, h: 0, px: Vec::new() }, Scan::default());
         clean(&mut block(3, 3, |_, _| ([0.5; 3], 0.0)), Scan::default());
     }
