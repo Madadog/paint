@@ -91,18 +91,21 @@ pub struct Layer {
     pub cels: Vec<Cel>,
     /// Shadows, outlines and the like, made from what the row shows.
     pub style: Option<Arc<Style>>,
+    /// The row is the selection being painted, and the row to go back to
+    /// after has this id: see `quickmask.rs`.
+    pub quick: Option<u64>,
 }
 
 impl Layer {
     /// Whether the row has paint of its own: a group and an adjustment
     /// have none.
     pub fn has_paint(&self) -> bool {
-        self.group.is_none() && self.adjust.is_none()
+        self.group.is_none() && self.adjust.is_none() && self.quick.is_none()
     }
 
     /// Whether layers above the row can be clipped to it.
     pub fn can_be_clip_base(&self) -> bool {
-        !self.clip && self.adjust.is_none()
+        !self.clip && self.adjust.is_none() && self.quick.is_none()
     }
 
     /// The mask, if it is there and switched on.
@@ -555,6 +558,7 @@ impl Document {
             still: false,
             cels: Vec::new(),
             style: None,
+            quick: None,
         });
         self.state.active = self.state.layers.len() - 1;
         self.damage_all();
@@ -932,6 +936,7 @@ impl Document {
         let mut copy = Document::empty(self.id, self.name.clone(), self.state.width, self.state.height);
         copy.path = self.path.clone();
         copy.state = self.state.clone();
+        copy.state.settle_quick_mask();
         copy
     }
 
@@ -1041,6 +1046,7 @@ impl Document {
             still: false,
             cels: Vec::new(),
             style: None,
+            quick: None,
         }
     }
 
@@ -1727,6 +1733,9 @@ impl Document {
     /// edits land anywhere, there is nothing to exclude: everything becomes
     /// selected explicitly.
     pub fn invert_selection(&mut self) {
+        if self.state.selection.is_none() && self.invert_quick_mask() {
+            return;
+        }
         let new = match &self.state.selection {
             Some(sel) => sel.inverted(),
             None => Selection::all(self.state.width, self.state.height),

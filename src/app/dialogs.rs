@@ -802,6 +802,7 @@ pub struct Dialogs {
     pub proof: Option<super::proofing::ProofDialog>,
     pub print: Option<super::proofing::PrintDialog>,
     pub reshape: Option<ReshapeDialog>,
+    pub colours: Option<super::range::ColoursDialog>,
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
     pub names: Option<NamesDialog>,
@@ -846,6 +847,7 @@ impl Dialogs {
             || self.proof.is_some()
             || self.print.is_some()
             || self.reshape.is_some()
+            || self.colours.is_some()
             || self.effect.is_some()
             || self.names.is_some()
             || self.recover.is_some()
@@ -960,6 +962,7 @@ impl App {
         self.proof_dialog(ctx);
         self.print_dialog(ctx);
         self.reshape_dialog(ctx);
+        self.colours_dialog(ctx);
         self.effect_dialog(ctx);
         self.names_dialog(ctx);
         self.reduce_dialog(ctx);

@@ -102,7 +102,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 493 tests
+cargo test                       # 498 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -395,6 +395,18 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
 - The selection is part of undo, and follows the image when it is flipped,
   rotated, scaled, resized or cropped. Changing only the selection does not
   mark the image as unsaved.
+
+**Painting the selection.** **Select ▸ Paint the Selection** (Shift+Q) turns the
+selection into something to paint on: red lies over what is not selected, black
+adds to it and white takes it away, and every tool, filter and gradient works on
+it, soft edges and all. Shift+Q again makes a selection of it. Meanwhile it is a
+row of its own among the layers, whose opacity is how strong the red is; it is
+never in a file or an export.
+
+**Select ▸ Colours…** selects by colour: what is like the colours you click in
+the picture there (with Shift more of them, with Alt ones to leave out), or the
+reds, yellows, greens, cyans, blues, magentas, shadows, middle tones or lights.
+**Reach** says how far it goes, and what is at the limit is half selected.
 
 ## Symmetry
 
@@ -1340,6 +1352,8 @@ src/
   tiles.rs         sparse copy-on-write tile layers (64×64, 16-bit premultiplied)
   blend.rs         blend modes
   crop.rs          the frame an image is cropped to, and setting it straight
+  quickmask.rs     painting the selection
+  range.rs         selecting by colour
   composite.rs     layer stack → display pixels at any level of detail
   looks.rs         layer effects: shadows, glows, outlines
   document.rs      layers, undo history, damage tracking, image operations

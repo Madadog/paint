@@ -48,6 +48,8 @@ mod psd_adjust;
 mod psd_looks;
 mod psd_shapes;
 mod psd_text;
+mod quickmask;
+mod range;
 mod recovery;
 mod resample;
 mod rulers;

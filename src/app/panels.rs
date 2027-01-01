@@ -477,6 +477,7 @@ impl App {
                     ui.separator();
                     mask_items(ui, row, has_doc, &key, &mut cmds);
                 });
+                let painting = self.active_doc().is_some_and(|d| d.state.quick_mask().is_some());
                 ui.menu_button("Select", |ui| {
                     if item(ui, has_doc, "All", key(Action::SelectAll)) {
                         cmds.push(Cmd::SelectAll);
@@ -490,6 +491,12 @@ impl App {
                     ui.separator();
                     if item(ui, has_doc, "Layer Contents", key(Action::SelectLayer)) {
                         cmds.push(Cmd::SelectLayer);
+                    }
+                    if item(ui, has_doc, "Colours…", key(Action::SelectColours)) {
+                        cmds.push(Cmd::ColoursDialog);
+                    }
+                    if item(ui, has_doc, if painting { "Done Painting" } else { "Paint the Selection" }, key(Action::SelectPaint)) {
+                        cmds.push(Cmd::PaintSelection);
                     }
                     ui.separator();
                     use super::dialogs::ReshapeKind;
@@ -1413,7 +1420,7 @@ impl App {
                     }
                 });
             });
-            if row.mask {
+            if row.mask && doc.active_layer().quick.is_none() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label("Paint on");

@@ -7,6 +7,7 @@ use crate::document::{DocState, StrokeMode, StrokeOverlay, mask_cover};
 use crate::filters::Recolour;
 use crate::looks::{self, Memo};
 use crate::proof::Way;
+use crate::quickmask;
 use crate::selection::MaskTile;
 use crate::tiles::{TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer};
 use eframe::egui::Color32;
@@ -206,7 +207,7 @@ fn composite_rows(
         // The rows clipped to this one come and go with it.
         let clipped = at..if atop { at } else { clipped_end(src.state, index, at, to, depth) };
         at = clipped.end;
-        if !layer.visible || layer.opacity <= 0.0 {
+        if !layer.visible || layer.opacity <= 0.0 || layer.quick.is_some() {
             continue;
         }
         // How much shows: the mask, with a stroke on it if there is one.
@@ -345,10 +346,15 @@ pub fn render_cells(
     }
     let work = Work::new(src);
     let cells: Vec<(i32, i32)> = (cy0..cy1).flat_map(|cy| (cx0..cx1).map(move |cx| (cx, cy))).collect();
+    // The selection being painted shows here and nowhere else.
+    let veil = src.state.quick_mask().map(|i| (i, src.state.layers[i].opacity)).filter(|(i, _)| src.state.layers[*i].visible);
     let render_one = |&(cx, cy): &(i32, i32)| -> Option<Vec<Color32>> {
         let mut acc = Box::new([PF_ZERO; TILE_AREA]);
-        if !composite_cell(&work, cx, cy, &mut acc) {
-            return None;
+        let any = composite_cell(&work, cx, cy, &mut acc);
+        match veil {
+            Some((row, strength)) => quickmask::tint(&mut acc, work.tile(row, true, cx, cy, &mut None), strength),
+            None if !any => return None,
+            None => {}
         }
         let len = downsample_cell(&mut acc, lod);
         if let Some(convert) = to_screen {
@@ -440,7 +446,7 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
         let layer = &src.state.layers[index];
         let clipped = at..if atop { at } else { clipped_end(src.state, index, at, to, depth) };
         at = clipped.end;
-        if !layer.visible || layer.opacity <= 0.0 {
+        if !layer.visible || layer.opacity <= 0.0 || layer.quick.is_some() {
             continue;
         }
         // A stroke in progress goes onto the paint or onto the mask.

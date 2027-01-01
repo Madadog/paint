@@ -11,6 +11,7 @@ mod indexed;
 mod panels;
 mod pixel;
 mod proofing;
+mod range;
 mod reference;
 mod rulers;
 mod saving;
@@ -162,6 +163,10 @@ pub enum Cmd {
     Deselect,
     InvertSelection,
     SelectLayer,
+    /// Paint the selection, or be done with that.
+    PaintSelection,
+    /// Ask for colours to select.
+    ColoursDialog,
     /// Ask by how much to grow, shrink, feather or border the selection.
     ReshapeDialog(dialogs::ReshapeKind),
     /// Set up an adjustment or filter (or just do it, if it has nothing to set).
@@ -1584,6 +1589,39 @@ impl App {
             self.crop_reset();
             return;
         }
+        // What is done to rows is done to the image's own: the one that the
+        // selection is painted on can only be taken away.
+        let rows = match cmd {
+            Cmd::LayerDelete => self.active_doc().is_some_and(|d| d.active_layer().quick.is_none()),
+            Cmd::LayerAdd
+            | Cmd::LayerDuplicate
+            | Cmd::LayerMergeDown
+            | Cmd::LayerMove(_)
+            | Cmd::LayerGroup
+            | Cmd::LayerUngroup
+            | Cmd::LayerAddVector
+            | Cmd::LayerAdjust(_)
+            | Cmd::LayerClip
+            | Cmd::LayerRasterise
+            | Cmd::MaskAdd
+            | Cmd::MaskDelete
+            | Cmd::MaskApply
+            | Cmd::MaskToggle
+            | Cmd::MaskSelect
+            | Cmd::MaskEdit(_)
+            | Cmd::Flatten
+            | Cmd::SelectLayer
+            | Cmd::TilemapDialog(_)
+            | Cmd::ReduceDialog { .. }
+            | Cmd::ReshapeDialog(_)
+            | Cmd::ColoursDialog => true,
+            _ => false,
+        };
+        if rows {
+            self.edit_doc(|d| {
+                d.paint_selection(false);
+            });
+        }
         // A path the pen is drawing: undoing takes its last node back, any
         // other edit finishes it.
         if self.pen.is_some() {
@@ -1861,6 +1899,19 @@ impl App {
                 self.edit_doc(|d| found = d.select_layer_content());
                 if !found {
                     self.notify("The layer has nothing on it to select");
+                }
+            }
+            Cmd::ColoursDialog => self.open_colours(),
+            Cmd::PaintSelection => {
+                let Some(d) = self.active_doc_mut() else { return };
+                let on = d.state.quick_mask().is_none();
+                d.paint_selection(on);
+                let selected = d.selection().is_some();
+                let key = self.keymap.labels().get(&Action::SelectPaint).cloned().unwrap_or_default();
+                match (on, selected) {
+                    (true, _) => self.notify(format!("Black takes away from the selection, white adds to it. {key} when done.")),
+                    (false, false) => self.notify("Nothing is selected"),
+                    _ => {}
                 }
             }
             Cmd::ReshapeDialog(kind) => match self.active_doc() {
@@ -2276,6 +2327,8 @@ impl App {
             Action::Deselect => Cmd::Deselect,
             Action::InvertSelection => Cmd::InvertSelection,
             Action::SelectLayer => Cmd::SelectLayer,
+            Action::SelectPaint => Cmd::PaintSelection,
+            Action::SelectColours => Cmd::ColoursDialog,
             Action::SelectGrow => Cmd::ReshapeDialog(dialogs::ReshapeKind::Grow),
             Action::SelectShrink => Cmd::ReshapeDialog(dialogs::ReshapeKind::Shrink),
             Action::SelectFeather => Cmd::ReshapeDialog(dialogs::ReshapeKind::Feather),
