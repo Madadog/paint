@@ -11,7 +11,7 @@ use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams,
 use crate::color::Rgba;
 use crate::composite::sample_merged;
 use crate::document::{DocId, Document, Layer, StrokeMode, Target};
-use crate::fill::bucket_fill;
+use crate::fill::Pour;
 use crate::gradient::{Gradient, GradientOptions, Ramp};
 use crate::rulers::Ruled;
 use crate::selection::{self, SelectOp, Selection};
@@ -161,6 +161,16 @@ pub struct MoveDrag {
 }
 
 /// What the pointer is doing on a canvas between press and release.
+/// The fill tool, going from area to area or round some.
+pub struct FillDrag {
+    view: ViewId,
+    doc: DocId,
+    button: PointerButton,
+    pour: Pour,
+    /// Where it has been; only the last place, unless it goes round.
+    line: Vec<Vec2>,
+}
+
 pub enum Drag {
     None,
     Stroke(Box<StrokeDrag>),
@@ -188,6 +198,7 @@ pub enum Drag {
     },
     Move(Box<MoveDrag>),
     Gradient(Box<GradientDrag>),
+    Fill(Box<FillDrag>),
     /// One of the tools that paint whole pixels.
     Pixel(Box<PixelDrag>),
     /// A ruler, or an end of one.
@@ -230,6 +241,7 @@ impl Drag {
             Drag::Select(s) => Some(s.view),
             Drag::Move(m) => Some(m.view),
             Drag::Gradient(g) => Some(g.view),
+            Drag::Fill(f) => Some(f.view),
             Drag::Vector(g) => Some(g.view),
             Drag::Pixel(p) => Some(p.view),
             Drag::Ruler(g) => Some(g.view),
@@ -252,6 +264,7 @@ impl Drag {
             Drag::Select(s) => Some(s.doc),
             Drag::Move(m) => Some(m.doc),
             Drag::Gradient(g) => Some(g.doc),
+            Drag::Fill(f) => Some(f.doc),
             Drag::Vector(g) => Some(g.doc),
             Drag::Pixel(p) => Some(p.doc),
             Drag::Ruler(g) => Some(g.doc),
@@ -269,6 +282,7 @@ impl Drag {
             Drag::Select(s) => Some(s.button),
             Drag::Move(m) => Some(m.button),
             Drag::Gradient(g) => Some(g.button),
+            Drag::Fill(f) => Some(f.button),
             Drag::Vector(g) => Some(g.button),
             Drag::Pixel(p) => Some(p.button),
             Drag::Ruler(g) => Some(g.button),
@@ -960,11 +974,12 @@ impl App {
                 self.drag = Drag::Pick { view, button };
             }
             Tool::Fill => {
-                let (x, y) = (at.x.floor() as i32, at.y.floor() as i32);
-                let color = self.tools.fg;
-                if bucket_fill(&mut self.docs[di].doc, x, y, color, self.tools.fill) {
-                    self.tools.remember_color(color);
+                let d = &mut self.docs[di].doc;
+                let mut pour = Pour::new(d, self.tools.fg, self.tools.fill);
+                if !self.tools.fill.encircle {
+                    pour.at(d, at.x.floor() as i32, at.y.floor() as i32);
                 }
+                self.drag = Drag::Fill(Box::new(FillDrag { view, doc, button, pour, line: vec![at] }));
             }
             Tool::Line | Tool::Rectangle | Tool::Ellipse => {
                 if matches!(self.tools.brush.engine, EngineKind::Clone | EngineKind::Heal) {
@@ -1097,6 +1112,15 @@ impl App {
                 s.end = self.joined_end(di, s.tool, s.start, at, t.zoom);
                 s.moved_at = time;
             }
+            Drag::Fill(f) => {
+                let last = f.line[f.line.len() - 1];
+                if !self.tools.fill.encircle {
+                    f.pour.along(&mut self.docs[di].doc, last, at);
+                    f.line = vec![at];
+                } else if (at - last).length() * t.zoom >= 1.5 {
+                    f.line.push(at);
+                }
+            }
             Drag::Select(s) => {
                 s.end = if s.tool == Tool::Lasso { at } else { self.joined(di, at, t.zoom) };
                 // Points closer together than a screen point or so add nothing.
@@ -1194,6 +1218,18 @@ impl App {
                 let color = self.tools.fg;
                 self.tools.remember_color(color);
                 self.last_stroke_end = Some((doc, if tool == Tool::Line { b } else { a }));
+            }
+            Drag::Fill(mut f) => {
+                let d = &mut self.docs[di].doc;
+                if self.tools.fill.encircle {
+                    f.line.push(f.line[0]);
+                    if !f.pour.within(d, &f.line) && f.line.len() > 3 {
+                        self.notify("Nothing is closed within that line. Draw round whole areas, or close wider gaps.");
+                    }
+                }
+                if f.pour.finish(&mut self.docs[di].doc) {
+                    self.tools.remember_color(self.tools.fg);
+                }
             }
             Drag::Select(s) => {
                 let zoom = self.views[vi].zoom;
@@ -1407,6 +1443,11 @@ impl App {
                 }
             }
             Drag::Shape(s) => self.drop_preview(s.preview),
+            Drag::Fill(f) => {
+                if let Some(di) = self.doc_index(f.doc).filter(|_| f.pour.some()) {
+                    self.docs[di].doc.revert_checkpoint();
+                }
+            }
             Drag::Transform { .. } => self.transform_drag_cancel(),
             Drag::Vector(g) => self.vector_drag_cancel(*g),
             Drag::Pixel(p) => self.pixel_cancel(*p),
@@ -1442,7 +1483,7 @@ impl App {
     fn select_look(&self) -> SelectOptions {
         let mut look = self.tools.select;
         if self.pixel_mode() {
-            (look.antialias, look.feather) = (false, 0.0);
+            (look.antialias, look.feather, look.grow) = (false, 0.0, 0.0);
         }
         look
     }
@@ -1559,6 +1600,14 @@ impl App {
             for line in select_outline(s.tool, a, b, &s.points) {
                 paint_outline(painter, &t, &line);
             }
+        }
+
+        // The line being drawn round what is to be filled.
+        if let Drag::Fill(f) = &self.drag
+            && f.view == v.id
+            && f.line.len() > 1
+        {
+            paint_outline(painter, &t, &[&f.line[..], &f.line[..1]].concat());
         }
 
         // Where the clone brush reads from.

@@ -3,7 +3,11 @@
 use crate::color::{PX_ZERO, Px, Rgba, f_to_px, over_pf, px_to_f, scale_pf};
 use crate::composite::flatten_to_layer;
 use crate::document::Document;
+use crate::looks::nearest;
+use crate::selection::Mask;
 use crate::tiles::{IRect, TILE_SHIFT, TileData, TileLayer, tile_index};
+use eframe::egui::Vec2;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -17,12 +21,33 @@ pub struct FillOptions {
     /// Decide the region from the whole image instead of the active layer.
     pub sample_merged: bool,
     pub opacity: f32,
+    /// Openings in the lines up to this many pixels wide count as closed.
+    pub gap: f32,
+    /// Go this many pixels further, under the lines.
+    pub grow: f32,
+    /// Fill what a line drawn round it encircles, not what is touched.
+    pub encircle: bool,
 }
 
 impl Default for FillOptions {
     fn default() -> Self {
-        Self { tolerance: 0.15, contiguous: true, sample_merged: true, opacity: 1.0 }
+        Self { tolerance: 0.15, contiguous: true, sample_merged: true, opacity: 1.0, gap: 0.0, grow: 0.0, encircle: false }
     }
+}
+
+impl FillOptions {
+    pub fn reach(&self) -> Reach {
+        Reach { tolerance: self.tolerance, contiguous: self.contiguous, gap: self.gap, grow: self.grow }
+    }
+}
+
+/// How an area is found from a place in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Reach {
+    pub tolerance: f32,
+    pub contiguous: bool,
+    pub gap: f32,
+    pub grow: f32,
 }
 
 /// Reads pixels with the last tile cached, as fills walk along rows.
@@ -61,13 +86,14 @@ fn difference(a: Px, b: Px) -> f32 {
 /// whole layer (row-major). Fully matching pixels get 255; the fringe of
 /// near-matches around them gets partial coverage so that fills meet
 /// anti-aliased outlines without leaving a halo.
-pub fn fill_mask(reference: &TileLayer, seed: (i32, i32), tolerance: f32, contiguous: bool) -> Option<(IRect, Vec<u8>)> {
+pub fn fill_mask(reference: &TileLayer, seed: (i32, i32), reach: &Reach) -> Option<(IRect, Vec<u8>)> {
     let (w, h) = (reference.width(), reference.height());
     let (sx, sy) = seed;
     if sx < 0 || sy < 0 || sx >= w || sy >= h {
         return None;
     }
-    let tolerance = tolerance.clamp(0.0, 1.0);
+    let contiguous = reach.contiguous;
+    let tolerance = reach.tolerance.clamp(0.0, 1.0);
     let mut reader = Reader::new(reference);
     let target = reader.get(sx, sy);
     let mut mask = vec![0u8; w as usize * h as usize];
@@ -128,29 +154,236 @@ pub fn fill_mask(reference: &TileLayer, seed: (i32, i32), tolerance: f32, contig
         return None;
     }
 
-    // Feather: unfilled pixels touching the region get coverage according to
-    // how nearly they matched.
+    if contiguous && reach.gap > 0.0 {
+        bounds = keep_part(&mut mask, w, bounds, seed, reach.gap);
+    }
+    let ring = finish_edge(&mut mask, reference, target, bounds, reach);
+    Some((ring, mask))
+}
+
+/// Give an area its edge: pixels that touch it are covered by how nearly
+/// they matched, and it grows under the lines round it if it is to. Gives
+/// how far it goes then.
+fn finish_edge(mask: &mut [u8], reference: &TileLayer, target: Px, bounds: IRect, reach: &Reach) -> IRect {
+    let (w, h) = (reference.width(), reference.height());
+    let idx = |x: i32, y: i32| (y * w + x) as usize;
+    let tolerance = reach.tolerance.clamp(0.0, 1.0);
+    let mut reader = Reader::new(reference);
     let ring = bounds.expand(1).intersect(reference.bounds());
     let soft = (1.0 - tolerance).max(1e-3);
+    let mut rim = Vec::new();
     for y in ring.y0..ring.y1 {
         for x in ring.x0..ring.x1 {
             if mask[idx(x, y)] != 0 {
                 continue;
             }
-            let touches = (x > 0 && mask[idx(x - 1, y)] == 255)
-                || (x + 1 < w && mask[idx(x + 1, y)] == 255)
-                || (y > 0 && mask[idx(x, y - 1)] == 255)
-                || (y + 1 < h && mask[idx(x, y + 1)] == 255);
-            if !touches {
+            let near = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)];
+            let inside = |&(x, y): &(i32, i32)| x >= 0 && y >= 0 && x < w && y < h && mask[idx(x, y)] == 255;
+            let Some(from) = near.into_iter().find(inside) else { continue };
+            let d = difference(reader.get(x, y), target);
+            // What matches and was left out is another area.
+            if d <= tolerance {
                 continue;
             }
-            let d = difference(reader.get(x, y), target);
             let cover = (1.0 - (d - tolerance) / soft).clamp(0.0, 1.0);
             // Stay below 255 so feathered pixels never count as region.
             mask[idx(x, y)] = (cover * 254.0) as u8;
+            rim.push((x, y, d, from));
         }
     }
-    Some((ring, mask))
+    if reach.grow <= 0.0 {
+        return ring;
+    }
+    // Into the line, as long as it gets no fainter: that is its other side.
+    let out = bounds.expand(reach.grow.ceil() as i32 + 1).intersect(reference.bounds());
+    let mut seen = vec![false; mask.len()];
+    let mut queue: std::collections::VecDeque<_> = rim.into();
+    for (x, y, ..) in &queue {
+        seen[idx(*x, *y)] = true;
+    }
+    while let Some((x, y, d, from)) = queue.pop_front() {
+        let far = (((x - from.0).pow(2) + (y - from.1).pow(2)) as f32).sqrt();
+        let cover = (reach.grow + 1.0 - far).clamp(0.0, 1.0);
+        if cover <= 0.0 {
+            continue;
+        }
+        let m = &mut mask[idx(x, y)];
+        *m = (*m).max((cover * 254.0) as u8);
+        for (x, y) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+            if x < 0 || y < 0 || x >= w || y >= h || mask[idx(x, y)] == 255 || seen[idx(x, y)] {
+                continue;
+            }
+            let next = difference(reader.get(x, y), target);
+            if next > tolerance && next >= d - 0.02 {
+                seen[idx(x, y)] = true;
+                queue.push_back((x, y, next, from));
+            }
+        }
+    }
+    out
+}
+
+/// Take what lies beyond gaps out of an area: what is left is the part round
+/// `seed`. Gives its bounds.
+fn keep_part(mask: &mut [u8], w: i32, bounds: IRect, seed: (i32, i32), gap: f32) -> IRect {
+    let open = crop(mask, w, bounds);
+    let bw = bounds.width() as usize;
+    let parts = parts(&open, bw, gap);
+    let own = parts[(seed.1 - bounds.y0) as usize * bw + (seed.0 - bounds.x0) as usize];
+    let mut kept = IRect::EMPTY;
+    for (i, part) in parts.into_iter().enumerate() {
+        let (x, y) = (bounds.x0 + (i % bw) as i32, bounds.y0 + (i / bw) as i32);
+        if part == own {
+            kept.add(IRect::new(x, y, x + 1, y + 1));
+        } else {
+            mask[(y * w + x) as usize] = 0;
+        }
+    }
+    kept
+}
+
+/// Which pixels of a part of a mask are in it.
+fn crop(mask: &[u8], w: i32, area: IRect) -> Vec<bool> {
+    let row = |y: i32| &mask[(y * w + area.x0) as usize..(y * w + area.x1) as usize];
+    (area.y0..area.y1).flat_map(|y| row(y).iter().map(|m| *m == 255)).collect()
+}
+
+const WALL: u32 = u32::MAX;
+
+/// Tell apart the areas of a picture that are open, as if openings between
+/// them up to `gap` pixels wide were closed: a number for each pixel, the
+/// same throughout an area, and [`WALL`] where it is not open.
+///
+/// Water rises from the places furthest from any line. Where two pools meet
+/// in a narrow place they stay apart, if both are a good deal wider than that
+/// place: else it is not a gap but one of them coming to an end.
+fn parts(open: &[bool], w: usize, gap: f32) -> Vec<u32> {
+    let h = open.len() / w.max(1);
+    // With a line all round, since the image's edge closes gaps too.
+    let (pw, ph) = (w + 2, h + 2);
+    let inside = |i: usize| (i % pw >= 1 && i % pw <= w && i / pw >= 1 && i / pw <= h).then(|| (i / pw - 1) * w + i % pw - 1);
+    let is_open = |i: usize| inside(i).is_some_and(|k| open[k]);
+    let wall = nearest(pw, ph, |i| !is_open(i));
+    let far: Vec<u32> = (0..pw * ph)
+        .map(|i| {
+            let j = wall[i] as usize;
+            ((i % pw).abs_diff(j % pw).pow(2) + (i / pw).abs_diff(j / pw).pow(2)) as u32
+        })
+        .collect();
+    let mut up: Vec<u32> = vec![WALL; pw * ph];
+    let mut peak = far.clone();
+    fn root(up: &mut [u32], mut i: u32) -> u32 {
+        while up[i as usize] != i {
+            up[i as usize] = up[up[i as usize] as usize];
+            i = up[i as usize];
+        }
+        i
+    }
+    let near = |i: usize| [i - 1, i + 1, i - pw, i + pw];
+    let join = |up: &mut [u32], peak: &mut [u32], a: u32, b: u32| {
+        let (a, b) = if peak[a as usize] >= peak[b as usize] { (a, b) } else { (b, a) };
+        up[b as usize] = a;
+    };
+    // Where it is wide, all that touches is one.
+    let most = ((gap.max(0.0) + 1.0) / 2.0).powi(2).floor() as u32;
+    let mut narrow = vec![Vec::new(); most as usize + 1];
+    for i in 0..pw * ph {
+        match far[i] {
+            0 => {}
+            d if d <= most => narrow[d as usize].push(i as u32),
+            _ => {
+                up[i] = i as u32;
+                for n in [i - 1, i - pw] {
+                    if up[n] != WALL {
+                        let (a, b) = (root(&mut up, n as u32), root(&mut up, i as u32));
+                        if a != b {
+                            join(&mut up, &mut peak, a, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (d, places) in narrow.iter().enumerate().rev() {
+        let end = ((d as f32).sqrt() * 1.5 + 1.0).powi(2);
+        for &i in places {
+            up[i as usize] = i;
+            let mut pools: Vec<u32> = near(i as usize).into_iter().filter(|n| up[*n] != WALL).map(|n| n as u32).collect();
+            pools.sort_by_key(|p| std::cmp::Reverse(far[*p as usize]));
+            pools.iter_mut().for_each(|p| *p = root(&mut up, *p));
+            // It belongs where the ground rises to, straight away from the
+            // wall: there is nothing in between, as the wall is no nearer.
+            let (x, y) = ((i as usize % pw) as f32, (i as usize / pw) as f32);
+            let from = wall[i as usize] as usize;
+            let (wx, wy) = ((from % pw) as f32, (from / pw) as f32);
+            let long = (d as f32).sqrt();
+            let higher = [32.0, 16.0, 8.0, 4.0, 2.0, 1.0].into_iter().find_map(|by| {
+                let (px, py) = ((x + (x - wx) / long * by).round(), (y + (y - wy) / long * by).round());
+                if px < 0.0 || py < 0.0 || px >= pw as f32 || py >= ph as f32 {
+                    return None;
+                }
+                let k = py as usize * pw + px as usize;
+                let clear = ((px - wx).powi(2) + (py - wy).powi(2)).sqrt() - (far[k] as f32).sqrt() < 0.5;
+                (clear && far[k] > d as u32 && up[k] != WALL).then_some(k as u32)
+            });
+            let Some(first) = higher.map(|k| root(&mut up, k)).or(pools.first().copied()) else { continue };
+            join(&mut up, &mut peak, first, i);
+            for p in pools {
+                let (a, b) = (root(&mut up, first), root(&mut up, p));
+                if a != b && peak[a as usize].min(peak[b as usize]) as f32 <= end {
+                    join(&mut up, &mut peak, a, b);
+                }
+            }
+        }
+    }
+    (0..w * h)
+        .map(|k| {
+            let i = ((k / w + 1) * pw + k % w + 1) as u32;
+            if up[i as usize] == WALL { WALL } else { root(&mut up, i) }
+        })
+        .collect()
+}
+
+/// Work out which pixels are in areas that lie wholly within a line drawn
+/// round them, as [`fill_mask`] does. The areas are of the colour that the
+/// line runs over most.
+pub fn ringed_mask(reference: &TileLayer, line: &[Vec2], reach: &Reach) -> Option<(IRect, Vec<u8>)> {
+    let (w, all) = (reference.width(), reference.bounds());
+    let ring = Mask::polygon(line, all, false);
+    if ring.rect.is_empty() {
+        return None;
+    }
+    let mut reader = Reader::new(reference);
+    let mut met: HashMap<Px, usize> = HashMap::new();
+    for pair in line.windows(2) {
+        let steps = (pair[1] - pair[0]).length().ceil().max(1.0);
+        for k in 0..steps as usize {
+            let p = pair[0] + (pair[1] - pair[0]) * (k as f32 / steps);
+            if all.contains(p.x.floor() as i32, p.y.floor() as i32) {
+                *met.entry(reader.get(p.x.floor() as i32, p.y.floor() as i32)).or_default() += 1;
+            }
+        }
+    }
+    let target = met.into_iter().max_by_key(|(px, n)| (*n, *px))?.0;
+    let area = ring.rect.expand(1 + reach.gap.ceil() as i32).intersect(all);
+    let bw = area.width() as usize;
+    let places = || (area.y0..area.y1).flat_map(|y| (area.x0..area.x1).map(move |x| (x, y)));
+    let open: Vec<bool> = places().map(|(x, y)| difference(reader.get(x, y), target) <= reach.tolerance).collect();
+    let parts = parts(&open, bw, reach.gap);
+    let out: HashSet<u32> = places().zip(&parts).filter(|((x, y), _)| ring.get(*x, *y) == 0).map(|(_, part)| *part).collect();
+    let mut mask = vec![0u8; w as usize * all.height() as usize];
+    let mut bounds = IRect::EMPTY;
+    for ((x, y), part) in places().zip(&parts) {
+        if *part != WALL && !out.contains(part) {
+            mask[(y * w + x) as usize] = 255;
+            bounds.add(IRect::new(x, y, x + 1, y + 1));
+        }
+    }
+    if bounds.is_empty() {
+        return None;
+    }
+    let edge = finish_edge(&mut mask, reference, target, bounds, reach);
+    Some((edge, mask))
 }
 
 /// Paint `color` over `layer` through a coverage mask from [`fill_mask`].
@@ -181,44 +414,128 @@ pub fn apply_mask(layer: &mut TileLayer, rect: IRect, mask: &[u8], color: Rgba, 
     layer.compact(rect);
 }
 
-/// Fill from a document position on the active layer with a colour given
-/// in sRGB. Returns false if nothing was filled (and no undo step was
-/// recorded).
-pub fn bucket_fill(doc: &mut Document, x: i32, y: i32, color: Rgba, opt: FillOptions) -> bool {
-    let color = doc.state.space.color_from_srgb(color);
-    let merged;
-    let reference = if opt.sample_merged {
-        merged = flatten_to_layer(doc.source());
-        &merged
-    } else {
-        doc.target()
-    };
-    let Some((rect, mut mask)) = fill_mask(reference, (x, y), opt.tolerance, opt.contiguous) else {
-        return false;
-    };
-    // The fill stays inside the selection, fading where its edge is soft.
-    if let Some(sel) = doc.selection() {
+/// A fill under way: of each area that the pointer comes to, as one step.
+pub struct Pour {
+    /// What the areas are found in, as it was before any was filled.
+    reference: TileLayer,
+    /// The picture that is filled, as it was.
+    was: TileLayer,
+    /// The colour of the first area. Others like it can follow.
+    like: Option<Px>,
+    color: Rgba,
+    opt: FillOptions,
+    /// How much of each pixel is covered so far, and where.
+    mask: Vec<u8>,
+    rect: IRect,
+}
+
+impl Pour {
+    /// Get ready to fill with a colour given in sRGB. Nothing is done yet.
+    pub fn new(doc: &Document, color: Rgba, opt: FillOptions) -> Pour {
+        let reference = if opt.sample_merged { flatten_to_layer(doc.source()) } else { doc.target().clone() };
+        Pour {
+            reference,
+            was: doc.target().clone(),
+            like: None,
+            color: doc.state.space.color_from_srgb(color),
+            opt,
+            mask: vec![0; doc.width() as usize * doc.height() as usize],
+            rect: IRect::EMPTY,
+        }
+    }
+
+    /// Something has been filled, and an undo step been begun for it.
+    pub fn some(&self) -> bool {
+        !self.rect.is_empty()
+    }
+
+    /// Fill the area at a place, unless it is not like the first. False if
+    /// there was nothing to fill.
+    pub fn at(&mut self, doc: &mut Document, x: i32, y: i32) -> bool {
+        if !self.reference.bounds().contains(x, y) || self.mask[(y * self.reference.width() + x) as usize] == 255 {
+            return false;
+        }
+        let here = Reader::new(&self.reference).get(x, y);
+        if self.like.is_some_and(|like| difference(here, like) > self.opt.tolerance) {
+            return false;
+        }
+        let found = fill_mask(&self.reference, (x, y), &self.opt.reach());
+        let done = found.is_some_and(|(rect, mask)| self.add(doc, rect, mask));
+        if done && self.like.is_none() {
+            self.like = Some(here);
+        }
+        done
+    }
+
+    /// Fill the areas along the way from one place to another.
+    pub fn along(&mut self, doc: &mut Document, from: Vec2, to: Vec2) {
+        let steps = (to - from).length().ceil().max(1.0);
+        for k in 1..=steps as usize {
+            let p = from + (to - from) * (k as f32 / steps);
+            self.at(doc, p.x.floor() as i32, p.y.floor() as i32);
+        }
+    }
+
+    /// Fill the areas that lie within a line.
+    pub fn within(&mut self, doc: &mut Document, line: &[Vec2]) -> bool {
+        ringed_mask(&self.reference, line, &self.opt.reach()).is_some_and(|(rect, mask)| self.add(doc, rect, mask))
+    }
+
+    /// Cover some more, as far as the selection goes.
+    fn add(&mut self, doc: &mut Document, rect: IRect, mask: Vec<u8>) -> bool {
         let w = doc.width();
-        let mut any = false;
+        let mut changed = IRect::EMPTY;
         for y in rect.y0..rect.y1 {
             for x in rect.x0..rect.x1 {
-                let m = &mut mask[(y * w + x) as usize];
-                if *m != 0 {
-                    *m = ((*m as u32 * sel.get(x, y) as u32 + 127) / 255) as u8;
-                    any |= *m != 0;
+                let i = (y * w + x) as usize;
+                let m = doc.selection().map_or(mask[i], |s| ((mask[i] as u32 * s.get(x, y) as u32 + 127) / 255) as u8);
+                if m > self.mask[i] {
+                    self.mask[i] = m;
+                    changed.add(IRect::new(x, y, x + 1, y + 1));
                 }
             }
         }
-        if !any {
+        if changed.is_empty() {
             return false;
         }
+        if !self.some() {
+            doc.checkpoint("Fill");
+        }
+        self.rect.add(changed);
+        // From how it was, so that what is covered twice is no stronger.
+        let tiles = IRect::new(
+            changed.x0 >> TILE_SHIFT,
+            changed.y0 >> TILE_SHIFT,
+            ((changed.x1 - 1) >> TILE_SHIFT) + 1,
+            ((changed.y1 - 1) >> TILE_SHIFT) + 1,
+        );
+        let whole = IRect::new(tiles.x0 << TILE_SHIFT, tiles.y0 << TILE_SHIFT, tiles.x1 << TILE_SHIFT, tiles.y1 << TILE_SHIFT);
+        let (lock, layer) = (doc.target_lock(), doc.target_mut());
+        for (x, y) in (tiles.y0..tiles.y1).flat_map(|y| (tiles.x0..tiles.x1).map(move |x| (x, y))) {
+            layer.set_tile(x, y, self.was.tile_arc(x, y).cloned());
+        }
+        apply_mask(layer, whole.intersect(self.was.bounds()), &self.mask, self.color, self.opt.opacity, lock);
+        doc.damage(changed);
+        true
     }
-    doc.checkpoint("Fill");
-    let lock = doc.target_lock();
-    apply_mask(doc.target_mut(), rect, &mask, color, opt.opacity, lock);
-    doc.damage(rect);
-    doc.absorb_target();
-    true
+
+    /// That was all. False if it was nothing.
+    pub fn finish(self, doc: &mut Document) -> bool {
+        if self.some() {
+            doc.absorb_target();
+        }
+        self.some()
+    }
+}
+
+/// Fill from a document position on the active layer with a colour given
+/// in sRGB. Returns false if nothing was filled (and no undo step was
+/// recorded).
+#[cfg(test)]
+pub fn bucket_fill(doc: &mut Document, x: i32, y: i32, color: Rgba, opt: FillOptions) -> bool {
+    let mut pour = Pour::new(doc, color, opt);
+    pour.at(doc, x, y);
+    pour.finish(doc)
 }
 
 #[cfg(test)]
@@ -286,7 +603,7 @@ mod tests {
         doc.active_layer_mut().pixels.fill_rect(IRect::new(20, 20, 40, 40), grey);
         // Low tolerance: the patch is a boundary. High tolerance: it is not.
         let strict = FillOptions { tolerance: 0.02, ..Default::default() };
-        let (rect, _) = fill_mask(&flatten_to_layer(doc.source()), (5, 5), strict.tolerance, true).unwrap();
+        let (rect, _) = fill_mask(&flatten_to_layer(doc.source()), (5, 5), &strict.reach()).unwrap();
         assert_eq!(rect, IRect::new(0, 0, 64, 64));
         let mut d1 = Document::new(1, "t", 64, 64, Some(Rgba::WHITE));
         d1.active_layer_mut().pixels.fill_rect(IRect::new(20, 20, 40, 40), grey);
@@ -312,7 +629,7 @@ mod tests {
         layer.fill(Rgba::WHITE.to_px());
         layer.fill_rect(IRect::new(10, 0, 11, 10), Rgba::rgb(0.5, 0.5, 0.5).to_px());
         layer.fill_rect(IRect::new(11, 0, 30, 10), Rgba::BLACK.to_px());
-        let (rect, mask) = fill_mask(&layer, (2, 5), 0.1, true).unwrap();
+        let (rect, mask) = fill_mask(&layer, (2, 5), &Reach { tolerance: 0.1, contiguous: true, ..Reach::default() }).unwrap();
         assert_eq!(rect, IRect::new(0, 0, 11, 10));
         assert_eq!(mask[5 * 30 + 9], 255);
         let fringe = mask[5 * 30 + 10];
@@ -338,5 +655,96 @@ mod tests {
         assert!(!bucket_fill(&mut doc, -3, 10, red(), FillOptions::default()));
         assert!(!bucket_fill(&mut doc, 10, 999, red(), FillOptions::default()));
         assert_eq!(doc.undo_depth(), depth);
+    }
+
+    /// White, with two rooms side by side and an opening of some pixels in
+    /// the wall between them.
+    fn rooms(opening: i32) -> Document {
+        let mut doc = Document::new(1, "t", 120, 60, Some(Rgba::WHITE));
+        let black = f_to_px([0.0, 0.0, 0.0, 1.0]);
+        let (top, bottom) = (30 - opening / 2, 30 - opening / 2 + opening);
+        for r in [[10, 10, 110, 12], [10, 48, 110, 50], [10, 10, 12, 50], [108, 10, 110, 50], [59, 10, 61, top], [59, bottom, 61, 50]] {
+            doc.target_mut().fill_rect(IRect::new(r[0], r[1], r[2], r[3]), black);
+        }
+        doc
+    }
+
+    #[test]
+    fn gaps_are_closed_up_to_their_width() {
+        for (opening, gap, through) in
+            [(6, 0.0, true), (6, 4.0, true), (6, 6.0, false), (6, 20.0, false), (16, 10.0, true), (16, 17.0, false)]
+        {
+            let mut doc = rooms(opening);
+            assert!(bucket_fill(&mut doc, 30, 30, red(), FillOptions { gap, ..Default::default() }));
+            assert_eq!(is_red(&doc, 90, 30), through, "{opening} {gap}");
+            // Into every corner of its own room, and up to the gap.
+            for (x, y) in [(12, 12), (12, 47), (58, 12), (58, 47), (57, 30)] {
+                assert!(is_red(&doc, x, y), "{x} {y}, {opening} {gap}");
+            }
+            assert!(through || !is_red(&doc, 63, 30));
+            assert!(!is_red(&doc, 5, 5));
+        }
+    }
+
+    #[test]
+    fn a_shape_that_narrows_is_filled_to_its_tip() {
+        // A wedge, closing from 40 pixels to none, and then a long strip.
+        let mut doc = Document::new(1, "t", 220, 60, Some(Rgba::BLACK));
+        let white = f_to_px([1.0; 4]);
+        for x in 0..100 {
+            let half = 20 - x / 6;
+            doc.target_mut().fill_rect(IRect::new(x, 30 - half, x + 1, 30 + half), white);
+        }
+        doc.target_mut().fill_rect(IRect::new(100, 28, 210, 31), white);
+        assert!(bucket_fill(&mut doc, 5, 30, red(), FillOptions { gap: 24.0, ..Default::default() }));
+        assert!(is_red(&doc, 97, 30) && is_red(&doc, 205, 29));
+        // And as well from the narrow end.
+        doc.undo();
+        assert!(bucket_fill(&mut doc, 205, 29, red(), FillOptions { gap: 24.0, ..Default::default() }));
+        assert!(is_red(&doc, 5, 30));
+    }
+
+    #[test]
+    fn growing_goes_under_the_line_and_not_beyond() {
+        let mut doc = rooms(0);
+        let opt = FillOptions { grow: 1.0, ..Default::default() };
+        assert!(bucket_fill(&mut doc, 30, 30, red(), opt));
+        assert!(is_red(&doc, 11, 30) && !is_red(&doc, 10, 30) && !is_red(&doc, 9, 30));
+        doc.undo();
+        assert!(bucket_fill(&mut doc, 30, 30, red(), FillOptions { grow: 9.0, ..opt }));
+        assert!(is_red(&doc, 10, 30) && !is_red(&doc, 9, 30) && !is_red(&doc, 61, 30));
+    }
+
+    #[test]
+    fn one_pour_fills_all_that_is_like_the_first() {
+        let mut doc = rooms(0);
+        let mut pour = Pour::new(&doc, red(), FillOptions { opacity: 0.5, grow: 2.0, ..Default::default() });
+        assert!(pour.at(&mut doc, 30, 30) && !pour.at(&mut doc, 31, 30));
+        pour.along(&mut doc, Vec2::new(30.0, 30.0), Vec2::new(90.0, 30.0));
+        assert!(pour.finish(&mut doc));
+        let half = |x: i32| (sample_merged(doc.source(), x, 30)[1] - 0.5).abs() < 0.01;
+        assert!(half(30) && half(90));
+        // The wall was grown under from both sides, but covered once.
+        let wall = sample_merged(doc.source(), 60, 30);
+        assert!((wall[0] - 0.5).abs() < 0.01 && wall[1] < 0.01);
+        assert!(doc.undo() && !doc.undo());
+    }
+
+    #[test]
+    fn what_is_encircled_is_filled() {
+        let mut doc = rooms(4);
+        // Round both rooms, with the outside white inside the line too.
+        let line = [Vec2::new(4.0, 4.0), Vec2::new(116.0, 4.0), Vec2::new(116.0, 56.0), Vec2::new(4.0, 56.0), Vec2::new(4.0, 4.0)];
+        let mut pour = Pour::new(&doc, red(), FillOptions::default());
+        assert!(pour.within(&mut doc, &line) && pour.finish(&mut doc));
+        assert!(is_red(&doc, 30, 30) && is_red(&doc, 90, 30) && !is_red(&doc, 7, 7) && !is_red(&doc, 2, 2));
+        // Round one of them: only if the gap is closed is it within.
+        let line = line.map(|p| Vec2::new(p.x.min(70.0), p.y));
+        for (gap, filled) in [(0.0, false), (8.0, true)] {
+            let mut doc = rooms(4);
+            let mut pour = Pour::new(&doc, red(), FillOptions { gap, ..Default::default() });
+            assert_eq!(pour.within(&mut doc, &line), filled);
+            assert_eq!((is_red(&doc, 30, 30), is_red(&doc, 90, 30)), (filled, false));
+        }
     }
 }

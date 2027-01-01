@@ -10,7 +10,7 @@ use crate::color::{PX_ZERO, Px, Rgba, oklch_to_rgb, rgb_to_oklch};
 use crate::colorspace::ColorSpace;
 use crate::composite::flatten_to_layer;
 use crate::document::{Document, StrokeMode};
-use crate::fill::fill_mask;
+use crate::fill::{Reach, fill_mask};
 use crate::selection::Selection;
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
 use eframe::egui::{Vec2, vec2};
@@ -208,6 +208,8 @@ pub struct PixelOptions {
     pub tolerance: f32,
     pub contiguous: bool,
     pub sample_merged: bool,
+    /// Fill: openings up to this many pixels wide count as closed.
+    pub gap: f32,
     pub shade: ShadeBy,
     /// Lighten rather than darken.
     pub lighten: bool,
@@ -232,6 +234,7 @@ impl Default for PixelOptions {
             tolerance: 0.0,
             contiguous: true,
             sample_merged: false,
+            gap: 0.0,
             shade: ShadeBy::Ramp,
             lighten: true,
             step: 0.06,
@@ -770,7 +773,8 @@ pub fn fill(doc: &mut Document, x: i32, y: i32, ink: &Ink, opt: &PixelOptions) -
     } else {
         doc.target()
     };
-    let Some((rect, mask)) = fill_mask(reference, (x, y), opt.tolerance, opt.contiguous) else { return false };
+    let reach = Reach { tolerance: opt.tolerance, contiguous: opt.contiguous, gap: opt.gap, grow: 0.0 };
+    let Some((rect, mask)) = fill_mask(reference, (x, y), &reach) else { return false };
     let Ink::Paint { front, back, pattern } = ink else { return false };
     let (w, selection) = (doc.width(), doc.selection().cloned());
     doc.begin_stroke(StrokeMode::Paint(BlendMode::Normal), 1.0, "Fill");

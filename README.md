@@ -23,6 +23,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
   selection; move, cut, copy and paste (to and from other programs too).
+- **Filling line art** — gaps in the lines are closed, the colour goes under
+  them, and a drag or a line drawn round fills many areas at once.
 - **Gradients** — linear, radial, conical or mirrored, of any number of
   colours you can edit and keep, or just into the background colour or into
   nothing, mixed perceptually, and shown as you drag.
@@ -108,7 +110,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 520 tests
+cargo test                       # 525 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -432,6 +434,24 @@ never in a file or an export.
 the picture there (with Shift more of them, with Alt ones to leave out), or the
 reds, yellows, greens, cyans, blues, magentas, shadows, middle tones or lights.
 **Reach** says how far it goes, and what is at the limit is half selected.
+
+## Filling
+
+The **Fill** tool (`G`) gives an area the foreground colour. Hold and go on over
+others like it to fill them as well, all as one step; or choose **Encircle** and
+draw round some areas to fill all that are closed within the line.
+
+- **Close gaps** — openings in the lines up to this wide count as closed, and
+  the colour ends in a straight line across them. A shape that only becomes
+  narrow is still filled to its tip.
+- **Grow** — the colour goes this much further, under the lines, and never out
+  on their other side. With the lines on a layer above and **All layers** ticked,
+  nothing pale shows along them.
+- **Tolerance** says how different colours may be and still be one area;
+  without **Contiguous** every pixel alike is filled, wherever it is.
+
+The magic wand finds its areas the same way, and the **Pixel** tab's fill closes
+gaps too.
 
 ## Symmetry
 
@@ -1414,7 +1434,7 @@ src/
   abr.rs           reading Photoshop's
   gimp.rs          reading GIMP's brushes and patterns
   filename.rs      what new images are called: the pattern and the date in it
-  fill.rs          bucket fill
+  fill.rs          the fill tool: areas, gaps in lines, going under them
   layers.rs        picking several rows, and moving, grouping and merging them
   indexed.rs       images that keep to a palette, and its variants
   pixel.rs         painting whole pixels: strokes, patterns, ramps, outlines, reducing colours

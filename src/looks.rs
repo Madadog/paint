@@ -790,7 +790,7 @@ fn finer(shape: &[f32], w: usize, h: usize) -> Vec<f32> {
 
 /// For each pixel, the nearest of those that `is` picks, after Felzenszwalb
 /// and Huttenlocher.
-fn nearest(w: usize, h: usize, is: impl Fn(usize) -> bool) -> Vec<u32> {
+pub fn nearest(w: usize, h: usize, is: impl Fn(usize) -> bool) -> Vec<u32> {
     // First within each column, then along the rows between the columns.
     let mut out = vec![NONE; w * h];
     for i in 0..w * h {

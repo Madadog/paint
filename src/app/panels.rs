@@ -73,6 +73,19 @@ pub(super) fn bar_percent(ui: &mut egui::Ui, label: &str, value: &mut f32) {
     );
 }
 
+/// How wide an opening in a line may be and still count as closed.
+pub(super) fn bar_gap(ui: &mut egui::Ui, gap: &mut f32) {
+    ui.label("Close gaps");
+    ui.add(Slider::new(gap, 0.0..=100.0).logarithmic(true).smallest_positive(1.0).suffix(" px").max_decimals(0))
+        .on_hover_text("Openings in the lines up to this wide count as closed");
+}
+
+fn bar_grow(ui: &mut egui::Ui, grow: &mut f32) {
+    ui.label("Grow");
+    ui.add(Slider::new(grow, 0.0..=50.0).logarithmic(true).smallest_positive(1.0).suffix(" px").max_decimals(0))
+        .on_hover_text("Go this much further, under the lines, but not out on their other side");
+}
+
 pub(super) fn color32(c: Rgba) -> Color32 {
     let [r, g, b] = c.to_rgb8();
     Color32::from_rgb(r, g, b)
@@ -757,6 +770,12 @@ impl App {
                     }
                     if tool == Tool::Wand {
                         bar_percent(ui, "Tolerance", &mut opt.tolerance);
+                        if opt.contiguous {
+                            bar_gap(ui, &mut opt.gap);
+                        }
+                        if !whole {
+                            bar_grow(ui, &mut opt.grow);
+                        }
                         ui.checkbox(&mut opt.contiguous, "Contiguous")
                             .on_hover_text("Select only the connected area, not every similar pixel in the image");
                         ui.checkbox(&mut opt.sample_merged, "All layers")
@@ -765,10 +784,21 @@ impl App {
                 } else {
                     match tool {
                         Tool::Fill => {
-                            bar_percent(ui, "Tolerance", &mut self.tools.fill.tolerance);
-                            bar_percent(ui, "Opacity", &mut self.tools.fill.opacity);
-                            ui.checkbox(&mut self.tools.fill.contiguous, "Contiguous")
-                                .on_hover_text("Fill only the connected area, not every similar pixel in the image");
+                            let fill = &mut self.tools.fill;
+                            ui.selectable_value(&mut fill.encircle, false, "Touch")
+                                .on_hover_text("Fill the area that is clicked, and those like it that the pointer then goes over");
+                            ui.selectable_value(&mut fill.encircle, true, "Encircle")
+                                .on_hover_text("Draw round some areas to fill all that are closed within the line");
+                            bar_percent(ui, "Opacity", &mut fill.opacity);
+                            bar_percent(ui, "Tolerance", &mut fill.tolerance);
+                            if fill.contiguous || fill.encircle {
+                                bar_gap(ui, &mut fill.gap);
+                            }
+                            bar_grow(ui, &mut fill.grow);
+                            if !fill.encircle {
+                                ui.checkbox(&mut fill.contiguous, "Contiguous")
+                                    .on_hover_text("Fill only the connected area, not every similar pixel in the image");
+                            }
                             ui.checkbox(&mut self.tools.fill.sample_merged, "All layers")
                                 .on_hover_text("Find the area's edges in the whole image rather than in the active layer alone");
                         }

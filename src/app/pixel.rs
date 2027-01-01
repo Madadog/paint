@@ -636,6 +636,9 @@ impl App {
             }
             Tool::PixelFill => {
                 super::panels::bar_percent(ui, "Tolerance", &mut opt.tolerance);
+                if opt.contiguous {
+                    super::panels::bar_gap(ui, &mut opt.gap);
+                }
                 ui.checkbox(&mut opt.contiguous, "Contiguous")
                     .on_hover_text("Fill only the connected area, not every similar pixel in the image");
                 ui.checkbox(&mut opt.sample_merged, "All layers")

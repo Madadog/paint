@@ -4,7 +4,7 @@ use crate::brush::{Brush, RawSample, presets};
 use crate::color::Rgba;
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document};
-use crate::fill::{FillOptions, fill_mask};
+use crate::fill::{FillOptions, Reach, fill_mask};
 use crate::gradient::GradientOptions;
 use crate::pixel::{Nib, PixelOptions, Stamp};
 use crate::resample::Filter;
@@ -275,7 +275,7 @@ impl Tool {
             Tool::Brush => "Paint with the current brush. Alt picks a colour; Shift+click draws a straight line from the last point.",
             Tool::Eraser => "Erase with the eraser's own brush. Turning a pen over does this automatically.",
             Tool::Eyedropper => "Click or drag to pick the foreground colour from the image.",
-            Tool::Fill => "Fill the area under the cursor with the foreground colour.",
+            Tool::Fill => "Fill an area with the foreground colour; hold and go over others like it to fill them too.",
             Tool::Gradient => "Drag from where the gradient should start to where it should have run its course. Shift snaps to 15° steps.",
             Tool::Line => "Drag to draw a line with the current brush. Shift snaps to 15° steps.",
             Tool::Rectangle => "Drag to draw a rectangle with the current brush. Shift makes it square.",
@@ -457,11 +457,24 @@ pub struct SelectOptions {
     pub contiguous: bool,
     /// Magic wand: judge by the whole image instead of the active layer.
     pub sample_merged: bool,
+    /// Magic wand: openings up to this wide count as closed.
+    pub gap: f32,
+    /// Magic wand: this much further, under the lines.
+    pub grow: f32,
 }
 
 impl Default for SelectOptions {
     fn default() -> Self {
-        Self { op: SelectOp::Replace, feather: 0.0, antialias: true, tolerance: 0.15, contiguous: true, sample_merged: true }
+        Self {
+            op: SelectOp::Replace,
+            feather: 0.0,
+            antialias: true,
+            tolerance: 0.15,
+            contiguous: true,
+            sample_merged: true,
+            gap: 0.0,
+            grow: 0.0,
+        }
     }
 }
 
@@ -749,7 +762,8 @@ pub fn wand_area(doc: &Document, x: i32, y: i32, opt: &SelectOptions) -> Option<
     } else {
         doc.target()
     };
-    let (rect, cover) = fill_mask(reference, (x, y), opt.tolerance, opt.contiguous)?;
+    let (rect, cover) =
+        fill_mask(reference, (x, y), &Reach { tolerance: opt.tolerance, contiguous: opt.contiguous, gap: opt.gap, grow: opt.grow })?;
     let w = doc.width();
     let mut mask = Mask::new(rect);
     for (row, y) in mask.data.chunks_exact_mut(rect.width() as usize).zip(rect.y0..) {
