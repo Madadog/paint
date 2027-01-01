@@ -1,0 +1,489 @@
+//! Steps done to an image that are kept, to be done again on others.
+
+use crate::blend::BlendMode;
+use crate::color::Rgba;
+use crate::colorspace::{ColorSpace, Standard};
+use crate::composite::flatten_to_layer;
+use crate::document::Document;
+use crate::filters::Effect;
+use crate::io;
+use crate::looks::Style;
+use crate::mend::{self, Near};
+use crate::resample::Filter;
+use crate::selection::Reshape;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Images do not get larger than this by being scaled.
+const MOST: f32 = 30_000.0;
+
+/// What needs no settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Plain {
+    AddLayer,
+    DuplicateLayer,
+    DeleteLayer,
+    MergeDown,
+    Group,
+    Ungroup,
+    Clip,
+    Rasterise,
+    AddMask,
+    DeleteMask,
+    ApplyMask,
+    ToggleMask,
+    SelectMask,
+    Flatten,
+    Clear,
+    FlipAcross,
+    FlipOver,
+    TurnRight,
+    TurnLeft,
+    Trim,
+    Crop,
+    SelectAll,
+    Deselect,
+    InvertSelection,
+    SelectLayer,
+}
+
+impl Plain {
+    pub fn name(self) -> &'static str {
+        match self {
+            Plain::AddLayer => "New layer",
+            Plain::DuplicateLayer => "Duplicate the layer",
+            Plain::DeleteLayer => "Delete the layer",
+            Plain::MergeDown => "Merge the layer down",
+            Plain::Group => "Group the layer",
+            Plain::Ungroup => "Ungroup",
+            Plain::Clip => "Clip the layer to the one below, or no longer",
+            Plain::Rasterise => "Rasterise the layer",
+            Plain::AddMask => "Add a mask",
+            Plain::DeleteMask => "Delete the mask",
+            Plain::ApplyMask => "Apply the mask",
+            Plain::ToggleMask => "Mask on or off",
+            Plain::SelectMask => "Select what the mask shows",
+            Plain::Flatten => "Flatten the image",
+            Plain::Clear => "Clear",
+            Plain::FlipAcross => "Flip horizontally",
+            Plain::FlipOver => "Flip vertically",
+            Plain::TurnRight => "Turn 90° clockwise",
+            Plain::TurnLeft => "Turn 90° anticlockwise",
+            Plain::Trim => "Trim to the contents",
+            Plain::Crop => "Crop to the selection",
+            Plain::SelectAll => "Select all",
+            Plain::Deselect => "Deselect",
+            Plain::InvertSelection => "Invert the selection",
+            Plain::SelectLayer => "Select the layer's contents",
+        }
+    }
+}
+
+/// What size an image is brought to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Size {
+    Percent(f32),
+    /// The longer side, the width or the height in pixels, and the other in
+    /// proportion.
+    Longest(i32),
+    Width(i32),
+    Height(i32),
+    Exactly(i32, i32),
+}
+
+impl Size {
+    pub fn of(self, (w, h): (i32, i32)) -> (i32, i32) {
+        let (fw, fh) = (w as f32, h as f32);
+        let by = match self {
+            Size::Percent(p) => p / 100.0,
+            Size::Longest(n) => n as f32 / fw.max(fh),
+            Size::Width(n) => n as f32 / fw,
+            Size::Height(n) => n as f32 / fh,
+            Size::Exactly(w, h) => return (w.clamp(1, MOST as i32), h.clamp(1, MOST as i32)),
+        };
+        let side = |v: f32| (v * by).round().clamp(1.0, MOST) as i32;
+        (side(fw), side(fh))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Step {
+    Plain(Plain),
+    Effect(Effect),
+    /// A new adjustment layer.
+    Adjust(Effect),
+    /// Other settings for the one there is.
+    SetAdjust(Effect),
+    /// Fill with a colour, in sRGB.
+    Fill([f32; 4]),
+    Opacity(f32),
+    Blend(BlendMode),
+    Style(Arc<Style>),
+    /// Go to another layer, so many rows further up.
+    Pick(i32),
+    MoveLayer(i32),
+    Scale {
+        to: Size,
+        by: Filter,
+    },
+    /// Add to the canvas, or take away, at the left, top, right and bottom.
+    Margins([i32; 4]),
+    Reshape(Reshape),
+    Mend {
+        near: Near,
+        all: bool,
+        fresh: bool,
+    },
+    Convert(Standard),
+    Deep(bool),
+}
+
+impl Step {
+    pub fn name(&self) -> String {
+        match self {
+            Step::Plain(p) => p.name().to_owned(),
+            Step::Effect(e) => e.name().to_owned(),
+            Step::Adjust(e) => format!("New adjustment layer: {}", e.name()),
+            Step::SetAdjust(e) => format!("Set the adjustment layer: {}", e.name()),
+            Step::Fill([r, g, b, _]) => format!("Fill with {}", Rgba::rgb(*r, *g, *b).hex()),
+            Step::Opacity(v) => format!("Layer opacity {:.0}%", v * 100.0),
+            Step::Blend(m) => format!("Layer mode {}", m.name()),
+            Step::Style(s) if s.looks.is_empty() => "No layer effects".to_owned(),
+            Step::Style(s) => format!("Layer effects: {}", s.looks.iter().map(|l| l.kind.name()).collect::<Vec<_>>().join(", ")),
+            Step::Pick(n) | Step::MoveLayer(n) => {
+                let what = if matches!(self, Step::Pick(_)) { "Go" } else { "Move the layer" };
+                format!("{what} {} {}", n.abs(), if *n > 0 { "up" } else { "down" })
+            }
+            Step::Scale { to, .. } => match to {
+                Size::Percent(p) => format!("Scale to {p:.0}%"),
+                Size::Longest(n) => format!("Scale the longer side to {n} px"),
+                Size::Width(n) => format!("Scale to a width of {n} px"),
+                Size::Height(n) => format!("Scale to a height of {n} px"),
+                Size::Exactly(w, h) => format!("Scale to {w} × {h} px"),
+            },
+            Step::Margins(_) => "Change the canvas".to_owned(),
+            Step::Reshape(r) => match r {
+                Reshape::Grow(n) => format!("Grow the selection by {n} px"),
+                Reshape::Shrink { by, .. } => format!("Shrink the selection by {by} px"),
+                Reshape::Feather(v) => format!("Feather the selection by {v:.1} px"),
+                Reshape::Border(n) => format!("Border the selection, {n} px wide"),
+            },
+            Step::Mend { .. } => "Fill from what is around it".to_owned(),
+            Step::Convert(s) => format!("Convert to {}", s.name()),
+            Step::Deep(deep) => format!("Files with {} bits per channel", if *deep { 16 } else { 8 }),
+        }
+    }
+
+    /// Whether it only sets what the same step just before it set.
+    pub fn replaces(&self, before: &Step) -> bool {
+        use Step::*;
+        matches!(
+            (self, before),
+            (Opacity(_), Opacity(_))
+                | (Blend(_), Blend(_))
+                | (Style(_), Style(_))
+                | (Pick(_), Pick(_))
+                | (SetAdjust(_), SetAdjust(_) | Adjust(_))
+        )
+    }
+
+    /// Put it in the place of the one before it, that it
+    /// [replaces](Self::replaces).
+    pub fn onto(self, before: &mut Step) {
+        *before = match (self, &before) {
+            (Step::SetAdjust(e), Step::Adjust(_)) => Step::Adjust(e),
+            (Step::Pick(a), Step::Pick(b)) => Step::Pick(a + *b),
+            (step, _) => step,
+        };
+    }
+
+    /// Do it to an image, or say why that cannot be.
+    pub fn play(&self, doc: &mut Document) -> Result<(), &'static str> {
+        const NO_PAINT: &str = "the layer has no paint of its own";
+        const NO_MASK: &str = "the layer has no mask";
+        const NONE: &str = "nothing is selected";
+        doc.paint_selection(false);
+        let could = |done: bool, why: &'static str| if done { Ok(()) } else { Err(why) };
+        let paints = matches!(self, Step::Effect(_) | Step::Fill(_) | Step::Plain(Plain::Clear));
+        if paints && !doc.paintable() {
+            return Err(NO_PAINT);
+        }
+        match self {
+            Step::Plain(plain) => {
+                match plain {
+                    Plain::AddLayer => doc.add_layer(),
+                    Plain::DuplicateLayer => doc.duplicate_layer(),
+                    Plain::DeleteLayer => doc.delete_layer(),
+                    Plain::MergeDown => doc.merge_down(),
+                    Plain::Group => return could(doc.group_layer(), "groups cannot go any deeper"),
+                    Plain::Ungroup => return could(doc.ungroup(), "the layer is not in a group"),
+                    Plain::Clip => return could(doc.toggle_clip(), "there is no layer below to clip it to"),
+                    Plain::Rasterise => return could(doc.rasterise_layer(), "there are no shapes on the layer"),
+                    Plain::AddMask => return could(doc.add_mask(), "the layer has a mask already"),
+                    Plain::DeleteMask => return could(doc.delete_mask(), NO_MASK),
+                    Plain::ApplyMask => return could(doc.apply_mask(), NO_MASK),
+                    Plain::ToggleMask => return could(doc.toggle_mask(), NO_MASK),
+                    Plain::SelectMask => return could(doc.select_mask(), NO_MASK),
+                    Plain::Flatten => doc.flatten(),
+                    Plain::Clear => doc.clear_layer(),
+                    Plain::FlipAcross => doc.flip_horizontal(),
+                    Plain::FlipOver => doc.flip_vertical(),
+                    Plain::TurnRight => doc.rotate_quarter(true),
+                    Plain::TurnLeft => doc.rotate_quarter(false),
+                    // That there is nothing to trim is no trouble.
+                    Plain::Trim => drop(doc.trim_to_content()),
+                    Plain::Crop => return could(doc.crop_to_selection(), NONE),
+                    Plain::SelectAll => doc.select_all(),
+                    Plain::Deselect => drop(doc.deselect()),
+                    Plain::InvertSelection => doc.invert_selection(),
+                    Plain::SelectLayer => return could(doc.select_layer_content(), "the layer is empty"),
+                }
+                Ok(())
+            }
+            Step::Effect(effect) => {
+                doc.apply_effect(effect);
+                Ok(())
+            }
+            Step::Adjust(effect) => {
+                doc.add_adjustment(effect.clone());
+                Ok(())
+            }
+            Step::SetAdjust(effect) => {
+                if doc.active_layer().adjust.is_none() {
+                    return Err("the layer is no adjustment");
+                }
+                doc.set_adjustment(effect.clone());
+                Ok(())
+            }
+            Step::Fill([r, g, b, a]) => {
+                doc.fill_layer(Rgba { r: *r, g: *g, b: *b, a: *a });
+                Ok(())
+            }
+            Step::Opacity(opacity) => {
+                doc.checkpoint("Layer opacity");
+                doc.active_layer_mut().opacity = opacity.clamp(0.0, 1.0);
+                doc.damage_all();
+                Ok(())
+            }
+            Step::Blend(mode) => {
+                doc.checkpoint("Blend mode");
+                doc.active_layer_mut().blend = *mode;
+                doc.damage_all();
+                Ok(())
+            }
+            Step::Style(style) => {
+                if doc.active_layer().adjust.is_some() {
+                    return Err(NO_PAINT);
+                }
+                doc.set_style((**style).clone());
+                Ok(())
+            }
+            Step::Pick(by) => {
+                let to = doc.state.active as i64 + i64::from(*by);
+                if to < 0 || to >= doc.state.layers.len() as i64 {
+                    return Err("there is no layer there");
+                }
+                doc.pick(to as usize);
+                Ok(())
+            }
+            Step::MoveLayer(by) => {
+                doc.move_layer(*by);
+                Ok(())
+            }
+            Step::Scale { to, by } => {
+                let (w, h) = to.of((doc.width(), doc.height()));
+                doc.scale_image(w, h, *by);
+                Ok(())
+            }
+            Step::Margins([left, top, right, bottom]) => {
+                let (w, h) = (doc.width() + left + right, doc.height() + top + bottom);
+                if w < 1 || h < 1 {
+                    return Err("nothing would be left of the canvas");
+                }
+                doc.resize_canvas(w, h, *left, *top);
+                Ok(())
+            }
+            Step::Reshape(change) => could(doc.selection().is_some() && doc.reshape_selection(*change), NONE),
+            Step::Mend { near, all, fresh } => {
+                let Some(sel) = doc.selection().cloned() else { return Err(NONE) };
+                let from = if *all { Some(flatten_to_layer(doc.source())) } else { doc.effect_source(doc.active_target()) };
+                let patch = from.and_then(|from| mend::patch(&from, &sel, *near, &|_| true));
+                let patch = patch.ok_or("there is too little round the selection to copy from")?;
+                could(doc.lay_patch(&patch, *fresh) || doc.paintable(), NO_PAINT)
+            }
+            Step::Convert(space) => {
+                doc.convert_space(ColorSpace::standard(*space));
+                Ok(())
+            }
+            Step::Deep(deep) => {
+                doc.set_deep(*deep);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A step, and whether it is done.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub on: bool,
+    pub step: Step,
+}
+
+/// Steps to be done one after the other.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Routine {
+    pub name: String,
+    #[serde(deserialize_with = "those_known")]
+    pub steps: Vec<Entry>,
+}
+
+/// The steps that can be read: a file may be from a later version.
+fn those_known<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Entry>, D::Error> {
+    let all = Vec::<serde_json::Value>::deserialize(from)?;
+    Ok(all.into_iter().filter_map(|v| serde_json::from_value(v).map_err(|e| log::warn!("leaving out a step: {e}")).ok()).collect())
+}
+
+impl Routine {
+    /// Do the steps to an image, as one that can be undone. Says what could
+    /// not be done.
+    pub fn play(&self, doc: &mut Document) -> Vec<String> {
+        let mut notes = Vec::new();
+        doc.as_one_step(&self.name, |doc| {
+            for (i, entry) in self.steps.iter().enumerate().filter(|(_, e)| e.on) {
+                if let Err(why) = entry.step.play(doc) {
+                    notes.push(format!("Step {}, “{}”: {why}", i + 1, entry.step.name()));
+                }
+            }
+        });
+        notes
+    }
+}
+
+/// Where files go that steps are done to, and as what.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    /// Nothing for the folder that each is in.
+    pub folder: Option<PathBuf>,
+    /// Put at the end of each name.
+    pub ending: String,
+    /// The extension, or nothing to keep that of each file.
+    pub format: Option<&'static str>,
+}
+
+/// The formats there are to choose from.
+pub const FORMATS: [&str; 6] = ["png", "jpg", "webp", "tiff", "ora", "psd"];
+
+impl Output {
+    /// Where a file is to go: never over one that is there.
+    fn path(&self, of: &Path) -> PathBuf {
+        let folder = self.folder.as_deref().or(of.parent()).unwrap_or(Path::new("."));
+        let stem = of.file_stem().unwrap_or_default().to_string_lossy();
+        let own = of.extension().and_then(|e| e.to_str()).filter(|_| io::is_supported(of) && !io::only_read(of));
+        let extension = self.format.or(own).unwrap_or("png");
+        (1..)
+            .map(|n| if n == 1 { String::new() } else { format!("-{n}") })
+            .map(|n| folder.join(format!("{stem}{}{n}.{extension}", self.ending)))
+            .find(|path| !path.exists())
+            .unwrap_or_default()
+    }
+
+    /// Do the steps to a file and write what comes of it to another.
+    /// Returns where that is, and what there is to say about it.
+    pub fn run(&self, routine: &Routine, file: &Path) -> Result<(PathBuf, Vec<String>), String> {
+        let mut doc = io::load(file, 0)?;
+        let notes = routine.play(&mut doc);
+        if let Some(folder) = &self.folder {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
+        let path = self.path(file);
+        io::save(&doc, &path)?;
+        Ok((path, notes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filters::EffectKind;
+
+    fn entry(step: Step) -> Entry {
+        Entry { on: true, step }
+    }
+
+    fn sample() -> Routine {
+        let looks = vec![crate::looks::Look::new(crate::looks::LookKind::Glow)];
+        let steps = vec![
+            entry(Step::Plain(Plain::DuplicateLayer)),
+            entry(Step::Effect(Effect::Blur { radius: 2.0 })),
+            entry(Step::Blend(BlendMode::Screen)),
+            entry(Step::Opacity(0.5)),
+            entry(Step::Style(Arc::new(Style { looks, ..Default::default() }))),
+            Entry { on: false, step: Step::Plain(Plain::Clear) },
+            entry(Step::Adjust(EffectKind::Curves.start())),
+            entry(Step::Scale { to: Size::Longest(50), by: Filter::Cubic }),
+            entry(Step::Reshape(Reshape::Grow(3))),
+            entry(Step::Plain(Plain::Flatten)),
+        ];
+        Routine { name: "Glow".to_owned(), steps }
+    }
+
+    #[test]
+    fn steps_are_one_to_undo_and_say_what_they_could_not() {
+        let mut doc = Document::new(0, "x", 100, 60, Some(Rgba::WHITE));
+        doc.add_layer();
+        doc.undo_limit = 4;
+        let rows = doc.state.layers.len();
+        let before = (doc.undo_depth(), doc.version());
+        let notes = sample().play(&mut doc);
+        assert_eq!(notes, ["Step 9, “Grow the selection by 3 px”: nothing is selected"]);
+        assert_eq!((doc.width(), doc.height(), doc.state.layers.len()), (50, 30, 1));
+        assert_eq!((doc.undo_depth(), doc.undo_label()), (before.0 + 1, Some("Glow")));
+        doc.undo();
+        assert_eq!((doc.width(), doc.height(), doc.state.layers.len()), (100, 60, rows));
+        assert_eq!((doc.undo_depth(), doc.version()), before);
+        doc.redo();
+        assert_eq!(doc.width(), 50);
+    }
+
+    #[test]
+    fn they_are_kept_and_those_unknown_left_out() {
+        let all = sample();
+        let text = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<Routine>(&text).unwrap(), all);
+        let strange = text.replacen("\"Flatten\"", "\"Levitate\"", 1);
+        let read: Routine = serde_json::from_str(&strange).unwrap();
+        assert_eq!(read.steps.len(), all.steps.len() - 1);
+    }
+
+    #[test]
+    fn files_go_beside_and_never_over_others() {
+        let folder = std::env::temp_dir().join(format!("specks-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.png");
+        io::save(&Document::new(0, "a", 100, 60, Some(Rgba::WHITE)), &file).unwrap();
+        let out = Output { folder: None, ending: String::new(), format: None };
+        let half = Routine { name: "Half".into(), steps: vec![entry(Step::Scale { to: Size::Percent(50.0), by: Filter::Linear })] };
+        assert_eq!(out.run(&half, &file).unwrap(), (folder.join("a-2.png"), vec![]));
+        assert_eq!(io::load(&folder.join("a-2.png"), 0).unwrap().width(), 50);
+        assert_eq!(io::load(&file, 0).unwrap().width(), 100);
+        let out = Output { folder: Some(folder.join("b")), ending: "-s".into(), format: Some("jpg") };
+        assert_eq!(out.run(&half, &file).unwrap().0, folder.join("b/a-s.jpg"));
+        assert!(out.run(&half, &folder.join("none.png")).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn sizes_keep_their_proportions() {
+        for (to, size) in [
+            (Size::Percent(50.0), (300, 200)),
+            (Size::Longest(60), (60, 40)),
+            (Size::Height(100), (150, 100)),
+            (Size::Exactly(7, 9), (7, 9)),
+        ] {
+            assert_eq!(to.of((600, 400)), size);
+        }
+    }
+}

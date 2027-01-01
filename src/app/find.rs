@@ -20,6 +20,7 @@ enum What {
     Adjust(EffectKind),
     Brush(usize, usize),
     File(PathBuf),
+    Play(usize),
 }
 
 struct Found {
@@ -85,6 +86,7 @@ fn also(what: &What) -> &'static str {
             Action::SwapColors => "foreground background",
             Action::DefaultColors => "black white reset",
             Action::Trim => "crop",
+            Action::Steps | Action::StepsRecord | Action::StepsPlay => "actions macro batch",
             Action::Mend => "content aware fill heal remove patch inpaint",
             Action::Shortcuts => "hotkeys keys",
             Action::ToggleSymmetry => "mirror kaleidoscope",
@@ -123,7 +125,11 @@ fn rank(typed: &str, name: &str, others: &str) -> Option<u32> {
     let (name, others) = (plain(name), plain(others));
     let mut all = 0;
     for word in typed.split_whitespace() {
-        let starts = |text: &str| text.split(|c: char| !c.is_alphanumeric()).position(|w| w.starts_with(word)).map(|i| i.min(9) as u32);
+        // A whole word is better than the beginning of one.
+        let starts = |text: &str| {
+            let words = text.split(|c: char| !c.is_alphanumeric()).enumerate().filter(|(_, w)| w.starts_with(word));
+            words.map(|(i, w)| 2 * i.min(9) as u32 + u32::from(w != word)).min()
+        };
         all += if let Some(i) = starts(&name) {
             i
         } else if name.contains(word) {
@@ -166,6 +172,11 @@ impl App {
         for (si, set) in self.ui.library.sets.iter().enumerate() {
             for (bi, brush) in set.brushes.iter().enumerate() {
                 out.push(Found { what: What::Brush(si, bi), name: brush.name.clone(), group: format!("Brush: {}", set.name) });
+            }
+        }
+        if has_doc {
+            for (i, r) in self.routines.iter().enumerate() {
+                out.push(Found { what: What::Play(i), name: r.name.clone(), group: "Recorded steps".to_owned() });
             }
         }
         for path in &self.recent_files {
@@ -276,6 +287,7 @@ impl App {
             What::Do(action) => self.act(action),
             What::Adjust(kind) => self.cmds.push(Cmd::LayerAdjust(kind)),
             What::Brush(si, bi) => self.brush_ask(Ask::Use(si, bi)),
+            What::Play(i) => self.cmds.push(Cmd::PlaySteps(i)),
             What::File(path) => self.cmds.push(Cmd::OpenPaths(vec![path])),
         }
     }
@@ -306,6 +318,7 @@ mod tests {
             ("quick mask", "Paint the selection"),
             ("lvls", "Levels"),
             ("crop", "Crop"),
+            ("record steps", "Record steps, or stop"),
             ("unsharp", "Sharpen"),
         ] {
             assert_eq!(first(typed), name, "{typed}");

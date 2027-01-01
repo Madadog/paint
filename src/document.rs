@@ -759,6 +759,28 @@ impl Document {
         }
     }
 
+    /// Do several things as one step that can be undone.
+    pub fn as_one_step(&mut self, label: &str, work: impl FnOnce(&mut Document)) {
+        let depth = self.undo.len();
+        let limit = std::mem::replace(&mut self.undo_limit, usize::MAX);
+        work(self);
+        self.undo_limit = limit;
+        self.coalesce = None;
+        if self.undo.len() > depth {
+            self.undo.truncate(depth + 1);
+            self.undo[depth].label = label.to_owned();
+            if self.undo.len() > limit.max(1) {
+                self.undo.remove(0);
+                self.forgotten += 1;
+            }
+        }
+    }
+
+    /// How many steps were ever taken that have not been undone.
+    pub fn steps_taken(&self) -> usize {
+        self.forgotten + self.undo.len()
+    }
+
     /// Drop the most recent checkpoint without restoring it (the edit it
     /// guarded turned out to change nothing). What could be redone before
     /// it was taken can be redone again.

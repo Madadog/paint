@@ -48,6 +48,8 @@ pub struct Settings {
     pub window: WindowSettings,
     /// Most recent first.
     pub recent_files: Vec<PathBuf>,
+    /// Steps recorded to be done again.
+    pub steps: Vec<crate::routine::Routine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -427,6 +429,7 @@ impl Settings {
         take(&mut file, "window", &mut out.window);
         out.window = out.window.sane();
         take(&mut file, "recent_files", &mut out.recent_files);
+        take(&mut file, "steps", &mut out.steps);
         out.recent_files.truncate(RECENT_FILES);
         for brush in out.brush.iter_mut().chain(out.eraser.iter_mut()).chain(out.brushes.iter_mut()) {
             brush.clamp_size();

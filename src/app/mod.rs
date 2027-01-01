@@ -18,6 +18,7 @@ mod reference;
 mod rulers;
 mod saving;
 mod sound;
+mod steps;
 mod text;
 mod tiles;
 mod timelapse;
@@ -159,6 +160,8 @@ pub enum Cmd {
     LayerClear,
     LayerFill,
     Mend,
+    /// Do recorded steps.
+    PlaySteps(usize),
     Flatten,
     FlipH,
     FlipV,
@@ -231,6 +234,8 @@ enum FileResult {
     /// An ICC profile picked for the colour space dialog.
     Profile(PathBuf),
     ImportPalette(PathBuf),
+    StepFiles(Vec<PathBuf>),
+    StepFolder(PathBuf),
     BrushTip(PathBuf),
     BrushPaper(PathBuf),
     Pattern(PathBuf),
@@ -446,6 +451,9 @@ pub struct App {
     saved_at: f64,
     /// Most recent first.
     recent_files: Vec<PathBuf>,
+    /// Steps that were recorded, and those being recorded now.
+    routines: Vec<crate::routine::Routine>,
+    recording: Option<steps::Recorder>,
     /// The rulers tool.
     ruler: rulers::RulerTool,
     crop: crop::CropTool,
@@ -624,6 +632,8 @@ impl App {
             saved: Settings::default(),
             saved_at: 0.0,
             recent_files: Vec::new(),
+            routines: Vec::new(),
+            recording: None,
             frame: 0,
             ruler: rulers::RulerTool::default(),
             crop: crop::CropTool::default(),
@@ -826,6 +836,7 @@ impl App {
                 ..self.window.clone()
             },
             recent_files: self.recent_files.clone(),
+            steps: self.routines.clone(),
         }
     }
 
@@ -904,6 +915,7 @@ impl App {
         self.ui.timeline = s.window.timeline;
         self.ui.timeline_height = s.window.timeline_height;
         self.recent_files = s.recent_files.clone();
+        self.routines = s.steps.clone();
     }
 
     /// Write the settings file if anything in it has changed: at most once
@@ -1163,6 +1175,8 @@ impl App {
                 }
             }
             FileResult::ImportPalette(path) => self.import_palette(&path),
+            FileResult::StepFiles(paths) => self.add_step_files(paths),
+            FileResult::StepFolder(path) => self.set_step_folder(path),
             FileResult::BrushTip(path) => self.tip_from_file(&path),
             FileResult::BrushPaper(path) => self.paper_from_file(&path),
             FileResult::Pattern(path) => self.pattern_from_file(&path),
@@ -1305,6 +1319,10 @@ impl App {
                 PathPurpose::ImportBrushes => {
                     pollster::block_on(dialog.pick_files()).map(|f| FileResult::Brushes(f.into_iter().map(one).collect()))
                 }
+                PathPurpose::StepFiles => {
+                    pollster::block_on(dialog.pick_files()).map(|f| FileResult::StepFiles(f.into_iter().map(one).collect()))
+                }
+                PathPurpose::StepFolder => pollster::block_on(dialog.pick_folder()).map(|f| FileResult::StepFolder(one(f))),
                 PathPurpose::Pattern => pollster::block_on(dialog.pick_file()).map(|f| FileResult::Pattern(one(f))),
                 PathPurpose::BrushPaper => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushPaper(one(f))),
                 PathPurpose::BrushTip => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushTip(one(f))),
@@ -1561,8 +1579,11 @@ impl App {
         }
         // Commands may queue further commands; those run next frame.
         for cmd in std::mem::take(&mut self.cmds) {
-            self.run(ctx, cmd);
+            let before = self.recorded_depth();
+            self.run(ctx, cmd.clone());
+            self.record_command(&cmd, before);
         }
+        self.watch_recording();
     }
 
     fn with_view(&mut self, f: impl FnOnce(&mut View, Rect, Vec2, f32), ctx: &egui::Context) {
@@ -1648,6 +1669,7 @@ impl App {
             | Cmd::ReduceDialog { .. }
             | Cmd::ReshapeDialog(_)
             | Cmd::Mend
+            | Cmd::PlaySteps(_)
             | Cmd::ColoursDialog => true,
             _ => false,
         };
@@ -1956,6 +1978,7 @@ impl App {
             },
             Cmd::EffectDialog(kind) => self.open_effect(kind),
             Cmd::Mend => self.open_mend(),
+            Cmd::PlaySteps(which) => self.play_steps(Some(which)),
             Cmd::RepeatEffect => match self.last_effect.clone() {
                 Some(effect) => self.run_effect(effect),
                 None => self.notify("No filter has been used yet"),
@@ -2065,8 +2088,9 @@ impl App {
             return;
         }
         let Some(doc) = self.active_doc_mut() else { return };
-        let selected = doc.selection().is_some();
+        let (id, selected) = (doc.id, doc.selection().is_some());
         if doc.apply_effect(&effect) {
+            self.record(id, crate::routine::Step::Effect(effect.clone()));
             self.last_effect = Some(effect);
         } else {
             self.notify(if selected { "There is nothing on the layer where it is selected" } else { "The layer is empty" });
@@ -2334,6 +2358,12 @@ impl App {
             Action::Clear => Cmd::LayerClear,
             Action::Fill => Cmd::LayerFill,
             Action::Mend => Cmd::Mend,
+            Action::Steps => {
+                self.dialogs.steps.open = true;
+                return;
+            }
+            Action::StepsRecord => return self.toggle_recording(),
+            Action::StepsPlay => return self.play_steps(None),
             Action::SwapColors => Cmd::SwapColors,
             Action::DefaultColors => Cmd::DefaultColors,
             Action::CanvasSize => Cmd::CanvasSizeDialog,

@@ -57,6 +57,7 @@ mod range;
 mod recovery;
 mod relief;
 mod resample;
+mod routine;
 mod rulers;
 mod selection;
 mod settings;

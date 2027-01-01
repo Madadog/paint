@@ -430,7 +430,7 @@ fn halved(p: &Plane) -> Plane {
 }
 
 /// How far from the hole may be copied from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Near {
     Close,
     #[default]

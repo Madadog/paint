@@ -18,6 +18,7 @@ use crate::mixing::{Balance, Inks, Mixer};
 use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
+use crate::routine::{Size, Step};
 use crate::selection::Reshape;
 use crate::settings::ScreenSettings;
 use crate::tablet::PenButtonAction;
@@ -762,6 +763,9 @@ pub enum PathPurpose {
     Save(DocId),
     ImportPalette,
     ExportPalette,
+    /// Files to do recorded steps to, and the folder for what comes of it.
+    StepFiles,
+    StepFolder,
     Export(DocId, ExportKind),
     /// A sheet to cut tiles from.
     ImportTiles(DocId),
@@ -788,6 +792,8 @@ impl PathPurpose {
             PathPurpose::Open => "Open Image",
             PathPurpose::Save(_) => "Save Image As",
             PathPurpose::ImportPalette => "Import Palette",
+            PathPurpose::StepFiles => "Files to Do the Steps To",
+            PathPurpose::StepFolder => "Folder for the New Files",
             PathPurpose::ExportPalette => "Export Palette",
             PathPurpose::Export(_, ExportKind::Frames(_)) => "Export Animation",
             PathPurpose::Export(_, ExportKind::Tileset(_)) => "Export Tileset",
@@ -895,6 +901,7 @@ pub struct Dialogs {
     pub reshape_amounts: ReshapeAmounts,
     pub mend: Option<super::mend::MendDialog>,
     pub mend_choice: super::mend::Choice,
+    pub steps: super::steps::StepsWindow,
     pub names: Option<NamesDialog>,
     pub timelapse: super::timelapse::TimelapseWindow,
     pub recover: Option<super::saving::RecoverDialog>,
@@ -1072,6 +1079,7 @@ impl App {
         self.gradients_window(ctx);
         self.effects_window(ctx);
         self.timelapse_window(ctx);
+        self.steps_window(ctx);
         self.about_window(ctx);
         self.find_window(ctx);
         self.paint_pen_cursor(ctx);
@@ -1201,6 +1209,7 @@ impl App {
                 {
                     self.docs[di].doc.resize_canvas(w, h, dx, dy);
                     let id = d.doc;
+                    self.record(id, Step::Margins([dx, dy, w - d.old.0 - dx, h - d.old.1 - dy]));
                     self.tools.clone_source = self.tools.clone_source.filter(|(doc, _)| *doc != id);
                     self.last_stroke_end = self.last_stroke_end.filter(|(doc, _)| *doc != id);
                     for v in self.views.iter_mut().filter(|v| v.doc == id) {
@@ -1277,9 +1286,15 @@ impl App {
             Some(true) => {
                 let (w, h) = (d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE));
                 if let Some(di) = self.doc_index(d.doc)
+                    && let was = (self.docs[di].doc.width(), self.docs[di].doc.height())
                     && self.docs[di].doc.scale_image(w, h, filter)
                 {
                     let id = d.doc;
+                    // In proportion, for images of other sizes; what was
+                    // meant can be set there.
+                    let part = Size::Percent(w as f32 * 100.0 / was.0 as f32);
+                    let to = if part.of(was) == (w, h) { part } else { Size::Exactly(w, h) };
+                    self.record(id, Step::Scale { to, by: filter });
                     self.tools.clone_source = self.tools.clone_source.filter(|(doc, _)| *doc != id);
                     self.last_stroke_end = self.last_stroke_end.filter(|(doc, _)| *doc != id);
                     for v in self.views.iter_mut().filter(|v| v.doc == id) {
@@ -1343,7 +1358,9 @@ impl App {
                 };
                 // Undo goes back to the picture as it was before any of this.
                 show(doc, d.original);
-                if !doc.replace_pixels_of(target, d.effect.name(), pixels) {
+                if doc.replace_pixels_of(target, d.effect.name(), pixels) {
+                    self.record(d.doc, Step::Effect(d.effect.clone()));
+                } else {
                     self.notify("That changed nothing");
                 }
                 self.effects.insert(d.effect.kind(), d.effect.clone());
@@ -1415,8 +1432,12 @@ impl App {
                 };
                 if let Some(di) = self.doc_index(d.doc) {
                     let doc = &mut self.docs[di].doc;
-                    if doc.reshape_selection(change) && doc.selection().is_none() {
+                    let done = doc.reshape_selection(change);
+                    if done && doc.selection().is_none() {
                         self.notify("Nothing is left selected");
+                    }
+                    if done {
+                        self.record(d.doc, Step::Reshape(change));
                     }
                 }
             }
@@ -1576,6 +1597,9 @@ impl App {
                 let doc = &mut self.docs[di].doc;
                 let changed = if d.convert { doc.convert_space(target.clone()) } else { doc.assign_space(target.clone()) };
                 if changed {
+                    if let (true, Some(space)) = (d.convert, target.known()) {
+                        self.record(d.doc, Step::Convert(space));
+                    }
                     self.notify(format!("{} {}", if d.convert { "Converted to" } else { "Now read as" }, target.name()));
                 }
             }
@@ -1748,6 +1772,8 @@ impl App {
                 PathPurpose::ImportTiles(_) => "A picture with tiles of one size side by side.",
                 PathPurpose::ImportSound(_) => "A .wav, .ogg, .mp3, .flac, .m4a or .aiff file.",
                 PathPurpose::ImportFrames(_) => "An image, or an animated GIF for all of its frames.",
+                PathPurpose::StepFiles => "An image, or a folder for all the images in it.",
+                PathPurpose::StepFolder => "",
                 PathPurpose::Reference => "A picture to keep in view while painting.",
                 PathPurpose::BrushTip => "Dark shapes on light paper, a picture with clear parts, or a GIMP brush (.gbr, .gih).",
                 PathPurpose::Pattern => "It repeats, side by side. A GIMP pattern (.pat) will do too.",
@@ -1773,6 +1799,8 @@ impl App {
                     PathPurpose::Save(doc) => super::FileResult::SaveAs(doc, path),
                     PathPurpose::Open => super::FileResult::Open(vec![path]),
                     PathPurpose::ImportPalette => super::FileResult::ImportPalette(path),
+                    PathPurpose::StepFiles => super::FileResult::StepFiles(vec![path]),
+                    PathPurpose::StepFolder => super::FileResult::StepFolder(path),
                     PathPurpose::ExportPalette => super::FileResult::ExportPalette(path),
                     PathPurpose::Export(doc, what) => super::FileResult::Export(doc, what, path),
                     PathPurpose::ImportTiles(doc) => super::FileResult::Tiles(doc, path),

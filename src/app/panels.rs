@@ -384,6 +384,14 @@ impl App {
                         cmds.push(Cmd::Mend);
                     }
                     ui.separator();
+                    let recording = self.recording.is_some();
+                    if item(ui, true, "Recorded Steps…", key(Action::Steps)) {
+                        self.dialogs.steps.open = true;
+                    }
+                    if item(ui, recording || has_doc, if recording { "Stop Recording" } else { "Record Steps" }, key(Action::StepsRecord)) {
+                        self.toggle_recording();
+                    }
+                    ui.separator();
                     if item(ui, true, "Swap Colours", key(Action::SwapColors)) {
                         cmds.push(Cmd::SwapColors);
                     }
@@ -916,6 +924,14 @@ impl App {
                             let b = sel.bounds();
                             ui.label(format!("Selected {} × {}", b.width(), b.height()))
                                 .on_hover_text(format!("From {}, {} to {}, {}", b.x0, b.y0, b.x1, b.y1));
+                            ui.separator();
+                        }
+                        if self.recording.is_some() {
+                            let text = RichText::new("● Recording").color(Color32::from_rgb(255, 110, 100));
+                            let label = egui::Label::new(text).sense(Sense::click());
+                            if ui.add(label).on_hover_text("What you do is kept as steps. Click to see them.").clicked() {
+                                self.dialogs.steps.open = true;
+                            }
                             ui.separator();
                         }
                         let layer = d.active_layer();

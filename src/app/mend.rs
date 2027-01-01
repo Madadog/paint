@@ -51,7 +51,10 @@ impl App {
         if let Some(work) = d.work.take_if(|w| w.thread.is_finished()) {
             match work.thread.join() {
                 Ok(Some(patch)) => {
-                    if !self.docs[di].doc.lay_patch(&patch, self.dialogs.mend_choice.fresh) {
+                    let Choice { near, all, fresh } = self.dialogs.mend_choice;
+                    if self.docs[di].doc.lay_patch(&patch, fresh) {
+                        self.record(d.doc, crate::routine::Step::Mend { near, all, fresh });
+                    } else {
                         self.notify("That changed nothing");
                     }
                 }

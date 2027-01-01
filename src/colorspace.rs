@@ -414,6 +414,11 @@ impl ColorSpace {
         Self::standard(Standard::Srgb)
     }
 
+    /// Which of those Specks can make it is, if one.
+    pub fn known(&self) -> Option<Standard> {
+        self.0.standard
+    }
+
     pub fn standard(standard: Standard) -> ColorSpace {
         static MADE: [OnceLock<ColorSpace>; 6] = [const { OnceLock::new() }; 6];
         MADE[standard.index()]

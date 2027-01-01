@@ -77,6 +77,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
   printer would print it, **File ▸ Save for Print…** writes it in the inks of a
   press as PDF, TIFF or PSD, and CMYK files open.
+- **Recorded steps** — what was done to one image, done to another or to a
+  folder of files, with every step open to change.
 - **Everything by name** — Ctrl+K finds any command, tool, filter or brush.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
@@ -113,7 +115,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 531 tests
+cargo test                       # 536 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -619,6 +621,23 @@ Colour adjustments leave transparency alone. Blurs, sharpening and the like move
 paint about, and so can carry it into the clear pixels round it — unless the
 layer has **Lock alpha** on, when the colours change and the shape stays. On
 a very large layer the slower filters wait until you let go of the slider.
+
+## Recorded steps
+
+What is done to one image can be done to others. **Edit ▸ Record Steps** begins
+keeping what you do: filters and adjustments, adding, merging and moving layers,
+their opacity, mode and effects, masks, turning, trimming and scaling,
+selections made by command, filling from what is around. Undoing takes a step
+out again. Strokes and whatever else is drawn by hand are left out.
+
+**Edit ▸ Recorded Steps…** shows what was kept. Each step can be switched off,
+moved, taken out or set anew — scaling by a percentage, say, turned into “the
+longer side 2000 px”. **Play** does them to the image in hand, as one step to
+undo; **Do to Files…** does them to any number of files while you go on working,
+and writes the results to a folder or beside each file, in its format or another,
+never over a file that is there. Steps that cannot be done to an image are
+passed over and told of at the end. They are kept in the settings file, and
+Ctrl+K finds them by name.
 
 ## Transforming and scaling
 
@@ -1481,6 +1500,7 @@ src/
   mixing.rs        colour balance, selective colour, the channel mixer
   photo.rs         exposure, vibrance, black and white, photo filters
   resample.rs      scaling layers; placing pixels at another size and angle
+  routine.rs       recorded steps, and doing them to images and files
   mend.rs          filling a hole from what is around it
   even.rs          evening out steps in tone between its pieces
   mesh.rs          bending a block of pixels by a mesh of points

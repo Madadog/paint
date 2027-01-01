@@ -68,7 +68,7 @@ impl SelectOp {
 }
 
 /// A change to the outline of what is selected.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Reshape {
     /// Take in everything within so many pixels of the selection.
     Grow(i32),
