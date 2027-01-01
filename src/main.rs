@@ -10,6 +10,7 @@ mod app;
 mod aseprite;
 mod base64;
 mod blend;
+mod blurs;
 mod brush;
 mod color;
 mod colorspace;

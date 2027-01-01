@@ -9,7 +9,8 @@
 //! Colours are worked on as the image stores them — the encoded numbers of
 //! its colour space — which is what the sliders of every paint program mean.
 
-use crate::color::{PX_ZERO, Px, hsl_to_rgb, rgb_to_hsl};
+use crate::blurs;
+use crate::color::{PX_ZERO, Px, Rgba, hsl_to_rgb, rgb_to_hsl};
 use crate::colorspace::ColorSpace;
 use crate::mixing::{Balance, Inks, Mixer};
 use crate::resample::Dense;
@@ -45,10 +46,16 @@ pub enum EffectKind {
     Sharpen,
     Pixelate,
     Noise,
+    MotionBlur,
+    RadialBlur,
+    LensBlur,
+    HighPass,
+    Median,
+    Clouds,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 16] = [
+    pub const ALL: [EffectKind; 22] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
@@ -62,9 +69,15 @@ impl EffectKind {
         EffectKind::Threshold,
         EffectKind::GradientMap,
         EffectKind::Blur,
+        EffectKind::MotionBlur,
+        EffectKind::RadialBlur,
+        EffectKind::LensBlur,
         EffectKind::Sharpen,
+        EffectKind::HighPass,
+        EffectKind::Median,
         EffectKind::Pixelate,
         EffectKind::Noise,
+        EffectKind::Clouds,
     ];
 
     pub fn name(self) -> &'static str {
@@ -85,6 +98,12 @@ impl EffectKind {
             EffectKind::Sharpen => "Sharpen",
             EffectKind::Pixelate => "Pixelate",
             EffectKind::Noise => "Add noise",
+            EffectKind::MotionBlur => "Motion blur",
+            EffectKind::RadialBlur => "Radial blur",
+            EffectKind::LensBlur => "Lens blur",
+            EffectKind::HighPass => "High pass",
+            EffectKind::Median => "Median",
+            EffectKind::Clouds => "Clouds",
         }
     }
 
@@ -126,9 +145,15 @@ impl EffectKind {
             EffectKind::Inks => Effect::Inks(Inks::default()),
             EffectKind::Mixer => Effect::Mixer(Mixer::default()),
             EffectKind::Blur => Effect::Blur { radius: 4.0 },
-            EffectKind::Sharpen => Effect::Sharpen { amount: 0.6, radius: 1.5 },
+            EffectKind::Sharpen => Effect::Sharpen { amount: 0.6, radius: 1.5, threshold: 0.0 },
             EffectKind::Pixelate => Effect::Pixelate { size: 8 },
             EffectKind::Noise => Effect::Noise { amount: 0.1, coloured: false, seed: 1 },
+            EffectKind::MotionBlur => Effect::MotionBlur { length: 30.0, angle: 0.0 },
+            EffectKind::RadialBlur => Effect::RadialBlur { zoom: false, amount: 0.1, centre: [0.5; 2] },
+            EffectKind::LensBlur => Effect::LensBlur { radius: 8.0, blades: 0, turn: 0.0, glow: 0.3 },
+            EffectKind::HighPass => Effect::HighPass { radius: 8.0 },
+            EffectKind::Median => Effect::Median { radius: 2 },
+            EffectKind::Clouds => Effect::Clouds { size: 200.0, detail: 0.5, seed: 1, colours: [[0.0, 0.0, 0.0, 1.0], [1.0; 4]] },
         }
     }
 }
@@ -180,10 +205,12 @@ pub enum Effect {
     Blur {
         radius: f32,
     },
-    /// Unsharp mask: add back `amount` of what a blur of `radius` took away.
+    /// Unsharp mask: add back `amount` of what a blur of `radius` took away,
+    /// where that is more than `threshold` of the whole range.
     Sharpen {
         amount: f32,
         radius: f32,
+        threshold: f32,
     },
     /// Squares of this many pixels a side.
     Pixelate {
@@ -194,6 +221,43 @@ pub enum Effect {
         amount: f32,
         coloured: bool,
         seed: u32,
+    },
+    /// Smeared along a line of so many pixels, at an angle in degrees,
+    /// anticlockwise from the right.
+    MotionBlur {
+        length: f32,
+        angle: f32,
+    },
+    /// Smeared round a place, by this part of a whole turn, or out from it, by
+    /// this part of the way there. The place is in parts of the image's sides.
+    RadialBlur {
+        zoom: bool,
+        amount: f32,
+        centre: [f32; 2],
+    },
+    /// As a lens out of focus, whose opening has so many straight sides, or is
+    /// round with fewer than three. `glow`, up to 1, favours what is bright.
+    LensBlur {
+        radius: f32,
+        blades: u32,
+        turn: f32,
+        glow: f32,
+    },
+    /// The difference from a blur, about a middle grey.
+    HighPass {
+        radius: f32,
+    },
+    /// The middle one of the values within so many pixels.
+    Median {
+        radius: u32,
+    },
+    /// Lumps up to `size` pixels across between two colours, in sRGB and
+    /// with their opacity, over whatever was there.
+    Clouds {
+        size: f32,
+        detail: f32,
+        seed: u32,
+        colours: [[f32; 4]; 2],
     },
 }
 
@@ -220,6 +284,12 @@ impl Effect {
             Effect::Sharpen { .. } => EffectKind::Sharpen,
             Effect::Pixelate { .. } => EffectKind::Pixelate,
             Effect::Noise { .. } => EffectKind::Noise,
+            Effect::MotionBlur { .. } => EffectKind::MotionBlur,
+            Effect::RadialBlur { .. } => EffectKind::RadialBlur,
+            Effect::LensBlur { .. } => EffectKind::LensBlur,
+            Effect::HighPass { .. } => EffectKind::HighPass,
+            Effect::Median { .. } => EffectKind::Median,
+            Effect::Clouds { .. } => EffectKind::Clouds,
         }
     }
 
@@ -268,16 +338,18 @@ impl Effect {
         })
     }
 
+    /// Whether it can change where there is paint and how much.
+    fn moves_paint(&self) -> bool {
+        use EffectKind::*;
+        matches!(self.kind(), Blur | MotionBlur | RadialBlur | LensBlur | Sharpen | Median | Pixelate | Clouds)
+    }
+
     /// As [`Effect::apply`], for a layer that may have its transparency
     /// locked: then paint changes colour, but none appears and none goes.
     pub fn apply_for(&self, layer: &TileLayer, space: &ColorSpace, sel: Option<&Selection>, alpha_lock: bool) -> TileLayer {
         let out = self.apply(layer, space, sel);
-        // Only these move paint about; the rest keep each pixel's alpha anyway.
-        if alpha_lock && matches!(self, Effect::Blur { .. } | Effect::Sharpen { .. } | Effect::Pixelate { .. }) {
-            keep_alpha(layer, out)
-        } else {
-            out
-        }
+        // The rest keep each pixel's alpha anyway.
+        if alpha_lock && self.moves_paint() { keep_alpha(layer, out) } else { out }
     }
 
     /// The layer with the effect worked on it, where `sel` allows.
@@ -310,13 +382,19 @@ impl Effect {
                 let reach = (radius.max(0.0) * 3.0).ceil() as i32 + 1;
                 filter_area(layer, sel, reach, reach, |block, _| gaussian(&mut block.px, block.w as usize, block.h as usize, radius))
             }
-            Effect::Sharpen { amount, radius } => {
+            Effect::Sharpen { amount, radius, threshold } => {
                 let reach = (radius.max(0.0) * 3.0).ceil() as i32 + 1;
                 filter_area(layer, sel, 0, reach, |block, _| {
                     let mut soft = block.px.clone();
                     gaussian(&mut soft, block.w as usize, block.h as usize, radius);
                     block.px.par_iter_mut().zip(soft.par_iter()).for_each(|(p, b)| {
-                        let v: [f32; 4] = std::array::from_fn(|c| p[c] as f32 + amount * (p[c] as f32 - b[c] as f32));
+                        let off: [f32; 4] = std::array::from_fn(|c| p[c] as f32 - b[c] as f32);
+                        // All channels by the same share, so that none of them
+                        // changes the colour by itself.
+                        let most = off.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+                        let enough = threshold * 65535.0;
+                        let share = if most <= enough { 0.0 } else { amount * (1.0 - enough / most) };
+                        let v: [f32; 4] = std::array::from_fn(|c| p[c] as f32 + share * off[c]);
                         let alpha = v[3].clamp(0.0, 65535.0);
                         *p = [v[0].clamp(0.0, alpha) as u16, v[1].clamp(0.0, alpha) as u16, v[2].clamp(0.0, alpha) as u16, alpha as u16];
                     });
@@ -326,13 +404,49 @@ impl Effect {
                 let size = size.clamp(1, 4096) as i32;
                 filter_area(layer, sel, size, size, |block, origin| mosaic(block, origin, size, layer.bounds()))
             }
+            Effect::MotionBlur { length, angle } => {
+                let reach = (length.max(0.0) / 2.0).ceil() as i32 + 1;
+                filter_area(layer, sel, reach, reach, |block, _| blurs::motion(block, length, angle.to_radians()))
+            }
+            Effect::RadialBlur { zoom, amount, centre } => {
+                let bounds = layer.bounds();
+                let all = bounds.width().max(bounds.height());
+                filter_area(layer, sel, all, all, |block, origin| {
+                    let at = [centre[0] * bounds.width() as f32 - origin[0] as f32, centre[1] * bounds.height() as f32 - origin[1] as f32];
+                    blurs::radial(block, at, if zoom { amount } else { amount * std::f32::consts::TAU }, zoom);
+                })
+            }
+            Effect::LensBlur { radius, blades, turn, glow } => {
+                let reach = radius.max(0.0).ceil() as i32 + 1;
+                let opening = blurs::Opening { radius, blades, turn: turn.to_radians() };
+                filter_area(layer, sel, reach, reach, |block, _| blurs::lens(block, opening, glow))
+            }
+            Effect::HighPass { radius } => {
+                let reach = (radius.max(0.0) * 3.0).ceil() as i32 + 1;
+                filter_area(layer, sel, 0, reach, |block, _| blurs::high_pass(block, radius))
+            }
+            Effect::Median { radius } => {
+                let radius = radius.min(100) as i32;
+                filter_area(layer, sel, radius, radius, |block, _| blurs::median(block, radius))
+            }
+            Effect::Clouds { size, detail, seed, colours } => {
+                let [a, b] = colours.map(|[r, g, b, a]| crate::pixel::ink(space, Rgba { r, g, b, a }).map(f32::from));
+                let bounds = layer.bounds();
+                fill_tiles(layer, sel, |x, y| {
+                    if !bounds.contains(x, y) {
+                        return PX_ZERO;
+                    }
+                    let t = blurs::cloud(x as f32, y as f32, size, detail, seed);
+                    std::array::from_fn(|c| (a[c] + (b[c] - a[c]) * t + 0.5) as u16)
+                })
+            }
             _ => layer.clone(),
         }
     }
 }
 
 #[inline]
-fn premultiplied(rgb: [f32; 3], alpha: u16) -> Px {
+pub(crate) fn premultiplied(rgb: [f32; 3], alpha: u16) -> Px {
     let a = alpha as f32;
     [(rgb[0].clamp(0.0, 1.0) * a + 0.5) as u16, (rgb[1].clamp(0.0, 1.0) * a + 0.5) as u16, (rgb[2].clamp(0.0, 1.0) * a + 0.5) as u16, alpha]
 }
@@ -407,6 +521,32 @@ fn map_tiles(layer: &TileLayer, sel: Option<&Selection>, share: bool, f: impl Fn
         for (tx, ty) in places {
             out.set_tile(tx, ty, tile.clone());
         }
+    }
+    out
+}
+
+/// The layer with every pixel made anew by `f`, where `sel` allows, whether
+/// there was anything or not.
+fn fill_tiles(layer: &TileLayer, sel: Option<&Selection>, f: impl Fn(i32, i32) -> Px + Sync) -> TileLayer {
+    let places: Vec<Place> = (0..layer.tiles_high()).flat_map(|ty| (0..layer.tiles_wide()).map(move |tx| (tx, ty))).collect();
+    let done: Vec<(Place, Box<TileData>)> = places
+        .into_par_iter()
+        .filter(|&(tx, ty)| !matches!(sel.map(|s| s.tile(tx, ty)), Some(MaskTile::Empty)))
+        .map(|(tx, ty)| {
+            let mut new = boxed_tile();
+            let at = tile_rect(tx, ty);
+            for y in at.y0..at.y1 {
+                (at.x0..at.x1).for_each(|x| new[tile_index(x, y)] = f(x, y));
+            }
+            if let Some(MaskTile::Partial(mask)) = sel.map(|s| s.tile(tx, ty)) {
+                blend_masked(layer.tile(tx, ty), &mut new, mask);
+            }
+            ((tx, ty), new)
+        })
+        .collect();
+    let mut out = layer.clone();
+    for ((tx, ty), tile) in done {
+        out.set_tile(tx, ty, (!tile.iter().all(|p| *p == PX_ZERO)).then(|| Arc::from(tile)));
     }
     out
 }
@@ -589,7 +729,7 @@ fn blur_rows(px: &mut [Px], w: usize, sigma: f32) {
 }
 
 /// Rows become columns.
-fn transposed(px: &[Px], w: usize, h: usize) -> Vec<Px> {
+pub(crate) fn transposed(px: &[Px], w: usize, h: usize) -> Vec<Px> {
     let mut out = vec![PX_ZERO; px.len()];
     if h > 0 {
         out.par_chunks_mut(h).enumerate().for_each(|(x, column)| {
@@ -602,7 +742,7 @@ fn transposed(px: &[Px], w: usize, h: usize) -> Vec<Px> {
 }
 
 /// A Gaussian blur of a `w`×`h` block, in place.
-fn gaussian(px: &mut Vec<Px>, w: usize, h: usize, sigma: f32) {
+pub(crate) fn gaussian(px: &mut Vec<Px>, w: usize, h: usize, sigma: f32) {
     blur_rows(px, w, sigma);
     let mut turned = transposed(px, w, h);
     blur_rows(&mut turned, h, sigma);
@@ -647,7 +787,6 @@ fn mosaic(block: &mut Dense, origin: [i32; 2], size: i32, image: IRect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::Rgba;
 
     fn px(r: u8, g: u8, b: u8) -> Px {
         Rgba::from_u8(r, g, b).to_px()
@@ -703,7 +842,8 @@ mod tests {
         let mut layer = TileLayer::new(200, 130);
         layer.fill_rect(IRect::new(40, 30, 100, 100), px(200, 100, 50));
         layer.fill_rect(IRect::new(100, 30, 160, 100), [0, 0, 20000, 20000]);
-        for effect in [Effect::Blur { radius: 8.0 }, Effect::Pixelate { size: 16 }, Effect::Sharpen { amount: 2.0, radius: 3.0 }] {
+        let blobs = EffectKind::ALL.iter().map(|k| k.start()).filter(|e| e.moves_paint() && !matches!(e, Effect::Blur { .. }));
+        for effect in [Effect::Blur { radius: 8.0 }].into_iter().chain(blobs) {
             let free = effect.apply(&layer, &ColorSpace::srgb(), None);
             let out = effect.apply_for(&layer, &ColorSpace::srgb(), None, true);
             for (x, y) in [(39, 60), (40, 60), (99, 60), (100, 60), (159, 60), (160, 60), (70, 29), (70, 100), (5, 5)] {
@@ -727,7 +867,7 @@ mod tests {
         let mut layer = TileLayer::new(200, 130);
         layer.fill(px(200, 100, 50));
         let sel = Selection::from_fn(200, 130, IRect::new(40, 30, 140, 100), |x, _| if x < 90 { 255 } else { 128 });
-        for effect in [Effect::Invert, Effect::Blur { radius: 6.0 }, Effect::Pixelate { size: 10 }, EffectKind::Noise.start()] {
+        for effect in EffectKind::ALL.map(|k| k.start()) {
             let out = effect.apply(&layer, &ColorSpace::srgb(), Some(&sel));
             assert_eq!(out.get(39, 60), layer.get(39, 60), "{effect:?}");
             assert_eq!(out.get(150, 60), layer.get(150, 60), "{effect:?}");
@@ -766,7 +906,7 @@ mod tests {
         assert_eq!((soft.get(0, 0), soft.get(299, 100)), (px(10, 200, 30), px(10, 200, 30)));
 
         // Sharpening leaves flat areas alone and steepens edges.
-        let crisp = Effect::Sharpen { amount: 1.0, radius: 2.0 }.apply(
+        let crisp = Effect::Sharpen { amount: 1.0, radius: 2.0, threshold: 0.0 }.apply(
             &Effect::Blur { radius: 3.0 }.apply(&layer, &ColorSpace::srgb(), None),
             &ColorSpace::srgb(),
             None,
@@ -822,5 +962,29 @@ mod tests {
         assert!(differ > 15000, "coloured grain differs between channels");
         let grey = Effect::Noise { amount: 0.2, coloured: false, seed: 7 }.apply(&layer, &ColorSpace::srgb(), None).get(40, 50);
         assert!(grey[0] == grey[1] && grey[1] == grey[2]);
+    }
+
+    #[test]
+    fn sharpening_can_pass_over_what_is_nearly_smooth() {
+        let mut layer = TileLayer::new(120, 40);
+        layer.fill(px(100, 100, 100));
+        layer.fill_rect(IRect::new(40, 0, 80, 40), px(106, 106, 106));
+        layer.fill_rect(IRect::new(80, 0, 120, 40), px(220, 220, 220));
+        let sharp = |threshold: f32| Effect::Sharpen { amount: 1.0, radius: 2.0, threshold }.apply(&layer, &ColorSpace::srgb(), None);
+        let (all, some) = (sharp(0.0), sharp(0.05));
+        assert!(all.get(39, 20)[0] < layer.get(39, 20)[0] && all.get(80, 20)[0] > layer.get(80, 20)[0]);
+        assert_eq!(some.get(39, 20), layer.get(39, 20));
+        assert!(some.get(80, 20)[0] > layer.get(80, 20)[0] && some.get(80, 20)[0] < all.get(80, 20)[0]);
+    }
+
+    #[test]
+    fn clouds_fill_an_empty_layer_to_its_edges() {
+        let layer = TileLayer::new(100, 70);
+        let clouds = Effect::Clouds { size: 30.0, detail: 0.5, seed: 4, colours: [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]] };
+        let out = clouds.apply(&layer, &ColorSpace::srgb(), None);
+        assert_eq!(out.content_bounds(), layer.bounds());
+        assert!((0..7000).all(|i| out.get(i % 100, i / 100)[3] >= out.get(i % 100, i / 100)[0]));
+        // With the transparency locked there is nothing to colour.
+        assert!(clouds.apply_for(&layer, &ColorSpace::srgb(), None, true).content_bounds().is_empty());
     }
 }

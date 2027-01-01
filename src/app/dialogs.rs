@@ -294,6 +294,16 @@ fn swing(ui: &mut egui::Ui, value: &mut f32, label: &str) {
     );
 }
 
+/// A slider from nothing to `most`, in percent.
+fn percent(ui: &mut egui::Ui, value: &mut f32, most: f32, label: &str) {
+    ui.add(
+        Slider::new(value, 0.0..=most)
+            .text(label)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+            .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
+    );
+}
+
 /// A slider over a channel's range, shown as 0 to 255.
 fn level(ui: &mut egui::Ui, value: &mut f32, label: &str) {
     ui.add(
@@ -562,25 +572,68 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids
         Effect::Blur { radius } => {
             ui.add(Slider::new(radius, 0.2..=250.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
         }
-        Effect::Sharpen { amount, radius } => {
-            ui.add(
-                Slider::new(amount, 0.0..=4.0)
-                    .text("Amount")
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
-            );
+        Effect::MotionBlur { length, angle } => {
+            ui.add(Slider::new(length, 1.0..=1000.0).logarithmic(true).text("Length").suffix(" px").max_decimals(0));
+            ui.add(Slider::new(angle, -90.0..=90.0).text("Angle").suffix("°").max_decimals(0));
+        }
+        Effect::RadialBlur { zoom, amount, centre } => {
+            ui.horizontal(|ui| {
+                ui.radio_value(zoom, false, "Spin").on_hover_text("Smeared round the middle");
+                ui.radio_value(zoom, true, "Zoom").on_hover_text("Smeared out from the middle");
+            });
+            if *zoom {
+                percent(ui, amount, 1.0, "Amount");
+            } else {
+                let mut degrees = *amount * 360.0;
+                if ui.add(Slider::new(&mut degrees, 0.0..=360.0).text("Angle").suffix("°").max_decimals(1)).changed() {
+                    *amount = degrees / 360.0;
+                }
+            }
+            ui.add_space(4.0);
+            percent(ui, &mut centre[0], 1.0, "Middle, across");
+            percent(ui, &mut centre[1], 1.0, "Middle, down");
+        }
+        Effect::LensBlur { radius, blades, turn, glow } => {
+            ui.add(Slider::new(radius, 0.5..=100.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
+            percent(ui, glow, 1.0, "Glow of the lights");
+            ui.horizontal(|ui| {
+                ui.label("Opening");
+                let text = |n: u32| if n < 3 { "Round".to_owned() } else { format!("{n} sides") };
+                egui::ComboBox::from_id_salt("lens-blades").selected_text(text(*blades)).width(80.0).show_ui(ui, |ui| {
+                    for n in [0, 3, 4, 5, 6, 7, 8] {
+                        ui.selectable_value(blades, n, text(n));
+                    }
+                });
+                if *blades >= 3 {
+                    ui.add(egui::DragValue::new(turn).range(-180.0..=180.0).suffix("°").max_decimals(0))
+                        .on_hover_text("How far it is turned");
+                }
+            });
+        }
+        Effect::HighPass { radius } => {
+            ui.add(Slider::new(radius, 0.3..=250.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
+        }
+        Effect::Median { radius } => {
+            ui.add(Slider::new(radius, 1..=50).logarithmic(true).text("Radius").suffix(" px"));
+        }
+        Effect::Clouds { size, detail, seed, .. } => {
+            ui.add(Slider::new(size, 4.0..=2000.0).logarithmic(true).text("Size").suffix(" px").max_decimals(0));
+            percent(ui, detail, 0.9, "Detail");
+            if ui.button("Different clouds").clicked() {
+                *seed = seed.wrapping_add(1);
+            }
+            ui.label(RichText::new("From the foreground to the background colour").weak().small());
+        }
+        Effect::Sharpen { amount, radius, threshold } => {
+            percent(ui, amount, 4.0, "Amount");
             ui.add(Slider::new(radius, 0.3..=30.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
+            percent(ui, threshold, 0.25, "Threshold");
         }
         Effect::Pixelate { size } => {
             ui.add(Slider::new(size, 2..=256).logarithmic(true).text("Square").suffix(" px"));
         }
         Effect::Noise { amount, coloured, seed } => {
-            ui.add(
-                Slider::new(amount, 0.0..=1.0)
-                    .text("Amount")
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)),
-            );
+            percent(ui, amount, 1.0, "Amount");
             ui.horizontal(|ui| {
                 ui.checkbox(coloured, "Coloured");
                 if ui.button("Different grain").clicked() {
@@ -1169,6 +1222,10 @@ impl App {
                 });
                 result = confirm_row(ui, "Apply");
             });
+        }
+        if let Effect::Clouds { colours, .. } = &mut d.effect {
+            // Always the two in hand, also when it starts anew.
+            *colours = [self.tools.fg, self.tools.bg].map(|c| [c.r, c.g, c.b, c.a]);
         }
         let doc = &mut self.docs[di].doc;
         let target = d.target;

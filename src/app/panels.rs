@@ -513,7 +513,7 @@ impl App {
                     }
                     ui.separator();
                     for kind in EffectKind::ALL {
-                        if kind == EffectKind::Blur {
+                        if matches!(kind, EffectKind::Blur | EffectKind::Sharpen | EffectKind::Pixelate) {
                             ui.separator();
                         }
                         let text = if kind.has_options() { format!("{}…", kind.name()) } else { kind.name().to_owned() };

@@ -25,8 +25,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   colours you can edit and keep, or just into the background colour or into
   nothing, mixed perceptually, and shown as you drag.
 - **Filters and adjustments** — brightness, hue, levels, curves, colour
-  balance, selective colour, a channel mixer, gradient maps, blur, sharpen and
-  more, shown on the image while you move the sliders.
+  balance, selective colour, a channel mixer, gradient maps, blurs of four
+  kinds, sharpen, median, clouds and more, shown on the image while you move the sliders.
 - **Transform, warp and scale** — a frame with handles moves, scales, turns and
   flips the selection or a whole layer, pulls it into perspective by its
   corners, or bends it by a mesh, shown live; brushes push, swell, shrink and
@@ -98,7 +98,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 469 tests
+cargo test                       # 477 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -463,11 +463,19 @@ does the last one again with the same settings.
   gradient is see-through, the colour stays as it was.
 - **Invert colours** (Ctrl+Shift+`I`), **Desaturate**, **Posterise** and
   **Threshold**.
-- **Gaussian blur**, **Sharpen** (an unsharp mask: amount, radius and a
-  threshold that leaves smooth areas alone), **Pixelate** and **Add noise**
-  (coloured or grey).
+- **Gaussian blur**; **Motion blur**, along a line at any angle; **Radial
+  blur**, round a place in the image or out from it; and **Lens blur**, as a
+  lens out of focus: small lights become the shape of its opening, round or
+  with three to eight sides, and **Glow of the lights** makes them stand out.
+- **Sharpen** (an unsharp mask: amount, radius and a threshold that leaves
+  smooth areas alone); **High pass**, which keeps only what differs from its
+  surroundings, about a middle grey, for a layer in **Overlay** to sharpen with;
+  and **Median**, which takes out specks and keeps edges.
+- **Pixelate**, **Add noise** (coloured or grey) and **Clouds**, which fills the
+  layer or the selection with soft lumps from the foreground to the background
+  colour: a start for skies, smoke, stone and paper.
 
-Colour adjustments leave transparency alone. Blur, sharpen and pixelate move
+Colour adjustments leave transparency alone. Blurs, sharpening and the like move
 paint about, and so can carry it into the clear pixels round it — unless the
 layer has **Lock alpha** on, when the colours change and the shape stays. On
 a very large layer the slower filters wait until you let go of the slider.
@@ -1298,6 +1306,7 @@ src/
   vector/          shapes that stay shapes: paths, text, matrices; their paint, gradients,
                    patterns, dashes and brushes; the rasteriser; adding, cutting and joining; several at once
   filters.rs       filters and colour adjustments
+  blurs.rs         motion, radial and lens blur, median, high pass, clouds
   tones.rs         curves and gradient maps
   mixing.rs        colour balance, selective colour, the channel mixer
   resample.rs      scaling layers; placing pixels at another size and angle

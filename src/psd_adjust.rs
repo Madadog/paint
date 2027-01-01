@@ -447,7 +447,7 @@ pub fn write(effect: &Effect, space: &ColorSpace) -> Option<(&'static [u8; 4], V
             }
             (b"mixr", out, true)
         }
-        Effect::Blur { .. } | Effect::Sharpen { .. } | Effect::Pixelate { .. } | Effect::Noise { .. } => return None,
+        _ => return None,
     })
 }
 
