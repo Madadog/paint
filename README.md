@@ -32,7 +32,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Filters and adjustments** — brightness, hue, levels, curves, exposure,
   vibrance, colour balance, selective colour, a channel mixer, photo filters,
   black and white, gradient maps, blurs of four
-  kinds, sharpen, median, clouds and more, shown on the image while you move the sliders.
+  kinds, sharpen, noise reduction, cleaning scans, clouds and more, shown on the image while you move the sliders.
 - **Transform, warp and scale** — a frame with handles moves, scales, turns and
   flips the selection or a whole layer, pulls it into perspective by its
   corners, or bends it by a mesh, shown live; brushes push, swell, shrink and
@@ -135,7 +135,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 587 tests
+cargo test                       # 589 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -678,6 +678,13 @@ does the last one again with the same settings.
   smooth areas alone); **High pass**, which keeps only what differs from its
   surroundings, about a middle grey, for a layer in **Overlay** to sharpen with;
   and **Median**, which takes out specks and keeps edges.
+- **Take out noise** — smooths the grain of a photograph, and what saving as JPEG
+  made of it, by taking the mean of places that look alike, so that edges and
+  detail stay. It finds out how much there is; the sliders say how many times that
+  is to go, for light and for colour.
+- **Clean a scanned page** — makes the paper of a scanned or photographed page an
+  even white, whatever shadows and tint lay on it, and the lines dark. **Take the
+  paper away** leaves only what is drawn, for a layer over your colours.
 - **Pixelate**, **Add noise** (coloured or grey) and **Clouds**, which fills the
   layer or the selection with soft lumps from the foreground to the background
   colour: a start for skies, smoke, stone and paper.
@@ -1643,6 +1650,7 @@ src/
   document.rs      layers, undo history, damage tracking, image operations
   screentone.rs    tones as dots and lines
   harmony.rs       colours that go with a colour, and the main ones of a picture
+  noise.rs         taking out grain, and the paper of scanned pages
   likeness.rs      the colours of one picture for another
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, what moves them, stroke path smoothing, the

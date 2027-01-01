@@ -16,6 +16,7 @@ use crate::gradient::{Fade, MAX_STOPS, Mix, Stop, Stops};
 use crate::keymap::{self, Action};
 use crate::likeness::{Cast, Likeness};
 use crate::mixing::{Balance, Inks, Mixer};
+use crate::noise::Scan;
 use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
@@ -808,6 +809,16 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids
                 }
             }
             ui.label(RichText::new("What goes out on one side comes in on the other").weak().small());
+        }
+        Effect::Calm { light, colour } => {
+            percent(ui, light, 4.0, "Light");
+            percent(ui, colour, 4.0, "Colour");
+            ui.label(RichText::new("Of the noise that is found in it. Edges stay.").weak().small());
+        }
+        Effect::Scan(Scan { lines, paper, clear }) => {
+            percent(ui, lines, 0.7, "Darker lines");
+            percent(ui, paper, 0.7, "Whiter paper");
+            ui.checkbox(clear, "Take the paper away").on_hover_text("Only what is drawn on it stays, for a layer over your colours");
         }
         Effect::Median { radius } => {
             ui.add(Slider::new(radius, 1..=50).logarithmic(true).text("Radius").suffix(" px"));

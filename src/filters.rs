@@ -14,6 +14,7 @@ use crate::color::{PX_ZERO, Px, Rgba, hsl_to_rgb, rgb_to_hsl};
 use crate::colorspace::ColorSpace;
 use crate::likeness::Likeness;
 use crate::mixing::{Balance, Inks, Mixer};
+use crate::noise::{self, Scan};
 use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::resample::Dense;
 use crate::screentone::Screentone;
@@ -78,12 +79,14 @@ pub enum EffectKind {
     LensBlur,
     HighPass,
     Median,
+    Calm,
+    Scan,
     Clouds,
     Offset,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 29] = [
+    pub const ALL: [EffectKind; 31] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
@@ -109,6 +112,8 @@ impl EffectKind {
         EffectKind::Sharpen,
         EffectKind::HighPass,
         EffectKind::Median,
+        EffectKind::Calm,
+        EffectKind::Scan,
         EffectKind::Pixelate,
         EffectKind::Noise,
         EffectKind::Clouds,
@@ -145,6 +150,8 @@ impl EffectKind {
             EffectKind::HighPass => "High pass",
             EffectKind::Offset => "Offset",
             EffectKind::Median => "Median",
+            EffectKind::Calm => "Take out noise",
+            EffectKind::Scan => "Clean a scanned page",
             EffectKind::Clouds => "Clouds",
         }
     }
@@ -207,6 +214,8 @@ impl EffectKind {
             EffectKind::LensBlur => Effect::LensBlur { radius: 8.0, blades: 0, turn: 0.0, glow: 0.3 },
             EffectKind::HighPass => Effect::HighPass { radius: 8.0 },
             EffectKind::Median => Effect::Median { radius: 2 },
+            EffectKind::Calm => Effect::Calm { light: 1.0, colour: 1.5 },
+            EffectKind::Scan => Effect::Scan(Scan::default()),
             EffectKind::Offset => Effect::Offset { across: 0.5, down: 0.5 },
             EffectKind::Clouds => Effect::Clouds { size: 200.0, detail: 0.5, seed: 1, colours: [[0.0, 0.0, 0.0, 1.0], [1.0; 4]] },
         }
@@ -318,6 +327,14 @@ pub enum Effect {
     Median {
         radius: u32,
     },
+    /// The grain of a photograph taken out, for so many times as much as there
+    /// is found to be.
+    Calm {
+        light: f32,
+        colour: f32,
+    },
+    /// The paper of a page made white.
+    Scan(Scan),
     /// Lumps up to `size` pixels across between two colours, in sRGB and
     /// with their opacity, over whatever was there.
     Clouds {
@@ -369,6 +386,8 @@ impl Effect {
             Effect::HighPass { .. } => EffectKind::HighPass,
             Effect::Offset { .. } => EffectKind::Offset,
             Effect::Median { .. } => EffectKind::Median,
+            Effect::Calm { .. } => EffectKind::Calm,
+            Effect::Scan(_) => EffectKind::Scan,
             Effect::Clouds { .. } => EffectKind::Clouds,
         }
     }
@@ -438,7 +457,7 @@ impl Effect {
     /// Whether it can change where there is paint and how much.
     fn moves_paint(&self) -> bool {
         use EffectKind::*;
-        matches!(self.kind(), Blur | MotionBlur | RadialBlur | LensBlur | Sharpen | Median | Pixelate | Clouds | Offset)
+        matches!(self.kind(), Blur | MotionBlur | RadialBlur | LensBlur | Sharpen | Median | Scan | Pixelate | Clouds | Offset)
     }
 
     /// As [`Effect::apply`], for a layer that may have its transparency
@@ -531,6 +550,9 @@ impl Effect {
                 let radius = radius.min(100) as i32;
                 filter_area(layer, sel, radius, radius, |block, _| blurs::median(block, radius))
             }
+            Effect::Calm { light, colour } => filter_area(layer, sel, 0, noise::REACH, |block, _| noise::calm(block, light, colour)),
+            // All of the page tells what its paper is like.
+            Effect::Scan(how) => filter_area(layer, sel, 0, layer.width().max(layer.height()), |block, _| noise::clean(block, how)),
             Effect::Offset { across, down } => {
                 let (w, h) = (layer.width(), layer.height());
                 let (dx, dy) = ((across * w as f32).round() as i32, (down * h as f32).round() as i32);

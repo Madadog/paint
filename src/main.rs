@@ -47,6 +47,7 @@ mod mend;
 mod mesh;
 mod mixing;
 mod monitor;
+mod noise;
 mod palette;
 mod photo;
 mod pigment;

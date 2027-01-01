@@ -511,6 +511,8 @@ impl Action {
                 EffectKind::LensBlur => "filter.lens_blur",
                 EffectKind::HighPass => "filter.high_pass",
                 EffectKind::Median => "filter.median",
+                EffectKind::Calm => "filter.take_out_noise",
+                EffectKind::Scan => "filter.clean_scan",
                 EffectKind::Offset => "filter.offset",
                 EffectKind::Clouds => "filter.clouds",
             },

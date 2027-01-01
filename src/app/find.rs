@@ -129,6 +129,8 @@ fn kind_also(kind: EffectKind) -> &'static str {
         EffectKind::Noise => "grain",
         EffectKind::Offset => "shift wrap seamless tile",
         EffectKind::Median => "despeckle denoise",
+        EffectKind::Calm => "denoise reduce grain jpeg smooth",
+        EffectKind::Scan => "whiten paper line art document photograph shadow",
         _ => "",
     }
 }
