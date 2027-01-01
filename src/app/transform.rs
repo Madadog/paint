@@ -339,6 +339,15 @@ struct Grab {
     fresh: bool,
 }
 
+/// Whether pixels are moved whole, and if so, which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whole {
+    /// They are blended.
+    No,
+    Nearest,
+    ByShapes,
+}
+
 /// Pixels taken up by the transform tool and not yet put down for good.
 pub struct Session {
     pub doc: DocId,
@@ -361,9 +370,9 @@ pub struct Session {
     quad: Option<[Vec2; 4]>,
     /// The mesh that bends it, before any of that, once it does.
     mesh: Option<Arc<Mesh>>,
-    /// What the layer shows now: how the block is put, whether in hard
+    /// What the layer shows now: how the block is put, whether in whole
     /// pixels, and the area it touched.
-    shown: Option<(Warp, bool, IRect)>,
+    shown: Option<(Warp, Whole, IRect)>,
     grab: Option<Grab>,
 }
 
@@ -479,7 +488,7 @@ impl Session {
     }
 
     /// Put the pixels down for good where the placement has them.
-    fn apply(mut self, d: &mut Document, hard: bool) {
+    fn apply(mut self, d: &mut Document, how: Whole) {
         // Changed by other means since: what is there now stays as it is.
         if !self.is_live(d) {
             return;
@@ -487,13 +496,15 @@ impl Session {
         if self.untouched() {
             return self.cancel(d);
         }
-        self.show(d, hard);
+        self.show(d, how);
         // On a tilemap, what was laid down becomes tiles.
         d.absorb_target();
         // The selection goes where its pixels went.
         if let Some(mask) = &self.mask {
             let b = mask.bounds();
-            let moved = Pyramid::new(b, Dense::from_selection(mask, b)).place_selection(self.warp(), d.width(), d.height(), hard);
+            let mut moved = Pyramid::new(b, Dense::from_selection(mask, b));
+            moved.go_by_shapes(how == Whole::ByShapes);
+            let moved = moved.place_selection(self.warp(), d.width(), d.height(), how != Whole::No);
             d.state.selection = (!moved.is_empty()).then(|| Arc::new(moved));
         }
     }
@@ -516,23 +527,24 @@ impl Session {
     }
 
     /// Bring the layer up to date with the placement.
-    fn show(&mut self, doc: &mut Document, hard: bool) {
+    fn show(&mut self, doc: &mut Document, how: Whole) {
         let warp = self.warp();
-        if self.shown.as_ref().is_some_and(|(w, h, _)| *w == warp && *h == hard) {
+        if self.shown.as_ref().is_some_and(|(w, h, _)| *w == warp && *h == how) {
             return;
         }
         let Some(picture) = doc.picture_mut(self.target) else { return };
+        self.pixels.go_by_shapes(how == Whole::ByShapes);
         // Left where it was, the block is the layer as it was. (Lifting a
         // soft-edged selection and laying it back would thin its edge.)
         let (pixels, touched) =
-            if self.untouched() { (self.original.clone(), self.rect()) } else { self.pixels.place(&warp, &self.rest, hard) };
+            if self.untouched() { (self.original.clone(), self.rect()) } else { self.pixels.place(&warp, &self.rest, how != Whole::No) };
         *picture = pixels;
         let mut area = touched;
         area.add(self.rect());
         if let Some((_, _, before)) = &self.shown {
             area.add(*before);
         }
-        self.shown = Some((warp, hard, touched));
+        self.shown = Some((warp, how, touched));
         doc.damage(area);
     }
 
@@ -736,8 +748,13 @@ impl App {
     }
 
     /// Whether pixels are moved whole, never blended.
-    fn hard_pixels(&self) -> bool {
-        self.tools.transform.hard || self.pixel_mode()
+    fn hard_pixels(&self) -> Whole {
+        let options = &self.tools.transform;
+        match options.hard || self.pixel_mode() {
+            false => Whole::No,
+            true if options.by_shapes => Whole::ByShapes,
+            true => Whole::Nearest,
+        }
     }
 
     /// Keep what the tool has made of its pixels.
@@ -887,6 +904,10 @@ impl App {
         ui.add_enabled(!whole, egui::Checkbox::new(hard, "Hard pixels"))
             .on_disabled_hover_text("In pixel mode pixels are always moved whole")
             .on_hover_text("Copy whole pixels instead of blending between them: for pixel art, and for edges that must stay crisp");
+        if options.hard || whole {
+            ui.checkbox(&mut options.by_shapes, "By shapes")
+                .on_hover_text("Pixel art that is turned or made larger keeps its slopes and curves smooth, without a colour it had not");
+        }
         ui.separator();
         let apply = ui.add_enabled(active, egui::Button::new("Apply")).on_hover_text("Keep the result  (Enter)").clicked();
         let cancel = ui.add_enabled(active, egui::Button::new("Cancel")).on_hover_text("Put everything back  (Esc)").clicked();
@@ -1144,25 +1165,25 @@ mod tests {
         let mut s = Session::begin(&mut d).unwrap();
         assert_eq!(s.rect(), IRect::new(70, 20, 120, 60));
         assert_eq!((d.undo_depth(), d.undo_label()), (depth + 1, Some("Transform selection")));
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
 
         // Moved: the selected half goes, the rest of the layer stays.
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(80.0, 30.0), vec2(180.0, 90.0), NONE);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         let px = |d: &Document, x, y| d.active_layer().pixels.get(x, y);
         assert_eq!((px(&d, 30, 30), px(&d, 100, 30), px(&d, 200, 90), px(&d, 240, 150)), (red, clear, red, blue));
         assert!(d.take_damage().rect.contains(100, 30));
         // Moved again, it is laid out afresh from what was taken up.
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(-50.0, 0.0), NONE);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         assert_eq!((px(&d, 200, 90), px(&d, 150, 90), px(&d, 100, 30)), (clear, red, clear));
         // Over what the layer keeps, it lies on top.
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(80.0, 40.0), NONE);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         assert_eq!((px(&d, 240, 150), px(&d, 249, 159), px(&d, 205, 125), px(&d, 195, 125)), (red, red, red, clear));
         let placement = s.placement;
-        s.apply(&mut d, false);
+        s.apply(&mut d, Whole::No);
         // The selection went with its pixels, clipped to the image as it was.
         assert_eq!(d.selection().unwrap().bounds(), IRect::new(200, 100, 300, 180));
         assert_eq!(placement.center - placement.pivot, vec2(130.0, 100.0));
@@ -1181,7 +1202,7 @@ mod tests {
         assert!(d.undo());
         let mut s = Session::begin(&mut d).unwrap();
         s.placement = dragged(Handle::Rotate, &s.placement, s.rect(), vec2(200.0, 40.0), vec2(95.0, 150.0), NONE);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         assert!(!d.active_layer().pixels.diff_rect(&before).is_empty());
         s.cancel(&mut d);
         assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
@@ -1189,9 +1210,9 @@ mod tests {
         // So does one that ends where it began.
         let mut s = Session::begin(&mut d).unwrap();
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(40.0, 0.0), NONE);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(-40.0, 0.0), NONE);
-        s.apply(&mut d, false);
+        s.apply(&mut d, Whole::No);
         assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
         assert_eq!((d.undo_depth(), d.redo_label()), (depth, Some("Transform selection")));
 
@@ -1199,7 +1220,7 @@ mod tests {
         // of it rather than undo someone else's work.
         let mut s = Session::begin(&mut d).unwrap();
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(40.0, 0.0), NONE);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         d.clear_layer();
         let cleared = d.active_layer().pixels.clone();
         assert!(!s.is_live(&d));
@@ -1214,7 +1235,7 @@ mod tests {
         let mut s = Session::begin(&mut d).unwrap();
         assert_eq!(d.undo_label(), Some("Transform layer"));
         s.placement = Placement { angle: std::f32::consts::FRAC_PI_2, ..s.placement }.snapped(s.rect());
-        s.apply(&mut d, false);
+        s.apply(&mut d, Whole::No);
         assert_eq!(d.active_layer().pixels.content_bounds(), IRect::new(140, 40, 160, 140));
         assert!(d.selection().is_none());
         // An empty layer gives the tool nothing to hold.
@@ -1291,7 +1312,7 @@ mod tests {
         assert_eq!(quad, [vec2(100.0, 100.0), vec2(200.0, 100.0), vec2(260.0, 160.0), vec2(40.0, 160.0)]);
         s.reshape(&start, quad);
         assert!(!s.untouched() && s.frame() == vec2(220.0, 60.0));
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         assert_eq!((px(&d, 150, 130), px(&d, 60, 155), px(&d, 240, 155)), (red, red, red));
         assert_eq!((px(&d, 60, 105), px(&d, 240, 105), px(&d, 150, 165)), (clear, clear, clear));
         // A shape no flat sheet can take is refused, and the last good one kept.
@@ -1300,19 +1321,19 @@ mod tests {
 
         // The frame's handles now work on the shape as a whole: moved...
         s.placement = dragged_frame(Handle::Move, &s.placement, s.frame(), None, vec2(0.0, 0.0), vec2(100.0, 50.0), NONE);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         assert_eq!((px(&d, 250, 180), px(&d, 160, 205), px(&d, 150, 130)), (red, red, clear));
         // ...and made half as wide about its middle.
         let frame = s.frame();
         let grip = handle_point(&s.placement, frame, 1, 0);
         assert!(close(grip, vec2(360.0, 180.0)), "{grip:?}");
         s.placement = dragged_frame(Handle::Scale { x: 1, y: 0 }, &s.placement, frame, None, grip, grip - vec2(55.0, 0.0), ALT);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         assert_eq!((px(&d, 250, 180), px(&d, 200, 205), px(&d, 300, 205)), (red, red, red));
         assert_eq!((px(&d, 160, 205), px(&d, 340, 205)), (clear, clear));
 
         // Kept, it is one step, and the selection has the same shape.
-        s.apply(&mut d, false);
+        s.apply(&mut d, Whole::No);
         assert_eq!(d.undo_depth(), depth + 1);
         let sel = d.selection().unwrap();
         assert_eq!((sel.get(250, 180), sel.get(200, 205), sel.get(160, 205), sel.get(150, 130)), (255, 255, 0, 0));
@@ -1350,12 +1371,12 @@ mod tests {
         assert!(s.untouched());
         // Pulled up, straight for Shift, it makes a hill of the top side.
         s.bend(Handle::Knot(1), None, [2, 2], vec2(150.0, 100.0), vec2(160.0, 60.0), SHIFT);
-        s.show(&mut d, false);
+        s.show(&mut d, Whole::No);
         assert!(solid(&d, 150, 65) && !solid(&d, 105, 90) && !solid(&d, 195, 90) && solid(&d, 105, 155));
         // The whole is then moved by its frame, bend and all.
         s.placement = dragged_frame(Handle::Move, &s.placement, s.frame(), None, Vec2::ZERO, vec2(100.0, 50.0), NONE);
         assert_eq!(on(&s, vec2(250.0, 110.0)), Handle::Knot(1));
-        s.apply(&mut d, false);
+        s.apply(&mut d, Whole::No);
         assert!(solid(&d, 250, 115) && !solid(&d, 205, 140) && !solid(&d, 150, 130));
         assert_eq!(d.undo_depth(), depth + 1);
         let sel = d.selection().unwrap();

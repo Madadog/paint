@@ -138,7 +138,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 603 tests
+cargo test                       # 605 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -840,7 +840,9 @@ step to undo. The selection ends up where its pixels went.
   The frame keeps to whole pixels while it is square to the image.
 - Anything else is resampled smoothly (bilinear, from pre-shrunk copies when
   the result is smaller, so reductions do not shimmer). **Hard pixels**
-  copies the nearest pixel instead, for pixel art.
+  copies the nearest pixel instead, for pixel art. **By shapes**, beside it, has
+  pixel art that is turned or made larger keep its slopes and outlines clean,
+  with none but its own colours.
 - However many times the frame is dragged before Enter, the pixels are
   resampled once, from the original.
 - Layers are the size of the canvas: what is moved off it is cut away when
@@ -848,7 +850,8 @@ step to undo. The selection ends up where its pixels went.
 
 **Image ▸ Scale Image…** stretches or shrinks the whole image — every layer
 and the selection — to a new size in pixels or per cent, by bicubic, Lanczos,
-linear or nearest-pixel resampling. **Image ▸ Canvas Size…** changes the size
+linear or nearest-pixel resampling, or **Pixel art, by its shapes**, which
+draws slopes and curves finer as it grows (Scale2x and Scale3x). **Image ▸ Canvas Size…** changes the size
 without scaling anything.
 
 An image knows how large it is **on paper**: how many of its pixels go to an inch.
@@ -1757,6 +1760,7 @@ src/
   psd_looks.rs     its layer effects
   psd_shapes.rs    its shapes
   psd_text.rs      its text, and the notation that is written in
+  stairs.rs        pixel art enlarged by its shapes
   svg.rs           SVG drawings
   aseprite.rs      reading Aseprite's files
   tiled.rs         maps of the Tiled editor, read and written

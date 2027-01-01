@@ -384,6 +384,8 @@ impl Tool {
 pub struct TransformOptions {
     /// Copy whole pixels instead of blending between them.
     pub hard: bool,
+    /// Those go by the shapes they make.
+    pub by_shapes: bool,
     /// Width and height typed in the option bar change together.
     pub linked: bool,
     /// What the handles do.
@@ -406,7 +408,7 @@ pub enum Reshape {
 
 impl Default for TransformOptions {
     fn default() -> Self {
-        Self { hard: false, linked: true, reshape: Reshape::Frame, parts: [3, 3] }
+        Self { hard: false, by_shapes: false, linked: true, reshape: Reshape::Frame, parts: [3, 3] }
     }
 }
 

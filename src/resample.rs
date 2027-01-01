@@ -4,6 +4,7 @@
 use crate::color::{PF_ZERO, PX_ZERO, Pf, Px, f_to_px, over_pf, px_to_f};
 use crate::mesh::{Mesh, Sheet};
 use crate::selection::Selection;
+use crate::stairs;
 use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
 use eframe::egui::{Vec2, vec2};
 use rayon::prelude::*;
@@ -17,10 +18,12 @@ pub enum Filter {
     Linear,
     Cubic,
     Lanczos,
+    /// Pixel art: see `stairs.rs`.
+    Shapes,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 4] = [Filter::Cubic, Filter::Lanczos, Filter::Linear, Filter::Nearest];
+    pub const ALL: [Filter; 5] = [Filter::Cubic, Filter::Lanczos, Filter::Linear, Filter::Nearest, Filter::Shapes];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -28,6 +31,7 @@ impl Filter {
             Filter::Linear => "Linear",
             Filter::Cubic => "Smooth (bicubic)",
             Filter::Lanczos => "Sharper (Lanczos)",
+            Filter::Shapes => "Pixel art, by its shapes",
         }
     }
 
@@ -37,6 +41,7 @@ impl Filter {
             Filter::Linear => "Blends neighbouring pixels. Soft, and never rings.",
             Filter::Cubic => "The usual choice for paintings and photographs.",
             Filter::Lanczos => "Keeps the most detail, at the price of faint halos along hard edges.",
+            Filter::Shapes => "Makes pixel art larger with its slopes and curves drawn finer, in the same colours. Smaller, as Nearest.",
         }
     }
 
@@ -44,7 +49,7 @@ impl Filter {
     /// image is the coarser.
     fn radius(self) -> f64 {
         match self {
-            Filter::Nearest => 0.0,
+            Filter::Nearest | Filter::Shapes => 0.0,
             Filter::Linear => 1.0,
             Filter::Cubic => 2.0,
             Filter::Lanczos => 3.0,
@@ -55,7 +60,7 @@ impl Filter {
     fn weight(self, x: f64) -> f64 {
         let x = x.abs();
         match self {
-            Filter::Nearest => 1.0,
+            Filter::Nearest | Filter::Shapes => 1.0,
             Filter::Linear => (1.0 - x).max(0.0),
             // Catmull-Rom.
             Filter::Cubic if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
@@ -229,6 +234,14 @@ impl Dense {
         if x < 0 || y < 0 || x >= self.w || y >= self.h { PF_ZERO } else { px_to_f(self.px[(y * self.w + x) as usize]) }
     }
 
+    /// Three times the size, by the shapes on it.
+    fn tripled(&self) -> Dense {
+        let (w, h) = (self.w * 3, self.h * 3);
+        let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= self.w || y >= self.h { PX_ZERO } else { self.px[(y * self.w + x) as usize] };
+        let px = (0..h).into_par_iter().flat_map_iter(|y| (0..w).map(move |x| stairs::enlarged(3, x, y, at))).collect();
+        Dense { w, h, px }
+    }
+
     /// Half the size, each pixel the mean of the four it covers.
     fn halved(&self) -> Dense {
         let (w, h) = ((self.w + 1) / 2, (self.h + 1) / 2);
@@ -306,6 +319,15 @@ pub fn scale_layer(layer: &TileLayer, nw: i32, nh: i32, filter: Filter) -> TileL
         out.fill(colour);
         return out;
     }
+    if filter == Filter::Shapes {
+        let times = (nw as f64 / layer.width() as f64).max(nh as f64 / layer.height() as f64);
+        let mut large = layer.clone();
+        for k in stairs::steps(times) {
+            large = enlarged(&large, k);
+        }
+        let there = (large.width(), large.height()) == (nw, nh);
+        return if there { large } else { scale_layer(&large, nw, nh, Filter::Nearest) };
+    }
     let (across, down) = (Taps::new(layer.width(), nw, filter), Taps::new(layer.height(), nh, filter));
     let (wide, high) = ((nw + TILE - 1) >> TILE_SHIFT, (nh + TILE - 1) >> TILE_SHIFT);
     // A row of tiles at a time, so that only a strip of the image is ever
@@ -337,9 +359,46 @@ pub fn scale_layer(layer: &TileLayer, nw: i32, nh: i32, filter: Filter) -> TileL
     assemble(nw, nh, rows)
 }
 
+/// A layer `k` times as large, by the shapes on it.
+fn enlarged(layer: &TileLayer, k: i32) -> TileLayer {
+    let (w, h) = (layer.width(), layer.height());
+    let (nw, nh) = (w * k, h * k);
+    let rows = (0..(nh + TILE - 1) >> TILE_SHIFT)
+        .into_par_iter()
+        .map(|ty| {
+            let tile = |tx: i32| {
+                let part = tile_rect(tx, ty).intersect(IRect::from_size(nw, nh));
+                let from = IRect::new(part.x0 / k - 1, part.y0 / k - 1, part.x1 / k + 2, part.y1 / k + 2);
+                let block = Dense::from_layer(layer, from);
+                if block.px.iter().all(|p| *p == PX_ZERO) {
+                    return None;
+                }
+                // Past the edge is what is at the edge.
+                let at = |x: i32, y: i32| {
+                    let (x, y) = (x.clamp(0, w - 1) - from.x0, y.clamp(0, h - 1) - from.y0);
+                    block.px[(y * block.w + x) as usize]
+                };
+                let mut tile = Box::new([PX_ZERO; TILE_AREA]);
+                for (x, y) in (part.y0..part.y1).flat_map(|y| (part.x0..part.x1).map(move |x| (x, y))) {
+                    tile[tile_index(x, y)] = stairs::enlarged(k, x, y, at);
+                }
+                (!tile.iter().all(|p| *p == PX_ZERO)).then_some(tile)
+            };
+            (0..(nw + TILE - 1) >> TILE_SHIFT).map(tile).collect()
+        })
+        .collect();
+    assemble(nw, nh, rows)
+}
+
 /// A selection scaled to a new canvas size.
 pub fn scale_selection(sel: &Selection, nw: i32, nh: i32, filter: Filter) -> Selection {
     let (nw, nh) = (nw.max(1), nh.max(1));
+    if filter == Filter::Shapes {
+        let mut cover = TileLayer::new(sel.width(), sel.height());
+        crate::selection::fill(&mut cover, sel, crate::color::Rgba::WHITE, false);
+        let cover = scale_layer(&cover, nw, nh, filter);
+        return Selection::from_fn(nw, nh, IRect::from_size(nw, nh), |x, y| ((cover.get(x, y)[3] as u32 * 255 + 32767) / 65535) as u8);
+    }
     // Hard pixels keep a hard selection; anything else gets a clean soft edge.
     let filter = if filter == Filter::Nearest { Filter::Nearest } else { Filter::Linear };
     let (across, down) = (Taps::new(sel.width(), nw, filter), Taps::new(sel.height(), nh, filter));
@@ -674,6 +733,9 @@ pub struct Pyramid {
     /// Where the block was in its document.
     rect: IRect,
     levels: Vec<Dense>,
+    /// The block made so many times as large by its shapes, to take whole
+    /// pixels from.
+    large: Option<(i32, Dense)>,
 }
 
 impl Pyramid {
@@ -684,7 +746,25 @@ impl Pyramid {
             let next = levels[levels.len() - 1].halved();
             levels.push(next);
         }
-        Pyramid { rect, levels }
+        Pyramid { rect, levels, large: None }
+    }
+
+    /// Whole pixels taken from the block are to go by its shapes, or not.
+    /// Left unscaled and upright, or turned by quarters, it stays just as it
+    /// is either way.
+    pub fn go_by_shapes(&mut self, on: bool) {
+        if !on {
+            self.large = None;
+        } else if self.large.is_none() {
+            let mut times = 1;
+            let mut large = self.levels[0].clone();
+            // Each time by three, which leaves the middle of a pixel alone.
+            while times < 9 && large.px.len() * 9 <= 16_000_000 {
+                large = large.tripled();
+                times *= 3;
+            }
+            self.large = (times > 1).then_some((times, large));
+        }
     }
 
     pub fn rect(&self) -> IRect {
@@ -694,6 +774,10 @@ impl Pyramid {
     /// The pixel nearest a point of the document as it was.
     #[inline]
     fn nearest(&self, p: Vec2) -> Pf {
+        if let Some((k, large)) = &self.large {
+            let k = *k as f32;
+            return large.at(((p.x - self.rect.x0 as f32) * k).floor() as i32, ((p.y - self.rect.y0 as f32) * k).floor() as i32);
+        }
         self.levels[0].at((p.x - self.rect.x0 as f32).floor() as i32, (p.y - self.rect.y0 as f32).floor() as i32)
     }
 
@@ -1190,5 +1274,33 @@ mod tests {
         let sel = Selection::from_rect(400, 300, wide);
         let placed = Pyramid::new(wide, Dense::from_selection(&sel, wide)).place_selection(&warp, 400, 300, false);
         assert_eq!((placed.get(200, 150), placed.get(30, 20), placed.get(45, 10)), (255, 255, 255));
+    }
+
+    #[test]
+    fn pixel_art_goes_by_its_shapes() {
+        // A thick slope, its colours and nothing else.
+        let mut art = TileLayer::new(40, 30);
+        for (x, y) in (0..30).flat_map(|y| (0..40).map(move |x| (x, y))).filter(|(x, y): &(i32, i32)| (x - y).abs() < 4) {
+            art.put(x, y, red());
+        }
+        for (w, h) in [(80, 60), (120, 90), (160, 120), (200, 150), (61, 47), (20, 15)] {
+            let big = scale_layer(&art, w, h, Filter::Shapes);
+            assert_eq!((big.width(), big.height()), (w, h));
+            let only = |x, y| [red(), PX_ZERO].contains(&big.get(x, y));
+            assert!((0..h).all(|y| (0..w).all(|x| only(x, y))));
+        }
+        // The steps of an edge are as short as the pixels are now.
+        let big = scale_layer(&art, 160, 120, Filter::Shapes);
+        let starts: Vec<i32> = (40..80).map(|y| (0..160).find(|x| big.get(*x, y)[3] != 0).unwrap()).collect();
+        assert!(starts.windows(2).all(|w| (w[1] - w[0]).abs() <= 2), "{starts:?}");
+
+        let rect = IRect::from_size(40, 30);
+        let mut by = block(&art, rect);
+        by.go_by_shapes(true);
+        let none = TileLayer::new(40, 30);
+        for quarter in 0..4 {
+            let turn = Placement { angle: quarter as f32 * std::f32::consts::FRAC_PI_2, ..Placement::identity(rect) }.snapped(rect);
+            assert!(by.place(&turn, &none, true).0.same_as(&block(&art, rect).place(&turn, &none, true).0), "{quarter}");
+        }
     }
 }

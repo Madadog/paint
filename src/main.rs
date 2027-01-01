@@ -74,6 +74,7 @@ mod seen;
 mod selection;
 mod settings;
 mod sound;
+mod stairs;
 mod svg;
 mod symmetry;
 mod tablet;
