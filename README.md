@@ -57,6 +57,18 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF (animated too), QOI
   and layered OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint).
 
+## Getting it
+
+Every push to the repository is built and tested on Linux, Windows and macOS,
+and the programs are kept for a while with each run of
+[the build](../../actions/workflows/build.yml); versions with a number are under
+[Releases](../../releases). There is nothing to install: unpack it and start
+`specks`. The programs are not signed, so Windows and macOS warn about them the
+first time: *More info ▸ Run anyway* on Windows; on a Mac, try to open it once
+and then allow it under *System Settings ▸ Privacy & Security*.
+
+A release is made by pushing a tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
 ## Building and running
 
 You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.97).
@@ -64,7 +76,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 290 tests
+cargo test                       # 294 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -736,6 +748,19 @@ windows fill the work area. On Linux under X11 the window also comes back
 where it was; elsewhere the system places it. It is plain JSON and safe to edit or delete; a part Specks cannot
 make sense of is ignored rather than taking the rest with it.
 
+### If it crashes
+
+Files are written beside the one they replace and take its place only once they
+are complete, so a crash, a full disk or a power cut while saving leaves the
+previous version. Saving happens in the background: you can go on painting, and
+the star by the name goes when what you have on screen is what the file holds.
+
+Every two minutes a copy of each image with unsaved changes is put aside (in
+`~/.local/state/specks/recovery` on Linux, `%LOCALAPPDATA%\specks\recovery` on
+Windows and beside the settings on macOS). If Specks ends without having closed
+them, the next one to start offers them back. **File ▸ Recovery Copies** sets how
+often, or switches it off; with `--no-settings` no copies are kept.
+
 Until 2027 the program was called Daub. Images saved by it open as they always
 did, and its settings (in a `daub` folder beside the one above) are taken over
 the first time Specks starts.
@@ -896,6 +921,8 @@ src/
   keymap.rs        what keys can do, the default keys, the user's changes
   settings.rs      the settings file
   io.rs            flat image formats and OpenRaster, with their colour profiles
+  files.rs         replacing files whole or not at all
+  recovery.rs      copies of unsaved work, for after a crash
   export.rs        animations, sprite sheets, tilesets and maps for other programs
   projection.rs    per-image GPU texture pyramid, refreshed only where pixels changed
   view.rs          view transform (pan / zoom / rotate / mirror) and canvas painting

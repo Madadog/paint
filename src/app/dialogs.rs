@@ -486,6 +486,7 @@ pub struct Dialogs {
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
     pub names: Option<NamesDialog>,
+    pub recover: Option<super::saving::RecoverDialog>,
     pub reduce: Option<ReduceDialog>,
     pub tag: Option<TagDialog>,
     pub sheet: Option<SheetDialog>,
@@ -523,6 +524,7 @@ impl Dialogs {
             || self.reshape.is_some()
             || self.effect.is_some()
             || self.names.is_some()
+            || self.recover.is_some()
             || self.reduce.is_some()
             || self.tag.is_some()
             || self.sheet.is_some()
@@ -633,6 +635,7 @@ impl App {
         self.effect_dialog(ctx);
         self.names_dialog(ctx);
         self.reduce_dialog(ctx);
+        self.recover_dialog(ctx);
         self.timeline_dialogs(ctx);
         self.tile_size_dialog(ctx);
         self.path_dialog(ctx);
@@ -1317,6 +1320,10 @@ impl App {
             return;
         };
         let name = self.docs[di].doc.name.clone();
+        let saving = self.writer.saving(doc).is_some();
+        if self.dialogs.error.is_some() {
+            return;
+        }
         let remaining = self.pending_close.as_ref().map_or(0, |p| p.queue.len());
         #[derive(PartialEq)]
         enum Choice {
@@ -1327,6 +1334,15 @@ impl App {
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("specks-unsaved")).show(ctx, |ui| {
             ui.set_width(340.0);
+            if saving {
+                ui.heading("Saving…");
+                ui.label(format!("“{name}” closes when it is written."));
+                ui.add_space(8.0);
+                if ui.button("Keep It Open").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    choice = Some(Choice::Cancel);
+                }
+                return;
+            }
             ui.heading("Unsaved Changes");
             ui.label(format!("“{name}” has changes that have not been saved."));
             if remaining > 1 {
@@ -1353,12 +1369,8 @@ impl App {
             }
         });
         match choice {
-            Some(Choice::Save) => {
-                // With a file dialog the close resumes when the save lands.
-                if self.save_doc(ctx, doc, false) {
-                    self.finish_pending_close(doc);
-                }
-            }
+            // The close goes on when the file is written.
+            Some(Choice::Save) => self.save_doc(ctx, doc, false),
             Some(Choice::Discard) => self.finish_pending_close(doc),
             Some(Choice::Cancel) => self.pending_close = None,
             None => {}

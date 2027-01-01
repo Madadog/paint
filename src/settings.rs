@@ -241,11 +241,13 @@ pub struct FileSettings {
     pub sixteen_bits: bool,
     /// What new images are called: see `filename.rs`.
     pub name_pattern: String,
+    /// How often to put a copy of unsaved work aside, in minutes; 0 is never.
+    pub recovery_minutes: u32,
 }
 
 impl Default for FileSettings {
     fn default() -> Self {
-        Self { sixteen_bits: false, name_pattern: crate::filename::DEFAULT.to_owned() }
+        Self { sixteen_bits: false, name_pattern: crate::filename::DEFAULT.to_owned(), recovery_minutes: 2 }
     }
 }
 
@@ -312,6 +314,21 @@ pub fn default_path() -> Option<PathBuf> {
         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
     };
     folder.map(|f| f.join("specks").join("settings.json"))
+}
+
+/// Where copies of unsaved work are put for when the program crashes.
+/// `settings` is the settings file, which they go beside unless it is in its
+/// usual place: then they are kept apart from it, as they can be large.
+pub fn recovery_folder(settings: &Path) -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+    let folder = if default_path().as_deref() != Some(settings) || cfg!(target_os = "macos") {
+        settings.parent()?.to_owned()
+    } else if cfg!(target_os = "windows") {
+        var("LOCALAPPDATA")?.join("specks")
+    } else {
+        var("XDG_STATE_HOME").or_else(|| var("HOME").map(|home| home.join(".local").join("state")))?.join("specks")
+    };
+    Some(folder.join("recovery"))
 }
 
 /// Where the settings were while the program was called Daub, for when there
@@ -386,18 +403,14 @@ impl Settings {
         }
     }
 
-    /// Write the settings file, by way of a temporary file so that a crash
-    /// half-way cannot leave a broken one behind.
+    /// Write the settings file, in a way that a crash half-way cannot leave
+    /// a broken one behind.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let mut temporary = path.as_os_str().to_owned();
-        temporary.push(".tmp");
-        let temporary = PathBuf::from(temporary);
-        std::fs::write(&temporary, text + "\n")?;
-        std::fs::rename(&temporary, path)
+        crate::files::replace_with(path, (text + "\n").as_bytes()).map_err(std::io::Error::other)
     }
 }
 

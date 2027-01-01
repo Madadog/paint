@@ -5,6 +5,7 @@ pub mod colors;
 mod dialogs;
 mod panels;
 mod pixel;
+mod saving;
 mod text;
 mod tiles;
 mod timeline;
@@ -276,6 +277,8 @@ pub struct App {
     /// The colours the screen shows, and how that was chosen.
     screen: ColorSpace,
     screen_choice: settings::ScreenSettings,
+    writer: saving::Writer,
+    copies: saving::Copies,
     /// An animation that is playing.
     playing: Option<timeline::Playing>,
     /// Neighbouring frames that show through, and sets of tiles, as textures.
@@ -439,6 +442,8 @@ impl App {
             transform: None,
             screen: ColorSpace::srgb(),
             screen_choice: settings::ScreenSettings::default(),
+            writer: saving::Writer::new(cc.egui_ctx.clone()),
+            copies: saving::Copies::default(),
             playing: None,
             skins: Vec::new(),
             tile_sheets: Vec::new(),
@@ -499,6 +504,7 @@ impl App {
                 app.new_document(1600, 1000, Some(Rgba::WHITE));
             }
         }
+        app.start_recovery();
         app
     }
 
@@ -644,7 +650,11 @@ impl App {
                 screen: self.screen_choice.clone(),
                 onion: self.ui.onion,
             },
-            files: settings::FileSettings { sixteen_bits: self.ui.deep_new, name_pattern: self.name_pattern.clone() },
+            files: settings::FileSettings {
+                sixteen_bits: self.ui.deep_new,
+                name_pattern: self.name_pattern.clone(),
+                recovery_minutes: self.copies.every,
+            },
             window: settings::WindowSettings {
                 panels: self.ui.show_panels,
                 right_tab: self.ui.right_tab,
@@ -713,6 +723,7 @@ impl App {
         self.set_screen(s.view.screen.clone());
         self.ui.deep_new = s.files.sixteen_bits;
         self.name_pattern = s.files.name_pattern.clone();
+        self.copies.every = s.files.recovery_minutes;
         self.window = s.window.clone();
         self.ui.show_panels = s.window.panels;
         self.ui.right_tab = s.window.right_tab;
@@ -847,61 +858,15 @@ impl App {
         }
     }
 
-    /// Write a document to `path` and make that its file from now on.
-    fn save_doc_to(&mut self, doc: DocId, mut path: PathBuf) -> bool {
-        // A line that is only being previewed is not part of the image.
-        self.clear_hover();
-        let Some(di) = self.doc_index(doc) else { return false };
-        if !io::is_supported(&path) {
-            // No (or an unknown) extension: choose by whether layers matter.
-            let layered = self.docs[di].doc.state.needs_layers();
-            let mut name = path.file_name().unwrap_or_default().to_owned();
-            name.push(if layered { ".ora" } else { ".png" });
-            path.set_file_name(name);
-        }
-        match io::save(&self.docs[di].doc, &path) {
-            Ok(colours) => {
-                let d = &mut self.docs[di].doc;
-                let layers = d.state.layers.len();
-                let frames = d.state.frames.len();
-                let tiles = d.state.layers.iter().any(|l| l.map.is_some());
-                d.name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_owned();
-                d.path = Some(path.clone());
-                d.mark_saved();
-                self.note_recent(&path);
-                let colours = colours.map(|c| format!(" ({c})")).unwrap_or_default();
-                if frames > 1 && !io::keeps_frames(&path) {
-                    self.notify(format!("Saved only the frame showing to {}{colours}. Use .ora to keep all {frames}.", path.display()));
-                } else if layers == 1 && tiles && !io::keeps_layers(&path) {
-                    self.notify(format!("Saved {}{colours}. Use .ora to keep the tiles too.", path.display()));
-                } else if layers > 1 && !io::keeps_layers(&path) {
-                    self.notify(format!("Saved a flattened image to {}{colours}. Use .ora to keep the {layers} layers.", path.display()));
-                } else {
-                    self.notify(format!("Saved {}{colours}", path.display()));
-                }
-                true
-            }
-            Err(e) => {
-                log::warn!("cannot save {}: {e}", path.display());
-                self.dialogs.error = Some(format!("Could not save {}:\n{e}", path.display()));
-                false
-            }
-        }
-    }
-
     /// Save a document to its file, asking for one if it has none.
-    /// Returns true if it was saved right away.
-    fn save_doc(&mut self, ctx: &egui::Context, doc: DocId, force_ask: bool) -> bool {
-        let Some(di) = self.doc_index(doc) else { return false };
+    fn save_doc(&mut self, ctx: &egui::Context, doc: DocId, force_ask: bool) {
+        let Some(di) = self.doc_index(doc) else { return };
         let animated = self.docs[di].doc.state.animated();
         match self.docs[di].doc.path.clone() {
             // One frame does not go over a file without asking: that may be
             // a sheet the frames were cut from, or another animation.
             Some(path) if !force_ask && (!animated || io::keeps_frames(&path)) => self.save_doc_to(doc, path),
-            _ => {
-                self.ask_save(ctx, doc);
-                false
-            }
+            _ => self.ask_save(ctx, doc),
         }
     }
 
@@ -996,13 +961,7 @@ impl App {
     fn file_result(&mut self, result: FileResult) {
         match result {
             FileResult::Open(paths) => self.open_paths(&paths),
-            FileResult::SaveAs(doc, path) => {
-                let saved = self.save_doc_to(doc, path);
-                // If this save was part of closing the document, carry on.
-                if saved && self.pending_close.as_ref().is_some_and(|p| p.queue.first() == Some(&doc)) {
-                    self.finish_pending_close(doc);
-                }
-            }
+            FileResult::SaveAs(doc, path) => self.save_doc_to(doc, path),
             FileResult::Profile(path) => {
                 if let Some(d) = &mut self.dialogs.color_space {
                     d.load(&path);
@@ -1114,21 +1073,6 @@ impl App {
             let _ = tx.send(result.unwrap_or(FileResult::Cancelled));
             ctx.request_repaint();
         });
-    }
-
-    /// Write something of an image for other programs.
-    fn export(&mut self, doc: DocId, what: dialogs::ExportKind, path: &std::path::Path) {
-        let Some(di) = self.doc_index(doc) else { return };
-        let d = &self.docs[di].doc;
-        let done = match what {
-            dialogs::ExportKind::Frames(what) => crate::export::animation(d, &what, path),
-            dialogs::ExportKind::Tileset(id) => crate::export::tileset(d, id, path),
-            dialogs::ExportKind::Tiled => crate::export::tiled(d, path),
-        };
-        match done {
-            Ok(text) => self.notify(text),
-            Err(e) => self.dialogs.error = Some(format!("Could not export to {}:\n{e}.", path.display())),
-        }
     }
 
     /// Add images as frames of the active layer: every frame of those that
@@ -2222,6 +2166,7 @@ impl eframe::App for App {
         }
 
         self.poll_file_results();
+        self.poll_writer();
         self.watch_window(&ctx);
         self.handle_close_request(&ctx);
         self.transform_guard();
@@ -2279,6 +2224,7 @@ impl eframe::App for App {
             }
         }
         self.make_thumbnails(&ctx);
+        self.keep_copies(&ctx);
         self.store_settings(Some(&ctx));
         self.popup_open = ctx.any_popup_open();
         // Viewport commands cause a repaint, so only send real changes.
@@ -2297,5 +2243,6 @@ impl eframe::App for App {
         // before the window is torn down.
         self.tablet.shutdown();
         self.store_settings(None);
+        self.finish_writing();
     }
 }

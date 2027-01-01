@@ -320,8 +320,8 @@ impl StrokeOverlay {
 struct UndoEntry {
     label: String,
     state: DocState,
-    /// The step changed only the selection, which is not saved in files.
-    quiet: bool,
+    /// The number of that state: see [`Document::version`].
+    version: u64,
 }
 
 /// What changed on screen since the last [`Document::take_damage`].
@@ -357,8 +357,13 @@ pub struct Document {
     pub undo_limit: usize,
     damage: IRect,
     resized: bool,
-    change_counter: u64,
-    saved_counter: u64,
+    /// Which state the image is in. Every step leads to a state never
+    /// numbered before, and undo goes back to the number along with the
+    /// state; a step that files do not record keeps the number it finds.
+    version: u64,
+    next_version: u64,
+    /// The state the image's file holds.
+    saved_version: u64,
     /// Counts every step taken, undone, redone or withdrawn.
     revision: u64,
     /// Steps dropped off the far end of the undo history.
@@ -422,8 +427,9 @@ impl Document {
             undo_limit: 100,
             damage: IRect::EMPTY,
             resized: true,
-            change_counter: 0,
-            saved_counter: 0,
+            version: 0,
+            next_version: 1,
+            saved_version: 0,
             revision: 0,
             forgotten: 0,
             next_layer_id: 1,
@@ -603,7 +609,7 @@ impl Document {
             && now.duration_since(at).as_secs_f32() < 1.0
         {
             self.coalesce = Some((key, now));
-            self.change_counter += 1;
+            self.new_version();
             self.revision += 1;
             return;
         }
@@ -612,26 +618,23 @@ impl Document {
         self.coalesce = Some((key, now));
     }
 
-    /// Step the change counter, taking the saved mark along if the step is
-    /// one that files do not record and the image was unchanged before it.
-    fn count_change(&mut self, forward: bool, quiet: bool) {
-        let clean = !self.is_modified();
-        self.revision += 1;
-        self.change_counter = if forward { self.change_counter.wrapping_add(1) } else { self.change_counter.wrapping_sub(1) };
-        if quiet && clean {
-            self.saved_counter = self.change_counter;
-        }
+    fn new_version(&mut self) {
+        self.version = self.next_version;
+        self.next_version += 1;
     }
 
     fn push_undo(&mut self, label: String, state: DocState, quiet: bool) {
-        self.undo.push(UndoEntry { label, state, quiet });
+        self.undo.push(UndoEntry { label, state, version: self.version });
         if self.undo.len() > self.undo_limit.max(1) {
             let extra = self.undo.len() - self.undo_limit.max(1);
             self.undo.drain(..extra);
             self.forgotten += extra;
         }
         self.withdrawn = std::mem::take(&mut self.redo);
-        self.count_change(true, quiet);
+        self.revision += 1;
+        if !quiet {
+            self.new_version();
+        }
     }
 
     /// Drop the most recent checkpoint without restoring it (the edit it
@@ -639,7 +642,8 @@ impl Document {
     /// it was taken can be redone again.
     pub fn discard_checkpoint(&mut self) {
         if let Some(entry) = self.undo.pop() {
-            self.count_change(false, entry.quiet);
+            self.version = entry.version;
+            self.revision += 1;
             self.redo = std::mem::take(&mut self.withdrawn);
         }
     }
@@ -653,7 +657,8 @@ impl Document {
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.keep_target(&previous);
         self.damage_between(&previous);
-        self.count_change(false, entry.quiet);
+        self.version = entry.version;
+        self.revision += 1;
         self.redo = std::mem::take(&mut self.withdrawn);
         self.coalesce = None;
     }
@@ -706,8 +711,9 @@ impl Document {
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.keep_target(&previous);
         self.damage_between(&previous);
-        self.redo.push(UndoEntry { label: entry.label, state: previous, quiet: entry.quiet });
-        self.count_change(false, entry.quiet);
+        let version = std::mem::replace(&mut self.version, entry.version);
+        self.redo.push(UndoEntry { label: entry.label, state: previous, version });
+        self.revision += 1;
         self.coalesce = None;
         true
     }
@@ -719,8 +725,9 @@ impl Document {
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.keep_target(&previous);
         self.damage_between(&previous);
-        self.undo.push(UndoEntry { label: entry.label, state: previous, quiet: entry.quiet });
-        self.count_change(true, entry.quiet);
+        let version = std::mem::replace(&mut self.version, entry.version);
+        self.undo.push(UndoEntry { label: entry.label, state: previous, version });
+        self.revision += 1;
         self.coalesce = None;
         true
     }
@@ -789,11 +796,37 @@ impl Document {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.change_counter != self.saved_counter
+        self.version != self.saved_version
+    }
+
+    /// The number of the state the image is in, to compare with later.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved_counter = self.change_counter;
+        self.saved_version = self.version;
+    }
+
+    /// The image's file now holds the state of that number, which may not be
+    /// the one it is in any more.
+    pub fn mark_saved_at(&mut self, version: u64) {
+        self.saved_version = version;
+    }
+
+    /// No file holds the image as it is.
+    pub fn mark_unsaved(&mut self) {
+        self.saved_version = u64::MAX;
+    }
+
+    /// The image as it is now, to be written to a file by another thread
+    /// while this one goes on being painted on. Costs next to nothing: the
+    /// pixels are shared until one of the two changes them.
+    pub fn snapshot(&self) -> Document {
+        let mut copy = Document::empty(self.id, self.name.clone(), self.state.width, self.state.height);
+        copy.path = self.path.clone();
+        copy.state = self.state.clone();
+        copy
     }
 
     // ----- strokes ------------------------------------------------------
@@ -1783,6 +1816,30 @@ mod tests {
 
     fn red() -> Rgba {
         Rgba::rgb(1.0, 0.0, 0.0)
+    }
+
+    #[test]
+    fn another_edit_after_undoing_a_saved_one_is_unsaved() {
+        let mut d = Document::new(1, "t", 8, 8, None);
+        d.add_layer();
+        d.mark_saved();
+        d.undo();
+        assert!(d.is_modified());
+        d.redo();
+        assert!(!d.is_modified());
+        d.undo();
+        d.fill_layer(Rgba::BLACK);
+        assert!(d.is_modified(), "as many steps as were saved, but not the same ones");
+        // A file written in the meantime holds what there was then.
+        let (version, copy) = (d.version(), d.snapshot());
+        d.clear_layer();
+        d.mark_saved_at(version);
+        assert!(d.is_modified());
+        assert!(!copy.state.layers[0].pixels.is_blank() && d.state.layers[0].pixels.is_blank());
+        d.undo();
+        assert!(!d.is_modified());
+        d.mark_unsaved();
+        assert!(d.is_modified());
     }
 
     #[test]

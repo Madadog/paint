@@ -151,6 +151,10 @@ pub fn animation(doc: &Document, what: &FrameExport, path: &Path) -> Result<Stri
 pub fn gif(state: &DocState, what: &FrameExport, path: &Path) -> Result<usize, String> {
     let order = state.play_order(what.tag);
     let frames = pictures(state, what, &order);
+    crate::files::replace(path, |part| write_gif(state, frames, what, part))
+}
+
+fn write_gif(state: &DocState, frames: Vec<(usize, Arc<TileLayer>)>, what: &FrameExport, path: &Path) -> Result<usize, String> {
     let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
     // The slowest and best way of choosing colours for frames with too many.
     let mut encoder = GifEncoder::new_with_speed(file, 1);
@@ -207,7 +211,7 @@ fn sheet(state: &DocState, what: &FrameExport, path: &Path) -> Result<usize, Str
     if what.data {
         let data = describe(state, &order, &places, (w, h), what.scale, path);
         let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
-        std::fs::write(description, text).map_err(|e| e.to_string())?;
+        crate::files::replace_with(&description, text.as_bytes())?;
     }
     Ok(frames.len())
 }
@@ -386,7 +390,7 @@ pub fn tiled(doc: &Document, path: &Path) -> Result<String, String> {
         "layers": rows_of_cells,
         "tilesets": sets,
     });
-    std::fs::write(&path, serde_json::to_string(&map).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    crate::files::replace_with(&path, &serde_json::to_vec(&map).map_err(|e| e.to_string())?)?;
     let note = if left_out > 0 { format!(". Left out {left_out} with tiles of another size") } else { String::new() };
     Ok(format!("Wrote {count} tilemap layer{} to {}{note}", if count == 1 { "" } else { "s" }, path.display()))
 }

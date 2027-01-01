@@ -656,13 +656,21 @@ fn colours_for(space: &ColorSpace, format: ImageFormat) -> Colours {
 /// Write the document. `.ora` keeps layers; everything else is flattened.
 /// Returns what was done about the colour space and the bits per channel,
 /// when that is worth telling.
+///
+/// The file is put together beside the one it replaces, so a save that fails
+/// cannot destroy the previous version.
 pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
+    crate::files::replace(path, |part| write_image(doc, path, part))
+}
+
+/// Write the document to `file`, in the format that `path` asks for.
+fn write_image(doc: &Document, path: &Path, file: &Path) -> Result<Option<String>, String> {
     if keeps_layers(path) {
-        return save_ora(doc, path).map(|()| None);
+        return save_ora(doc, file).map(|()| None);
     }
     let format = ImageFormat::from_path(path).map_err(|_| format!("unknown image type “.{}”", extension(path)))?;
     if format == ImageFormat::Gif && doc.state.animated() {
-        let count = crate::export::gif(&doc.state, &Default::default(), path)?;
+        let count = crate::export::gif(&doc.state, &Default::default(), file)?;
         return Ok(Some(format!("all {count} frames")));
     }
     let (w, h) = (doc.width() as u32, doc.height() as u32);
@@ -676,7 +684,7 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
     }
     let deep = doc.saves_deep() && holds_deep(format);
     let icc = (colours == Colours::Tagged).then(|| space.icc().to_vec());
-    let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    let create = || std::fs::File::create(file).map(std::io::BufWriter::new).map_err(|e| e.to_string());
     let (pixels, color) = if deep {
         (layer_rgba16(&flat, doc.bounds()), ExtendedColorType::Rgba16)
     } else {
@@ -708,14 +716,13 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
                     [over(p[0]), over(p[1]), over(p[2])]
                 })
                 .collect();
-            write(image::codecs::jpeg::JpegEncoder::new_with_quality(file, 92), icc, &rgb, w, h, ExtendedColorType::Rgb8)?;
+            write(image::codecs::jpeg::JpegEncoder::new_with_quality(create()?, 92), icc, &rgb, w, h, ExtendedColorType::Rgb8)?;
         }
-        ImageFormat::Png => write(image::codecs::png::PngEncoder::new(file), icc, &pixels, w, h, color)?,
-        ImageFormat::Tiff => write(image::codecs::tiff::TiffEncoder::new(file), icc, &pixels, w, h, color)?,
-        ImageFormat::WebP => write(image::codecs::webp::WebPEncoder::new_lossless(file), icc, &pixels, w, h, color)?,
+        ImageFormat::Png => write(image::codecs::png::PngEncoder::new(create()?), icc, &pixels, w, h, color)?,
+        ImageFormat::Tiff => write(image::codecs::tiff::TiffEncoder::new(create()?), icc, &pixels, w, h, color)?,
+        ImageFormat::WebP => write(image::codecs::webp::WebPEncoder::new_lossless(create()?), icc, &pixels, w, h, color)?,
         _ => {
-            drop(file);
-            image::save_buffer_with_format(path, &pixels, w, h, color, format).map_err(|e| e.to_string())?;
+            image::save_buffer_with_format(file, &pixels, w, h, color, format).map_err(|e| e.to_string())?;
         }
     }
     let mut notes = Vec::new();
@@ -735,7 +742,7 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
 pub fn write_png(pixels: &TileLayer, path: &Path) -> Result<(), String> {
     let (w, h) = (pixels.width() as u32, pixels.height() as u32);
     let png = encode_png(&layer_rgba8(pixels, pixels.bounds()), w, h, ExtendedColorType::Rgba8, None)?;
-    std::fs::write(path, png).map_err(|e| e.to_string())
+    crate::files::replace_with(path, &png)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -747,10 +754,7 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     let st = &doc.state;
     let err = |e: zip::result::ZipError| e.to_string();
     let io = |e: std::io::Error| e.to_string();
-    // Write beside the target and rename, so a failed save cannot destroy
-    // the previous version of the file.
-    let tmp = path.with_extension("ora.part");
-    let file = std::fs::File::create(&tmp).map_err(io)?;
+    let file = std::fs::File::create(path).map_err(io)?;
     let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
     let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
@@ -906,8 +910,7 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     zip.start_file("Thumbnails/thumbnail.png", stored).map_err(err)?;
     zip.write_all(&encode_png(thumb.as_raw(), tw, th, ExtendedColorType::Rgba8, None)?).map_err(io)?;
 
-    zip.finish().map_err(err)?.flush().map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    zip.finish().map_err(err)?.flush().map_err(io)
 }
 
 #[cfg(test)]

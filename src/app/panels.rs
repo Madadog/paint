@@ -287,6 +287,21 @@ impl App {
                     if item(ui, has_doc, "Save As…", key(Action::SaveAs)) {
                         cmds.push(Cmd::SaveAs);
                     }
+                    ui.menu_button("Recovery Copies", |ui| {
+                        ui.weak("Unsaved work is put aside this often,\nto get it back after a crash.");
+                        for (minutes, text) in
+                            [(1, "Every Minute"), (2, "Every 2 Minutes"), (5, "Every 5 Minutes"), (15, "Every 15 Minutes"), (0, "Never")]
+                        {
+                            if ui.radio_value(&mut self.copies.every, minutes, text).clicked() {
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        let left = self.copies.found.len();
+                        if item(ui, left > 0, "Open What Was Left Behind…", "") {
+                            self.dialogs.recover = Some(super::saving::RecoverDialog);
+                        }
+                    });
                     ui.separator();
                     if item(ui, has_doc, "Close", key(Action::Close)) {
                         cmds.push(Cmd::CloseActive);
@@ -805,6 +820,11 @@ impl App {
                         ui.label(format!("{:.0} MB", d.memory_bytes() as f64 / (1024.0 * 1024.0)))
                             .on_hover_text("Memory used by this image's layers");
                     }
+                }
+                // Small images are written before anyone could read this.
+                if self.active_doc().and_then(|d| self.writer.saving(d.id)).is_some_and(|since| self.now > since + 0.25) {
+                    ui.separator();
+                    ui.label("Saving…");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let pen = &self.tablet.pen;
