@@ -13,6 +13,7 @@ use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
 use crate::filters::Effect;
 use crate::indexed::Indexed;
+use crate::kept::Kept;
 use crate::layers::Picks;
 use crate::looks::{self, Style};
 use crate::resample::{self, Filter};
@@ -65,6 +66,11 @@ pub struct Layer {
     pub blend: BlendMode,
     /// Painting keeps the layer's existing transparency.
     pub alpha_lock: bool,
+    /// Nothing about the row's picture can be changed, nor about what it
+    /// holds if it is a group.
+    pub locked: bool,
+    /// A colour to know the row by: see [`crate::layers::LABELS`]. 0 is none.
+    pub label: u8,
     /// The layer's paint. A group has none of its own.
     pub pixels: TileLayer,
     pub mask: Option<LayerMask>,
@@ -183,6 +189,8 @@ pub struct DocState {
     pub indexed: Option<Arc<Indexed>>,
     /// The lines to draw by.
     pub rulers: Vec<Ruler>,
+    /// Selections put by.
+    pub kept: Vec<Kept>,
 }
 
 impl DocState {
@@ -516,6 +524,7 @@ impl Document {
                 tilesets: Vec::new(),
                 indexed: None,
                 rulers: Vec::new(),
+                kept: Vec::new(),
             },
             overlay: None,
             symmetry: Symmetry::default(),
@@ -555,6 +564,8 @@ impl Document {
             opacity: 1.0,
             blend: BlendMode::Normal,
             alpha_lock: false,
+            locked: false,
+            label: 0,
             pixels,
             mask: None,
             group: None,
@@ -612,7 +623,7 @@ impl Document {
     /// mask, and so has a layer of shapes, whose paint is theirs.
     pub fn paintable(&self) -> bool {
         let layer = self.active_layer();
-        (layer.has_paint() && layer.vector.is_none()) || self.editing_mask()
+        ((layer.has_paint() && layer.vector.is_none()) || self.editing_mask()) && !self.locked()
     }
 
     /// Whether there is a picture to read from: a group has only its mask.
@@ -1073,6 +1084,8 @@ impl Document {
             opacity: 1.0,
             blend: BlendMode::Normal,
             alpha_lock: false,
+            locked: false,
+            label: 0,
             pixels: TileLayer::new(self.state.width, self.state.height),
             mask: None,
             group: None,
@@ -1250,6 +1263,9 @@ impl Document {
     /// Change a layer's shapes as one undo step. False, and no step, if
     /// nothing came of it.
     pub fn edit_vector(&mut self, layer: u64, label: &str, change: impl FnOnce(&mut Vector)) -> bool {
+        if self.layer_locked(layer) {
+            return false;
+        }
         let Some(mut vector) = self.vector_of(layer).map(|v| (**v).clone()) else { return false };
         let before = vector.clone();
         change(&mut vector);
@@ -1264,6 +1280,9 @@ impl Document {
     /// The same, but changes made one after another with the same `key`
     /// (a number being dragged) are one step between them.
     pub fn edit_vector_coalesced(&mut self, layer: u64, label: &str, key: u64, change: impl FnOnce(&mut Vector)) -> bool {
+        if self.layer_locked(layer) {
+            return false;
+        }
         let Some(mut vector) = self.vector_of(layer).map(|v| (**v).clone()) else { return false };
         let before = vector.clone();
         change(&mut vector);
@@ -1279,7 +1298,7 @@ impl Document {
     /// painted on, and no longer reshaped.
     /// Tiles become paint in the same way.
     pub fn rasterise_layer(&mut self) -> bool {
-        if self.active_layer().vector.is_none() && self.active_layer().map.is_none() {
+        if self.active_layer().vector.is_none() && self.active_layer().map.is_none() || self.locked() {
             return false;
         }
         self.checkpoint("Rasterise layer");
@@ -1452,11 +1471,17 @@ impl Document {
     /// one layer of a group, or of all that is picked, or put a layer into
     /// the one below it.
     pub fn can_merge_down(&self) -> bool {
+        if self.picks_locked() {
+            return false;
+        }
         if self.several() {
             return true;
         }
         let layers = &self.state.layers;
         let top = self.state.active.min(layers.len() - 1);
+        if layers[top].group.is_none() && top > 0 && self.state.locked_at(top - 1) {
+            return false;
+        }
         layers[top].group.is_some()
             || (top > 0
                 && layers[top - 1].has_paint()
@@ -1566,7 +1591,7 @@ impl Document {
 
     /// Remove from the active layer what its mask hides, and the mask.
     pub fn apply_mask(&mut self) -> bool {
-        if !self.can_apply_mask() {
+        if !self.can_apply_mask() || self.locked() {
             return false;
         }
         self.checkpoint("Apply mask");
@@ -1674,6 +1699,9 @@ impl Document {
     /// Give a picture new pixels as one undo step. False, and no step, if
     /// they are the ones it has.
     pub fn replace_pixels_of(&mut self, target: Target, label: &str, pixels: TileLayer) -> bool {
+        if self.layer_locked(target.layer) {
+            return false;
+        }
         let Some(picture) = self.picture(target) else { return false };
         let changed = pixels.diff_rect(picture);
         if changed.is_empty() {
@@ -1944,6 +1972,8 @@ impl Document {
             }
         }
         self.state.selection = self.state.selection.take().map(|s| g(&s)).filter(|s| !s.is_empty()).map(Arc::new);
+        self.state.kept.iter_mut().for_each(|k| k.area = Arc::new(g(&k.area)));
+        self.state.kept.retain(|k| !k.area.is_empty());
         self.state.rulers.iter_mut().for_each(|r| *r = r.transformed(&m));
         if (w, h) != (self.state.width, self.state.height) {
             self.state.width = w;

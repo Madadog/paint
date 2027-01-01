@@ -89,6 +89,8 @@ fn also(what: &What) -> &'static str {
             Action::Trim => "crop",
             Action::Steps | Action::StepsRecord | Action::StepsPlay => "actions macro batch",
             Action::ColourLines => "colorize colourise flat flats lazy brush fill between lines comic ink",
+            Action::SelectKeep => "save selection channel alpha store",
+            Action::LayerLock => "protect unlock padlock",
             Action::Mend => "content aware fill heal remove patch inpaint",
             Action::Shortcuts => "hotkeys keys",
             Action::ToggleSymmetry => "mirror kaleidoscope",

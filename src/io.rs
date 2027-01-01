@@ -19,9 +19,11 @@ use crate::filters::{Effect, EffectKind};
 use crate::grid::Grid;
 use crate::ground::Ground;
 use crate::indexed::{self, Indexed};
+use crate::kept::Kept;
 use crate::looks::Style;
 use crate::palette::Palette;
 use crate::rulers::{self, Ruler};
+use crate::selection::Selection;
 use crate::sound::{Clip, LOUDEST, Sound};
 use crate::terrain::Terrain;
 use crate::tilemap::{Cell, TILE_SIDES, Tilemap, Tileset};
@@ -384,6 +386,8 @@ struct OraLayer {
     visible: bool,
     blend: BlendMode,
     alpha_lock: bool,
+    locked: bool,
+    label: u8,
     selected: bool,
     /// The mask and whether it is switched on: something only Specks writes.
     mask: Option<(OraPicture, bool)>,
@@ -422,6 +426,9 @@ struct Extras {
     /// A film of how the image came to be, and whether it goes on.
     #[serde(skip_serializing_if = "Option::is_none")]
     timelapse: Option<(String, bool)>,
+    /// Selections put by: what each is called, its picture and where it goes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kept: Vec<(String, String, i32, i32)>,
 }
 
 /// A sound, whose file is in the image's just as it was.
@@ -564,6 +571,8 @@ fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLay
             visible: attr("visibility").is_none_or(|v| v != "hidden"),
             blend: BlendMode::from_svg_name(attr("composite-op").unwrap_or("svg:src-over")),
             alpha_lock: attr("alpha-lock") == Some("true"),
+            locked: attr("edit-locked") == Some("true"),
+            label: own("label").and_then(|v| v.parse().ok()).filter(|n| *n as usize <= crate::layers::LABELS.len()).unwrap_or(0),
             selected: attr("selected") == Some("true"),
             mask: own("mask-src").map(|src| {
                 let picture = OraPicture { src: src.to_owned(), x: own_number("mask-x"), y: own_number("mask-y") };
@@ -717,6 +726,7 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         layer.visible = l.visible;
         layer.blend = l.blend;
         layer.alpha_lock = l.alpha_lock;
+        (layer.locked, layer.label) = (l.locked, l.label);
         layer.group = l.group;
         layer.depth = l.depth;
         layer.mask = mask;
@@ -789,6 +799,13 @@ fn load_extras(
     let variants: Vec<Palette> = extras.palettes.iter().map(|p| Palette { name: p.name.clone(), colors: colours(p) }).collect();
     doc.state.indexed = Indexed { variants, current: extras.palette }.checked().map(Arc::new);
     doc.state.rulers = extras.rulers.into_iter().filter(Ruler::is_sound).take(rulers::MOST).collect();
+    for (name, src, x, y) in extras.kept.into_iter().take(crate::kept::MOST) {
+        let pixels = read(&src, x, y, false)?;
+        let area = Selection::from_fn(w, h, pixels.content_bounds(), |x, y| (pixels.get(x, y)[3] >> 8) as u8);
+        if !area.is_empty() {
+            doc.state.kept.push(Kept { name, area: Arc::new(area) });
+        }
+    }
     let count = extras.frames.len().clamp(1, MAX_FRAMES);
     if count > 1 {
         doc.state.frames =
@@ -1078,8 +1095,17 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         || !st.tilesets.is_empty()
         || st.indexed.is_some()
         || !st.rulers.is_empty()
+        || !st.kept.is_empty()
         || extras.timelapse.is_some();
     let mut picture = |name: &str, pixels: &TileLayer, colours: bool| picture(&mut zip, name, pixels, colours);
+    for (n, kept) in st.kept.iter().enumerate() {
+        // White, as opaque as it is selected: no colour that could change.
+        let mut pixels = TileLayer::new(st.width, st.height);
+        crate::selection::fill(&mut pixels, &kept.area, Rgba::WHITE, false);
+        let src = format!("data/selection{n}.png");
+        let rect = picture(&src, &pixels, false)?;
+        extras.kept.push((kept.name.clone(), src, rect.x0, rect.y0));
+    }
     for (index, layer) in st.layers.iter().enumerate() {
         let mut saved = SavedLayer { map: layer.map.as_ref().map(|m| SavedMap::of(m)), cels: Vec::new() };
         for (n, cel) in layer.cels.iter().enumerate() {
@@ -1134,6 +1160,12 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         }
         if layer.alpha_lock {
             attrs.push_str(" alpha-lock=\"true\"");
+        }
+        if layer.locked {
+            attrs.push_str(" edit-locked=\"true\"");
+        }
+        if layer.label != 0 {
+            attrs.push_str(&format!(" specks-label=\"{}\"", layer.label));
         }
         if layer.still {
             attrs.push_str(" specks-still=\"true\"");
@@ -1480,6 +1512,24 @@ mod tests {
         assert_ne!(back.state.rulers, doc.state.rulers);
         back.rotate_quarter(false);
         assert_eq!(back.state.rulers, doc.state.rulers);
+    }
+
+    #[test]
+    fn kept_selections_locks_and_labels_come_back() {
+        let space = ColorSpace::standard(colorspace::Standard::AdobeRgb);
+        let mut doc = Document::new_in(1, "k", 60, 40, None, space);
+        doc.set_selection(Some(Selection::from_fn(60, 40, IRect::new(10, 5, 30, 20), |x, _| (x * 8) as u8)), "Select");
+        assert!(doc.keep_selection("Soft & wide"));
+        doc.toggle_lock();
+        doc.set_label(3);
+        let path = scratch("kept.ora");
+        save(&doc, &path).unwrap();
+        let back = load(&path, 2).unwrap();
+        assert_eq!(back.state.kept[0].name, "Soft & wide");
+        for x in [9, 10, 20, 29, 30] {
+            assert_eq!(back.state.kept[0].area.get(x, 10), doc.state.kept[0].area.get(x, 10), "at {x}");
+        }
+        assert_eq!((back.active_layer().locked, back.active_layer().label), (true, 3));
     }
 
     #[test]

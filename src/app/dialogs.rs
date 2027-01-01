@@ -900,6 +900,7 @@ pub struct Dialogs {
     pub proof: Option<super::proofing::ProofDialog>,
     pub print: Option<super::proofing::PrintDialog>,
     pub copy: Option<super::copy::CopyDialog>,
+    pub keep: Option<super::keep::KeepDialog>,
     pub reshape: Option<ReshapeDialog>,
     pub colours: Option<super::range::ColoursDialog>,
     pub effect: Option<EffectDialog>,
@@ -952,6 +953,7 @@ impl Dialogs {
             || self.proof.is_some()
             || self.print.is_some()
             || self.copy.is_some()
+            || self.keep.is_some()
             || self.reshape.is_some()
             || self.mend.is_some()
             || self.colours.is_some()
@@ -1069,6 +1071,7 @@ impl App {
         self.proof_dialog(ctx);
         self.print_dialog(ctx);
         self.copy_dialog(ctx);
+        self.keep_dialog(ctx);
         self.reshape_dialog(ctx);
         self.mend_dialog(ctx);
         self.colours_dialog(ctx);

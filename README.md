@@ -77,6 +77,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
   printer would print it, **File ▸ Save for Print…** writes it in the inks of a
   press as PDF, TIFF or PSD, and CMYK files open.
+- **Kept selections** — put by in the image under a name, and in `.psd` files
+  as channels; layers can be locked and labelled with a colour.
 - **Colouring line art** — dab colours roughly between the lines, and each area
   is filled from its dab, gaps and all, while you go on dabbing.
 - **Copies to send** — a flattened JPEG, PNG or WebP in any size, with how it
@@ -119,7 +121,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 547 tests
+cargo test                       # 551 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -361,6 +363,12 @@ the shadow or the outline is left. **Copy** and **Paste** take them from layer
 to layer, and **To Paint** makes them part of the paint, as merging the layer
 does. Rows with effects are marked **fx**.
 
+**Locks and labels.** Right-click a row to lock it, or **Layer ▸ Lock**: nothing
+then paints on it, moves it, merges it or deletes it until the padlock in its
+row is clicked. A locked group locks all it holds. The same menu gives the row
+a colour to know it by. Both go into `.ora` and `.psd` files. What is done to
+the image as a whole, such as scaling or flattening it, is done to locked layers too.
+
 **Several at once.** Ctrl+click picks another row, Shift+click all up to it.
 What the buttons and the Layer menu do is then done to all of them: group,
 merge, copy, hide, delete; and the Move tool moves them together. Drag rows to
@@ -431,6 +439,12 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
 - The selection is part of undo, and follows the image when it is flipped,
   rotated, scaled, resized or cropped. Changing only the selection does not
   mark the image as unsaved.
+
+**Keeping selections.** **Select ▸ Keep Selection…** puts what is selected by
+in the image under a name; **Kept Selections** has them all, to be selected
+again, added to what is selected, taken from it or cut with it. They go along
+when the image is scaled, turned or cropped, and into `.ora` and `.psd` files;
+Photoshop has them among its channels, and its saved selections come here.
 
 **Painting the selection.** **Select ▸ Paint the Selection** (Shift+Q) turns the
 selection into something to paint on: red lies over what is not selected, black
@@ -1516,6 +1530,7 @@ src/
   gimp.rs          reading GIMP's brushes and patterns
   filename.rs      what new images are called: the pattern and the date in it
   fill.rs          the fill tool: areas, gaps in lines, going under them
+  kept.rs          selections kept by name
   layers.rs        picking several rows, and moving, grouping and merging them
   indexed.rs       images that keep to a palette, and its variants
   pixel.rs         painting whole pixels: strokes, patterns, ramps, outlines, reducing colours

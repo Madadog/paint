@@ -27,7 +27,52 @@ pub struct Place {
     pub depth: u8,
 }
 
+/// The colours a row can be known by, as they are in Photoshop, from 1.
+pub const LABELS: [(&str, [u8; 3]); 7] = [
+    ("Red", [214, 76, 70]),
+    ("Orange", [226, 140, 58]),
+    ("Yellow", [218, 190, 62]),
+    ("Green", [104, 172, 84]),
+    ("Blue", [76, 132, 214]),
+    ("Violet", [152, 100, 200]),
+    ("Grey", [140, 140, 140]),
+];
+
+impl DocState {
+    /// Whether a row is locked, by itself or with a group it is in.
+    pub fn locked_at(&self, index: usize) -> bool {
+        self.layers[index].locked || self.parent(index).is_some_and(|p| self.locked_at(p))
+    }
+}
+
 impl Document {
+    /// Whether the active row is locked.
+    pub fn locked(&self) -> bool {
+        self.state.locked_at(self.top())
+    }
+
+    pub fn layer_locked(&self, id: u64) -> bool {
+        self.state.layers.iter().position(|l| l.id == id).is_some_and(|i| self.state.locked_at(i))
+    }
+
+    /// Whether any row that is picked, or that is in one, is locked.
+    pub fn picks_locked(&self) -> bool {
+        self.picked_rows().into_iter().any(|r| (self.state.unit_start(r)..=r).any(|i| self.state.locked_at(i)))
+    }
+
+    /// Lock the picked rows, or unlock them if the active one is.
+    pub fn toggle_lock(&mut self) {
+        let lock = !self.active_layer().locked;
+        self.checkpoint(if lock { "Lock layer" } else { "Unlock layer" });
+        self.for_picked(|l| l.locked = lock);
+    }
+
+    /// Give the picked rows a colour to know them by.
+    pub fn set_label(&mut self, label: u8) {
+        self.checkpoint("Layer colour label");
+        self.for_picked(|l| l.label = label);
+    }
+
     fn top(&self) -> usize {
         self.state.active.min(self.state.layers.len() - 1)
     }
@@ -190,7 +235,7 @@ impl Document {
     /// Whether there is a row that is not picked, nor in a picked group.
     pub(crate) fn can_delete_rows(&self) -> bool {
         let gone: usize = self.picked_rows().iter().map(|&r| r - self.state.unit_start(r) + 1).sum();
-        gone < self.state.layers.len()
+        gone < self.state.layers.len() && !self.picks_locked()
     }
 
     pub(crate) fn delete_rows(&mut self) {
@@ -448,5 +493,29 @@ mod tests {
         assert_eq!(d.state.layers[3].mask.as_ref().unwrap().pixels.get(0, 0), Rgba::BLACK.to_px(), "no gap at the edge");
         d.undo();
         assert_eq!(d.state.layers[3].pixels.content_bounds(), IRect::new(0, 0, 10, 10));
+    }
+
+    #[test]
+    fn a_locked_layer_keeps_its_picture() {
+        let mut d = Document::new(1, "t", 20, 20, Some(crate::color::Rgba::WHITE));
+        d.add_layer();
+        d.fill_layer(crate::color::Rgba::BLACK);
+        d.toggle_lock();
+        let before = d.active_layer().pixels.clone();
+        assert!(!d.paintable() && d.locked() && !d.can_delete_layer() && !d.can_merge_down());
+        d.clear_layer();
+        d.fill_layer(crate::color::Rgba::WHITE);
+        assert!(!d.apply_effect(&crate::filters::Effect::Invert));
+        d.delete_layer();
+        assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
+        // A group that is locked locks what is in it, and can be told from it.
+        d.toggle_lock();
+        assert!(d.paintable() && d.group_layer());
+        let inside = d.state.active;
+        let group = d.state.parent(inside).unwrap();
+        d.pick(group);
+        d.toggle_lock();
+        d.pick(inside);
+        assert!(d.locked() && !d.active_layer().locked && !d.paintable());
     }
 }

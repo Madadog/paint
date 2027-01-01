@@ -17,12 +17,14 @@ use crate::colorspace::{ColorSpace, Standard};
 use crate::composite::flatten_to_layer;
 use crate::device::{self, Device, Press, Taking, Which};
 use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
+use crate::kept::Kept;
 use crate::looks::Style;
 use crate::psd_adjust;
 use crate::psd_looks::{self, Patterns};
 use crate::psd_shapes;
 use crate::psd_text;
 use crate::rulers::{self, Ruler, RulerKind};
+use crate::selection::Selection;
 use crate::tiles::{IRect, TileLayer};
 use crate::vector::{Swatch, Vector};
 use eframe::egui::{Vec2, vec2};
@@ -182,6 +184,9 @@ struct Record<'a> {
     looks: Option<Bytes<'a>>,
     /// Those are not in the place where groups have theirs.
     old_looks: bool,
+    /// What is locked: 1 what is clear, 2 the paint, 4 the place.
+    locks: u32,
+    label: u16,
 }
 
 /// Whether the file says it is Photoshop's.
@@ -293,6 +298,8 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
         fill: 255,
         looks: None,
         old_looks: false,
+        locks: 0,
+        label: 0,
     };
     while extra.0.len() >= 12 {
         let sign = extra.take(4)?;
@@ -328,6 +335,8 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
                 out.colour = (data.take(4)? == b"SoCo").then_some(data);
                 out.content = Some(data);
             }
+            b"lspf" => out.locks = data.u32()?,
+            b"lclr" => out.label = data.u16()?,
             b"vstk" => out.stroke = Some(data),
             b"vmsk" | b"vsms" => out.path = Some(data),
             b"iOpa" => out.fill = data.u8()?,
@@ -417,6 +426,7 @@ pub fn read(
     let mut doc = Document::empty(id, name, w, h);
     doc.state.deep = depth == 16;
     let (mut profile, mut light) = (None, None);
+    let (mut names, mut wide_names) = (Vec::new(), Vec::new());
     let mut resources = b.part(false)?;
     while resources.0.len() >= 12 {
         resources.take(4)?;
@@ -428,6 +438,8 @@ pub fn read(
         match what {
             1039 => profile = Some(data.0),
             1037 => light = Bytes(data.0).i32().ok(),
+            1006 => names = pascal(data),
+            1045 => wide_names = units(data),
             1032 => doc.state.rulers = guides(data, w, h).unwrap_or_default(),
             _ => {}
         }
@@ -478,6 +490,8 @@ pub fn read(
             all.take(((4 - data.0.len() % 4) % 4).min(all.0.len()))?;
         }
     }
+    let end = b;
+    let see_through = layers.0.len() >= 2 && layers.0[0] & 0x80 != 0;
     // Indexed images have no layers, though some programs write one.
     if layers.0.len() >= 2
         && colours != 2
@@ -493,6 +507,13 @@ pub fn read(
         let pixels = flat(b, doc.bounds(), channels, kind, &meaning, &doc.state.space, (colours == 2).then_some(table.0))?;
         doc.push_layer("Layer 1", pixels);
         lost.what.retain(|l| !l.contains("adjustments"));
+    }
+    // Beside the colours are selections that were put by; if the picture has
+    // clear parts, what is clear comes first.
+    let own = if colours == 2 { 1 } else { meaning.channels() } + see_through as usize;
+    if channels > own {
+        let names = if wide_names.is_empty() { names } else { wide_names };
+        doc.state.kept = kept(end, w, h, own..channels, kind, &names).unwrap_or_default();
     }
     doc.state.active = doc.state.layers.iter().rposition(|l| l.has_paint()).unwrap_or(0);
     doc.state.tidy();
@@ -713,6 +734,10 @@ fn take_layers(
         // It keeps the picture that is in the file until it is changed.
         layer.vector = text.or(shape.map(|s| s.vector)).map(Arc::new);
         layer.visible = !r.hidden;
+        // Backgrounds have the first and the last, and are painted on.
+        layer.locked = r.locks & 2 != 0;
+        layer.alpha_lock = r.locks & 1 != 0 && r.locks & 6 != 4;
+        layer.label = Some(r.label as u8).filter(|l| *l as usize <= crate::layers::LABELS.len()).unwrap_or(0);
         layer.opacity = r.opacity as f32 / 255.0;
         if adjust.is_some() {
             layer.opacity *= r.fill as f32 / 255.0;
@@ -747,6 +772,53 @@ fn take_layers(
         }
     }
     Ok(())
+}
+
+/// Names one after another, each with its length before it.
+fn pascal(mut data: Bytes) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(n) = data.u8()
+        && let Ok(text) = data.take(n as usize)
+    {
+        out.push(String::from_utf8_lossy(text).into_owned());
+    }
+    out
+}
+
+/// The same with all letters there are.
+fn units(mut data: Bytes) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(n) = data.u32()
+        && let Some(n) = (n as usize).checked_mul(2)
+        && let Ok(text) = data.take(n)
+    {
+        let units: Vec<u16> = text.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
+        out.push(String::from_utf16_lossy(&units).trim_end_matches('\0').to_owned());
+    }
+    out
+}
+
+/// The selections that are put by in some channels of the picture at the end.
+fn kept(mut b: Bytes, w: i32, h: i32, which: std::ops::Range<usize>, kind: Kind, names: &[String]) -> Result<Vec<Kept>, String> {
+    let data = channel(b, w as usize, h as usize * which.end, kind)?;
+    b.take(2)?;
+    let size = w as usize * h as usize;
+    let count = which.len();
+    let mut out = Vec::new();
+    for (n, plane) in which.enumerate().take(crate::kept::MOST) {
+        let at = |x: i32, y: i32| {
+            let i = plane * size + (y * w + x) as usize;
+            data.get(i * kind.bytes).copied().unwrap_or(0)
+        };
+        let area = Selection::from_fn(w, h, IRect::from_size(w, h), at);
+        if !area.is_empty() {
+            // The names may count what is clear as well: the last ones fit.
+            let name = (names.len() + n).checked_sub(count).and_then(|i| names.get(i)).filter(|n| !n.is_empty());
+            let name = name.cloned().unwrap_or_else(|| format!("Alpha {}", n + 1));
+            out.push(Kept { name, area: Arc::new(area) });
+        }
+    }
+    Ok(out)
 }
 
 /// The picture at the end of the file, for one without layers.
@@ -918,6 +990,16 @@ impl Writer {
         whole.extend(units.iter().flat_map(|u| u.to_be_bytes()));
         whole.resize(whole.len().next_multiple_of(4), 0);
         block(&mut extra, b"luni", &whole);
+        if part != Part::GroupEnd {
+            // What is clear, the paint and the place, each with a lock.
+            let locks = layer.alpha_lock as u32 | if layer.locked { 6 } else { 0 };
+            if locks != 0 {
+                block(&mut extra, b"lspf", &locks.to_be_bytes());
+            }
+            if layer.label != 0 {
+                block(&mut extra, b"lclr", &[0, layer.label, 0, 0, 0, 0, 0, 0]);
+            }
+        }
         if part != Part::Layer {
             let folded = layer.group.is_some_and(|g| g.folded);
             let section: u32 = if part == Part::GroupEnd { 3 } else { 1 + folded as u32 };
@@ -1017,7 +1099,7 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
     let clear = (0..st.height).any(|y| (0..st.width).any(|x| flat.get(x, y)[3] < 65535));
 
     let mut out = b"8BPS\0\x01\0\0\0\0\0\0".to_vec();
-    out.extend((3 + clear as u16).to_be_bytes());
+    out.extend((3 + clear as u16 + st.kept.len() as u16).to_be_bytes());
     out.extend(st.height.to_be_bytes());
     out.extend(st.width.to_be_bytes());
     out.extend([0, if deep { 16 } else { 8 }, 0, 3]);
@@ -1043,6 +1125,26 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
             resources.push(side as u8);
         }
         resources.resize(resources.len().next_multiple_of(2), 0);
+    }
+    if !st.kept.is_empty() {
+        let names: Vec<&str> = clear.then_some("Transparency").into_iter().chain(st.kept.iter().map(|k| k.name.as_str())).collect();
+        let (mut short, mut whole) = (Vec::new(), Vec::new());
+        for name in names {
+            let plain: Vec<u8> = name.chars().take(255).map(|c| if c.is_ascii() && !c.is_control() { c as u8 } else { b'_' }).collect();
+            short.push(plain.len() as u8);
+            short.extend(plain);
+            let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            whole.extend((units.len() as u32).to_be_bytes());
+            whole.extend(units.iter().flat_map(|u| u.to_be_bytes()));
+        }
+        for (number, data) in [(1006u16, short), (1045, whole)] {
+            resources.extend(b"8BIM");
+            resources.extend(number.to_be_bytes());
+            resources.extend([0, 0]);
+            resources.extend((data.len() as u32).to_be_bytes());
+            resources.extend(data);
+            resources.resize(resources.len().next_multiple_of(2), 0);
+        }
     }
     out.extend((resources.len() as u32).to_be_bytes());
     out.extend(resources);
@@ -1085,7 +1187,11 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
         [p[0].saturating_add(under), p[1].saturating_add(under), p[2].saturating_add(under), p[3]]
     };
     let [r, g, b, a] = planes(&flat, bounds, deep, on_white);
-    let all = if clear { vec![r, g, b, a] } else { vec![r, g, b] };
+    let mut all = if clear { vec![r, g, b, a] } else { vec![r, g, b] };
+    for kept in &st.kept {
+        let each = (0..st.height).flat_map(|y| (0..st.width).map(move |x| (x, y))).map(|(x, y)| kept.area.get(x, y));
+        all.push(each.flat_map(|v| std::iter::repeat_n(v, 1 + deep as usize)).collect());
+    }
     out.extend(packed(&all, st.width as usize * (1 + deep as usize)));
     lost.sort_unstable();
     lost.dedup();
@@ -1245,6 +1351,30 @@ mod tests {
         let (back, _) = again(&d);
         assert!(back.state.deep && back.state.space == d.state.space);
         same(&d, &back);
+    }
+
+    #[test]
+    fn kept_selections_locks_and_labels_come_back() {
+        for (deep, background) in [(false, true), (true, false)] {
+            let mut d = Document::new(1, "t", 50, 30, background.then_some(crate::color::Rgba::WHITE));
+            d.state.deep = deep;
+            for (name, x) in [("Arm", 5), ("Håret – left", 20)] {
+                d.set_selection(Some(Selection::from_rect(50, 30, IRect::new(x, 3, x + 9, 20))), "Select");
+                assert!(d.keep_selection(name));
+            }
+            d.add_layer();
+            d.toggle_lock();
+            d.set_label(5);
+            d.add_layer();
+            d.active_layer_mut().alpha_lock = true;
+            let (e, _) = again(&d);
+            let names: Vec<&str> = e.state.kept.iter().map(|k| k.name.as_str()).collect();
+            assert_eq!(names, ["Arm", "Håret – left"]);
+            assert_eq!([4, 5, 13, 14].map(|x| e.state.kept[0].area.get(x, 10)), [0, 255, 255, 0]);
+            assert_eq!(e.state.kept[1].area.get(28, 19), 255);
+            let about = |d: &Document| d.state.layers.iter().map(|l| (l.locked, l.label, l.alpha_lock)).collect::<Vec<_>>();
+            assert_eq!(about(&e), about(&d));
+        }
     }
 
     #[test]

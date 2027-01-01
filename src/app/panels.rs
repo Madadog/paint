@@ -10,7 +10,7 @@ use crate::document::{Document, LayerMask, mask_cover};
 use crate::filters::EffectKind;
 use crate::gradient::{self, Fade, Mix, Ramp, Stop};
 use crate::keymap::Action;
-use crate::layers::Place;
+use crate::layers::{LABELS, Place};
 use crate::palette::Palette;
 use crate::selection::SelectOp;
 use crate::symmetry::{MAX_COUNT, SymmetryKind};
@@ -456,9 +456,6 @@ impl App {
                         cmds.push(Cmd::Rotate90(false));
                     }
                     ui.separator();
-                    if item(ui, has_doc, "Colour Line Art…", key(Action::ColourLines)) {
-                        self.dialogs.colouring.open = true;
-                    }
                     if item(ui, layers > 1, "Flatten Image", key(Action::Flatten)) {
                         cmds.push(Cmd::Flatten);
                     }
@@ -509,6 +506,16 @@ impl App {
                     }
                     ui.separator();
                     mask_items(ui, row, has_doc, &key, &mut cmds);
+                    ui.separator();
+                    let locked = self.active_doc().is_some_and(|d| d.active_layer().locked);
+                    if item(ui, has_doc, if locked { "Unlock" } else { "Lock" }, key(Action::LayerLock))
+                        && let Some(d) = self.active_doc_mut()
+                    {
+                        d.toggle_lock();
+                    }
+                    if item(ui, has_doc, "Colour Line Art…", key(Action::ColourLines)) {
+                        self.dialogs.colouring.open = true;
+                    }
                 });
                 let painting = self.active_doc().is_some_and(|d| d.state.quick_mask().is_some());
                 ui.menu_button("Select", |ui| {
@@ -543,6 +550,11 @@ impl App {
                             cmds.push(Cmd::ReshapeDialog(kind));
                         }
                     }
+                    ui.separator();
+                    if item(ui, selected, "Keep Selection…", key(Action::SelectKeep)) {
+                        self.open_keep();
+                    }
+                    self.kept_menu(ui);
                 });
                 ui.menu_button("Animation", |ui| self.animation_menu(ui, &|a| key(a).to_owned()));
                 ui.menu_button("Pixel", |ui| self.pixel_menu(ui, &|a| key(a).to_owned()));
@@ -1560,9 +1572,9 @@ impl App {
             for index in (0..doc.state.layers.len()).rev() {
                 let active = index == doc.state.active;
                 let picked = doc.is_picked(index);
-                let (id, visible, lock, opacity, blend, depth, group) = {
+                let (id, visible, lock, opacity, blend, depth, group, label) = {
                     let l = &doc.state.layers[index];
-                    (l.id, l.visible, l.alpha_lock, l.opacity, l.blend, l.depth, l.group)
+                    (l.id, l.visible, l.alpha_lock, l.opacity, l.blend, l.depth, l.group, l.label)
                 };
                 if folded.is_some_and(|d| depth > d) {
                     continue;
@@ -1591,6 +1603,10 @@ impl App {
                             }
                         }
                         ui.add_space(depth as f32 * 14.0);
+                        if let Some((_, [r, g, b])) = (label as usize).checked_sub(1).and_then(|n| LABELS.get(n)) {
+                            let (mark, _) = ui.allocate_exact_size(vec2(5.0, 16.0), Sense::hover());
+                            ui.painter().rect_filled(mark, 2.0, Color32::from_rgb(*r, *g, *b));
+                        }
                         if doc.state.clip_base(index).is_some() {
                             ui.label(RichText::new("↳").weak()).on_hover_text("Clipped: shows only where the layer below has paint");
                         }
@@ -1608,6 +1624,16 @@ impl App {
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if doc.state.locked_at(index) {
+                                let own = doc.state.layers[index].locked;
+                                let text = RichText::new("🔒");
+                                let padlock = egui::Label::new(if own { text } else { text.weak() }).selectable(false).sense(Sense::click());
+                                let resp = ui.add(padlock).on_hover_text(if own { "Locked. Click to unlock." } else { "Locked with its group" });
+                                if resp.clicked() && own && !busy {
+                                    doc.checkpoint("Unlock layer");
+                                    doc.state.layers[index].locked = false;
+                                }
+                            }
                             if doc.state.layers[index].vector.is_some() {
                                 ui.label(RichText::new("shapes").small().weak())
                                     .on_hover_text("A layer of shapes: the Vector tab's tools draw and change them");
@@ -1698,9 +1724,19 @@ impl App {
                                     } else if resp.clicked() && !busy {
                                         click(doc, index);
                                     }
-                                    resp.on_hover_text(
-                                        "Click to select, double-click to rename, drag to put it elsewhere. Ctrl+click and Shift+click select several.",
+                                    let resp = resp.on_hover_text(
+                                        "Click to select, double-click to rename, drag to put it elsewhere. Ctrl+click and Shift+click select several. \
+                                         Right-click for more.",
                                     );
+                                    if !busy {
+                                        resp.context_menu(|ui| {
+                                            // What is done goes for all that are picked, if it is one.
+                                            if !doc.is_picked(index) {
+                                                doc.pick(index);
+                                            }
+                                            row_menu(ui, doc);
+                                        });
+                                    }
                                 }
                                     // Clicking the empty part of the row selects it too.
                                     let rest = ui.available_size();
@@ -1729,6 +1765,43 @@ impl App {
         });
         self.cmds.extend(cmds);
     }
+}
+
+/// What a right click on a row of the layer list offers.
+fn row_menu(ui: &mut egui::Ui, doc: &mut Document) {
+    let (locked, label) = (doc.active_layer().locked, doc.active_layer().label);
+    if ui.button(if locked { "Unlock" } else { "Lock" }).clicked() {
+        doc.toggle_lock();
+        ui.close();
+    }
+    ui.separator();
+    ui.label(RichText::new("Colour label").weak().small());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for n in 0..=LABELS.len() {
+            let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            let inner = rect.shrink(2.0);
+            let name = match n.checked_sub(1).map(|n| LABELS[n]) {
+                Some((name, [r, g, b])) => {
+                    ui.painter().rect_filled(inner, 3.0, Color32::from_rgb(r, g, b));
+                    name
+                }
+                None => {
+                    let line = Stroke::new(1.0, ui.visuals().weak_text_color());
+                    ui.painter().rect_stroke(inner, 3.0, line, egui::StrokeKind::Inside);
+                    ui.painter().line_segment([inner.left_bottom(), inner.right_top()], line);
+                    "None"
+                }
+            };
+            if n == label as usize || resp.hovered() {
+                ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.5, ui.visuals().strong_text_color()), egui::StrokeKind::Inside);
+            }
+            if resp.on_hover_text(name).clicked() {
+                doc.set_label(n as u8);
+                ui.close();
+            }
+        }
+    });
 }
 
 /// Show where the rows being dragged would go, and put them there when the

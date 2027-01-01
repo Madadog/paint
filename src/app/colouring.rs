@@ -93,7 +93,7 @@ impl Document {
     pub(super) fn lay_colours(&mut self, id: u64, pixels: TileLayer) {
         let Some(row) = self.row(id) else { return };
         let changed = pixels.diff_rect(&self.state.layers[row].pixels);
-        if changed.is_empty() || (pixels.width(), pixels.height()) != (self.width(), self.height()) {
+        if changed.is_empty() || self.layer_locked(id) || (pixels.width(), pixels.height()) != (self.width(), self.height()) {
             return;
         }
         self.state.layers[row].pixels = pixels;

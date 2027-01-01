@@ -34,6 +34,7 @@ mod ground;
 mod indexed;
 mod inks;
 mod io;
+mod kept;
 mod keymap;
 mod krita;
 mod layers;

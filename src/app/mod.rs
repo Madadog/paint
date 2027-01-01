@@ -11,6 +11,7 @@ mod dialogs;
 mod effects;
 mod find;
 mod indexed;
+mod keep;
 mod mend;
 mod panels;
 mod pixel;
@@ -499,6 +500,9 @@ fn fingerprint(image: &egui::ColorImage) -> Vec<egui::Color32> {
     }
     (0..N * N).map(|i| image.pixels()[((i / N) * 2 + 1) * h / (2 * N) * w + ((i % N) * 2 + 1) * w / (2 * N)]).collect()
 }
+
+/// Said when something would change a layer that is locked.
+const LOCKED: &str = "The layer is locked. Unlock it with the padlock in its row, or pick another.";
 
 /// True if two fingerprints agree, give or take the rounding that a trip
 /// through the clipboard's straight-alpha format causes.
@@ -1824,6 +1828,7 @@ impl App {
             Cmd::MirrorView => self.with_view(|v, _, _, _| v.toggle_mirror(), ctx),
             Cmd::LayerAdd => self.edit_doc(|d| d.add_layer()),
             Cmd::LayerDuplicate => self.edit_doc(|d| d.duplicate_layer()),
+            Cmd::LayerDelete if self.active_doc().is_some_and(|d| d.picks_locked()) => self.notify(LOCKED),
             Cmd::LayerDelete => self.edit_doc(|d| d.delete_layer()),
             Cmd::LayerMergeDown => self.edit_doc(|d| d.merge_down()),
             Cmd::LayerMove(delta) => self.edit_doc(|d| d.move_layer(delta)),
@@ -2080,6 +2085,10 @@ impl App {
         let Some(d) = self.active_doc() else { return true };
         if d.paintable() {
             return true;
+        }
+        if d.locked() {
+            self.notify(LOCKED);
+            return false;
         }
         self.notify(if d.active_layer().adjust.is_some() {
             "An adjustment has no paint of its own. Pick another layer, or give it a mask and paint on that to say where it works."
@@ -2352,6 +2361,8 @@ impl App {
             Action::Open => Cmd::Open,
             Action::Save => Cmd::Save,
             Action::SaveAs => Cmd::SaveAs,
+            Action::SelectKeep => return self.open_keep(),
+            Action::LayerLock => return self.edit_doc(|d| d.toggle_lock()),
             Action::ExportCopy => return self.open_copy(),
             Action::ColourLines => {
                 self.dialogs.colouring.open = true;

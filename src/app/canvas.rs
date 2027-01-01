@@ -871,9 +871,18 @@ impl App {
             // Layers can be moved whatever they are made of.
             let d = &self.docs[di].doc;
             let whole = tool == Tool::Move && moves_rows(d) || tool == Tool::Gradient && d.active_vector().is_some();
+            if whole && d.picks_locked() {
+                self.notify(super::LOCKED);
+                return;
+            }
             if !whole && !self.can_edit() {
                 return;
             }
+        }
+
+        if (tool == Tool::Text || tool.is_vector()) && self.docs[di].doc.active_vector().is_some() && self.docs[di].doc.locked() {
+            self.notify(super::LOCKED);
+            return;
         }
 
         match tool {
