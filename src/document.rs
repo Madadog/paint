@@ -7,6 +7,7 @@
 
 use crate::anim::{Cel, Frame, Tag};
 use crate::blend::{BlendMode, blend};
+use crate::brush::retouch::Tone;
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
@@ -364,6 +365,8 @@ pub struct Clip {
 pub enum StrokeMode {
     Paint(BlendMode),
     Erase,
+    /// Nothing is laid down: what is there is made lighter, darker…
+    Touch(Tone),
 }
 
 /// A stroke in progress. Paint is accumulated in `buf` and composited onto

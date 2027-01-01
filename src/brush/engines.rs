@@ -1024,8 +1024,17 @@ fn clone_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
     };
     let [ox, oy] = cx.clone_offset;
     let source = cx.snapshot;
+    let heals = brush.engine == EngineKind::Heal && !brush.erase;
     let d = for_each_dab_px(cx.buf, cx.clip, &dab, |px, m, x, y| {
-        let src = source.get_f(x + ox, y + oy);
+        let src = match heals {
+            // Until the stroke is done it only shows where it has been.
+            true if brush.find => [0.2, 0.2, 0.2, 1.0],
+            true => match super::retouch::solid(source, x + ox, y + oy) {
+                Some(src) => src,
+                None => return,
+            },
+            false => source.get_f(x + ox, y + oy),
+        };
         *px = f_to_px(lerp_pf(px_to_f(*px), src, m * flow));
     });
     cx.dirty.add(d);

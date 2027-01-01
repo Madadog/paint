@@ -703,7 +703,7 @@ impl App {
                     if !brush.is_direct() {
                         bar_percent(ui, "Flow", &mut brush.flow);
                     }
-                    if tool != Tool::Eraser && !brush.is_direct() {
+                    if tool != Tool::Eraser && !brush.is_direct() && !matches!(brush.engine, EngineKind::Retouch | EngineKind::Heal) {
                         ui.label("Mode");
                         blend_combo(ui, "brush-blend-top", &mut brush.blend);
                     }

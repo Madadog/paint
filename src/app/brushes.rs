@@ -8,7 +8,7 @@ use crate::brush::preview::render_preview;
 use crate::brush::sets::{self, Found, Kind, Library};
 use crate::brush::{
     Aim, Brush, Crossing, EngineKind, GrainMode, Link, Mark, Meld, Paints, Paper, Push, Rotation, ScatterWay, Second, Sensor, SketchMode,
-    Spread, Tip, TipColour, own,
+    Spread, Tip, TipColour, Tones, Touch, own,
 };
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
@@ -490,6 +490,8 @@ impl App {
                 | EngineKind::Hatch
                 | EngineKind::Warp
                 | EngineKind::Clone
+                | EngineKind::Heal
+                | EngineKind::Retouch
         );
         let section = |ui: &mut egui::Ui, title: &str, open: bool, body: &mut dyn FnMut(&mut egui::Ui)| {
             egui::CollapsingHeader::new(title).default_open(open).show(ui, |ui| body(ui));
@@ -508,10 +510,12 @@ impl App {
             }
             percent(ui, &mut brush.smoothing, "Smoothing").on_hover_text("Steadies the line; higher values lag further behind the pen");
             if !direct {
-                ui.horizontal(|ui| {
-                    blend_combo(ui, "brush-blend", &mut brush.blend);
-                    ui.label("Blend mode");
-                });
+                if !matches!(engine, EngineKind::Retouch | EngineKind::Heal) {
+                    ui.horizontal(|ui| {
+                        blend_combo(ui, "brush-blend", &mut brush.blend);
+                        ui.label("Blend mode");
+                    });
+                }
                 ui.checkbox(&mut brush.erase, "Erase").on_hover_text("Remove paint instead of adding it");
                 percent(ui, &mut brush.wet_edge, "Wet edges").on_hover_text("Paint runs to the edges of the stroke and thins within");
             }
@@ -587,6 +591,20 @@ impl App {
                         .on_hover_text("Take the colour under the middle of the brush along, not the paint as it lies");
                 }
             }),
+            EngineKind::Retouch => section(ui, "Retouch", true, &mut |ui| {
+                choice(ui, "retouch-touch", "Does", &mut brush.touch, &Touch::ALL, Touch::name);
+                if matches!(brush.touch, Touch::Lighten | Touch::Darken) {
+                    choice(ui, "retouch-tones", "Mostly to", &mut brush.tones, &Tones::ALL, Tones::name);
+                }
+            }),
+            EngineKind::Clone | EngineKind::Heal => section(ui, "Copies", true, &mut |ui| {
+                if engine == EngineKind::Heal {
+                    ui.checkbox(&mut brush.find, "Finds where to copy from")
+                        .on_hover_text("Look for the place most like what is round the stroke. Otherwise Ctrl+click sets it.");
+                }
+                ui.checkbox(&mut brush.from_all, "From all layers")
+                    .on_hover_text("Copy what the whole image shows, so that the stroke can go onto an empty layer of its own");
+            }),
             EngineKind::Warp => section(ui, "Warp", true, &mut |ui| {
                 choice(ui, "warp-push", "Does", &mut brush.push, &Push::ALL, Push::name);
                 percent(ui, &mut brush.strength, "Strength")
@@ -633,7 +651,7 @@ impl App {
                         ui.label("Turns with");
                     });
                 }
-                if matches!(engine, EngineKind::Stamp | EngineKind::Smudge | EngineKind::Hatch) {
+                if matches!(engine, EngineKind::Stamp | EngineKind::Smudge | EngineKind::Hatch | EngineKind::Retouch) {
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("brush-tip").selected_text(brush.tip.name()).show_ui(ui, |ui| {
                             for tip in Tip::ALL {
@@ -686,7 +704,7 @@ impl App {
             }
         });
 
-        let stamps = matches!(engine, EngineKind::Stamp | EngineKind::Hatch);
+        let stamps = matches!(engine, EngineKind::Stamp | EngineKind::Hatch | EngineKind::Retouch);
         let figures = matches!(engine, EngineKind::Grid | EngineKind::Curve | EngineKind::Thread);
         if stamps || figures || matches!(engine, EngineKind::Bristle | EngineKind::Spray) {
             section(ui, "Randomness", false, &mut |ui| {

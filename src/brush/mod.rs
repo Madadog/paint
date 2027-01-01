@@ -9,6 +9,7 @@ pub mod path;
 pub mod presets;
 pub mod preview;
 pub mod raster;
+pub mod retouch;
 pub mod sets;
 pub mod stroke;
 pub mod tips;
@@ -24,6 +25,7 @@ pub use links::{Aim, Link, Sensor};
 pub use meld::Meld;
 pub use own::{OwnTip, Paper};
 pub use path::{RawSample, StrokePoint};
+pub use retouch::{Tones, Touch};
 use serde::{Deserialize, Serialize};
 pub use stroke::{Stroke, StrokeParams, lay_paths};
 pub use tips::Tip;
@@ -70,10 +72,14 @@ pub enum EngineKind {
     Fill,
     /// Brings out what is under the brush.
     Sharpen,
+    /// Makes what is under the brush lighter, darker, more or less colourful.
+    Retouch,
+    /// Copies from elsewhere, and fits the colours to what is round it.
+    Heal,
 }
 
 impl EngineKind {
-    pub const ALL: [EngineKind; 19] = [
+    pub const ALL: [EngineKind; 21] = [
         EngineKind::Stamp,
         EngineKind::Airbrush,
         EngineKind::Ink,
@@ -93,6 +99,8 @@ impl EngineKind {
         EngineKind::Sharpen,
         EngineKind::Warp,
         EngineKind::Clone,
+        EngineKind::Heal,
+        EngineKind::Retouch,
     ];
 
     pub fn name(self) -> &'static str {
@@ -116,6 +124,8 @@ impl EngineKind {
             EngineKind::Thread => "Threads",
             EngineKind::Fill => "Fill outline",
             EngineKind::Sharpen => "Sharpen",
+            EngineKind::Retouch => "Dodge and burn",
+            EngineKind::Heal => "Heal",
         }
     }
 
@@ -140,6 +150,8 @@ impl EngineKind {
             EngineKind::Thread => "Threads that are pulled along behind the pen and swing out.",
             EngineKind::Fill => "Fills what you draw round, as you draw.",
             EngineKind::Sharpen => "Brings out edges and detail under the brush.",
+            EngineKind::Retouch => "Makes what is there lighter, darker, more or less colourful.",
+            EngineKind::Heal => "Covers blemishes with texture from elsewhere, in the colours of what is round them.",
         }
     }
 
@@ -434,6 +446,13 @@ pub struct Brush {
     pub strength: f32,
     /// Warp: what it does to the picture.
     pub push: Push,
+    /// Retouching: what it does, and to which tones most.
+    pub touch: Touch,
+    pub tones: Tones,
+    /// Healing: looks for somewhere to copy from by itself.
+    pub find: bool,
+    /// Cloning and healing: copies what all layers show, not the one.
+    pub from_all: bool,
     /// Smudge: how much of its own colour the brush adds.
     pub paint: f32,
     /// Smudge: drag the one colour that is under the brush, not the paint
@@ -530,6 +549,10 @@ impl Default for Brush {
             sketch: SketchMode::Sketchy,
             strength: 0.7,
             push: Push::Along,
+            touch: Touch::Lighten,
+            tones: Tones::Middle,
+            find: true,
+            from_all: false,
             paint: 0.0,
             dull: false,
             wetness: 0.6,
@@ -651,6 +674,11 @@ impl Brush {
         self.engine.is_direct() || self.engine == EngineKind::Grid && self.from_image
     }
 
+    /// Whether it copies from a place that is to be picked first.
+    pub fn is_cloning(&self) -> bool {
+        self.engine == EngineKind::Clone || self.engine == EngineKind::Heal && !self.find
+    }
+
     pub fn clamp_size(&mut self) {
         self.size = self.size.clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
     }
@@ -698,7 +726,7 @@ pub trait Engine: Send {
 pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {
     use engines::*;
     match kind {
-        EngineKind::Stamp | EngineKind::Hatch => Box::new(StampEngine::default()),
+        EngineKind::Stamp | EngineKind::Hatch | EngineKind::Retouch => Box::new(StampEngine::default()),
         EngineKind::Airbrush => Box::new(AirbrushEngine::default()),
         EngineKind::Ink => Box::new(InkEngine),
         EngineKind::Calligraphy => Box::new(CalligraphyEngine::default()),
@@ -710,7 +738,7 @@ pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {
         EngineKind::Mixer => Box::new(MixerEngine::default()),
         EngineKind::Blur | EngineKind::Sharpen => Box::new(BlurEngine::default()),
         EngineKind::Warp => Box::new(warp::WarpEngine::default()),
-        EngineKind::Clone => Box::new(CloneEngine::default()),
+        EngineKind::Clone | EngineKind::Heal => Box::new(CloneEngine::default()),
         EngineKind::Grid => Box::new(figures::GridEngine::default()),
         EngineKind::Curve => Box::new(figures::CurveEngine::default()),
         EngineKind::Thread => Box::new(figures::ThreadEngine::default()),

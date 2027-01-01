@@ -6,7 +6,7 @@ use crate::brush::own::{Cover, OwnTip, Paper, Picture};
 use crate::brush::sets::Found;
 use crate::brush::{
     Aim, Brush, Crossing, EngineKind, GrainMode, Link, Mark, Meld, Paints, Push, Rotation, ScatterWay, Second, Sensor, SketchMode, Spread,
-    Tip, TipColour,
+    Tip, TipColour, Tones, Touch,
 };
 use crate::curve::Curve;
 use std::collections::HashMap;
@@ -322,7 +322,31 @@ pub fn read_preset(bytes: &[u8], fallback: &str, stock: &mut Stock) -> Result<(B
         "filter" if p.get("Filter/id").is_some_and(|id| id.contains("sharp")) => {
             Brush { engine: EngineKind::Sharpen, strength: 0.5, ..stamp(p, stock, &mut notes) }
         }
-        "filter" => return Err("brushes that paint with a filter other than blurring and sharpening".to_owned()),
+        "filter" if p.get("Filter/id").is_some_and(|id| matches!(id, "dodge" | "burn" | "desaturate")) => {
+            let id = p.get("Filter/id").unwrap_or_default();
+            let setting = |name: &str| {
+                let text = p.get("Filter/configuration")?;
+                let doc = roxmltree::Document::parse(text).ok()?;
+                let node = doc.descendants().find(|n| n.attribute("name") == Some(name))?;
+                node.text()?.trim().parse::<f32>().ok()
+            };
+            Brush {
+                engine: EngineKind::Retouch,
+                touch: match id {
+                    "dodge" => Touch::Lighten,
+                    "burn" => Touch::Darken,
+                    _ => Touch::Dull,
+                },
+                tones: match setting("type").unwrap_or(1.0) as i32 {
+                    0 => Tones::Shadows,
+                    2 => Tones::Lights,
+                    _ => Tones::Middle,
+                },
+                opacity: if id == "desaturate" { 1.0 } else { (setting("exposure").unwrap_or(50.0) / 100.0).clamp(0.0, 1.0) },
+                ..stamp(p, stock, &mut notes)
+            }
+        }
+        "filter" => return Err("brushes that paint with a filter other than blurring, sharpening, dodging and burning".to_owned()),
         "hatchingbrush" => hatching(p, stock, &mut notes),
         "curvebrush" => curves(p, stock, &mut notes),
         "deformbrush" => deform(p, &mut notes)?,
@@ -1222,5 +1246,8 @@ mod tests {
         assert_eq!(read("experimentbrush", &[]).engine, EngineKind::Fill);
         assert_eq!(read("tangentnormal", &[("Tangent/swizzleGreen", "3")]).paints, Paints::NormalsDown);
         assert_eq!(read("filter", &[("Filter/id", "unsharp")]).engine, EngineKind::Sharpen);
+        let settings = r#"<params version="1"><param name="exposure">30</param><param name="type">2</param></params>"#;
+        let burn = read("filter", &[("Filter/id", "burn"), ("Filter/configuration", settings)]);
+        assert_eq!((burn.engine, burn.touch, burn.tones, burn.opacity), (EngineKind::Retouch, Touch::Darken, Tones::Lights, 0.3));
     }
 }

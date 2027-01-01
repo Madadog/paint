@@ -1360,7 +1360,7 @@ impl App {
     /// Give the brush in hand a tip of its own.
     fn use_tip(&mut self, (tip, size): (OwnTip, f32)) {
         let brush = self.tools.active_brush_mut();
-        if !matches!(brush.engine, EngineKind::Stamp | EngineKind::Smudge) {
+        if !matches!(brush.engine, EngineKind::Stamp | EngineKind::Smudge | EngineKind::Retouch) {
             brush.engine = EngineKind::Stamp;
         }
         if brush.tip != Tip::Own {

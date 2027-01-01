@@ -2,8 +2,11 @@
 //! engine, and manages the document's stroke overlay and undo step.
 
 use super::path::PathBuilder;
-use super::{Brush, Engine, Meld, PaintCtx, RawSample, StrokePoint, make_engine};
+use super::retouch::{Tone, mend};
+use super::{Brush, Engine, EngineKind, Meld, PaintCtx, RawSample, StrokePoint, make_engine};
+use crate::blend::BlendMode;
 use crate::color::{Rgba, Rng, f_to_px, px_to_f};
+use crate::composite::flatten_to_layer;
 use crate::document::{Document, StrokeMode};
 use crate::selection;
 use crate::symmetry::Arm;
@@ -84,6 +87,13 @@ fn put_together(out: &mut TileLayer, apart: &Apart, dirty: IRect) {
     });
 }
 
+/// What is left to do when a healing stroke ends.
+#[derive(Clone, Copy)]
+struct Heal {
+    find: bool,
+    opacity: f32,
+}
+
 pub struct Stroke {
     /// Which of the document's strokes this is. Should the document drop
     /// the stroke behind our back (an edit elsewhere abandons it), nothing
@@ -99,6 +109,7 @@ pub struct Stroke {
     bent: super::warp::Bent,
     outlines: Vec<Vec<Vec2>>,
     apart: Option<Box<Apart>>,
+    heal: Option<Heal>,
     dirty: IRect,
     t0: f64,
     zoom: f32,
@@ -110,12 +121,28 @@ impl Stroke {
         let StrokeParams { brush, color, zoom, seed, erase, clone_source, mut symmetry } = params;
         let direct = brush.is_direct();
         let erase = (erase || brush.erase) && !direct;
-        let mode = if erase { StrokeMode::Erase } else { StrokeMode::Paint(brush.blend) };
+        let heals = brush.engine == EngineKind::Heal && !erase;
+        let mode = match brush.engine {
+            _ if erase => StrokeMode::Erase,
+            EngineKind::Retouch => StrokeMode::Touch(Tone { touch: brush.touch, tones: brush.tones }),
+            EngineKind::Heal => StrokeMode::Paint(BlendMode::Normal),
+            _ => StrokeMode::Paint(brush.blend),
+        };
         let label = if erase { "Erase" } else { brush.engine.name() };
         let id = doc.begin_stroke(mode, if direct { 1.0 } else { brush.opacity }, label);
         // Paint goes down in the numbers of the document's colour space.
         let color = doc.state.space.color_from_srgb(color);
-        let snapshot = doc.target().clone();
+        let copies = brush.engine == EngineKind::Clone || heals;
+        let snapshot = if copies && brush.from_all && !doc.editing_mask() { flatten_to_layer(doc.source()) } else { doc.target().clone() };
+        let heal = heals.then_some(Heal { find: brush.find, opacity: brush.opacity });
+        if heals && let Some(overlay) = &mut doc.overlay {
+            // How clear the layer is stays as it is, unless this is painted
+            // on one of its own.
+            overlay.alpha_lock |= !brush.from_all;
+            if brush.find {
+                overlay.opacity = 0.5;
+            }
+        }
         if symmetry.is_empty() {
             symmetry.push(Arm::SAME);
         }
@@ -155,6 +182,7 @@ impl Stroke {
             bent: Default::default(),
             outlines: Vec::new(),
             apart,
+            heal,
             dirty: IRect::EMPTY,
             t0: first.time,
             zoom,
@@ -281,6 +309,10 @@ impl Stroke {
             return;
         }
         self.finish_paths(doc);
+        if let (Some(heal), Some(overlay)) = (self.heal, &mut doc.overlay) {
+            mend(&mut overlay.buf, &self.snapshot, heal.find, &mut self.rng);
+            overlay.opacity = heal.opacity.clamp(0.0, 1.0);
+        }
         doc.end_stroke(self.dirty);
     }
 
@@ -326,8 +358,8 @@ pub fn paint_paths(doc: &mut Document, params: StrokeParams, paths: &[Vec<RawSam
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brush::Tip;
     use crate::brush::presets;
-    use crate::brush::{EngineKind, Tip};
     use crate::composite::sample_merged;
 
     fn params(brush: Brush) -> StrokeParams {

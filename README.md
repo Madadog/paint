@@ -34,6 +34,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   corners, or bends it by a mesh, shown live; brushes push, swell, shrink and
   twirl the picture under the pen; **Image ▸ Scale Image** resamples
   everything with a choice of methods.
+- **Retouching** — brushes that heal blemishes by themselves, and make what is
+  there lighter, darker, more or less colourful.
 - **Adjustment layers and clipping** — change the colours of everything below a
   layer, and change your mind later; keep a layer inside the one under it.
 - **Layer effects** — shadows, glows, outlines and a colour over a layer or
@@ -100,7 +102,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 487 tests
+cargo test                       # 493 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -196,6 +198,8 @@ the window with the mouse or the keyboard.
 | Sharpen | Brings out edges and detail, up to a point however often you go over them | Sharpen |
 | Warp | Pushes the picture about without smearing it: along with the pen, outwards, inwards, or round | Push, Grow, Shrink, Twirl |
 | Clone | Paints with pixels from elsewhere in the image (Ctrl-click sets the source) | Clone stamp |
+| Heal | Covers blemishes with texture from elsewhere, in the colours of what is round them | Spot heal, Heal from |
+| Dodge and burn | Makes what is there lighter, darker, more or less colourful | Dodge, Burn, Fade colour |
 
 `docs/brush-sheet.png` shows a stroke of every preset. Edit any brush in the
 **Brush settings** tab — the preview at the top redraws as you change it — and
@@ -215,6 +219,19 @@ going over a place again and again in one stroke bends it further without
 blurring it. They keep inside the selection, follow the pressure and go with
 symmetry. **Strength** in the tool bar says how far the picture goes along, or
 how fast it changes.
+
+**Retouching.** Paint over a blemish, a wire or a scratch with **Spot heal**:
+when the stroke ends, the place that is most like its surroundings is looked
+for, and laid over it in the colours of what is round it. **Heal from** takes
+the texture from where you Ctrl+click. Go a little past the blemish on all
+sides, as the edge of the stroke is what the colours are taken from. With **From
+all layers** these brushes and the clone stamp copy what the whole image
+shows, so that the work can go on an empty layer of its own.
+
+**Dodge** and **Burn** lighten and darken, mostly the **Shadows**, **Middle
+tones** or **Lights** as the brush says, and the same brush can add or take away
+colour. Like paint, they do no more in one stroke than their opacity, however
+often it goes over a place. They work on masks too.
 
 **What moves a brush.** Beside the plain sliders for pressure, speed and tilt,
 **Moved by the pen and chance** leads anything about the pen — pressure, speed,
@@ -240,7 +257,7 @@ renamed, removed, and exported to a file (`.speckbrushes`) for another computer.
 
 | | What comes over |
 |---|---|
-| **Krita** (`.bundle`, `.kpp`) | All its engines but dynamic brushes and filters other than blurring and sharpening: pixel, colour smudge, sketch, bristle, spray, hatching, curve, grid, particle, shape, normal map, quick (marker), clone and distort (deform) brushes, with their tips, patterns, masking brush, and what pressure, speed, tilt and the rest do through their curves. All 117 brushes that come with Krita 4 and 5 do. Presets that use Krita's own tips find them if Krita is installed |
+| **Krita** (`.bundle`, `.kpp`) | All its engines but dynamic brushes and filters other than blurring, sharpening, dodging, burning and taking colour away: pixel, colour smudge, sketch, bristle, spray, hatching, curve, grid, particle, shape, normal map, quick (marker), clone and distort (deform) brushes, with their tips, patterns, masking brush, and what pressure, speed, tilt and the rest do through their curves. All 117 brushes that come with Krita 4 and 5 do. Presets that use Krita's own tips find them if Krita is installed |
 | **Photoshop** (`.abr`, any version) | Tips, shape dynamics, scattering, texture, dual brush, colour dynamics, transfer, noise, wet edges, build-up, and the tool's mode, opacity and flow; mixer, smudge and eraser brushes too. Groups become sets |
 | **GIMP** (`.gbr`, `.gih`) | The tip, or all tips of a pipe and how they take turns, and the spacing |
 

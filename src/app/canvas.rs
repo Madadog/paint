@@ -665,7 +665,7 @@ impl App {
         // A stabiliser would round the corners off.
         brush.smoothing = 0.0;
         let clone_source = match self.tools.clone_source {
-            Some((d, p)) if d == doc.id && brush.engine == EngineKind::Clone && !erase => Some(p),
+            Some((d, p)) if d == doc.id && brush.is_cloning() && !erase => Some(p),
             _ => None,
         };
         PreviewKey {
@@ -735,7 +735,7 @@ impl App {
         let to = self.joined_end(di, Tool::Line, from, to, self.views[vi].zoom);
         let erase = tool == Tool::Eraser || (self.tablet.pen_in_use(now) && self.tablet.pen.eraser);
         let key = self.preview_key(vi, di, Tool::Line, from, to, erase);
-        if key.brush.engine == EngineKind::Clone && !erase && key.clone_source.is_none() {
+        if key.brush.is_cloning() && !erase && key.clone_source.is_none() {
             self.clear_hover();
             return;
         }
@@ -866,7 +866,7 @@ impl App {
                 let pen = self.tablet.pen_in_use(now);
                 let erase = tool == Tool::Eraser || pen_eraser;
                 let brush = if erase { self.tools.eraser.clone() } else { self.tools.brush.clone() };
-                let cloning = brush.engine == EngineKind::Clone && !erase;
+                let cloning = brush.is_cloning() && !erase;
                 if tool == Tool::Brush && modifiers.alt {
                     self.pick(di, at);
                     self.drag = Drag::Pick { view, button };
@@ -882,7 +882,7 @@ impl App {
                     _ => None,
                 };
                 if cloning && clone_source.is_none() {
-                    self.notify("Ctrl+click where the clone brush should copy from, then paint.");
+                    self.notify("Ctrl+click where the brush should copy from, then paint.");
                     return;
                 }
                 let zoom = self.views[vi].zoom;
@@ -966,8 +966,8 @@ impl App {
                 }
             }
             Tool::Line | Tool::Rectangle | Tool::Ellipse => {
-                if self.tools.brush.engine == EngineKind::Clone {
-                    self.notify("The clone brush cannot draw shapes.");
+                if matches!(self.tools.brush.engine, EngineKind::Clone | EngineKind::Heal) {
+                    self.notify("Brushes that copy from elsewhere cannot draw shapes.");
                     return;
                 }
                 let seed = self.next_seed();
@@ -1565,7 +1565,7 @@ impl App {
 
         // Where the clone brush reads from.
         if tool == Tool::Brush
-            && self.tools.brush.engine == EngineKind::Clone
+            && self.tools.brush.is_cloning()
             && let Some((d, src)) = self.tools.clone_source
             && d == doc_id
         {

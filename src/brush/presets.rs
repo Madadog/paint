@@ -1,6 +1,6 @@
 //! The built-in brush library.
 
-use super::{Aim, Brush, Crossing, EngineKind, Link, Mark, Paints, Push, Rotation, SketchMode, Tip};
+use super::{Aim, Brush, Crossing, EngineKind, Link, Mark, Paints, Push, Rotation, SketchMode, Tip, Touch};
 use crate::blend::BlendMode;
 
 pub struct Preset {
@@ -375,6 +375,23 @@ pub fn catalog() -> Vec<Preset> {
     add("Effect", Brush { size: 60.0, hardness: 0.3, strength: 0.6, flow_pressure: 0.5, ..base("Blur", Blur) });
     add("Effect", Brush { size: 60.0, hardness: 0.3, strength: 0.5, flow_pressure: 0.5, ..base("Sharpen", Sharpen) });
     add("Effect", Brush { size: 44.0, hardness: 0.5, spacing: 0.08, ..base("Clone stamp", Clone) });
+    add("Effect", Brush { size: 40.0, hardness: 0.7, spacing: 0.08, smoothing: 0.1, ..base("Spot heal", Heal) });
+    add("Effect", Brush { size: 44.0, hardness: 0.7, spacing: 0.08, smoothing: 0.1, find: false, ..base("Heal from", Heal) });
+    for (name, touch) in [("Dodge", Touch::Lighten), ("Burn", Touch::Darken), ("Fade colour", Touch::Dull)] {
+        add(
+            "Effect",
+            Brush {
+                size: 80.0,
+                hardness: 0.0,
+                flow: 0.35,
+                opacity: if touch == Touch::Dull { 0.8 } else { 0.5 },
+                spacing: 0.08,
+                flow_pressure: 0.7,
+                touch,
+                ..base(name, Retouch)
+            },
+        );
+    }
     add(
         "Effect",
         Brush { size: 40.0, hardness: 0.6, spacing: 0.05, flow_pressure: 0.5, paints: Paints::Normals, ..base("Normal map", Stamp) },

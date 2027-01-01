@@ -94,10 +94,16 @@ pub fn merge_stroke_tile(
         }
         let s = scale_pf(px_to_f(s), if m == 255 { opacity } else { opacity * (m as f32 / 255.0) });
         let l = px_to_f(l);
-        out[i] = f_to_px(match mode {
-            StrokeMode::Paint(m) => blend(l, s, m, alpha_lock),
-            StrokeMode::Erase => scale_pf(l, 1.0 - s[3]),
-        });
+        out[i] = f_to_px(stroked(l, s, mode, alpha_lock));
+    }
+}
+
+/// A pixel with a stroke over it.
+fn stroked(p: Pf, s: Pf, mode: StrokeMode, alpha_lock: bool) -> Pf {
+    match mode {
+        StrokeMode::Paint(m) => blend(p, s, m, alpha_lock),
+        StrokeMode::Erase => scale_pf(p, 1.0 - s[3]),
+        StrokeMode::Touch(tone) => tone.apply(p, s[3]),
     }
 }
 
@@ -438,19 +444,16 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
             continue;
         }
         // A stroke in progress goes onto the paint or onto the mask.
-        let stroked = |p: Pf, on_mask: bool| {
+        let under_stroke = |p: Pf, on_mask: bool| {
             let Some(ov) = src.overlay.filter(|ov| ov.layer == index && ov.on_mask == on_mask) else { return p };
             let cover = ov.mask.as_ref().map_or(1.0, |m| m.get(x, y) as f32 / 255.0);
             let s = scale_pf(ov.buf.get_f(x, y), ov.opacity * cover);
             if s[3] <= 0.0 {
                 return p;
             }
-            match ov.mode {
-                StrokeMode::Paint(m) => blend(p, s, m, ov.alpha_lock),
-                StrokeMode::Erase => scale_pf(p, 1.0 - s[3]),
-            }
+            stroked(p, s, ov.mode, ov.alpha_lock)
         };
-        let cover = layer.mask_on().map_or(1.0, |m| mask_cover(f_to_px(stroked(m.get_f(x, y), true))));
+        let cover = layer.mask_on().map_or(1.0, |m| mask_cover(f_to_px(under_stroke(m.get_f(x, y), true))));
         let op = layer.opacity.min(1.0);
         if let Some(effect) = &layer.adjust {
             if let Some(recolour) = effect.recolour(&src.state.space) {
@@ -465,7 +468,7 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
             }
             sample_rows(src, held.start, held.end, depth + 1, x, y, PF_ZERO, false)
         } else {
-            stroked(layer.pixels.get_f(x, y), false)
+            under_stroke(layer.pixels.get_f(x, y), false)
         };
         let own = sample_rows(src, clipped.start, clipped.end, depth, x, y, scale_pf(p, cover), true);
         acc = blend(acc, scale_pf(own, op), layer.blend, atop);

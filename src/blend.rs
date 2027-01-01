@@ -233,11 +233,11 @@ fn hard_light(cb: f32, cs: f32) -> f32 {
 }
 
 #[inline]
-fn lum(c: [f32; 3]) -> f32 {
+pub fn lum(c: [f32; 3]) -> f32 {
     0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
 }
 
-fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
+pub fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
     let l = lum(c);
     let n = c[0].min(c[1]).min(c[2]);
     let x = c[0].max(c[1]).max(c[2]);

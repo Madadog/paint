@@ -3,7 +3,7 @@
 use crate::adobe::{Bytes, Object, unpack_bits};
 use crate::brush::own::{Cover, OwnTip, Paper, Picture};
 use crate::brush::sets::Found;
-use crate::brush::{Aim, Brush, EngineKind, GrainMode, Link, Meld, Rotation, ScatterWay, Second, Sensor, Tip};
+use crate::brush::{Aim, Brush, EngineKind, GrainMode, Link, Meld, Rotation, ScatterWay, Second, Sensor, Tip, Touch};
 use crate::curve::Curve;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -489,6 +489,17 @@ fn brush_of(o: &Object, stock: &Stock, notes: &mut Vec<String>) -> Brush {
                 b.paint = if tool.is("SmdF") { 0.5 } else { 0.0 };
             }
             "ErTl" => b.erase = true,
+            "DdTl" | "dodgeTool" | "BrTl" | "burnInTool" => {
+                b.engine = EngineKind::Retouch;
+                b.touch = if matches!(&*tool.class, "DdTl" | "dodgeTool") { Touch::Lighten } else { Touch::Darken };
+                b.opacity = whole("Exps").unwrap_or(0.5);
+            }
+            "SrTl" | "saturationTool" => (b.engine, b.touch) = (EngineKind::Retouch, Touch::Dull),
+            "BlTl" | "blurTool" | "ShTl" | "sharpenTool" => {
+                b.engine = if matches!(&*tool.class, "BlTl" | "blurTool") { EngineKind::Blur } else { EngineKind::Sharpen };
+                b.strength = whole("Prs").unwrap_or(0.5);
+            }
+            "ClTl" | "cloneStampTool" => b.engine = EngineKind::Clone,
             _ => {}
         }
     }
