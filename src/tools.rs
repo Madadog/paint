@@ -458,6 +458,14 @@ impl SelectOptions {
     }
 }
 
+/// What chooses its tiles by itself: a terrain by its place in the set, or
+/// one kind of a ground, the first of which is 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joining {
+    Terrain(usize),
+    Ground(usize, u8),
+}
+
 /// What the tile tool does with a press.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TileMode {
@@ -493,7 +501,7 @@ impl TileMode {
             TileMode::Box => "Drag out a box to cover it with the picked tiles",
             TileMode::Fill => "Cover all cells that hold the same and touch the one you click",
             TileMode::Terrain => {
-                "Paint with the terrain picked in the Tiles panel: its tiles choose themselves to join up. Shift takes it away."
+                "Paint with the terrain or ground picked in the Tiles panel: its tiles choose themselves to join up. Shift takes it away."
             }
         }
     }
@@ -523,8 +531,8 @@ pub struct ToolState {
     /// A piece of an image the pencil paints with, instead of its own tip.
     pub stamp: Option<Stamp>,
     pub tile_mode: TileMode,
-    /// The terrain to lay: its tileset and its place there.
-    pub terrain: Option<(u64, usize)>,
+    /// The terrain or ground to lay, and the tileset it is in.
+    pub terrain: Option<(u64, Joining)>,
     /// The tiles the tile tool puts down.
     pub block: Block,
     pub tile_editing: TileEditing,

@@ -52,6 +52,8 @@ enum Laying {
     },
     /// A terrain by its place in the set, or none of any.
     Terrain(Option<usize>),
+    /// A kind of a ground, or with 0 the end of it.
+    Ground(usize, u8),
     /// Take up tiles from the map instead.
     Pick,
 }
@@ -279,14 +281,16 @@ impl App {
         let (x, y) = pixel_at(at);
         let cell = map.cell_of(x, y);
         let mode = self.tools.tile_mode;
-        use crate::tools::TileMode;
+        use crate::tools::{Joining, TileMode};
         let what = match mode {
             _ if modifiers.alt => Laying::Pick,
             TileMode::Box => Laying::Box { erase: pen_eraser },
             TileMode::Erase => Laying::Nothing,
-            TileMode::Terrain if pen_eraser || modifiers.shift => Laying::Terrain(None),
-            TileMode::Terrain => match self.tools.terrain.filter(|(set, _)| *set == map.tileset) {
-                Some((_, n)) => Laying::Terrain(Some(n)),
+            TileMode::Terrain => match self.tools.terrain.filter(|(set, _)| *set == map.tileset).map(|t| t.1) {
+                Some(Joining::Ground(n, _)) if pen_eraser || modifiers.shift => Laying::Ground(n, 0),
+                _ if pen_eraser || modifiers.shift => Laying::Terrain(None),
+                Some(Joining::Terrain(n)) => Laying::Terrain(Some(n)),
+                Some(Joining::Ground(n, kind)) => Laying::Ground(n, kind),
                 None => {
                     self.notify("Pick a terrain in the Tiles panel, or make one there first.");
                     return;
@@ -313,6 +317,7 @@ impl App {
             Laying::Tiles => Some("Place tiles"),
             Laying::Nothing | Laying::Terrain(None) => Some("Remove tiles"),
             Laying::Terrain(_) => Some("Lay terrain"),
+            Laying::Ground(..) => Some("Lay ground"),
             _ => None,
         };
         if let Some(label) = label {
@@ -345,6 +350,10 @@ impl App {
                 drag.changed |= self.docs[di].doc.lay_terrain(&[at], terrain);
                 return;
             }
+            Laying::Ground(ground, kind) => {
+                drag.changed |= self.docs[di].doc.lay_ground(&[at], ground, kind);
+                return;
+            }
             _ => return,
         };
         drag.changed |= self.docs[di].doc.set_cells(&cells);
@@ -369,7 +378,7 @@ impl App {
         let d = &mut self.docs[di].doc;
         let area = cells_between(drag.start, drag.last);
         match drag.what {
-            Laying::Tiles | Laying::Nothing | Laying::Terrain(_) => {
+            Laying::Tiles | Laying::Nothing | Laying::Terrain(_) | Laying::Ground(..) => {
                 if !drag.changed {
                     d.discard_checkpoint();
                 }
@@ -399,7 +408,7 @@ impl App {
 
     pub(super) fn tiles_cancel(&mut self, drag: TileDrag) {
         if let Some(di) = self.doc_index(drag.doc)
-            && matches!(drag.what, Laying::Tiles | Laying::Nothing | Laying::Terrain(_))
+            && matches!(drag.what, Laying::Tiles | Laying::Nothing | Laying::Terrain(_) | Laying::Ground(..))
         {
             self.docs[di].doc.revert_checkpoint();
         }

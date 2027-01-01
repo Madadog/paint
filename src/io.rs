@@ -17,6 +17,7 @@ use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
 use crate::filters::{Effect, EffectKind};
 use crate::grid::Grid;
+use crate::ground::Ground;
 use crate::indexed::{self, Indexed};
 use crate::looks::Style;
 use crate::palette::Palette;
@@ -442,6 +443,8 @@ struct SavedTiles {
     src: String,
     #[serde(default)]
     terrains: Vec<Terrain>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grounds: Vec<Ground>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -759,6 +762,7 @@ fn load_extras(
         set.grid = saved.grid;
         set.terrains = saved.terrains.clone();
         set.terrains.iter_mut().for_each(|t| t.joins.retain(|tile, _| *tile < count));
+        set.grounds = saved.grounds.iter().map(|g| g.clone().checked(count)).collect();
         let id = doc.add_tileset(set);
         let set = doc.state.tileset(id).cloned().ok_or("internal error: no tileset")?;
         sets.push((saved.id, set));
@@ -1027,6 +1031,7 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
             count: set.tiles.len(),
             src,
             terrains: set.terrains.clone(),
+            grounds: set.grounds.clone(),
         });
     }
     if let Some(indexed) = &st.indexed {
@@ -1171,6 +1176,7 @@ mod tests {
     use super::*;
     use crate::composite::flatten_rgba8;
     use crate::document::mask_cover;
+    use crate::ground::Kind;
     use crate::selection::{SelectOp, Selection};
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -1280,8 +1286,22 @@ mod tests {
             grid: None,
             tiles: tiles.clone(),
             terrains: vec![joined],
+            grounds: vec![Ground {
+                name: "floor".to_owned(),
+                kinds: vec![Kind { name: "sand".to_owned(), colour: [9, 8, 7] }],
+                tiles: [(1, [0, 1, 0, 0, 0, 1, 0, 1])].into(),
+            }],
         }));
-        doc.import_tileset(Tileset { id: 0, name: "spare".to_owned(), w: 8, h: 8, grid: None, tiles, terrains: Vec::new() });
+        doc.import_tileset(Tileset {
+            id: 0,
+            name: "spare".to_owned(),
+            w: 8,
+            h: 8,
+            grid: None,
+            tiles,
+            terrains: Vec::new(),
+            grounds: Vec::new(),
+        });
         doc.checkpoint("tiles");
         doc.set_cells(&[(0, 0, Cell::of(1)), (4, 2, Cell::of(0).flipped(true)), (1, 1, Cell::of(2))]);
         doc.go_to_frame(0);
@@ -1401,7 +1421,17 @@ mod tests {
         assert!(doc.active_layer().map.is_none() && doc.active_layer().cels.len() == 2);
         assert_eq!(doc.active_layer().pixels.get(1, 1), [65535; 4]);
         // Tiles of no size at all are an error.
-        let set = SavedTiles { id: 1, name: "t".to_owned(), w: 0, h: 8, grid: None, count: 1, src: String::new(), terrains: Vec::new() };
+        let set = SavedTiles {
+            id: 1,
+            name: "t".to_owned(),
+            w: 0,
+            h: 8,
+            grid: None,
+            count: 1,
+            src: String::new(),
+            terrains: Vec::new(),
+            grounds: Vec::new(),
+        };
         assert!(load_extras(&mut doc, Extras { tilesets: vec![set], ..Default::default() }, |_, _, _, _| Err("no".to_owned())).is_err());
     }
 

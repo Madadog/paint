@@ -59,28 +59,40 @@ pub fn pieces(lean: Lean) -> Vec<u8> {
     }
 }
 
+/// For each place round a tile that is mirrored or turned as a cell shows it,
+/// which place of the tile that was.
+pub(crate) fn came_from(cell: Cell, lean: Lean) -> [usize; 8] {
+    let around = around(lean);
+    std::array::from_fn(|bit| {
+        let (x, y) = around[bit];
+        let (sx, sy) = cell.source(x + 1, y + 1, 3, 3);
+        around.iter().position(|d| *d == (sx - 1, sy - 1)).unwrap_or(bit)
+    })
+}
+
 /// What a tile joins when it is mirrored or turned as a cell shows it.
 fn turned(joins: u8, cell: Cell, lean: Lean) -> u8 {
-    let around = around(lean);
-    around.iter().enumerate().fold(0, |out, (bit, (x, y))| {
-        let (sx, sy) = cell.source(x + 1, y + 1, 3, 3);
-        let from = around.iter().position(|d| *d == (sx - 1, sy - 1)).unwrap_or(bit);
-        out | (joins >> from & 1) << bit
-    })
+    came_from(cell, lean).iter().enumerate().fold(0, |out, (bit, from)| out | (joins >> from & 1) << bit)
+}
+
+/// Which of so many tiles that would all do a cell gets: always the same,
+/// with no order to be seen in it.
+pub(crate) fn one_of(c: i32, r: i32, many: usize) -> usize {
+    ((c.wrapping_mul(73_856_093) ^ r.wrapping_mul(19_349_663)).unsigned_abs() as usize >> 3) % many.max(1)
 }
 
 /// A cell of a grid as it lies in a tile of `w` by `h`. On grids that lean,
 /// the face of a tile that is taller than its cell is at its top, with its
 /// walls below.
-struct Face {
-    laid: Laid,
+pub(crate) struct Face {
+    pub laid: Laid,
     at: (i32, i32),
-    w: i32,
-    h: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
 impl Face {
-    fn new(grid: Grid, w: i32, h: i32) -> Face {
+    pub fn new(grid: Grid, w: i32, h: i32) -> Face {
         let grid = if grid.is_square() { Grid { cell: [w, h], lean: Lean::Square } } else { grid };
         let mut laid = Laid { grid, origin: [0, 0], pushed: false, cols: 5, rows: 5 };
         let b = laid.cell_rect(2, 2);
@@ -88,7 +100,7 @@ impl Face {
         Face { laid, at: (2, 2), w, h }
     }
 
-    fn has(&self, x: i32, y: i32) -> bool {
+    pub fn has(&self, x: i32, y: i32) -> bool {
         self.laid.cell_of(x, y) == self.at
     }
 
@@ -107,6 +119,35 @@ impl Face {
                 corners.iter().flat_map(|dx| corners.map(|dy| bit(x + dx, y + dy))).fold(straight, |a, b| a | b)
             })
             .collect()
+    }
+
+    fn middle(&self) -> Vec2 {
+        let points = self.laid.grid.outline();
+        points.iter().fold(Vec2::ZERO, |a, b| a + *b) / points.len() as f32
+    }
+
+    /// The sides of a hexagon, clockwise: which neighbour is there, and the
+    /// way out to it.
+    pub fn ways(&self) -> Vec<(u8, Vec2)> {
+        let (points, middle) = (self.laid.grid.outline(), self.middle());
+        let ways = around(self.laid.grid.lean);
+        (0..points.len())
+            .map(|i| {
+                let (a, b) = (points[i] - middle, points[(i + 1) % points.len()] - middle);
+                let along = b - a;
+                let normal = vec2(along.y, -along.x);
+                let normal = normal / normal.dot(a);
+                let to = |v: f32| if v.abs() < 1e-3 { 0 } else { v.signum() as i32 };
+                let half = (a + b) / 2.0;
+                let bit = ways.iter().position(|d| *d == (to(half.x), to(half.y))).unwrap_or(0);
+                (bit as u8, normal)
+            })
+            .collect()
+    }
+
+    /// How far a place is on the way out to a side, which is at 1.
+    pub fn far(&self, way: Vec2, x: f32, y: f32) -> f32 {
+        (vec2(x, y) - self.middle()).dot(way)
     }
 
     /// For each pixel of the tile, the corner of the cell it is nearest to:
@@ -131,27 +172,10 @@ impl Face {
                 })
                 .collect();
         }
-        // The sides of a hexagon, clockwise, each with how far out of the
-        // middle it is.
-        let points = self.laid.grid.outline();
-        let middle = points.iter().fold(Vec2::ZERO, |a, b| a + *b) / points.len() as f32;
-        let ways = around(lean);
-        let out: Vec<(u8, Vec2)> = (0..points.len())
-            .map(|i| {
-                let (a, b) = (points[i] - middle, points[(i + 1) % points.len()] - middle);
-                let along = b - a;
-                let normal = vec2(along.y, -along.x);
-                let normal = normal / normal.dot(a);
-                let to = |v: f32| if v.abs() < 1e-3 { 0 } else { v.signum() as i32 };
-                let half = (a + b) / 2.0;
-                let bit = ways.iter().position(|d| *d == (to(half.x), to(half.y))).unwrap_or(0);
-                (bit as u8, normal)
-            })
-            .collect();
+        let out = self.ways();
         pixels
             .map(|(x, y)| {
-                let p = vec2(x as f32 + 0.5, y as f32 + 0.5) - middle;
-                let far = |i: usize| p.dot(out[i % 6].1);
+                let far = |i: usize| self.far(out[i % 6].1, x as f32 + 0.5, y as f32 + 0.5);
                 let most = (0..6).max_by(|a, b| far(*a).total_cmp(&far(*b))).unwrap_or(0);
                 let (before, after) = (most + 5, most + 1);
                 // The same way round whichever of the two is nearer.
@@ -165,13 +189,13 @@ impl Face {
 
 impl Terrain {
     /// The tile for a cell that is to join these neighbours: one made for
-    /// it, or else the one that comes nearest. `turn` chooses among
+    /// it, or else the one that comes nearest. `choose` picks one of so many
     /// variations.
-    pub fn tile_for(&self, joins: u8, turn: usize, lean: Lean) -> Option<usize> {
+    pub fn tile_for(&self, joins: u8, choose: impl Fn(usize) -> usize, lean: Lean) -> Option<usize> {
         let want = plain(joins, lean);
         let fits: Vec<usize> = self.joins.iter().filter(|(_, j)| plain(**j, lean) == want).map(|(t, _)| *t).collect();
         if !fits.is_empty() {
-            return Some(fits[turn % fits.len()]);
+            return Some(fits[choose(fits.len())]);
         }
         // A wrong side shows more than a wrong corner.
         let off = |j: u8| {
@@ -356,8 +380,7 @@ fn settle(map: &Tilemap, set: &Tileset, cells: &[(i32, i32)], terrain: Option<us
             if now.tile().is_some_and(right) {
                 continue;
             }
-            let turn = (c.wrapping_mul(73_856_093) ^ r.wrapping_mul(19_349_663)).unsigned_abs() as usize >> 3;
-            if let Some(tile) = terrain.tile_for(joins, turn, lean) {
+            if let Some(tile) = terrain.tile_for(joins, |n| one_of(c, r, n), lean) {
                 out.push((c, r, Cell::of(tile)));
             }
         }
@@ -400,7 +423,16 @@ mod tests {
     fn field(made: impl Fn() -> Made) -> (Document, u64) {
         let mut d = Document::new(1, "t", 20, 20, None);
         let tiles = starter(Grid { cell: [4, 4], lean: Lean::Square }, 4, 4, INK("#00ff00"), INK("#004000"));
-        d.add_tilemap(Err(Tileset { id: 0, name: "ground".to_owned(), w: 4, h: 4, grid: None, tiles, terrains: Vec::new() }));
+        d.add_tilemap(Err(Tileset {
+            id: 0,
+            name: "ground".to_owned(),
+            w: 4,
+            h: 4,
+            grid: None,
+            tiles,
+            terrains: Vec::new(),
+            grounds: Vec::new(),
+        }));
         let id = d.active_map().unwrap().1.id;
         assert_eq!(d.add_terrain(id, made()), Some(0));
         (d, id)
@@ -464,7 +496,7 @@ mod tests {
         let (mut d, id) = field(|| Made::Empty);
         assert!(d.set_joins(id, 0, 2, Some(0)) && d.set_joins(id, 0, 4, Some(ALL)));
         // With few tiles the nearest will do.
-        assert_eq!(d.state.tileset(id).unwrap().terrains[0].tile_for(0b0101, 0, Lean::Square), Some(2));
+        assert_eq!(d.state.tileset(id).unwrap().terrains[0].tile_for(0b0101, |_| 0, Lean::Square), Some(2));
         d.delete_tile(id, 1);
         assert_eq!(d.state.tileset(id).unwrap().terrains[0].joins, BTreeMap::from([(1, 0), (3, ALL)]));
         // Tiles of a terrain are kept though no cell has them yet.

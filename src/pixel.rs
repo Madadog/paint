@@ -1120,6 +1120,7 @@ mod tests {
             grid: None,
             tiles: vec![vec![grey; 64].into()],
             terrains: Vec::new(),
+            grounds: Vec::new(),
         }));
         d.checkpoint("cells");
         d.set_cells(&[(1, 1, Cell::of(0))]);

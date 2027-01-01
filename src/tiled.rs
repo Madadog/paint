@@ -5,10 +5,11 @@
 //! beside them. What is XML is turned into what the JSON would have been, and
 //! read as that.
 
-use crate::color::PX_ZERO;
+use crate::color::{PX_ZERO, Rgba};
 use crate::document::{DocId, Document, Group, Layer, MAX_DEPTH};
 use crate::export::{beside, file_name, sheet_in_srgb, with_ending};
 use crate::grid::{Grid, Laid, Lean};
+use crate::ground::{Ground, Kind, MOST, places};
 use crate::io;
 use crate::terrain::Terrain;
 use crate::tilemap::{Cell, TILE_SIDES, TilePixels, Tilemap, Tileset};
@@ -292,21 +293,37 @@ impl Reader<'_> {
         if list(v, "tiles").iter().any(|t| t.get("animation").is_some()) {
             self.miss("tiles that move, which show their first picture");
         }
-        let terrains = self.terrains(v, tiles.len());
-        let set = Tileset { name, tiles, terrains, ..Tileset::empty(w, h, Some(self.grid)) };
+        let (terrains, grounds) = self.terrains(v, tiles.len());
+        let set = Tileset { name, tiles, terrains, grounds, ..Tileset::empty(w, h, Some(self.grid)) };
         let id = self.doc.add_tileset(set);
         let set = self.doc.state.tileset(id).cloned().ok_or("internal error: no tileset")?;
         self.sets.push(Found { first, set, places, offset: [px(&v["tileoffset"], "x"), px(&v["tileoffset"], "y")] });
         Ok(())
     }
 
-    /// The terrains of a set: those of one kind of ground that either goes
-    /// on or ends, which is what there is here.
-    fn terrains(&mut self, v: &Value, count: usize) -> Vec<Terrain> {
-        let mut out = Vec::new();
+    /// The terrains of a set, which either go on or end, and its grounds of
+    /// several kinds.
+    fn terrains(&mut self, v: &Value, count: usize) -> (Vec<Terrain>, Vec<Ground>) {
+        let (mut out, mut grounds) = (Vec::new(), Vec::new());
         for set in list(v, "wangsets") {
-            if list(set, "colors").len() != 1 || set["type"].as_str() == Some("corner") {
-                self.miss("terrains that go over into each other");
+            let colours = list(set, "colors");
+            if colours.len() != 1 || set["type"].as_str() == Some("corner") {
+                if colours.len() > MOST {
+                    self.miss("more kinds of ground than there can be here");
+                }
+                let kind = |(i, c): (usize, &Value)| {
+                    let hex = c["color"].as_str().and_then(Rgba::parse_hex).unwrap_or(Rgba::BLACK);
+                    let name = c["name"].as_str().filter(|n| !n.is_empty()).map_or_else(|| format!("Kind {}", i + 1), str::to_owned);
+                    Kind { name, colour: hex.to_rgb8() }
+                };
+                let tiles = list(set, "wangtiles").iter().filter_map(|t| {
+                    let mut lies = [0; 8];
+                    list(t, "wangid").iter().zip(&mut lies).for_each(|(n, k)| *k = n.as_u64().unwrap_or(0).min(255) as u8);
+                    Some((usize::try_from(int(t, "tileid")).ok()?, lies))
+                });
+                let name = set["name"].as_str().unwrap_or("Ground").to_owned();
+                let ground = Ground { name, kinds: colours.iter().enumerate().map(kind).collect(), tiles: tiles.collect() };
+                grounds.push(ground.checked(count));
                 continue;
             }
             let joins = list(set, "wangtiles").iter().filter_map(|t| {
@@ -316,7 +333,7 @@ impl Reader<'_> {
             });
             out.push(Terrain { name: set["name"].as_str().unwrap_or("Terrain").to_owned(), joins: joins.collect() });
         }
-        out
+        (out, grounds)
     }
 
     /// Where the box of a cell is on the canvas.
@@ -573,6 +590,24 @@ fn wang_set(t: &Terrain) -> Value {
     })
 }
 
+/// A ground, which Tiled keeps in the same way.
+fn mixed_set(g: &Ground, lean: Lean) -> Value {
+    let tile = |k: u8| g.whole(k).map_or(-1, |t| t as i32);
+    let kind = |(i, k): (usize, &Kind)| {
+        let [r, gr, b] = k.colour;
+        json!({ "name": k.name, "color": format!("#{r:02x}{gr:02x}{b:02x}"), "tile": tile(i as u8 + 1), "probability": 1 })
+    };
+    let used = g.used();
+    let corners = places(lean) == 0b1010_1010 && used & !places(lean) == 0;
+    json!({
+        "name": g.name,
+        "type": if corners { "corner" } else if used & 0b1010_1010 == 0 { "edge" } else { "mixed" },
+        "tile": tile(1),
+        "colors": g.kinds.iter().enumerate().map(kind).collect::<Vec<_>>(),
+        "wangtiles": g.tiles.iter().map(|(t, l)| json!({ "tileid": t, "wangid": l })).collect::<Vec<_>>(),
+    })
+}
+
 /// Write the tilemap layers as a map for the Tiled editor, with a picture
 /// beside it for each set of tiles.
 pub fn write(doc: &Document, path: &Path) -> Result<String, String> {
@@ -619,7 +654,7 @@ pub fn write(doc: &Document, path: &Path) -> Result<String, String> {
             "tileheight": set.h,
             "margin": 0,
             "spacing": 0,
-            "wangsets": set.terrains.iter().map(wang_set).collect::<Vec<_>>(),
+            "wangsets": set.terrains.iter().map(wang_set).chain(set.grounds.iter().map(|g| mixed_set(g, grid.lean))).collect::<Vec<_>>(),
         }));
         first.push((set.id, next));
         next += set.tiles.len() as u32;
@@ -685,7 +720,7 @@ pub fn write(doc: &Document, path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::{Px, Rgba};
+    use crate::color::Px;
 
     fn px(hex: &str) -> Px {
         Rgba::parse_hex(hex).unwrap().to_px()
@@ -701,7 +736,16 @@ mod tests {
     fn maps_go_to_tiled_with_their_tiles() {
         let mut d = Document::new(1, "map", 32, 16, None);
         let tiles = vec![vec![px("#ff0000"); 64].into(), vec![px("#00ff00"); 64].into()];
-        d.add_tilemap(Err(Tileset { id: 0, name: "ground".to_owned(), w: 8, h: 8, grid: None, tiles, terrains: Vec::new() }));
+        d.add_tilemap(Err(Tileset {
+            id: 0,
+            name: "ground".to_owned(),
+            w: 8,
+            h: 8,
+            grid: None,
+            tiles,
+            terrains: Vec::new(),
+            grounds: Vec::new(),
+        }));
         d.checkpoint("cells");
         d.set_cells(&[(0, 0, Cell::of(1)), (3, 1, Cell::of(0).flipped(false))]);
         let path = scratch("tiled").join("map.tmj");
@@ -865,6 +909,31 @@ mod tests {
             let (was, now) = (&d.state.layers[1].pixels, &back.state.layers[0].pixels);
             assert!((0..40).all(|y| (0..48).all(|x| was.get(x, y) == now.get(x, y))), "{grid:?}");
             assert_eq!(back.state.tilesets[0].grid, d.state.tilesets[0].grid);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn grounds_of_several_kinds_come_back() {
+        let dir = scratch("ground");
+        for (lean, h) in [(Lean::Square, 7), (Lean::Rows(0), 4), (Lean::Rows(3), 7)] {
+            let grid = Grid { cell: [8, h], lean };
+            let mut d = Document::new(1, "d", 48, 40, None);
+            let tiles = ["#ff0000", "#00ff00"].map(|c| vec![px(c); 56].into()).to_vec();
+            d.add_tilemap(Err(Tileset { tiles, ..Tileset::empty(8, 7, Some(grid)) }));
+            let id = d.active_map().unwrap().1.id;
+            d.mix_ground(id, &[0, 1], crate::ground::Edge::Smooth).unwrap();
+            d.rename_ground(id, 0, Some(2), "Grass");
+            d.checkpoint("lay");
+            d.lay_ground(&[(2, 2)], 0, 2);
+            let path = dir.join("g.tmj");
+            write(&d, &path).unwrap();
+            let (back, note) = read(&path, "b", 2).unwrap();
+            assert_eq!(note, None);
+            assert_eq!(back.state.tilesets[0].grounds, d.state.tilesets[0].grounds);
+            let set: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let hexagons = lean == Lean::Rows(3);
+            assert_eq!(set["tilesets"][0]["wangsets"][0]["type"], if hexagons { "mixed" } else { "corner" });
         }
         std::fs::remove_dir_all(dir).ok();
     }

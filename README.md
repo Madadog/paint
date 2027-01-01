@@ -98,7 +98,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 462 tests
+cargo test                       # 469 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -899,8 +899,18 @@ it joins. Diamonds work as boxes do, and blocks that are taller than their cells
 keep their walls; hexagons join at sides alone, which makes 64 tiles out of one
 or four.
 
+**Grounds** are for several kinds of land that go over into each other, such as
+grass into sand and sand into water. Pick a tile that is all grass, one that is
+all sand and so on, up to four of them (two on hexagons), and **New ▸ Ground of
+the Picked Tiles** makes every tile in which they meet, with smooth edges, rough
+ones, or a line in the foreground colour between. Then click a kind in the list
+and paint it: the tiles round it change to suit, and where two kinds have no
+tile in common, one that goes with both comes between. For tiles made elsewhere,
+start with **Empty Ground** and mark on each what lies at its corners and sides.
+
 Tilesets come in and go out as pictures, and **Pixel ▸ Export Tilemap for
-Tiled…** writes a `.tmj` map with its tiles beside it, terrains included.
+Tiled…** writes a `.tmj` map with its tiles beside it, terrains and grounds
+included.
 Tiled's own maps, `.tmx` and `.tmj`, open like any image, with their tilesets,
 groups and picture layers; what has no place here, such as objects, is named
 when it is left out.
@@ -1240,7 +1250,7 @@ opens, and when one is saved.
 |---|---|---|
 | **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Layer effects: shadows, glows, colour and outlines; bevels, satin, and gradients and patterns over a layer are left out. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint; photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
-| **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains of one kind, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
+| **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains and grounds of several kinds, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
 
 A shape of several lines, such as a letter or a ring, comes from an SVG as one
@@ -1280,6 +1290,7 @@ src/
   sound.rs         sounds on the timeline: reading, mixing and playing them
   tilemap.rs       tilesets and maps, and keeping them in step with the paint
   terrain.rs       tiles that choose themselves to join up
+  ground.rs        tiles in which several kinds of ground meet
   gradient.rs      gradient fills
   symmetry.rs      mirror lines and turns for painting in several places at once
   text/            the system's fonts, what a text says and how its parts look, setting it
@@ -1332,8 +1343,6 @@ the format.
 - Gradients and patterns laid over a layer, bevels and satin.
 - Painting in inks as such, HDR, and telling a Wayland desktop that a window's
   colours go beyond sRGB.
-- More for pixel art: terrains that go over into each other, such as grass into
-  sand.
 
 ## Licence
 

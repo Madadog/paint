@@ -313,8 +313,9 @@ struct UiState {
     /// new name being typed for one, and the last size asked for.
     tileset: Option<u64>,
     tileset_rename: Option<(u64, String, bool)>,
-    /// The same for a terrain: its set and place there.
-    terrain_rename: Option<(u64, usize, String, bool)>,
+    /// The same for a terrain, a ground or a kind of one, and its set. The
+    /// ground itself is kind 0.
+    terrain_rename: Option<(u64, crate::tools::Joining, String, bool)>,
     tile_form: tiles::TileForm,
     /// How many shades to make a ramp of.
     ramp_steps: usize,

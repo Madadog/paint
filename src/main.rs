@@ -25,6 +25,7 @@ mod filters;
 mod gimp;
 mod gradient;
 mod grid;
+mod ground;
 mod indexed;
 mod inks;
 mod io;

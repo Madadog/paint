@@ -364,7 +364,7 @@ fn build(
                 t.data[n * size..(n + 1) * size].chunks_exact(bytes).map(|p| paint.pixel(p, false)).collect()
             })
             .collect();
-        let set = Tileset { id: 0, name: t.name.clone(), w: t.w, h: t.h, grid: None, tiles, terrains: Vec::new() };
+        let set = Tileset { id: 0, name: t.name.clone(), w: t.w, h: t.h, grid: None, tiles, terrains: Vec::new(), grounds: Vec::new() };
         let id = doc.add_tileset(set);
         sets.push((t.id, skip, doc.state.tileset(id).cloned().ok_or("internal error: no tileset")?));
     }
