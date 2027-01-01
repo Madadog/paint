@@ -376,7 +376,9 @@ pub fn read(
             all.take(((4 - data.0.len() % 4) % 4).min(all.0.len()))?;
         }
     }
+    // Indexed images have no layers, though some programs write one.
     if layers.0.len() >= 2
+        && colours != 2
         && let Err(e) = take_layers(layers, &mut doc, kind, &mut lost)
     {
         // The picture at the end is there still.
@@ -415,7 +417,7 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec
             let data = Bytes(layers.take(length)?);
             let size = |r: IRect| (r.width().max(0) as usize, r.height().max(0) as usize);
             match which {
-                0..=2 | -1 if !rect.is_empty() => {
+                -1..=2 if !rect.is_empty() => {
                     let (cw, ch) = size(rect);
                     planes[if which < 0 { 3 } else { which as usize }] = channel(data, cw, ch, kind)?;
                 }

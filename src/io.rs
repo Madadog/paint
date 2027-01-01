@@ -34,15 +34,38 @@ pub const LAYERED_EXTENSION: &str = "ora";
 pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb"];
 /// Photoshop's: holds layers, though not all that one can have here.
 pub const PHOTOSHOP_EXTENSION: &str = "psd";
+/// Drawings: layers of shapes stay shapes, and the others go as pictures.
+pub const DRAWING_EXTENSION: &str = "svg";
 
 fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
+/// True for the files of other programs that layers can go to.
+fn is_foreign(path: &Path) -> bool {
+    [PHOTOSHOP_EXTENSION, DRAWING_EXTENSION].contains(&extension(path).as_str())
+}
+
+/// Make a picture of the bytes of a file that holds one, with its size.
+pub fn decode_picture(bytes: &[u8]) -> Option<(TileLayer, i32, i32)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let img = reader.decode().ok()?;
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    Some((layer_from_image(img, w, h, 0, 0), w, h))
+}
+
+/// Part of a layer as the bytes of a PNG.
+pub fn encode_picture(pixels: &TileLayer, rect: IRect) -> Result<Vec<u8>, String> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    let (data, w, h) = (layer_rgba8(pixels, rect), rect.width() as u32, rect.height() as u32);
+    image::write_buffer_with_format(&mut png, &data, w, h, ExtendedColorType::Rgba8, ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(png.into_inner())
+}
+
 /// True if the layers go to a file of this kind, if perhaps not all about
 /// them.
 pub fn holds_layers(path: &Path) -> bool {
-    keeps_layers(path) || extension(path) == PHOTOSHOP_EXTENSION
+    keeps_layers(path) || is_foreign(path)
 }
 
 /// True if saving to this path keeps layers, and all else there is.
@@ -57,7 +80,11 @@ pub fn keeps_frames(path: &Path) -> bool {
 
 /// The endings of all files that can be opened.
 pub fn readable() -> impl Iterator<Item = &'static str> {
-    FLAT_EXTENSIONS.iter().copied().chain([LAYERED_EXTENSION, PHOTOSHOP_EXTENSION]).chain(FOREIGN_EXTENSIONS.iter().copied())
+    FLAT_EXTENSIONS
+        .iter()
+        .copied()
+        .chain([LAYERED_EXTENSION, PHOTOSHOP_EXTENSION, DRAWING_EXTENSION])
+        .chain(FOREIGN_EXTENSIONS.iter().copied())
 }
 
 /// True if a file of this kind can be read but not written.
@@ -207,12 +234,14 @@ pub fn load(path: &Path, id: DocId) -> Result<Document, String> {
 /// Open a file. Along with the document comes anything worth telling
 /// about how its colours were read.
 pub fn load_noted(path: &Path, id: DocId) -> Result<(Document, Option<String>), String> {
-    if only_read(path) || extension(path) == PHOTOSHOP_EXTENSION {
+    if only_read(path) || is_foreign(path) {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         // It has no file of its own yet, only the name of the one it is
         // from: saving must not take away what was not understood.
         let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Untitled");
-        let (mut doc, note) = if crate::psd::is_one(&bytes) {
+        let (mut doc, note) = if extension(path) == DRAWING_EXTENSION {
+            crate::svg::read(&String::from_utf8_lossy(&bytes), name, id, &decode_picture)?
+        } else if crate::psd::is_one(&bytes) {
             crate::psd::read(&bytes, name, id, |icc| ColorSpace::from_icc(icc).ok())?
         } else {
             crate::aseprite::read(&bytes, name, id)?
@@ -740,6 +769,11 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
 fn write_image(doc: &Document, path: &Path, file: &Path) -> Result<Option<String>, String> {
     if keeps_layers(path) {
         return save_ora(doc, file).map(|()| None);
+    }
+    if extension(path) == DRAWING_EXTENSION {
+        let (text, note) = crate::svg::write(doc, &encode_picture)?;
+        std::fs::write(file, text).map_err(|e| e.to_string())?;
+        return Ok(note);
     }
     if extension(path) == PHOTOSHOP_EXTENSION {
         let (bytes, note) = crate::psd::write(doc)?;

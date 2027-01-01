@@ -15,7 +15,9 @@ mod vector;
 pub use panels::RightTab;
 mod transform;
 
+use crate::brush::EngineKind;
 use crate::brush::presets::{self, Preset};
+use crate::brush::tips::{OwnTip, Tip};
 use crate::color::{ColorState, Rgba};
 use crate::colorspace::ColorSpace;
 use crate::document::{Clip, DocId, Document, Target};
@@ -35,6 +37,7 @@ use canvas::{Drag, Preview};
 use eframe::egui::{self, Key, Rect, Vec2, pos2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Start-up settings from the command line.
@@ -171,6 +174,10 @@ pub enum Cmd {
     /// Ask for a picture of tiles, or for pictures to add as frames.
     ImportTiles,
     ImportFrames,
+    /// Make a brush tip of a file, or else of what is selected.
+    BrushTip {
+        file: bool,
+    },
     /// A tilemap layer, new or made of the active one.
     TilemapDialog(bool),
     /// A line round what is on the layer, or just inside it.
@@ -189,6 +196,7 @@ enum FileResult {
     /// An ICC profile picked for the colour space dialog.
     Profile(PathBuf),
     ImportPalette(PathBuf),
+    BrushTip(PathBuf),
     ExportPalette(PathBuf),
     Export(DocId, dialogs::ExportKind, PathBuf),
     Tiles(DocId, PathBuf),
@@ -397,6 +405,18 @@ fn prints_match(a: &[egui::Color32], b: &[egui::Color32]) -> bool {
 /// Where the built-in path box starts out: the folder Specks was run from.
 fn start_folder() -> PathBuf {
     std::env::current_dir().unwrap_or_default()
+}
+
+/// Make a brush tip of part of an image as it looks, with its size there.
+fn tip_of(d: &Document, name: &str, area: crate::tiles::IRect) -> Result<(OwnTip, f32), String> {
+    let flat = crate::composite::flatten_to_layer(d.source());
+    let inside = |x: i32, y: i32| d.selection().map_or(1.0, |s| s.get(x, y) as f32 / 255.0);
+    let grey = |x: i32, y: i32| {
+        let p = crate::tiles::px_to_rgba8(flat.get(x, y)).map(|v| v as f32 / 255.0);
+        [0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2], p[3] * inside(x, y)]
+    };
+    let pixels: Vec<[f32; 2]> = (area.y0..area.y1).flat_map(|y| (area.x0..area.x1).map(move |x| (x, y))).map(|(x, y)| grey(x, y)).collect();
+    OwnTip::from_picture(name, area.width() as usize, area.height() as usize, &pixels)
 }
 
 impl App {
@@ -961,6 +981,7 @@ impl App {
                 .add_filter("OpenRaster, keeps layers and frames (*.ora)", &["ora"])
                 .add_filter("PNG (*.png)", &["png"])
                 .add_filter("Photoshop, keeps layers (*.psd)", &["psd"])
+                .add_filter("SVG, keeps shapes (*.svg)", &["svg"])
                 .add_filter("JPEG (*.jpg)", &["jpg", "jpeg"])
                 .add_filter("WebP (*.webp)", &["webp"])
                 .add_filter("GIF, keeps frames (*.gif)", &["gif"])
@@ -996,6 +1017,7 @@ impl App {
                 }
             }
             FileResult::ImportPalette(path) => self.import_palette(&path),
+            FileResult::BrushTip(path) => self.tip_from_file(&path),
             FileResult::ExportPalette(path) => self.export_palette(path),
             FileResult::Export(doc, what, path) => self.export(doc, what, &path),
             FileResult::Tiles(doc, path) => self.import_tiles(doc, &path),
@@ -1084,7 +1106,10 @@ impl App {
                 dialog = dialog.set_directory(folder);
             }
             if !purpose.saves() {
-                let all: Vec<&str> = io::readable().collect();
+                let mut all: Vec<&str> = io::readable().collect();
+                if purpose == PathPurpose::BrushTip {
+                    all.push("gbr");
+                }
                 dialog = dialog.add_filter("Images", &all).add_filter("All files", &["*"]);
             }
             let one = |f: rfd::FileHandle| f.path().to_owned();
@@ -1097,6 +1122,7 @@ impl App {
                 PathPurpose::ImportFrames(doc) => {
                     pollster::block_on(dialog.pick_files()).map(|f| FileResult::Frames(doc, f.into_iter().map(one).collect()))
                 }
+                PathPurpose::BrushTip => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushTip(one(f))),
                 _ => pollster::block_on(dialog.pick_files()).map(|f| FileResult::References(f.into_iter().map(one).collect())),
             };
             let _ = tx.send(result.unwrap_or(FileResult::Cancelled));
@@ -1154,6 +1180,51 @@ impl App {
         self.ui.palettes.push(palette);
         self.ui.palette = self.ui.palettes.len();
         self.ui.palette_pick = None;
+    }
+
+    fn tip_from_file(&mut self, path: &std::path::Path) {
+        let gbr = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gbr"));
+        let read = if gbr {
+            std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
+                let (name, w, h, pixels) = crate::brush::tips::read_gbr(&bytes)?;
+                OwnTip::from_picture(&name, w, h, &pixels)
+            })
+        } else {
+            io::load_noted(path, 0).and_then(|(d, _)| {
+                let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Picture");
+                tip_of(&d, name, d.bounds())
+            })
+        };
+        match read {
+            Ok(tip) => self.use_tip(tip),
+            Err(e) => self.dialogs.error = Some(format!("Could not make a brush tip from {}:\n{e}.", path.display())),
+        }
+    }
+
+    /// Make a tip of what the selection holds, or of the whole image.
+    fn tip_from_image(&mut self) {
+        let Some(d) = self.active_doc() else { return };
+        let area = d.selection().map_or(d.bounds(), |s| s.bounds());
+        match tip_of(d, d.name.rsplit_once('.').map_or(d.name.as_str(), |n| n.0), area) {
+            Ok(tip) => self.use_tip(tip),
+            Err(e) => self.notify(format!("No tip: {e}")),
+        }
+    }
+
+    /// Give the brush in hand a tip of its own.
+    fn use_tip(&mut self, (tip, size): (OwnTip, f32)) {
+        let brush = self.tools.active_brush_mut();
+        if !matches!(brush.engine, EngineKind::Stamp | EngineKind::Smudge) {
+            brush.engine = EngineKind::Stamp;
+        }
+        if brush.tip != Tip::Own {
+            // Near enough to the picture to know it again.
+            (brush.size, brush.spacing, brush.roundness) = (size.clamp(8.0, 200.0), brush.spacing.max(0.25), 1.0);
+        }
+        brush.tip = Tip::Own;
+        let name = tip.name.clone();
+        brush.own_tip = Some(Arc::new(tip));
+        self.notify(format!("The brush has “{name}” for a tip now. Save it with the presets to keep it"));
     }
 
     fn import_palette(&mut self, path: &std::path::Path) {
@@ -1705,6 +1776,8 @@ impl App {
             }
             Cmd::TilemapDialog(of_layer) => self.ask_tile_size(of_layer),
             Cmd::Outline(inside) => self.outline_layer(inside),
+            Cmd::BrushTip { file: true } => self.ask_file(ctx, dialogs::PathPurpose::BrushTip),
+            Cmd::BrushTip { file: false } => self.tip_from_image(),
             Cmd::TakeStamp => self.take_stamp(),
             Cmd::PaletteFromImage => self.palette_from_image(),
             Cmd::ReduceDialog { keep } => self.dialogs.reduce = self.active_doc().map(|d| dialogs::ReduceDialog::new(d, keep)),

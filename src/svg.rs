@@ -1,0 +1,1405 @@
+//! SVG, the drawings of the web and of Inkscape: read into layers of shapes,
+//! and written from them.
+//!
+//! What has no counterpart here comes as near as it can (a gradient as its
+//! middle colour) or is left out (filters, patterns), and the person is told.
+//! Layers go as the groups that Inkscape takes for layers; those that hold
+//! paint go as pictures inside the file.
+
+use crate::base64;
+use crate::blend::BlendMode;
+use crate::color::{PX_ZERO, Pf, Rgba, f_to_px, px_to_f};
+use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH, mask_cover};
+use crate::text::{Align, BUILT_IN, SIZES, TextOptions, with_fonts};
+use crate::tiles::{IRect, TileLayer};
+use crate::vector::{Affine, Kind, Node, Path, Side, Style, TextObject, Vector};
+use eframe::egui::{Vec2, vec2};
+use roxmltree::Node as Xml;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write;
+
+/// Makes a picture of a picture file's bytes, and says its size.
+type Decode<'a> = &'a dyn Fn(&[u8]) -> Option<(TileLayer, i32, i32)>;
+/// Makes a picture file of part of a layer.
+type Encode<'a> = &'a dyn Fn(&TileLayer, IRect) -> Result<Vec<u8>, String>;
+
+const SVG: &str = "http://www.w3.org/2000/svg";
+const XLINK: &str = "http://www.w3.org/1999/xlink";
+const INKSCAPE: &str = "http://www.inkscape.org/namespaces/inkscape";
+
+/// The longest side an image made of a drawing may have.
+const LONGEST: f32 = 16_384.0;
+/// How many shapes are read before the rest is left out, and how deep
+/// things may lie in one another.
+const MOST: usize = 50_000;
+const DEEPEST: usize = 100;
+
+// ---------------------------------------------------------------- numbers
+
+/// Reads numbers off the front of a text, as paths and lists have them: a
+/// sign or a second point begins the next one.
+struct Scan<'a>(&'a str);
+
+impl Scan<'_> {
+    fn skip(&mut self) {
+        self.0 = self.0.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    }
+
+    fn number(&mut self) -> Option<f32> {
+        self.skip();
+        let b = self.0.as_bytes();
+        let digits = |mut i: usize| {
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            i
+        };
+        let start = matches!(b.first(), Some(b'+' | b'-')) as usize;
+        let mut end = digits(start);
+        if b.get(end) == Some(&b'.') {
+            end = digits(end + 1);
+        }
+        if matches!(b.get(end), Some(b'e' | b'E')) {
+            let sign = end + 1 + matches!(b.get(end + 1), Some(b'+' | b'-')) as usize;
+            if digits(sign) > sign {
+                end = digits(sign);
+            }
+        }
+        let value = self.0[..end].parse::<f32>().ok().filter(|v| v.is_finite())?;
+        self.0 = &self.0[end..];
+        Some(value)
+    }
+
+    fn point(&mut self) -> Option<Vec2> {
+        Some(vec2(self.number()?, self.number()?))
+    }
+
+    /// One of the two switches of an arc, which may stand without a space.
+    fn flag(&mut self) -> Option<bool> {
+        self.skip();
+        let c = self.0.chars().next().filter(|c| matches!(c, '0' | '1'))?;
+        self.0 = &self.0[1..];
+        Some(c == '1')
+    }
+}
+
+fn all_numbers(s: &str) -> Vec<f32> {
+    let mut scan = Scan(s);
+    std::iter::from_fn(|| scan.number()).collect()
+}
+
+/// A length in pixels. Of `whole`, if it is a share of something.
+fn length(s: &str, whole: f32) -> Option<f32> {
+    let mut scan = Scan(s);
+    let v = scan.number()?;
+    let unit = match scan.0.trim() {
+        "pt" => 4.0 / 3.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "em" | "rem" => 16.0,
+        "%" => whole / 100.0,
+        _ => 1.0,
+    };
+    Some(v * unit)
+}
+
+fn matrix(s: &str) -> Affine {
+    let mut all = Affine::IDENTITY;
+    for part in s.split(')') {
+        let Some((name, rest)) = part.split_once('(') else { continue };
+        let v = all_numbers(rest);
+        let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
+        let one = match name.trim_matches(|c: char| c.is_whitespace() || c == ',') {
+            "matrix" if v.len() >= 6 => Affine([at(0), at(1), at(2), at(3), at(4), at(5)]),
+            "translate" => Affine::translate(vec2(at(0), at(1))),
+            "scale" => Affine::scale(at(0), v.get(1).copied().unwrap_or(at(0))),
+            "rotate" => Affine::about(vec2(at(1), at(2)), Affine::rotate(at(0).to_radians())),
+            "skewX" => Affine([1.0, 0.0, at(0).to_radians().tan(), 1.0, 0.0, 0.0]),
+            "skewY" => Affine([1.0, at(0).to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+            _ => continue,
+        };
+        // The last of them is the first to work.
+        all = one.then(&all);
+    }
+    all
+}
+
+// ---------------------------------------------------------------- colours
+
+const NAMES: &str = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 black 000000 \
+    blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 \
+    chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b \
+    darkcyan 008b8b darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b \
+    darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f \
+    darkslateblue 483d8b darkslategray 2f4f4f darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 \
+    deepskyblue 00bfff dimgray 696969 dimgrey 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 \
+    fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 goldenrod daa520 gray 808080 green 008000 greenyellow adff2f \
+    grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa \
+    lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 lightcyan e0ffff \
+    lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a \
+    lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de \
+    lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa \
+    mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee \
+    mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 \
+    moccasin ffe4b5 navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 \
+    orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 \
+    peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 purple 800080 rebeccapurple 663399 red ff0000 \
+    rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 seashell fff5ee \
+    sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 snow fffafa springgreen 00ff7f \
+    steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 \
+    white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32";
+
+fn colour(s: &str) -> Option<Rgba> {
+    let s = s.trim().to_ascii_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        // With four or eight digits the last are how solid it is.
+        let (rgb, a) = match hex.len() {
+            4 if hex.is_ascii() => (&hex[..3], u8::from_str_radix(&hex[3..], 16).ok()? * 17),
+            8 if hex.is_ascii() => (&hex[..6], u8::from_str_radix(&hex[6..], 16).ok()?),
+            _ => (hex, 255),
+        };
+        return Some(Rgba { a: a as f32 / 255.0, ..Rgba::parse_hex(rgb)? });
+    }
+    if let Some((name, rest)) = s.split_once('(') {
+        let parts: Vec<(f32, bool)> = rest
+            .split([',', ' ', '/', ')'])
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| Some((Scan(p).number()?, p.ends_with('%'))))
+            .collect();
+        let [a, b, c, ..] = parts[..] else { return None };
+        let alpha = parts.get(3).map_or(1.0, |(v, share)| if *share { v / 100.0 } else { *v }).clamp(0.0, 1.0);
+        return match name {
+            "rgb" | "rgba" => {
+                let v = |(v, share): (f32, bool)| (v / if share { 100.0 } else { 255.0 }).clamp(0.0, 1.0);
+                Some(Rgba { r: v(a), g: v(b), b: v(c), a: alpha })
+            }
+            "hsl" | "hsla" => {
+                let (h, s, l) = (a.0.rem_euclid(360.0) / 30.0, (b.0 / 100.0).clamp(0.0, 1.0), (c.0 / 100.0).clamp(0.0, 1.0));
+                let v = |n: f32| {
+                    let k = (n + h) % 12.0;
+                    l - s * l.min(1.0 - l) * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+                };
+                Some(Rgba { r: v(0.0), g: v(8.0), b: v(4.0), a: alpha })
+            }
+            _ => None,
+        };
+    }
+    if s == "transparent" {
+        return Some(Rgba { a: 0.0, ..Rgba::BLACK });
+    }
+    let words: Vec<&str> = NAMES.split(' ').collect();
+    words.chunks_exact(2).find(|w| w[0] == s).and_then(|w| Rgba::parse_hex(w[1]))
+}
+
+// ------------------------------------------------------------------ paths
+
+/// Puts the pieces of one path together, each of its lines apart.
+#[derive(Default)]
+struct Pen {
+    done: Vec<Path>,
+    now: Path,
+}
+
+impl Pen {
+    fn finish(&mut self, closed: bool) {
+        let mut path = std::mem::take(&mut self.now);
+        path.closed = closed;
+        if path.nodes.len() > 1 {
+            let (first, last) = (path.nodes[0], path.nodes[path.nodes.len() - 1]);
+            // A line that comes back to where it began has one node there.
+            if closed && path.nodes.len() > 2 && (first.pos() - last.pos()).length() < 1e-3 {
+                path.nodes[0].before = last.before;
+                path.nodes.pop();
+            }
+            for node in &mut path.nodes {
+                let (a, b) = (node.handle(Side::Before), node.handle(Side::After));
+                let (la, lb) = (a.length(), b.length());
+                node.smooth = la > 1e-3 && lb > 1e-3 && a.dot(b) < -0.9999 * la * lb;
+            }
+            self.done.push(path);
+        }
+    }
+
+    fn start(&mut self, at: Vec2) {
+        self.finish(false);
+        self.now.nodes.push(Node::corner(at));
+    }
+
+    fn line(&mut self, to: Vec2) {
+        self.now.nodes.push(Node::corner(to));
+    }
+
+    fn curve(&mut self, c1: Vec2, c2: Vec2, to: Vec2) {
+        let Some(last) = self.now.nodes.last_mut() else { return };
+        let out = c1 - last.pos();
+        last.after = [out.x, out.y];
+        let back = c2 - to;
+        self.now.nodes.push(Node { at: [to.x, to.y], before: [back.x, back.y], ..Node::default() });
+    }
+
+    /// Part of an oval, as curves of no more than a quarter turn each.
+    fn arc(&mut self, from: Vec2, r: Vec2, turn: f32, large: bool, sweep: bool, to: Vec2) {
+        let mut r = r.abs();
+        if r.x < 1e-6 || r.y < 1e-6 {
+            return self.line(to);
+        }
+        // Worked out as the appendix of the standard has it: first as if
+        // the oval were a circle of radius 1 about the origin.
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let half = (from - to) * 0.5;
+        let p = vec2(cos * half.x + sin * half.y, -sin * half.x + cos * half.y);
+        let reach = (p.x / r.x).powi(2) + (p.y / r.y).powi(2);
+        if reach < 1e-12 {
+            return;
+        }
+        if reach > 1.0 {
+            r *= reach.sqrt();
+        }
+        let p = vec2(p.x / r.x, p.y / r.y);
+        let k = (1.0 / p.length_sq() - 1.0).max(0.0).sqrt() * if large == sweep { -1.0 } else { 1.0 };
+        let c = vec2(p.y, -p.x) * k;
+        let angle = |v: Vec2| v.y.atan2(v.x);
+        let (a0, a1) = (angle(p - c), angle(-p - c));
+        let mut span = a1 - a0;
+        if sweep && span < 0.0 {
+            span += std::f32::consts::TAU;
+        } else if !sweep && span > 0.0 {
+            span -= std::f32::consts::TAU;
+        }
+        let middle = (from + to) * 0.5;
+        let place = |v: Vec2| {
+            let v = vec2((v.x + c.x) * r.x, (v.y + c.y) * r.y);
+            middle + vec2(cos * v.x - sin * v.y, sin * v.x + cos * v.y)
+        };
+        let pieces = (span.abs() / std::f32::consts::FRAC_PI_2 - 1e-3).ceil().max(1.0);
+        let step = span / pieces;
+        let pull = 4.0 / 3.0 * (step / 4.0).tan();
+        for i in 0..pieces as usize {
+            let (s0, c0) = (a0 + step * i as f32).sin_cos();
+            let (s1, c1) = (a0 + step * (i + 1) as f32).sin_cos();
+            let end = if i + 1 == pieces as usize { to } else { place(vec2(c1, s1)) };
+            self.curve(place(vec2(c0 - pull * s0, s0 + pull * c0)), place(vec2(c1 + pull * s1, s1 - pull * c1)), end);
+        }
+    }
+}
+
+/// The lines of a path's `d`. As the standard asks, what comes before a
+/// mistake is kept.
+fn paths(d: &str) -> Vec<Path> {
+    let mut pen = Pen::default();
+    let mut scan = Scan(d);
+    let (mut at, mut start) = (Vec2::ZERO, Vec2::ZERO);
+    let mut command = None;
+    // The control point a smooth curve carries on from.
+    let (mut cubic, mut quad) = (None, None);
+    let mut step = || -> Option<()> {
+        scan.skip();
+        let next = scan.0.chars().next()?;
+        if next.is_ascii_alphabetic() {
+            scan.0 = &scan.0[1..];
+            command = Some(next);
+        } else if matches!(command, Some('z' | 'Z')) {
+            return None;
+        }
+        let c = command?;
+        let from = if c.is_ascii_lowercase() { at } else { Vec2::ZERO };
+        let c = c.to_ascii_uppercase();
+        if c != 'M' && c != 'Z' && pen.now.nodes.is_empty() {
+            pen.start(at);
+        }
+        let (was_cubic, was_quad) = (cubic.take(), quad.take());
+        match c {
+            'M' => {
+                at = from + scan.point()?;
+                start = at;
+                pen.start(at);
+                // More points after it are lines.
+                command = Some(if from == Vec2::ZERO && command == Some('M') { 'L' } else { 'l' });
+            }
+            'L' => {
+                at = from + scan.point()?;
+                pen.line(at);
+            }
+            'H' => {
+                at.x = from.x + scan.number()?;
+                pen.line(at);
+            }
+            'V' => {
+                at.y = from.y + scan.number()?;
+                pen.line(at);
+            }
+            'C' | 'S' => {
+                let c1 = if c == 'C' { from + scan.point()? } else { was_cubic.map_or(at, |q: Vec2| at * 2.0 - q) };
+                let (c2, to) = (from + scan.point()?, from + scan.point()?);
+                pen.curve(c1, c2, to);
+                (at, cubic) = (to, Some(c2));
+            }
+            'Q' | 'T' => {
+                let q = if c == 'Q' { from + scan.point()? } else { was_quad.map_or(at, |q: Vec2| at * 2.0 - q) };
+                let to = from + scan.point()?;
+                pen.curve(at + (q - at) * (2.0 / 3.0), to + (q - to) * (2.0 / 3.0), to);
+                (at, quad) = (to, Some(q));
+            }
+            'A' => {
+                let (r, turn) = (scan.point()?, scan.number()?);
+                let (large, sweep) = (scan.flag()?, scan.flag()?);
+                let to = from + scan.point()?;
+                pen.arc(at, r, turn, large, sweep, to);
+                at = to;
+            }
+            'Z' => {
+                pen.finish(true);
+                at = start;
+            }
+            _ => return None,
+        }
+        Some(())
+    };
+    while step().is_some() {}
+    pen.finish(false);
+    pen.done
+}
+
+/// Whether a point is inside a closed line, and which way round it runs.
+fn inside(line: &[Vec2], p: Vec2) -> bool {
+    let n = line.len();
+    let crossed = |i: usize| {
+        let (a, b) = (line[i], line[(i + 1) % n]);
+        (a.y <= p.y) != (b.y <= p.y) && a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) > p.x
+    };
+    (0..n).filter(|i| crossed(*i)).count() % 2 == 1
+}
+
+fn runs_round(line: &[Vec2]) -> bool {
+    let n = line.len();
+    (0..n).map(|i| line[i].x * line[(i + 1) % n].y - line[i].y * line[(i + 1) % n].x).sum::<f32>() >= 0.0
+}
+
+/// Shapes here are filled wherever their lines wind round a place. Where
+/// every other line is to be a hole, run them so that it comes to that.
+fn make_holes(paths: &mut [Path]) {
+    let size = paths.iter().flat_map(|p| &p.nodes).map(|n| n.pos().x.abs().max(n.pos().y.abs())).fold(1.0, f32::max);
+    let lines: Vec<Vec<Vec2>> = paths.iter().map(|p| p.flatten(size * 1e-3)).collect();
+    if lines.len() > 2000 {
+        return;
+    }
+    for (i, path) in paths.iter_mut().enumerate() {
+        let depth = lines.iter().enumerate().filter(|(j, line)| *j != i && inside(line, lines[i][0])).count();
+        if runs_round(&lines[i]) == (depth % 2 == 1) {
+            path.reverse();
+        }
+    }
+}
+
+// ----------------------------------------------------------------- styles
+
+/// How things are painted, handed down from what they lie in.
+#[derive(Clone)]
+struct Look {
+    fill: Option<Rgba>,
+    stroke: Option<Rgba>,
+    fill_opacity: f32,
+    stroke_opacity: f32,
+    opacity: f32,
+    width: f32,
+    even_odd: bool,
+    hidden: bool,
+    /// What `currentColor` is.
+    colour: Rgba,
+    family: String,
+    size: f32,
+    bold: bool,
+    sloped: bool,
+    align: Align,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            fill: Some(Rgba::BLACK),
+            stroke: None,
+            fill_opacity: 1.0,
+            stroke_opacity: 1.0,
+            opacity: 1.0,
+            width: 1.0,
+            even_odd: false,
+            hidden: false,
+            colour: Rgba::BLACK,
+            family: BUILT_IN[0].to_owned(),
+            size: 16.0,
+            bold: false,
+            sloped: false,
+            align: Align::Left,
+        }
+    }
+}
+
+/// A style sheet's rule: what it is for, and what it sets.
+struct Rule {
+    tag: Option<String>,
+    class: Option<String>,
+    id: Option<String>,
+    sets: Vec<(String, String)>,
+}
+
+fn declarations(s: &str) -> Vec<(String, String)> {
+    let one = |d: &str| {
+        let (name, value) = d.split_once(':')?;
+        Some((name.trim().to_ascii_lowercase(), value.trim().trim_end_matches("!important").trim().to_owned()))
+    };
+    s.split(';').filter_map(one).collect()
+}
+
+/// The rules of a style sheet that are for a tag, a class, a name, or a
+/// tag and one of those.
+fn rules(css: &str) -> Vec<Rule> {
+    let mut plain = String::new();
+    for (i, part) in css.split("/*").enumerate() {
+        plain.push_str(if i == 0 { part } else { part.split_once("*/").map_or("", |p| p.1) });
+    }
+    let mut out = Vec::new();
+    for block in plain.split('}') {
+        let Some((selectors, body)) = block.split_once('{') else { continue };
+        for selector in selectors.split(',').map(str::trim) {
+            let tag_end = selector.find(['.', '#']).unwrap_or(selector.len());
+            let (tag, rest) = selector.split_at(tag_end);
+            if selector.is_empty()
+                || selector.contains([' ', '>', ':', '[', '+', '~', '@'])
+                || rest.get(1..).is_some_and(|r| r.contains(['.', '#']))
+            {
+                continue;
+            }
+            out.push(Rule {
+                tag: Some(tag.to_owned()).filter(|t| !t.is_empty() && t != "*"),
+                class: rest.strip_prefix('.').map(str::to_owned),
+                id: rest.strip_prefix('#').map(str::to_owned),
+                sets: declarations(body),
+            });
+        }
+    }
+    // The more exact a rule is, the later it has its say.
+    out.sort_by_key(|r| (r.id.is_some(), r.class.is_some(), r.tag.is_some()));
+    out
+}
+
+// ------------------------------------------------------------------- read
+
+enum What {
+    Shapes(Vector),
+    Paint(TileLayer),
+    Group,
+}
+
+/// A layer to be.
+struct Row {
+    name: String,
+    what: What,
+    opacity: f32,
+    blend: BlendMode,
+    hidden: bool,
+    depth: u8,
+}
+
+struct Reader<'a, 'i> {
+    ids: HashMap<&'a str, Xml<'a, 'i>>,
+    rules: Vec<Rule>,
+    size: (i32, i32),
+    /// The size of the drawing's own plane, for lengths that are a share of it.
+    plane: Vec2,
+    rows: Vec<Row>,
+    shapes: usize,
+    lost: BTreeSet<&'static str>,
+    decode: Decode<'a>,
+}
+
+/// Read a drawing. With the image comes what there is to say about what
+/// could not be taken over. `decode` makes a picture of a picture file.
+pub fn read(text: &str, name: &str, id: DocId, decode: Decode) -> Result<(Document, Option<String>), String> {
+    let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    let tree = roxmltree::Document::parse_with_options(text, options).map_err(|e| format!("it is not sound XML: {e}"))?;
+    let root = tree.root_element();
+    if root.tag_name().name() != "svg" {
+        return Err("it is not an SVG drawing".to_owned());
+    }
+    let view = root.attribute("viewBox").map(all_numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
+    let side = |name: &str, i: usize| {
+        let share = root.attribute(name).is_none_or(|s| s.trim().ends_with('%'));
+        let given = root.attribute(name).filter(|_| !share).and_then(|s| length(s, 0.0)).filter(|v| *v > 0.0);
+        given.or(view.as_ref().map(|v| v[i]))
+    };
+    let (w, h) = match (side("width", 2), side("height", 3)) {
+        (Some(w), Some(h)) => (w, h),
+        // What a browser makes of a drawing that says nothing of its size.
+        _ => (300.0, 150.0),
+    };
+    let fit = (LONGEST / w.max(h)).min(1.0);
+    let (w, h) = (w * fit, h * fit);
+    let size = ((w - 1e-3).ceil().max(1.0) as i32, (h - 1e-3).ceil().max(1.0) as i32);
+    let mut reader = Reader {
+        ids: tree.descendants().filter_map(|n| Some((n.attribute("id")?, n))).collect(),
+        rules: tree.descendants().filter(|n| n.tag_name().name() == "style").flat_map(|n| rules(n.text().unwrap_or(""))).collect(),
+        size,
+        plane: view.as_ref().map_or(vec2(w, h) / fit, |v| vec2(v[2], v[3])),
+        rows: Vec::new(),
+        shapes: 0,
+        lost: BTreeSet::new(),
+        decode,
+    };
+    let matrix = match &view {
+        Some(v) => fit_box(v, vec2(w, h), root.attribute("preserveAspectRatio")),
+        None => Affine::scale(fit, fit),
+    };
+    let look = reader.look(root, &Look::default());
+    reader.children(root, &matrix, &look, 0, 0);
+    let mut doc = Document::empty(id, name, size.0, size.1);
+    let space = doc.state.space.clone();
+    for row in reader.rows {
+        let blank = TileLayer::new(size.0, size.1);
+        let name = if row.name.is_empty() { format!("Layer {}", doc.state.layers.len() + 1) } else { row.name };
+        let (pixels, vector, group) = match row.what {
+            What::Shapes(v) => (v.render(size.0, size.1, &space), Some(v.into()), None),
+            What::Paint(p) => (p, None, None),
+            What::Group => (blank, None, Some(Group::default())),
+        };
+        let layer = doc.push_layer(name, pixels);
+        layer.vector = vector;
+        layer.group = group;
+        layer.opacity = row.opacity;
+        layer.blend = row.blend;
+        layer.visible = !row.hidden;
+        layer.depth = row.depth;
+    }
+    if doc.state.layers.iter().all(|l| !l.has_paint()) {
+        return Err("there is nothing in it that can be read".to_owned());
+    }
+    doc.state.active = doc.state.layers.iter().rposition(|l| l.has_paint()).unwrap_or(0);
+    doc.state.tidy();
+    let lost: Vec<&str> = reader.lost.into_iter().collect();
+    Ok((doc, (!lost.is_empty()).then(|| format!("Not all could be taken over: {}.", lost.join("; ")))))
+}
+
+/// The map that fits a box of a drawing into a size, in the middle of it
+/// unless it says otherwise.
+fn fit_box(v: &[f32], size: Vec2, how: Option<&str>) -> Affine {
+    let (mut kx, mut ky) = (size.x / v[2], size.y / v[3]);
+    let how = how.unwrap_or("");
+    if !how.contains("none") {
+        let k = if how.contains("slice") { kx.max(ky) } else { kx.min(ky) };
+        (kx, ky) = (k, k);
+    }
+    let side = |low: &str, high: &str| {
+        if how.contains(low) {
+            0.0
+        } else if how.contains(high) {
+            1.0
+        } else {
+            0.5
+        }
+    };
+    let room = size - vec2(v[2] * kx, v[3] * ky);
+    let at = vec2(room.x * side("xMin", "xMax"), room.y * side("YMin", "YMax"));
+    Affine::translate(-vec2(v[0], v[1])).then(&Affine::scale(kx, ky)).then(&Affine::translate(at))
+}
+
+fn blend_named(name: &str) -> Option<BlendMode> {
+    BLENDS.iter().find(|(n, _)| *n == name.trim()).map(|(_, m)| *m)
+}
+
+const BLENDS: [(&str, BlendMode); 17] = [
+    ("normal", BlendMode::Normal),
+    ("multiply", BlendMode::Multiply),
+    ("screen", BlendMode::Screen),
+    ("overlay", BlendMode::Overlay),
+    ("darken", BlendMode::Darken),
+    ("lighten", BlendMode::Lighten),
+    ("color-dodge", BlendMode::ColorDodge),
+    ("color-burn", BlendMode::ColorBurn),
+    ("hard-light", BlendMode::HardLight),
+    ("soft-light", BlendMode::SoftLight),
+    ("difference", BlendMode::Difference),
+    ("exclusion", BlendMode::Exclusion),
+    ("hue", BlendMode::Hue),
+    ("saturation", BlendMode::Saturation),
+    ("color", BlendMode::Color),
+    ("luminosity", BlendMode::Luminosity),
+    ("plus-lighter", BlendMode::Add),
+];
+
+/// The thing a link inside the file is to.
+fn link<'a>(node: Xml<'a, '_>) -> Option<&'a str> {
+    node.attribute("href").or_else(|| node.attribute((XLINK, "href")))
+}
+
+impl<'a, 'i> Reader<'a, 'i> {
+    /// All that is set about how a thing looks, the last word last.
+    fn sets(&self, node: Xml<'a, 'i>) -> Vec<(String, String)> {
+        let tag = node.tag_name().name();
+        let classes: Vec<&str> = node.attribute("class").unwrap_or("").split_ascii_whitespace().collect();
+        let mut out: Vec<(String, String)> =
+            node.attributes().filter(|a| a.namespace().is_none()).map(|a| (a.name().to_owned(), a.value().to_owned())).collect();
+        for rule in &self.rules {
+            let fits = rule.tag.as_ref().is_none_or(|t| t == tag)
+                && rule.class.as_ref().is_none_or(|c| classes.contains(&c.as_str()))
+                && rule.id.as_ref().is_none_or(|i| node.attribute("id") == Some(i));
+            if fits {
+                out.extend(rule.sets.iter().cloned());
+            }
+        }
+        out.extend(declarations(node.attribute("style").unwrap_or("")));
+        out
+    }
+
+    fn paint(&mut self, s: &str, look: &Look) -> Option<Rgba> {
+        let s = s.trim();
+        if let Some(rest) = s.strip_prefix("url(") {
+            let (name, other) = rest.split_once(')').unwrap_or((rest, ""));
+            let name = name.trim_matches(['"', '\'', ' ']).trim_start_matches('#');
+            let mut stops = Vec::new();
+            let mut at = self.ids.get(name).copied();
+            let gradient = at.is_some_and(|n| n.tag_name().name().ends_with("Gradient"));
+            for _ in 0..8 {
+                let Some(n) = at.filter(|_| stops.is_empty()) else { break };
+                for stop in n.children().filter(|c| c.tag_name().name() == "stop") {
+                    let (mut c, mut a) = (Rgba::BLACK, 1.0);
+                    for (name, value) in self.sets(stop) {
+                        match name.as_str() {
+                            "stop-color" => c = if value.trim() == "currentColor" { look.colour } else { colour(&value).unwrap_or(c) },
+                            "stop-opacity" => a = length(&value, 1.0).unwrap_or(1.0),
+                            _ => {}
+                        }
+                    }
+                    stops.push(Rgba { a: c.a * a, ..c });
+                }
+                at = link(n).and_then(|l| self.ids.get(l.trim_start_matches('#')).copied());
+            }
+            if gradient && !stops.is_empty() {
+                self.lost.insert("gradients are one colour each now");
+                let n = stops.len() as f32;
+                let mean = |f: fn(&Rgba) -> f32| stops.iter().map(f).sum::<f32>() / n;
+                return Some(Rgba { r: mean(|c| c.r), g: mean(|c| c.g), b: mean(|c| c.b), a: mean(|c| c.a) });
+            }
+            self.lost.insert("patterns were left out");
+            return if other.trim().is_empty() { None } else { self.paint(other, look) };
+        }
+        match s {
+            "none" => None,
+            "currentColor" | "currentcolor" => Some(look.colour),
+            _ => colour(s),
+        }
+    }
+
+    fn look(&mut self, node: Xml<'a, 'i>, from: &Look) -> Look {
+        let mut out = from.clone();
+        let sets = self.sets(node);
+        if let Some(c) = sets.iter().rev().find(|(n, _)| n == "color").and_then(|(_, v)| colour(v)) {
+            out.colour = c;
+        }
+        let share = |v: &str| length(v, 1.0).map(|v| v.clamp(0.0, 1.0));
+        let mut own = 1.0;
+        for (name, value) in &sets {
+            let v = value.trim();
+            if v == "inherit" {
+                continue;
+            }
+            match name.as_str() {
+                "fill" => out.fill = self.paint(v, &out.clone()),
+                "stroke" => out.stroke = self.paint(v, &out.clone()),
+                "fill-opacity" => out.fill_opacity = share(v).unwrap_or(1.0),
+                "stroke-opacity" => out.stroke_opacity = share(v).unwrap_or(1.0),
+                "stroke-width" => out.width = length(v, self.plane.length() / 2f32.sqrt()).unwrap_or(out.width).max(0.0),
+                "stroke-dasharray" if v != "none" && all_numbers(v).iter().any(|n| *n > 0.0) => {
+                    self.lost.insert("dashed lines are whole now");
+                }
+                "opacity" => own = share(v).unwrap_or(1.0),
+                "fill-rule" => out.even_odd = v == "evenodd",
+                "display" if v == "none" => out.hidden = true,
+                "visibility" => out.hidden = v != "visible",
+                "font-size" => out.size = length(v, from.size).unwrap_or(out.size),
+                "font-family" => {
+                    let first = v.split(',').next().unwrap_or("").trim().trim_matches(['"', '\'']);
+                    out.family = match first {
+                        "" | "sans-serif" | "serif" | "system-ui" => BUILT_IN[0].to_owned(),
+                        "monospace" => BUILT_IN[1].to_owned(),
+                        name => name.to_owned(),
+                    };
+                }
+                "font-weight" => out.bold = v.starts_with("bold") || v.parse::<f32>().is_ok_and(|w| w >= 600.0),
+                "font-style" => out.sloped = v != "normal",
+                "text-anchor" => {
+                    out.align = match v {
+                        "middle" => Align::Centre,
+                        "end" => Align::Right,
+                        _ => Align::Left,
+                    }
+                }
+                "filter" if v != "none" => {
+                    self.lost.insert("filters were left out");
+                }
+                "mask" | "clip-path" if v != "none" => {
+                    self.lost.insert("masks and clipping were left out");
+                }
+                _ => {}
+            }
+        }
+        out.opacity *= own;
+        out
+    }
+
+    fn children(&mut self, node: Xml<'a, 'i>, m: &Affine, look: &Look, level: usize, depth: u8) {
+        for child in node.children().filter(Xml::is_element) {
+            self.element(child, m, look, level, depth);
+        }
+    }
+
+    fn element(&mut self, node: Xml<'a, 'i>, m: &Affine, from: &Look, level: usize, depth: u8) {
+        if level > DEEPEST || node.tag_name().namespace().is_some_and(|n| n != SVG) {
+            return;
+        }
+        let tag = node.tag_name().name();
+        if matches!(
+            tag,
+            "defs" | "symbol" | "style" | "title" | "desc" | "metadata" | "clipPath" | "mask" | "marker" | "pattern" | "filter" | "script"
+        ) || tag.ends_with("Gradient")
+        {
+            return;
+        }
+        let own = node.attribute("transform").map_or(Affine::IDENTITY, matrix);
+        let m = &own.then(m);
+        let mut look = self.look(node, from);
+        let number = |name: &str, whole: f32| node.attribute(name).and_then(|v| length(v, whole));
+        let (x, y) = (number("x", self.plane.x).unwrap_or(0.0), number("y", self.plane.y).unwrap_or(0.0));
+        match tag {
+            "g" | "a" | "svg" => {
+                let layer = node.attribute((INKSCAPE, "groupmode")) == Some("layer");
+                let sets = self.sets(node);
+                let mode = sets.iter().rev().find(|(n, _)| n == "mix-blend-mode").and_then(|(_, v)| blend_named(v)).unwrap_or_default();
+                let m =
+                    match node.attribute("viewBox").map(all_numbers).filter(|v| tag == "svg" && v.len() == 4 && v[2] > 0.0 && v[3] > 0.0) {
+                        Some(v) => {
+                            let size = vec2(number("width", self.plane.x).unwrap_or(v[2]), number("height", self.plane.y).unwrap_or(v[3]));
+                            &fit_box(&v, size, node.attribute("preserveAspectRatio")).then(&Affine::translate(vec2(x, y))).then(m)
+                        }
+                        None => m,
+                    };
+                if !layer && mode == BlendMode::Normal {
+                    if !look.hidden {
+                        self.children(node, m, &look, level + 1, depth);
+                    }
+                    return;
+                }
+                // A layer of its own, or several in a group.
+                let first = self.rows.len();
+                let (opacity, hidden) = (look.opacity, look.hidden);
+                (look.opacity, look.hidden) = (1.0, false);
+                let inner = (depth + 1).min(MAX_DEPTH);
+                // Something to end the layer before.
+                self.rows.push(Row { name: String::new(), what: What::Group, opacity: 1.0, blend: mode, hidden: false, depth: inner });
+                self.children(node, m, &look, level + 1, inner);
+                self.rows.remove(first);
+                let name = node.attribute((INKSCAPE, "label")).or_else(|| node.attribute("id")).unwrap_or("").to_owned();
+                let group = node.attribute("data-specks") == Some("group");
+                if self.rows.len() == first + 1 && !group {
+                    let row = &mut self.rows[first];
+                    (row.name, row.hidden) = (name, hidden);
+                    (row.opacity, row.blend, row.depth) = (row.opacity * opacity, mode, depth);
+                } else if self.rows.len() > first || group {
+                    self.rows.push(Row { name, what: What::Group, opacity, blend: mode, hidden, depth });
+                }
+            }
+            "use" => {
+                let Some(to) = link(node).and_then(|l| self.ids.get(l.trim_start_matches('#')).copied()) else { return };
+                let m = Affine::translate(vec2(x, y)).then(m);
+                if look.hidden || level > 20 {
+                    return;
+                }
+                if to.tag_name().name() == "symbol" {
+                    let m = match to.attribute("viewBox").map(all_numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0) {
+                        Some(v) => {
+                            let size = vec2(number("width", self.plane.x).unwrap_or(v[2]), number("height", self.plane.y).unwrap_or(v[3]));
+                            fit_box(&v, size, to.attribute("preserveAspectRatio")).then(&m)
+                        }
+                        None => m,
+                    };
+                    let look = self.look(to, &look);
+                    self.children(to, &m, &look, level + 1, depth);
+                } else {
+                    self.element(to, &m, &look, level + 1, depth);
+                }
+            }
+            "switch" => {
+                if let Some(first) = node.children().find(Xml::is_element).filter(|_| !look.hidden) {
+                    self.element(first, m, &look, level + 1, depth);
+                }
+            }
+            "image" if !look.hidden => self.image(node, m, &look, depth),
+            "text" if !look.hidden => self.text(node, m, &look, depth),
+            _ if look.hidden => {}
+            "path" => self.shape(paths(node.attribute("d").unwrap_or("")), m, &look, depth),
+            "rect" => {
+                let size = vec2(number("width", self.plane.x).unwrap_or(0.0), number("height", self.plane.y).unwrap_or(0.0));
+                if size.x <= 0.0 || size.y <= 0.0 {
+                    return;
+                }
+                let (rx, ry) = (number("rx", self.plane.x), number("ry", self.plane.y));
+                let r = vec2(rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0)).min(size * 0.5).max(Vec2::ZERO);
+                let path = if r.x < 1e-3 || r.y < 1e-3 { Path::rect(vec2(x, y), vec2(x, y) + size) } else { rounded(vec2(x, y), size, r) };
+                self.shape(vec![path], m, &look, depth);
+            }
+            "circle" | "ellipse" => {
+                let c = vec2(number("cx", self.plane.x).unwrap_or(0.0), number("cy", self.plane.y).unwrap_or(0.0));
+                let r = match number("r", self.plane.length() / 2f32.sqrt()) {
+                    Some(r) => vec2(r, r),
+                    None => vec2(number("rx", self.plane.x).unwrap_or(0.0), number("ry", self.plane.y).unwrap_or(0.0)),
+                };
+                if r.x > 0.0 && r.y > 0.0 {
+                    self.shape(vec![Path::ellipse(c - r, c + r)], m, &look, depth);
+                }
+            }
+            "line" => {
+                let at = |x: &str, y: &str| vec2(number(x, self.plane.x).unwrap_or(0.0), number(y, self.plane.y).unwrap_or(0.0));
+                let points = [at("x1", "y1"), at("x2", "y2")];
+                look.fill = None;
+                self.shape(vec![Path::polygon(&points, false)], m, &look, depth);
+            }
+            "polyline" | "polygon" => {
+                let v = all_numbers(node.attribute("points").unwrap_or(""));
+                let points: Vec<Vec2> = v.chunks_exact(2).map(|p| vec2(p[0], p[1])).collect();
+                if points.len() > 1 {
+                    self.shape(vec![Path::polygon(&points, tag == "polygon")], m, &look, depth);
+                }
+            }
+            _ => {
+                self.lost.insert("some kinds of things were left out");
+            }
+        }
+    }
+
+    /// The layer of shapes to put things on: the one on top, or a new one.
+    fn vector(&mut self, depth: u8) -> &mut Vector {
+        if !self.rows.last().is_some_and(|r| r.depth == depth && matches!(r.what, What::Shapes(_))) {
+            let what = What::Shapes(Vector::default());
+            self.rows.push(Row { name: String::new(), what, opacity: 1.0, blend: BlendMode::Normal, hidden: false, depth });
+        }
+        match self.rows.last_mut().map(|r| &mut r.what) {
+            Some(What::Shapes(v)) => v,
+            _ => unreachable!("one was put there just now"),
+        }
+    }
+
+    fn style(&self, look: &Look) -> Option<Style> {
+        let solid = |c: Option<Rgba>, a: f32| c.map(|c| Rgba { a: c.a * a * look.opacity, ..c }).filter(|c| c.a > 0.0);
+        let (fill, stroke) = (solid(look.fill, look.fill_opacity), solid(look.stroke, look.stroke_opacity).filter(|_| look.width > 0.0));
+        (fill.is_some() || stroke.is_some()).then(|| Style::new(fill, stroke, look.width))
+    }
+
+    fn add(&mut self, kind: Kind, m: &Affine, look: &Look, depth: u8) {
+        let Some(mut style) = self.style(look) else { return };
+        if self.shapes >= MOST {
+            self.lost.insert("there are more shapes than can be read");
+            return;
+        }
+        self.shapes += 1;
+        // Outlines thinner than a hair would not be painted at all.
+        style.width = style.width.max(0.06);
+        self.vector(depth).add(kind, style, *m);
+    }
+
+    fn shape(&mut self, mut paths: Vec<Path>, m: &Affine, look: &Look, depth: u8) {
+        if paths.is_empty() || !m.0.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if paths.len() == 1 {
+            return self.add(Kind::Path(paths.remove(0)), m, look, depth);
+        }
+        if look.even_odd {
+            make_holes(&mut paths);
+        }
+        self.add(Kind::Joined(paths), m, look, depth);
+    }
+
+    fn text(&mut self, node: Xml<'a, 'i>, m: &Affine, look: &Look, depth: u8) {
+        // Each stretch that says where it goes is a text of its own.
+        let first = |n: Xml<'a, 'i>, name: &str| n.attribute(name).and_then(|v| all_numbers(v).first().copied());
+        let mut at = vec2(first(node, "x").unwrap_or(0.0), first(node, "y").unwrap_or(0.0));
+        let mut runs: Vec<(Vec2, Look, String)> = vec![(at, look.clone(), String::new())];
+        for child in node.descendants().skip(1) {
+            if child.is_element() {
+                let (x, y) = (first(child, "x"), first(child, "y"));
+                let moved = vec2(first(child, "dx").unwrap_or(0.0), length(child.attribute("dy").unwrap_or("0"), 0.0).unwrap_or(0.0));
+                if x.is_some() || y.is_some() || moved != Vec2::ZERO {
+                    at = vec2(x.unwrap_or(at.x), y.unwrap_or(at.y)) + moved;
+                    let look = self.look(child, look);
+                    runs.push((at, look, String::new()));
+                } else if runs.last().is_some_and(|r| r.2.trim().is_empty()) {
+                    let look = self.look(child, look);
+                    if let Some(run) = runs.last_mut() {
+                        run.1 = look;
+                    }
+                }
+            } else if child.is_text()
+                && let Some(run) = runs.last_mut()
+            {
+                run.2.push_str(child.text().unwrap_or(""));
+            }
+        }
+        for (at, look, text) in runs {
+            let text = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                continue;
+            }
+            let face = match (look.bold, look.sloped) {
+                (true, true) => "Bold Italic",
+                (true, false) => "Bold",
+                (false, true) => "Italic",
+                (false, false) => "Regular",
+            };
+            let (family, face) = with_fonts(|fonts| {
+                let known = fonts.families().iter().find(|f| f.eq_ignore_ascii_case(&look.family)).cloned();
+                let family = known.unwrap_or_else(|| BUILT_IN[0].to_owned());
+                let face = fonts.nearest_face(&family, face);
+                (family, face)
+            });
+            if !family.eq_ignore_ascii_case(&look.family) {
+                self.lost.insert("a font is not on this computer, and another stands in for it");
+            }
+            // Letters have a least and a largest size: the matrix does the rest.
+            let size = look.size.clamp(*SIZES.start(), *SIZES.end());
+            let k = look.size / size;
+            let options = TextOptions { family, face, size, align: look.align, ..TextOptions::default() };
+            let m = Affine::scale(k, k).then(&Affine::translate(at)).then(m);
+            self.add(Kind::Text(TextObject { text, options, along: None }), &m, &look, depth);
+        }
+    }
+
+    fn image(&mut self, node: Xml<'a, 'i>, m: &Affine, look: &Look, depth: u8) {
+        let data = link(node).filter(|l| l.starts_with("data:")).and_then(|l| l.split_once(";base64,"));
+        let Some((picture, w, h)) = data.and_then(|(_, d)| base64::decode(d)).and_then(|bytes| (self.decode)(&bytes)) else {
+            self.lost.insert("pictures that are files of their own were left out");
+            return;
+        };
+        let number = |name: &str, whole: f32| node.attribute(name).and_then(|v| length(v, whole));
+        let size = vec2(number("width", self.plane.x).unwrap_or(w as f32), number("height", self.plane.y).unwrap_or(h as f32));
+        let at = vec2(number("x", self.plane.x).unwrap_or(0.0), number("y", self.plane.y).unwrap_or(0.0));
+        let fit = fit_box(&[0.0, 0.0, w as f32, h as f32], size, node.attribute("preserveAspectRatio"));
+        let m = fit.then(&Affine::translate(at)).then(m);
+        let pixels = placed(&picture, w, h, &m, self.size, look.opacity);
+        self.rows.push(Row {
+            name: node.attribute("id").unwrap_or("Picture").to_owned(),
+            what: What::Paint(pixels),
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            hidden: false,
+            depth,
+        });
+    }
+}
+
+fn rounded(at: Vec2, size: Vec2, r: Vec2) -> Path {
+    let mut pen = Pen::default();
+    let end = at + size;
+    let corners = [
+        (vec2(end.x - r.x, at.y), vec2(end.x, at.y + r.y)),
+        (vec2(end.x, end.y - r.y), vec2(end.x - r.x, end.y)),
+        (vec2(at.x + r.x, end.y), vec2(at.x, end.y - r.y)),
+        (vec2(at.x, at.y + r.y), vec2(at.x + r.x, at.y)),
+    ];
+    pen.start(vec2(at.x + r.x, at.y));
+    for (from, to) in corners {
+        pen.line(from);
+        pen.arc(from, r, 0.0, false, true, to);
+    }
+    pen.finish(true);
+    pen.done.pop().unwrap_or_default()
+}
+
+/// A picture as it lies under a matrix on an image of this size.
+fn placed(picture: &TileLayer, w: i32, h: i32, m: &Affine, size: (i32, i32), opacity: f32) -> TileLayer {
+    let mut out = TileLayer::new(size.0, size.1);
+    let Some(back) = m.inverse() else { return out };
+    let corners = [vec2(0.0, 0.0), vec2(w as f32, 0.0), vec2(0.0, h as f32), vec2(w as f32, h as f32)].map(|c| m.apply(c));
+    let (min, max) = corners.iter().fold((corners[0], corners[0]), |(a, b), c| (a.min(*c), b.max(*c)));
+    let rect = IRect::covering(min.x, min.y, max.x, max.y).intersect(IRect::from_size(size.0, size.1));
+    let get = |x: i32, y: i32| if x < 0 || y < 0 || x >= w || y >= h { [0.0; 4] } else { px_to_f(picture.get(x, y)) };
+    // Looked at in several places per pixel where it is made smaller.
+    let n = (1.0 / m.stretch().max(1e-3)).ceil().clamp(1.0, 8.0) as i32;
+    let plain = (m.0[0] - 1.0).abs() < 1e-4 && (m.0[3] - 1.0).abs() < 1e-4 && m.0[1].abs() < 1e-4 && m.0[2].abs() < 1e-4;
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let mut sum: Pf = [0.0; 4];
+            for (i, j) in (0..n).flat_map(|j| (0..n).map(move |i| (i, j))) {
+                let part = |p: i32, i: i32| p as f32 + (i as f32 + 0.5) / n as f32;
+                let p = back.apply(vec2(part(x, i), part(y, j))) - vec2(0.5, 0.5);
+                let p = if plain { p.round() } else { p };
+                let (fx, fy) = (p.x.floor(), p.y.floor());
+                let (tx, ty) = (p.x - fx, p.y - fy);
+                let (px, py) = (fx as i32, fy as i32);
+                for (c, part) in
+                    [((0, 0), (1.0 - tx) * (1.0 - ty)), ((1, 0), tx * (1.0 - ty)), ((0, 1), (1.0 - tx) * ty), ((1, 1), tx * ty)]
+                {
+                    if part > 0.0 {
+                        let v = get(px + c.0, py + c.1);
+                        sum.iter_mut().zip(v).for_each(|(s, v)| *s += v * part);
+                    }
+                }
+            }
+            let p = f_to_px(sum.map(|v| v * opacity / (n * n) as f32));
+            if p != PX_ZERO {
+                out.put(x, y, p);
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ write
+
+fn escaped(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '&' => "&amp;".to_owned(),
+            '<' => "&lt;".to_owned(),
+            '>' => "&gt;".to_owned(),
+            '"' => "&quot;".to_owned(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// A number with no more digits than it takes.
+fn short(v: f32) -> String {
+    let s = format!("{:.3}", if v.is_finite() { v } else { 0.0 });
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".to_owned() } else { s.to_owned() }
+}
+
+fn path_data(path: &Path) -> String {
+    let p = |v: Vec2| format!("{} {}", short(v.x), short(v.y));
+    let Some(first) = path.nodes.first() else { return String::new() };
+    let mut out = format!("M{}", p(first.pos()));
+    for i in 0..path.segments() {
+        let [a, b, c, d] = path.curve(i);
+        let straight = a == b && c == d;
+        let back = path.closed && i + 1 == path.segments();
+        match straight {
+            true if back => {}
+            true => _ = write!(out, "L{}", p(d)),
+            false => _ = write!(out, "C{} {} {}", p(b), p(c), p(d)),
+        }
+    }
+    if path.closed {
+        out.push('Z');
+    }
+    out
+}
+
+fn paint_attributes(style: &Style) -> String {
+    let one = |name: &str, c: Option<Rgba>| match c {
+        None => format!(" {name}=\"none\""),
+        Some(c) => {
+            let [r, g, b] = [c.r, c.g, c.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let solid = if c.a < 0.9995 { format!(" {name}-opacity=\"{}\"", short(c.a)) } else { String::new() };
+            format!(" {name}=\"#{r:02x}{g:02x}{b:02x}\"{solid}")
+        }
+    };
+    let mut out = one("fill", style.fill());
+    if style.stroke().is_some() {
+        out += &one("stroke", style.stroke());
+        _ = write!(out, " stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"", short(style.width));
+    }
+    out
+}
+
+fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) {
+    for object in &vector.objects {
+        let (mut d, mut m, mut label) = (String::new(), object.matrix, String::new());
+        match &object.kind {
+            Kind::Path(path) => d = path_data(path),
+            Kind::Joined(paths) => paths.iter().for_each(|p| d += &path_data(p)),
+            Kind::Text(text) => {
+                lost.insert("text went as outlines");
+                label = format!(" aria-label=\"{}\"", escaped(&text.text));
+                let (lines, matrix) = vector.outlines(object, 0.02);
+                lines.iter().for_each(|(line, closed)| d += &path_data(&Path::polygon(line, *closed)));
+                m = matrix;
+            }
+        }
+        if d.is_empty() {
+            continue;
+        }
+        let m = if m == Affine::IDENTITY {
+            String::new()
+        } else {
+            // Turns and scales need more digits than places do.
+            let [a, b, c, e, x, y] = m.0;
+            format!(" transform=\"matrix({a} {b} {c} {e} {} {})\"", short(x), short(y))
+        };
+        _ = writeln!(out, "<path{label}{} d=\"{d}\"{m}/>", paint_attributes(&object.style));
+    }
+}
+
+/// The image as a drawing, and what there is to say about what it has not.
+/// `encode` makes a picture file of part of a layer.
+pub fn write(doc: &Document, encode: Encode) -> Result<(String, Option<String>), String> {
+    let st = &doc.state;
+    let (w, h) = (st.width, st.height);
+    let mut lost = BTreeSet::new();
+    let convert = st.space.to_srgb();
+    let picture = |pixels: &TileLayer, rect: IRect| -> Result<String, String> {
+        let converted = convert.as_ref().map(|c| c.layer(pixels));
+        let data = base64::encode(&encode(converted.as_ref().unwrap_or(pixels), rect)?);
+        let (x, y, w, h) = (rect.x0, rect.y0, rect.width(), rect.height());
+        Ok(format!("<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" xlink:href=\"data:image/png;base64,{data}\"/>\n"))
+    };
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"{SVG}\" xmlns:xlink=\"{XLINK}\" xmlns:inkscape=\"{INKSCAPE}\" \
+         width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n"
+    );
+    // A group's own row comes after what is in it; its tag comes before.
+    let mut open: Vec<usize> = Vec::new();
+    for i in 0..st.layers.len() {
+        let depth = open.len();
+        if (st.layers[i].depth as usize) + st.layers[i].group.is_some() as usize > depth {
+            // The groups that begin with this row, outermost first.
+            let mut starting: Vec<usize> =
+                (i..st.layers.len()).filter(|&g| st.layers[g].group.is_some() && st.unit_start(g) == i).collect();
+            starting.reverse();
+            for g in starting {
+                let group = st.layers[g].group.unwrap_or_default();
+                tag(&mut out, st, g, if group.isolate { ";isolation:isolate" } else { "" }, &mut lost, 1.0, true)?;
+                open.push(g);
+            }
+        }
+        let layer = &st.layers[i];
+        if layer.group.is_some() {
+            out += "</g>\n";
+            open.pop();
+            continue;
+        }
+        if layer.adjust.is_some() {
+            lost.insert("adjustment layers were left out");
+            continue;
+        }
+        // One clipped to another is cut to its outline here and now.
+        let base = st.clip_base(i);
+        let base = base.filter(|b| {
+            let plain = st.layers[*b].group.is_none();
+            if !plain {
+                lost.insert("clipping to a group was left out");
+            }
+            plain
+        });
+        if let Some(base) = base.map(|b| &st.layers[b]) {
+            let mut pixels = layer.pixels.clone();
+            let mask = base.mask.as_ref().filter(|m| m.on);
+            pixels.for_each_tile_mut(layer.pixels.content_bounds(), |t, r| {
+                for y in r.y0..r.y1 {
+                    for x in r.x0..r.x1 {
+                        let p = &mut t[crate::tiles::tile_index(x, y)];
+                        let a = base.pixels.get(x, y)[3] as f32 / 65535.0 * mask.map_or(1.0, |m| mask_cover(m.pixels.get(x, y)));
+                        *p = p.map(|v| (v as f32 * a + 0.5) as u16);
+                    }
+                }
+            });
+            if layer.vector.is_some() {
+                lost.insert("clipped shapes went as paint");
+            }
+            tag(&mut out, st, i, "", &mut lost, base.opacity, base.visible)?;
+            let rect = pixels.content_bounds();
+            if !rect.is_empty() {
+                out += &picture(&pixels, rect)?;
+            }
+        } else {
+            tag(&mut out, st, i, "", &mut lost, 1.0, true)?;
+            if let Some(vector) = &layer.vector {
+                shapes(vector, &mut out, &mut lost);
+            } else {
+                let rect = layer.pixels.content_bounds();
+                if !rect.is_empty() {
+                    out += &picture(&layer.pixels, rect)?;
+                }
+            }
+        }
+        out += "</g>\n";
+    }
+    out += "</svg>\n";
+
+    /// The start of a layer's group, and its mask before it.
+    fn tag(
+        out: &mut String,
+        st: &crate::document::DocState,
+        i: usize,
+        more: &str,
+        lost: &mut BTreeSet<&'static str>,
+        opacity: f32,
+        shown: bool,
+    ) -> Result<(), String> {
+        let layer = &st.layers[i];
+        let mut style = format!("opacity:{}", short(layer.opacity * opacity));
+        if !layer.visible || !shown {
+            style += ";display:none";
+        }
+        match BLENDS.iter().find(|(_, m)| *m == layer.blend) {
+            Some((_, BlendMode::Normal)) => {}
+            Some((name, _)) => _ = write!(style, ";mix-blend-mode:{name}"),
+            None => _ = lost.insert("a layer is blended in a way that drawings have not, and is normal there"),
+        }
+        let mut mask = String::new();
+        if let Some(LayerMask { pixels, on: true }) = &layer.mask {
+            mask = format!(" mask=\"url(#mask{i})\"");
+            _ = write!(out, "{}", mask_picture(pixels, i, st.width, st.height)?);
+        }
+        let group = if layer.group.is_some() { " data-specks=\"group\"" } else { "" };
+        _ = writeln!(
+            out,
+            "<g inkscape:groupmode=\"layer\" inkscape:label=\"{}\"{group} style=\"{style}{more}\"{mask}>",
+            escaped(&layer.name)
+        );
+        Ok(())
+    }
+    Ok((out, (!lost.is_empty()).then(|| lost.into_iter().collect::<Vec<_>>().join("; "))))
+}
+
+/// A mask as a grey picture over the whole image: white shows.
+fn mask_picture(pixels: &TileLayer, i: usize, w: i32, h: i32) -> Result<String, String> {
+    let grey: Vec<u8> =
+        (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| (mask_cover(pixels.get(x, y)) * 255.0 + 0.5) as u8).collect();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::write_buffer_with_format(&mut png, &grey, w as u32, h as u32, image::ExtendedColorType::L8, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    let data = base64::encode(&png.into_inner());
+    Ok(format!(
+        "<mask id=\"mask{i}\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\">\
+         <image width=\"{w}\" height=\"{h}\" xlink:href=\"data:image/png;base64,{data}\"/></mask>\n"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composite::flatten_to_layer;
+    use crate::tiles::px_to_rgba8;
+
+    fn open(text: &str) -> (Document, Option<String>) {
+        read(text, "t", 1, &crate::io::decode_picture).unwrap()
+    }
+
+    fn at(d: &Document, x: i32, y: i32) -> [u8; 4] {
+        px_to_rgba8(flatten_to_layer(d.source()).get(x, y))
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    #[test]
+    fn numbers_run_together_as_paths_have_them() {
+        assert_eq!(all_numbers("1-2.5.5,3e1 +4"), [1.0, -2.5, 0.5, 30.0, 4.0]);
+        assert_eq!(length("25.4mm", 0.0), Some(96.0));
+        assert_eq!(matrix("translate(10) scale(2)").apply(vec2(1.0, 1.0)), vec2(12.0, 2.0));
+        let turned = matrix("rotate(90, 5, 5)").apply(vec2(10.0, 5.0));
+        assert!((turned - vec2(5.0, 10.0)).length() < 1e-4);
+        for (s, c) in [("#f00", RED), ("rgb(100%, 0, 0)", RED), ("hsl(0 100% 50%)", RED), ("Red", RED), ("#ff000080", [255, 0, 0, 128])] {
+            assert_eq!(px_to_rgba8(colour(s).unwrap().to_px()), c, "{s}");
+        }
+    }
+
+    #[test]
+    fn an_arc_is_round() {
+        // Flags and numbers with nothing between them, as some programs write.
+        let p = &paths("M10 50a40 40 0 1180 0a40 40 0 11-80 0z")[0];
+        assert!(p.closed && p.nodes.len() == 4);
+        for q in p.flatten(0.01) {
+            assert!(((q - vec2(50.0, 50.0)).length() - 40.0).abs() < 0.05, "{q:?}");
+        }
+        assert!(p.nodes.iter().all(|n| n.smooth));
+        // Curves that carry on, and a mistake that ends the path.
+        let p = &paths("M0 0Q10 0 10 10T20 20 L 30 x 5 5")[0];
+        assert_eq!(p.nodes.len(), 3);
+        assert!(p.nodes[1].smooth);
+    }
+
+    #[test]
+    fn shapes_styles_and_holes() {
+        let (d, note) = open(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="100" viewBox="0 0 100 50">
+            <style>.a { fill: #f00 } rect.b, #c { fill: blue; stroke: none }</style>
+            <rect class="a" width="10" height="10"/>
+            <g fill="lime" transform="translate(20 0)"><rect width="10" height="10"/><rect id="c" x="10" width="10" height="10"/></g>
+            <path fill-rule="evenodd" class="a" d="M50 0H70V20H50Z M55 5H65V15H55Z"/>
+            <defs><circle id="dot" r="5"/></defs>
+            <use xlink:href="#dot" x="80" y="10" style="fill:red;opacity:.5"/>
+            <text x="5" y="40" font-size="12">Hello <tspan>there</tspan></text>
+            </svg>"##,
+        );
+        assert_eq!(note, None);
+        assert_eq!((d.width(), d.height(), d.state.layers.len()), (200, 100, 1));
+        assert_eq!((at(&d, 10, 10), at(&d, 50, 10), at(&d, 70, 10)), (RED, [0, 255, 0, 255], [0, 0, 255, 255]));
+        assert_eq!((at(&d, 105, 20), at(&d, 120, 20)), (RED, [0; 4]));
+        assert_eq!(at(&d, 160, 20), [255, 0, 0, 128]);
+        let v = d.state.layers[0].vector.as_ref().unwrap();
+        assert_eq!(v.objects.last().unwrap().text().unwrap().text, "Hello there");
+    }
+
+    #[test]
+    fn what_goes_out_comes_back() {
+        let mut d = Document::new(1, "t", 80, 60, Some(Rgba::WHITE));
+        d.target_mut().fill_rect(IRect::new(4, 4, 30, 30), Rgba::from_u8(200, 30, 90).to_px());
+        d.add_vector_layer();
+        let id = d.active_layer().id;
+        let style = Style::new(Some(Rgba::from_u8(20, 120, 220)), Some(Rgba::BLACK), 3.0);
+        d.edit_vector(id, "s", |v| {
+            v.add(Kind::Path(Path::ellipse(vec2(10.0, 10.0), vec2(50.0, 40.0))), style, Affine::rotate(0.2));
+            v.add(
+                Kind::Joined(vec![Path::rect(vec2(50.0, 30.0), vec2(75.0, 55.0)), {
+                    let mut hole = Path::rect(vec2(55.0, 35.0), vec2(70.0, 50.0));
+                    hole.reverse();
+                    hole
+                }]),
+                style,
+                Affine::IDENTITY,
+            );
+            v.add(
+                Kind::Text(TextObject { text: "a & b".into(), options: TextOptions { size: 20.0, ..Default::default() }, along: None }),
+                style,
+                Affine::translate(vec2(5.0, 50.0)),
+            );
+        });
+        d.active_layer_mut().name = "Shapes <&>".to_owned();
+        d.active_layer_mut().opacity = 0.5;
+        d.group_layer();
+        d.active_layer_mut().blend = BlendMode::Multiply;
+        let (text, note) = write(&d, &crate::io::encode_picture).unwrap();
+        assert!(note.unwrap().contains("outlines"));
+        let (back, _) = open(&text);
+        let rows = |d: &Document| {
+            d.state.layers.iter().map(|l| (l.name.clone(), l.depth, l.group.is_some(), l.vector.is_some(), l.blend)).collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&d), rows(&back));
+        for (x, y) in (0..60).flat_map(|y| (0..80).map(move |x| (x, y))) {
+            assert!(
+                at(&d, x, y).iter().zip(at(&back, x, y)).all(|(a, b)| a.abs_diff(b) <= 8),
+                "{x}, {y}: {:?} {:?}",
+                at(&d, x, y),
+                at(&back, x, y)
+            );
+        }
+    }
+
+    #[test]
+    fn bad_drawings_do_no_harm() {
+        let nested = format!("<svg>{}<rect width='5' height='5'/>{}</svg>", "<g>".repeat(300), "</g>".repeat(300));
+        for text in [
+            "<svg",
+            "<html/>",
+            "<svg/>",
+            "<svg width='1e30' height='5'><rect width='5' height='5'/></svg>",
+            "<svg><g id='a'><use href='#a'/><use href='#a'/></g></svg>",
+            "<svg><image href='data:image/png;base64,AAAA'/><path d='M1e38 0L-1e38 1e38Z'/></svg>",
+            "<svg viewBox='0 0 1 0'><path d='M0 0A0 0 0 0 0 0 0A1 1 0 0 0 0 0'/></svg>",
+            &nested,
+        ] {
+            let _ = read(text, "t", 1, &crate::io::decode_picture);
+        }
+    }
+}

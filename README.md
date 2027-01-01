@@ -27,6 +27,10 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   flips the selection or a whole layer, or pulls it into perspective by
   its corners, shown live; **Image ▸ Scale Image**
   resamples everything with a choice of methods.
+- **Adjustment layers and clipping** — change the colours of everything below a
+  layer, and change your mind later; keep a layer inside the one under it.
+- **Reference images** — pictures to look at while painting, in windows that
+  stay in front; a click takes a colour from them.
 - **Shapes that stay shapes** — a **Vector** tab in the toolbox, apart from
   the painting tools, draws paths, boxes and ovals that can be picked up
   again at any time: moved, scaled, turned, recoloured, and reshaped node by
@@ -38,7 +42,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Pixel mode** — a **Pixel** tab of tools that paint every pixel whole or
   not at all: pencil, fill, line, box, oval, dithered gradients, shading along
   a ramp; with **animation** on a timeline, onion skins and tags, and
-  **tilemaps** that make their tiles as you paint. Out it goes as an animated
+  **tilemaps** that make their tiles as you paint, or choose them to join up;
+  and images that **keep to a palette** whose colours can be swapped. Out it goes as an animated
   GIF, a sprite sheet, or a map for the Tiled editor.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
@@ -55,7 +60,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   it stays cheap); 16-bit-per-channel pixels, kept in PNG, TIFF and
   OpenRaster files when you ask for them.
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF (animated too), QOI
-  and layered OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint).
+  and layered OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint), and
+  works with other programs' own files: Photoshop (`.psd`) and SVG drawings
+  both ways, Aseprite sprites to open.
 
 ## Getting it
 
@@ -136,8 +143,8 @@ the window with the mouse or the keyboard.
 > - *X11.* Everything but the pen was exercised under a virtual X server with a
 >   simulated mouse. The XInput2 back-end starts and listens there; its pen
 >   events have never been seen.
-> - *Windows and macOS* builds are only type-checked (`cargo check --target …`),
->   never run. On macOS the part that decides what AppKit's events mean
+> - *Windows and macOS* builds are tested on every push, but no one has painted
+>   with one yet. On macOS the part that decides what AppKit's events mean
 >   (where the tip lands and lifts, pressure, tilt, the eraser end, a pen
 >   that was near before the program was) is tested on its own; the part
 >   that asks AppKit for them has never met a Mac or a pen.
@@ -166,7 +173,13 @@ the window with the mouse or the keyboard.
 
 `docs/brush-sheet.png` shows a stroke of every preset. Edit any brush in the
 **Brush settings** tab — the preview at the top redraws as you change it — and
-**Save** adds it to the list for the session.
+**Save** adds it to **My brushes**, which are kept with the settings.
+
+**Tips from pictures.** Under **Tip**, **From File…** makes a stamp of any
+picture: of its dark parts, as for a scan of a mark on white paper, or of what
+is solid if some of it is clear. Brushes of GIMP's (`.gbr`) can be read too.
+**From Image** makes one of what the selection holds, or of the whole image in
+front. The tip goes wherever the brush is saved.
 
 ## Working with windows
 
@@ -217,6 +230,34 @@ what the mask hides, and **Delete Mask** throws the mask away and shows
 the whole layer. Merging a layer down works its mask in. Move and
 Transform act on whichever of the two is being painted on: the layer and
 its mask do not move together.
+
+**Clipping.** **Layer ▸ Clip to Layer Below** (or **Clip** above the list)
+shows a layer only where the one under it has paint: shading that cannot run
+over the edge of what it shades. Several layers can be clipped to the same one;
+a small arrow marks their rows.
+
+**Adjustment layers.** **Adjust** under the list, or **Layer ▸ New Adjustment
+Layer**, adds a row that has no paint but changes the colours of all that is
+below it: brightness, hue, levels and the other colour adjustments of the
+Filter menu. Pick the row and its sliders show under the list, to be set
+differently at any time. It has an opacity and a mask like any other (with
+something selected, a new one works only there), it can be clipped to change
+just one layer, and inside a group with **Isolate** on it changes only that
+group.
+
+**Several at once.** Ctrl+click picks another row, Shift+click all up to it.
+What the buttons and the Layer menu do is then done to all of them: group,
+merge, copy, hide, delete; and the Move tool moves them together. Drag rows to
+put them elsewhere in the list; drop them on a group to put them inside.
+
+## Reference images
+
+**View ▸ Reference Images ▸ Open…** shows pictures in small windows of their own
+that stay in front of the images you paint on. Click in one to take a colour
+from it, turn the wheel to zoom, drag to move the picture about. **Mirror** and
+**Grey** show it the other way round or without its colours. **Keep a Copy of
+This Image in View** does it with the image in front as it is now. They are
+back the next time Specks starts.
 
 ## History
 
@@ -600,6 +641,20 @@ each frame, at up to 32 times the size, of everything or of one tag. A
 sheet gets a `.json` file beside it with each frame's place and time and the
 tags, laid out the way Aseprite does it, which most game engines read.
 
+### Images that keep to a palette
+
+**Pixel ▸ Keep to a Palette…** brings an image down to a set of colours and
+holds it to them from then on: whatever paints on it, with any tool, what stays
+is the nearest colour of its palette. The palette stands above the others in
+the colour panel. Tick **Recolour** there, and picking a colour changes the
+swatch clicked last, and with it everything painted in it.
+
+Such a palette can have **variants**: the same swatches in other colours, for a
+second player, for dusk, for a seasonal version. **Edit ▸ Add a Variant**
+starts one; pick it from the list and the whole image shows in it. PNG files of
+such images are written with the palette, in its order. **Pixel ▸ Back to Full
+Colour** lets go of it.
+
 ### Tilemaps
 
 A tilemap layer is built from tiles: small pictures on a grid, each used as
@@ -615,8 +670,15 @@ or as a fill; `Alt` takes them up from the image, and Shift+`X`, `Y` and `Z`
 mirror, flip and turn them. Every frame of an animation can have a map of its
 own over the same tiles.
 
+**Terrains** are tiles that choose themselves. Paint with one (**Terrain** among
+the modes of **Place tiles**) and each cell gets the tile that joins up with its
+neighbours, which change to suit. **New** beside **Terrains** makes all 47 tiles
+of one out of a single tile or out of five you have drawn, to be gone over by
+hand afterwards; for tiles made elsewhere, mark on each which sides and corners
+it joins.
+
 Tilesets come in and go out as pictures, and **Pixel ▸ Export Tilemap for
-Tiled…** writes a `.tmj` map with its tiles beside it.
+Tiled…** writes a `.tmj` map with its tiles beside it, terrains included.
 
 ## Colours
 
@@ -850,9 +912,10 @@ or too vivid, but nothing in an image or a file changes.
 
 ## Files
 
-Saving picks the format from the file name. Only `.ora` keeps layers; the
-other formats save the flattened picture (JPEG on a white background), and Specks
-says so when layers were dropped. `.ora` and `.gif` keep the frames of an
+Saving picks the format from the file name. `.ora` keeps everything, `.psd` and
+`.svg` keep layers as well as they can (see below), and the other formats save
+the flattened picture (JPEG on a white background); Specks says so when something
+was dropped. `.ora` and `.gif` keep the frames of an
 animation; anything else holds the one showing, so Save asks for a name rather
 than write that over a sheet or an animation. Animated GIF, WebP and PNG files
 open with all their frames. Closing an image or quitting with unsaved
@@ -889,8 +952,26 @@ Text among the shapes is saved with the name of its font. On a computer
 without that font the layer looks as it was saved until something on it is
 changed; from then on that text is set in Specks' own font.
 
-Frames, tags, tilesets and maps are kept beside the layers in the same way:
-Specks reads them back, and another program opens the frame that was showing.
+Frames, tags, tilesets, maps, palettes, adjustments and clipping are kept beside
+the layers in the same way: Specks reads them back, and another program opens
+the frame that was showing.
+
+### Files of other programs
+
+What is opened from one of these starts as a new image without a file, so that
+saving asks where to and never writes over an original that held more than
+Specks understood. Whatever could not be taken over is listed when the file
+opens, and when one is saved.
+
+| | Opened | Saved |
+|---|---|---|
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Text and shapes come as paint; adjustments and effects are left out. Not CMYK, Lab or 32 bits | The same. Adjustments are left out, so what was under one looks as it does without |
+| **SVG** | Paths, boxes, ovals, lines, text, pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on. Gradients become one colour each, and outlines get round corners and ends; filters, patterns, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks |
+| **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
+
+A shape of several lines, such as a letter or a ring, comes from an SVG as one
+object that can be moved, scaled and recoloured. **Take apart** makes a shape of
+each of its lines, whose nodes can then be worked on.
 
 ## How the code is laid out
 
@@ -907,9 +988,12 @@ src/
   brush/           brush model, tips, stroke path smoothing, the engines, presets
   filename.rs      what new images are called: the pattern and the date in it
   fill.rs          bucket fill
+  layers.rs        picking several rows, and moving, grouping and merging them
+  indexed.rs       images that keep to a palette, and its variants
   pixel.rs         painting whole pixels: strokes, patterns, ramps, outlines, reducing colours
   anim.rs          frames, what each layer has in them, tags
   tilemap.rs       tilesets and maps, and keeping them in step with the paint
+  terrain.rs       tiles that choose themselves to join up
   gradient.rs      gradient fills
   symmetry.rs      mirror lines and turns for painting in several places at once
   text.rs          the system's fonts, setting lines of text, their outlines, painting them
@@ -921,6 +1005,10 @@ src/
   keymap.rs        what keys can do, the default keys, the user's changes
   settings.rs      the settings file
   io.rs            flat image formats and OpenRaster, with their colour profiles
+  psd.rs           Photoshop's files
+  svg.rs           SVG drawings
+  aseprite.rs      reading Aseprite's files
+  base64.rs        bytes as letters, for pictures inside text files
   files.rs         replacing files whole or not at all
   recovery.rs      copies of unsaved work, for after a crash
   export.rs        animations, sprite sheets, tilesets and maps for other programs
@@ -931,7 +1019,8 @@ src/
                    wayland_tests.rs (the mock compositor), sim.rs (a scripted pen)
   app/             the egui application: canvas windows, panels, colour pickers,
                    dialogs, the transform, text, vector and pixel tools, the
-                   timeline, the Tiles panel
+                   timeline, the Tiles panel, reference windows, saving in the
+                   background
 vendor/octotablet/ the pen library for Wayland and Windows, with fixes (see VENDORED.md there)
 ```
 
@@ -951,17 +1040,15 @@ the format.
 - More for text: it is typed in a box beside the image, not on it, and is
   all in one font, size and colour. No shaping: no ligatures, joined scripts
   or right-to-left lines. No box that wraps its lines.
-- More for shapes: picking several at once, joining and cutting paths,
-  gradients and brushes on outlines, and reading or writing SVG.
-- Adjustment layers and clipping one layer to another; moving a layer and its
-  mask together; dragging rows of the layer list.
+- More for shapes: picking several at once, joining and cutting paths, and
+  gradients and brushes on fills and outlines.
+- Curves and gradient maps among the adjustments; moving a layer and its mask
+  together.
 - Finding out the screen's colour profile by itself, or telling the system
   what a window's colours are: the screen's space is set by hand (see Colour
-  spaces). No HDR, no soft-proofing, and no grey or CMYK images.
-
-- More for pixel art: indexed images, whose colours change with the palette;
-  sound; tiles that fit themselves to their neighbours; isometric and
-  hexagonal grids; reading Aseprite and Tiled files.
+  spaces). No HDR, no soft-proofing, and no CMYK images.
+- More for pixel art: sound, isometric and hexagonal grids, reading Tiled files.
+- Photoshop brushes (`.abr`), and tips that stamp in colour.
 
 ## Licence
 

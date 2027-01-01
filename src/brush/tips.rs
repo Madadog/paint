@@ -78,6 +78,139 @@ impl TipMask {
     }
 }
 
+/// The largest side of a tip made from a picture.
+const LARGEST: usize = 512;
+
+/// A tip made from a picture: how much paint each place of it lays down.
+pub struct OwnTip {
+    pub name: String,
+    /// As it is kept: `side` × `side`.
+    cover: Vec<u8>,
+    side: usize,
+    mask: TipMask,
+}
+
+impl PartialEq for OwnTip {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.cover == other.cover
+    }
+}
+
+/// So that two that are the same one need not be looked through.
+impl Eq for OwnTip {}
+
+impl std::fmt::Debug for OwnTip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OwnTip({:?}, {})", self.name, self.side)
+    }
+}
+
+impl OwnTip {
+    /// From a picture of `w` × `h` pixels, given as grey (0 to 1, as the
+    /// eye sees it) and how solid it is. If any of it is clear, what is
+    /// solid is the tip; if not, what is dark is, on light paper. The
+    /// second number is how large the tip was in the picture.
+    pub fn from_picture(name: &str, w: usize, h: usize, pixels: &[[f32; 2]]) -> Result<(OwnTip, f32), String> {
+        let clear = pixels.iter().any(|p| p[1] < 0.98);
+        let mut cover: Vec<f32> = pixels.iter().map(|p| if clear { p[1] } else { 1.0 - p[0] }).collect();
+        // The paper comes to nothing and the darkest to all there is.
+        let (low, high) = cover.iter().fold((1.0f32, 0.0f32), |(a, b), v| (a.min(*v), b.max(*v)));
+        let low = if clear { 0.0 } else { low };
+        if w * h == 0 || high - low < 0.02 {
+            return Err("it is the same all over, and makes no tip".to_owned());
+        }
+        cover.iter_mut().for_each(|v| *v = (*v - low) / (high - low));
+        // Only what there is something in, in the middle of a square.
+        let there = |x: usize, y: usize| cover[y * w + x] > 0.04;
+        let columns: Vec<usize> = (0..w).filter(|x| (0..h).any(|y| there(*x, y))).collect();
+        let rows: Vec<usize> = (0..h).filter(|y| (0..w).any(|x| there(x, *y))).collect();
+        let (x0, x1, y0, y1) = (columns[0], columns[columns.len() - 1] + 1, rows[0], rows[rows.len() - 1] + 1);
+        let long = (x1 - x0).max(y1 - y0);
+        let side = long.next_power_of_two().clamp(32, LARGEST);
+        let scale = long as f32 / side as f32;
+        let (left, top) = ((x0 + x1) as f32 / 2.0 - long as f32 / 2.0, (y0 + y1) as f32 / 2.0 - long as f32 / 2.0);
+        let get = |x: i32, y: i32| {
+            let inside = x >= x0 as i32 && y >= y0 as i32 && x < x1 as i32 && y < y1 as i32;
+            if inside { cover[y as usize * w + x as usize] } else { 0.0 }
+        };
+        // Looked at in several places each where it is made smaller.
+        let n = (scale.ceil() as i32).clamp(1, 16);
+        let mut out = vec![0u8; side * side];
+        for (i, v) in out.iter_mut().enumerate() {
+            let mut sum = 0.0;
+            for (sx, sy) in (0..n).flat_map(|sy| (0..n).map(move |sx| (sx, sy))) {
+                let place = |p: usize, s: i32, from: f32| from + (p as f32 + (s as f32 + 0.5) / n as f32) * scale - 0.5;
+                let (x, y) = (place(i % side, sx, left), place(i / side, sy, top));
+                let (fx, fy) = (x.floor(), y.floor());
+                let (tx, ty, px, py) = (x - fx, y - fy, fx as i32, fy as i32);
+                let row = |y: i32| get(px, y) + (get(px + 1, y) - get(px, y)) * tx;
+                sum += row(py) + (row(py + 1) - row(py)) * ty;
+            }
+            *v = (sum / (n * n) as f32 * 255.0 + 0.5) as u8;
+        }
+        Ok((OwnTip::new(name.to_owned(), side, out), long as f32))
+    }
+
+    fn new(name: String, side: usize, cover: Vec<u8>) -> OwnTip {
+        let mask = TipMask::from_pixels(side, cover.iter().map(|v| *v as f32 / 255.0).collect());
+        OwnTip { name, cover, side, mask }
+    }
+
+    pub fn mask(&self) -> &TipMask {
+        &self.mask
+    }
+}
+
+/// How files hold one: a small grey picture.
+#[derive(Serialize, Deserialize)]
+struct KeptTip {
+    name: String,
+    png: String,
+}
+
+impl Serialize for OwnTip {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        let side = self.side as u32;
+        image::write_buffer_with_format(&mut png, &self.cover, side, side, image::ExtendedColorType::L8, image::ImageFormat::Png)
+            .map_err(serde::ser::Error::custom)?;
+        KeptTip { name: self.name.clone(), png: crate::base64::encode(&png.into_inner()) }.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnTip {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let kept = KeptTip::deserialize(d)?;
+        let png = crate::base64::decode(&kept.png).ok_or_else(|| D::Error::custom("a brush tip is damaged"))?;
+        let picture = image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(D::Error::custom)?.into_luma8();
+        let side = picture.width() as usize;
+        if picture.height() as usize != side || !side.is_power_of_two() || !(4..=LARGEST).contains(&side) {
+            return Err(D::Error::custom("a brush tip is not of a size that can be"));
+        }
+        Ok(OwnTip::new(kept.name, side, picture.into_raw()))
+    }
+}
+
+/// The name and the picture (grey and how solid, with its size) of a brush
+/// of GIMP's, a `.gbr` file.
+#[allow(clippy::type_complexity)]
+pub fn read_gbr(bytes: &[u8]) -> Result<(String, usize, usize, Vec<[f32; 2]>), String> {
+    let number = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let (Some(head), Some(version), Some(w), Some(h), Some(depth)) = (number(0), number(1), number(2), number(3), number(4)) else {
+        return Err("the file ends too soon".to_owned());
+    };
+    let named = if version == 1 { 20 } else { 28 };
+    if !(1..=3).contains(&version) || head < named || !(1..=16384).contains(&w) || !(1..=16384).contains(&h) || !matches!(depth, 1 | 4) {
+        return Err("it is not a brush of GIMP's that can be read".to_owned());
+    }
+    let data = bytes.get(head..head + w * h * depth).ok_or("the file ends too soon")?;
+    let name = String::from_utf8_lossy(&bytes[named..head]).trim_end_matches('\0').to_owned();
+    // A grey one has how much paint there is; the other is a picture.
+    let pixels = data.chunks_exact(depth).map(|p| [0.0, p[depth - 1] as f32 / 255.0]).collect();
+    Ok((name, w, h, pixels))
+}
+
 /// The tip shapes a stamp brush can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Tip {
@@ -89,9 +222,12 @@ pub enum Tip {
     DryBristle,
     Leaf,
     Star,
+    /// Made from a picture: the brush has it.
+    Own,
 }
 
 impl Tip {
+    /// Those that are always there.
     pub const ALL: [Tip; 8] = [Tip::Round, Tip::Square, Tip::Chalk, Tip::Sponge, Tip::Splatter, Tip::DryBristle, Tip::Leaf, Tip::Star];
 
     pub fn name(self) -> &'static str {
@@ -104,6 +240,7 @@ impl Tip {
             Tip::DryBristle => "Dry bristle",
             Tip::Leaf => "Leaf",
             Tip::Star => "Star",
+            Tip::Own => "From a picture",
         }
     }
 
@@ -111,7 +248,7 @@ impl Tip {
     pub fn mask(self) -> Option<&'static TipMask> {
         let lib = library();
         match self {
-            Tip::Round | Tip::Square => None,
+            Tip::Round | Tip::Square | Tip::Own => None,
             Tip::Chalk => Some(&lib.chalk),
             Tip::Sponge => Some(&lib.sponge),
             Tip::Splatter => Some(&lib.splatter),
@@ -301,6 +438,46 @@ impl Grain {
 mod tests {
     use super::*;
 
+    /// A dark bar, 40 × 10, on paper that is not quite white.
+    fn bar() -> Vec<[f32; 2]> {
+        (0..100 * 80)
+            .map(|i| (i % 100, i / 100))
+            .map(|(x, y)| [if (30..70).contains(&x) && (20..30).contains(&y) { 0.1 } else { 0.95 }, 1.0])
+            .collect()
+    }
+
+    #[test]
+    fn a_tip_is_what_is_dark_or_what_is_solid() {
+        let (tip, size) = OwnTip::from_picture("bar", 100, 80, &bar()).unwrap();
+        assert_eq!((size, tip.side), (40.0, 64));
+        let at = |u: f32, v: f32| tip.mask().sample(u, v, 0);
+        assert!(at(0.0, 0.0) > 0.99 && at(0.9, 0.0) > 0.99 && at(0.0, 0.5) < 0.01);
+        // Of a picture with clear parts the colours do not matter.
+        let clear: Vec<[f32; 2]> = bar().iter().map(|p| [0.95, if p[0] < 0.5 { 1.0 } else { 0.0 }]).collect();
+        assert!(OwnTip::from_picture("bar", 100, 80, &clear).unwrap().0 == tip);
+        assert!(OwnTip::from_picture("blank", 10, 8, &[[1.0, 1.0]; 80]).is_err());
+    }
+
+    #[test]
+    fn tips_are_kept_with_their_brush() {
+        let (tip, _) = OwnTip::from_picture("bar", 100, 80, &bar()).unwrap();
+        let brush = crate::brush::Brush { tip: Tip::Own, own_tip: Some(tip.into()), ..Default::default() };
+        let text = serde_json::to_string(&brush).unwrap();
+        assert!(serde_json::from_str::<crate::brush::Brush>(&text).unwrap() == brush);
+        assert!(brush.tip_mask().is_some());
+        // Brushes without one say nothing of it.
+        assert!(!serde_json::to_string(&crate::brush::Brush::default()).unwrap().contains("own_tip"));
+    }
+
+    #[test]
+    fn a_brush_of_gimps_is_read() {
+        let mut file = [32u32, 2, 3, 2, 1].map(u32::to_be_bytes).concat();
+        file.extend(b"GIMP\0\0\0\x19Dot\0");
+        file.extend([0, 255, 0, 0, 128, 0]);
+        let (name, w, h, pixels) = read_gbr(&file).unwrap();
+        assert_eq!((name.as_str(), w, h, pixels[1]), ("Dot", 3, 2, [0.0, 1.0]));
+        assert!(read_gbr(&file[..35]).is_err() && read_gbr(b"GIMP").is_err());
+    }
     #[test]
     fn tips_are_in_range_and_not_degenerate() {
         for tip in Tip::ALL {

@@ -399,6 +399,8 @@ pub enum PathPurpose {
     ImportTiles(DocId),
     ImportFrames(DocId),
     Reference,
+    /// A picture to make a brush tip of.
+    BrushTip,
 }
 
 impl PathPurpose {
@@ -418,6 +420,7 @@ impl PathPurpose {
             PathPurpose::ImportTiles(_) => "Import Tileset",
             PathPurpose::ImportFrames(_) => "Add Images as Frames",
             PathPurpose::Reference => "Open Reference Image",
+            PathPurpose::BrushTip => "Brush Tip from a Picture",
         }
     }
 }
@@ -1317,6 +1320,7 @@ impl App {
                 PathPurpose::ImportTiles(_) => "A picture with tiles of one size side by side.",
                 PathPurpose::ImportFrames(_) => "An image, or an animated GIF for all of its frames.",
                 PathPurpose::Reference => "A picture to keep in view while painting.",
+                PathPurpose::BrushTip => "Dark shapes on light paper, a picture with clear parts, or a GIMP brush (.gbr).",
             };
             if !hint.is_empty() {
                 ui.label(RichText::new(hint).weak().small());
@@ -1341,6 +1345,7 @@ impl App {
                     PathPurpose::ImportTiles(doc) => super::FileResult::Tiles(doc, path),
                     PathPurpose::ImportFrames(doc) => super::FileResult::Frames(doc, vec![path]),
                     PathPurpose::Reference => super::FileResult::References(vec![path]),
+                    PathPurpose::BrushTip => super::FileResult::BrushTip(path),
                 };
                 self.file_result(message);
             }

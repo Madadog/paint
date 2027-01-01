@@ -515,6 +515,9 @@ impl Style {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     Path(Path),
+    /// Several lines that are one shape: where one lies inside another
+    /// and runs the other way round, it is a hole.
+    Joined(Vec<Path>),
     Text(TextObject),
 }
 
@@ -602,28 +605,28 @@ impl Object {
     pub fn path(&self) -> Option<&Path> {
         match &self.kind {
             Kind::Path(path) => Some(path),
-            Kind::Text(_) => None,
+            _ => None,
         }
     }
 
     pub fn path_mut(&mut self) -> Option<&mut Path> {
         match &mut self.kind {
             Kind::Path(path) => Some(path),
-            Kind::Text(_) => None,
+            _ => None,
         }
     }
 
     pub fn text(&self) -> Option<&TextObject> {
         match &self.kind {
             Kind::Text(text) => Some(text),
-            Kind::Path(_) => None,
+            _ => None,
         }
     }
 
     pub fn text_mut(&mut self) -> Option<&mut TextObject> {
         match &mut self.kind {
             Kind::Text(text) => Some(text),
-            Kind::Path(_) => None,
+            _ => None,
         }
     }
 
@@ -635,11 +638,12 @@ impl Object {
 
     /// The object's lines in its own coordinates: a path's own line, or
     /// the outlines of a text's letters set straight.
-    fn own_lines(&self) -> Lines {
+    fn own_lines(&self, tolerance: f32) -> Lines {
         match &self.kind {
-            Kind::Path(path) => vec![(path.flatten(self.tolerance()), path.closed)],
+            Kind::Path(path) => vec![(path.flatten(tolerance), path.closed)],
+            Kind::Joined(paths) => paths.iter().map(|path| (path.flatten(tolerance), path.closed)).collect(),
             Kind::Text(text) => {
-                let (letters, _) = text.set(self.tolerance());
+                let (letters, _) = text.set(tolerance);
                 letters.iter().flat_map(|l| l.contours.iter().map(|c| (c.iter().map(|q| l.at + *q).collect(), true))).collect()
             }
         }
@@ -651,9 +655,9 @@ impl Object {
     /// `None` if there is nothing of it.
     pub fn frame(&self) -> Option<Frame> {
         let own = match &self.kind {
-            Kind::Path(_) => {
+            Kind::Path(_) | Kind::Joined(_) => {
                 let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-                for p in self.own_lines().iter().flat_map(|(line, _)| line) {
+                for p in self.own_lines(self.tolerance()).iter().flat_map(|(line, _)| line) {
                     b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
                 }
                 b
@@ -712,6 +716,19 @@ impl Vector {
         Some(self.next_id)
     }
 
+    /// Make of an object of several lines one for each, where it lay.
+    /// Gives the topmost.
+    pub fn take_apart(&mut self, id: u64) -> Option<u64> {
+        let at = self.objects.iter().position(|o| o.id == id)?;
+        let Kind::Joined(paths) = &self.objects[at].kind else { return None };
+        let (paths, style, matrix) = (paths.clone(), self.objects[at].style, self.objects[at].matrix);
+        let first = self.next_id + 1;
+        self.next_id += paths.len() as u64;
+        let parts = paths.into_iter().zip(first..).map(|(path, id)| Object { id, matrix, style, kind: Kind::Path(path) });
+        self.objects.splice(at..=at, parts);
+        Some(self.next_id)
+    }
+
     /// Move an object one place up or down the pile. False at the end of it.
     pub fn reorder(&mut self, id: u64, up: bool) -> bool {
         let Some(at) = self.objects.iter().position(|o| o.id == id) else { return false };
@@ -765,13 +782,19 @@ impl Vector {
     /// the matrix that puts those on the image: its own, or for a text on
     /// a path the path's.
     fn placed(&self, object: &Object) -> (Lines, Affine) {
+        self.outlines(object, TOLERANCE)
+    }
+
+    /// The same, as fine as is asked: no piece further than `tolerance`
+    /// pixels from the curve.
+    pub fn outlines(&self, object: &Object, tolerance: f32) -> (Lines, Affine) {
         if let Some((rail, matrix, offset)) = self.rail(object)
             && let Some(text) = object.text()
         {
-            let (letters, _) = text.set(TOLERANCE / matrix.stretch().max(1e-3));
+            let (letters, _) = text.set(tolerance / matrix.stretch().max(1e-3));
             return (bent(&letters, &rail, offset), matrix);
         }
-        (object.own_lines(), object.matrix)
+        (object.own_lines(tolerance / object.matrix.stretch().max(1e-3)), object.matrix)
     }
 
     /// An object's lines as they lie on the image.

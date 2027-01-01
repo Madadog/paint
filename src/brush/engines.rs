@@ -87,7 +87,7 @@ fn stamp_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
         angle,
         outline: if brush.tip == Tip::Square { Outline::Square } else { Outline::Round },
         profile: Profile::Smooth,
-        tip: brush.tip.mask(),
+        tip: brush.tip_mask(),
     };
     let (depth, scale, pressure) = (brush.grain, brush.grain_scale.max(0.1), p.pressure);
     let dirty = if depth > 0.0 {
@@ -623,7 +623,7 @@ impl MixerEngine {
             roundness: brush.roundness_at(p),
             angle: brush.angle_at(p),
             outline: if brush.tip == Tip::Square { Outline::Square } else { Outline::Round },
-            tip: brush.tip.mask(),
+            tip: brush.tip_mask(),
             ..Dab::round(p.pos.x, p.pos.y, radius, brush.hardness)
         };
         let rect = shape.bounds();

@@ -116,6 +116,8 @@ enum Ask {
     ToggleClosed,
     /// Run the picked path the other way.
     Reverse,
+    /// Make a shape of each line of the picked one.
+    TakeApart,
 }
 
 /// The picked shape, if it is in this image and still there.
@@ -759,6 +761,11 @@ impl App {
                     v.reorder(id, up);
                 });
             }
+            Ask::TakeApart => {
+                let mut top = None;
+                d.edit_vector(p.layer, "Take apart", |v| top = v.take_apart(id));
+                self.picked = top.map(|object| Picked { object, node: None, ..p });
+            }
             Ask::Duplicate => {
                 let mut copy = None;
                 d.edit_vector(p.layer, "Duplicate shape", |v| {
@@ -913,6 +920,7 @@ impl App {
         let was = o.style;
         let text = o.text().map(|_| v.host(o).is_some());
         let path = o.path().map(|path| (path.closed, path.nodes.len()));
+        let joined = matches!(o.kind, Kind::Joined(_));
         let node = p.node.and_then(|i| o.path()?.nodes.get(i).copied());
         let mut style = was;
         let mut ask = None;
@@ -962,6 +970,13 @@ impl App {
         }
         if ui.button("Delete").on_hover_text("Take the shape away  (Del)").clicked() {
             ask = Some(Ask::Delete);
+        }
+        if joined {
+            ui.separator();
+            let tip = "Make a shape of each of its lines, whose nodes can be worked on. Holes are filled then.";
+            if ui.button("Take apart").on_hover_text(tip).clicked() {
+                ask = Some(Ask::TakeApart);
+            }
         }
         if let Some(on_path) = text {
             ui.separator();

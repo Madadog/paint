@@ -1361,6 +1361,8 @@ impl App {
         ui.spacing_mut().slider_width = 100.0;
         let mut save_preset = false;
         let mut reset = false;
+        let has_doc = self.active_doc().is_some();
+        let mut make_tip = None;
         let brush = self.tools.active_brush_mut();
         ui.horizontal(|ui| {
             ui.label("Name");
@@ -1470,8 +1472,22 @@ impl App {
                             for tip in Tip::ALL {
                                 ui.selectable_value(&mut brush.tip, tip, tip.name());
                             }
+                            if let Some(own) = &brush.own_tip {
+                                ui.selectable_value(&mut brush.tip, Tip::Own, &own.name);
+                            }
                         });
                         ui.label("Shape");
+                    });
+                    ui.horizontal(|ui| {
+                        let tip = "Make a tip of a picture: of its dark parts, or of what is solid if some of it is clear. \
+                                   GIMP brushes (.gbr) can be read too.";
+                        if ui.button("From File…").on_hover_text(tip).clicked() {
+                            make_tip = Some(true);
+                        }
+                        let tip = "Make a tip of what the selection holds of the image in front, or of all of it";
+                        if ui.add_enabled(has_doc, egui::Button::new("From Image")).on_hover_text(tip).clicked() {
+                            make_tip = Some(false);
+                        }
                     });
                 }
             });
@@ -1514,6 +1530,9 @@ impl App {
         }
         brush.clamp_size();
 
+        if let Some(file) = make_tip {
+            self.cmds.push(Cmd::BrushTip { file });
+        }
         if reset {
             let name = self.tools.active_brush().name.clone();
             match self.ui.presets.iter().find(|p| p.brush.name == name) {

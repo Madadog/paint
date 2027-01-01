@@ -192,6 +192,9 @@ pub struct Brush {
     pub jitter_val: f32,
 
     pub tip: Tip,
+    /// The tip made from a picture, if the brush has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own_tip: Option<std::sync::Arc<tips::OwnTip>>,
     /// Paper texture strength.
     pub grain: f32,
     pub grain_scale: f32,
@@ -244,6 +247,7 @@ impl Default for Brush {
             jitter_sat: 0.0,
             jitter_val: 0.0,
             tip: Tip::Round,
+            own_tip: None,
             grain: 0.0,
             grain_scale: 1.0,
             rate: 30.0,
@@ -263,6 +267,14 @@ pub const MIN_BRUSH_SIZE: f32 = 1.0;
 pub const MAX_BRUSH_SIZE: f32 = 1000.0;
 
 impl Brush {
+    /// The picture of the tip, or `None` for one that is worked out.
+    pub fn tip_mask(&self) -> Option<&tips::TipMask> {
+        match &self.own_tip {
+            Some(own) if self.tip == Tip::Own => Some(own.mask()),
+            _ => self.tip.mask(),
+        }
+    }
+
     fn speed_factor(amount: f32, speed: f32) -> f32 {
         if amount >= 0.0 { 1.0 - amount * speed } else { 1.0 + amount * (1.0 - speed) }
     }

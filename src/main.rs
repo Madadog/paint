@@ -6,6 +6,7 @@
 mod anim;
 mod app;
 mod aseprite;
+mod base64;
 mod blend;
 mod brush;
 mod color;
@@ -30,6 +31,7 @@ mod recovery;
 mod resample;
 mod selection;
 mod settings;
+mod svg;
 mod symmetry;
 mod tablet;
 mod terrain;
