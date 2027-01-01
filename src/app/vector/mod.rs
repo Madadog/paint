@@ -363,10 +363,15 @@ impl App {
         match tool {
             Tool::ShapeBox | Tool::ShapeOval => {
                 if self.can_draw_shapes(di) {
-                    self.drag = hold(0, 0, Grip::Shape(tool), Arc::default(), false);
+                    let mut drag = hold(0, 0, Grip::Shape(tool), Arc::default(), false);
+                    if let Drag::Vector(g) = &mut drag {
+                        g.from = self.joined(di, at, t.zoom);
+                    }
+                    self.drag = drag;
                 }
             }
             Tool::Pen => {
+                let at = self.joined(di, at, t.zoom);
                 if self.pen.as_ref().is_some_and(|pen| pen.doc != doc) {
                     self.pen_finish();
                 }
@@ -517,6 +522,33 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// The pointer has dragged what it holds to a place on the image. What
+    /// comes near a guide joins up with it.
+    pub(in crate::app) fn vector_moved(&self, g: &mut VectorDrag, di: usize, at: Vec2, zoom: f32) {
+        g.pointer(at, zoom);
+        if self.holding(di).is_empty() {
+            return;
+        }
+        let join = |p: Vec2| self.joined(di, p + g.at - g.from, zoom) - (p + g.at - g.from);
+        let frame = || g.before.frame_of(&g.group);
+        let by = match g.grip {
+            Grip::Shape(_) => self.joined(di, at, zoom) - at,
+            Grip::Node(i) => {
+                let object = g.before.get(g.object);
+                let node = object.and_then(|o| Some(o.matrix.apply(o.path()?.nodes.get(i)?.pos())));
+                node.map_or(Vec2::ZERO, join)
+            }
+            Grip::Scale(i) => frame().map_or(Vec2::ZERO, |f| join(f.point(HANDLES[i][0], HANDLES[i][1]))),
+            Grip::Move => frame().map_or(Vec2::ZERO, |f| {
+                let corners = f.corners();
+                let (min, max) = corners.iter().fold((corners[0], corners[0]), |(a, b), c| (a.min(*c), b.max(*c)));
+                self.joined_box(di, min + g.at - g.from, max + g.at - g.from, zoom)
+            }),
+            _ => Vec2::ZERO,
+        };
+        g.at += by;
     }
 
     /// Bring the image up to date with a drag, as the keys held now have it.

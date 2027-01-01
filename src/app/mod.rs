@@ -11,6 +11,7 @@ mod panels;
 mod pixel;
 mod proofing;
 mod reference;
+mod rulers;
 mod saving;
 mod sound;
 mod text;
@@ -293,6 +294,9 @@ struct UiState {
     show_panels: bool,
     pixel_grid: bool,
     tile_grid: bool,
+    /// Rulers are shown, and tools keep to them.
+    rulers: bool,
+    rulers_hold: bool,
     /// The timeline is wanted, where there is a use for it.
     timeline: bool,
     timeline_height: f32,
@@ -418,6 +422,8 @@ pub struct App {
     saved_at: f64,
     /// Most recent first.
     recent_files: Vec<PathBuf>,
+    /// The rulers tool.
+    ruler: rulers::RulerTool,
     frame: u64,
     seed: u64,
     checker: Option<egui::TextureHandle>,
@@ -521,6 +527,8 @@ impl App {
                 show_panels: true,
                 pixel_grid: true,
                 tile_grid: true,
+                rulers: true,
+                rulers_hold: true,
                 timeline: true,
                 timeline_height: 170.0,
                 frame_anchor: None,
@@ -587,6 +595,7 @@ impl App {
             saved_at: 0.0,
             recent_files: Vec::new(),
             frame: 0,
+            ruler: rulers::RulerTool::default(),
             seed: 0x9E37_79B9_7F4A_7C15,
             checker: None,
             ants: None,
@@ -760,6 +769,8 @@ impl App {
             view: settings::ViewSettings {
                 pixel_grid: self.ui.pixel_grid,
                 tile_grid: self.ui.tile_grid,
+                rulers: self.ui.rulers,
+                rulers_hold: self.ui.rulers_hold,
                 screen: self.screen_choice.clone(),
                 proof: self.proof_choice.clone(),
                 print: self.print_choice.clone(),
@@ -840,6 +851,7 @@ impl App {
         self.tablet.buttons = s.tablet.buttons;
         self.ui.pixel_grid = s.view.pixel_grid;
         self.ui.tile_grid = s.view.tile_grid;
+        (self.ui.rulers, self.ui.rulers_hold) = (s.view.rulers, s.view.rulers_hold);
         self.ui.onion = s.view.onion;
         self.set_screen(s.view.screen.clone());
         self.set_proof(s.view.proof.clone());
@@ -1792,7 +1804,7 @@ impl App {
             }
             Cmd::LayerClear => {
                 // With a shape picked, it is the shape that goes.
-                if !self.vector_delete() && self.can_edit() {
+                if !self.vector_delete() && !self.ruler_delete() && self.can_edit() {
                     self.edit_doc(|d| d.clear_layer());
                 }
             }
@@ -2344,6 +2356,16 @@ impl App {
             }
             Action::PixelGrid => {
                 self.ui.pixel_grid = !self.ui.pixel_grid;
+                return;
+            }
+            Action::Rulers => {
+                self.ui.rulers = !self.ui.rulers;
+                self.notify(if self.ui.rulers { "Rulers shown" } else { "Rulers hidden" });
+                return;
+            }
+            Action::RulersHold => {
+                self.ui.rulers_hold = !self.ui.rulers_hold;
+                self.notify(if self.ui.rulers_hold { "Keeping to the rulers" } else { "Not keeping to the rulers" });
                 return;
             }
             Action::ProofColors => {

@@ -21,6 +21,7 @@ use crate::ground::Ground;
 use crate::indexed::{self, Indexed};
 use crate::looks::Style;
 use crate::palette::Palette;
+use crate::rulers::{self, Ruler};
 use crate::sound::{Clip, LOUDEST, Sound};
 use crate::terrain::Terrain;
 use crate::tilemap::{Cell, TILE_SIDES, Tilemap, Tileset};
@@ -415,6 +416,8 @@ struct Extras {
     /// Whether the image keeps 16 bits per channel, where its pictures have
     /// them for another reason.
     deep: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rulers: Vec<Ruler>,
 }
 
 /// A sound, whose file is in the image's just as it was.
@@ -770,6 +773,7 @@ fn load_extras(
     let colours = |p: &SavedPalette| p.colours.iter().map(|c| Rgba::parse_hex(c).unwrap_or(Rgba::BLACK)).collect();
     let variants: Vec<Palette> = extras.palettes.iter().map(|p| Palette { name: p.name.clone(), colors: colours(p) }).collect();
     doc.state.indexed = Indexed { variants, current: extras.palette }.checked().map(Arc::new);
+    doc.state.rulers = extras.rulers.into_iter().filter(Ruler::is_sound).take(rulers::MOST).collect();
     let count = extras.frames.len().clamp(1, MAX_FRAMES);
     if count > 1 {
         doc.state.frames =
@@ -1047,7 +1051,8 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         let Sound { name, from, skip, volume, muted, .. } = sound.clone();
         extras.sounds.push(SavedSound { name, src, from, skip, volume, muted });
     }
-    let has_extras = st.animated() || !st.sounds.is_empty() || !st.tilesets.is_empty() || st.indexed.is_some();
+    extras.rulers.clone_from(&st.rulers);
+    let has_extras = st.animated() || !st.sounds.is_empty() || !st.tilesets.is_empty() || st.indexed.is_some() || !st.rulers.is_empty();
     let mut picture = |name: &str, pixels: &TileLayer, colours: bool| picture(&mut zip, name, pixels, colours);
     for (index, layer) in st.layers.iter().enumerate() {
         let mut saved = SavedLayer { map: layer.map.as_ref().map(|m| SavedMap::of(m)), cels: Vec::new() };
@@ -1433,6 +1438,22 @@ mod tests {
             grounds: Vec::new(),
         };
         assert!(load_extras(&mut doc, Extras { tilesets: vec![set], ..Default::default() }, |_, _, _, _| Err("no".to_owned())).is_err());
+    }
+
+    #[test]
+    fn rulers_come_back() {
+        let mut doc = Document::new(1, "r", 60, 40, None);
+        doc.state.rulers = crate::rulers::Layout::TwoPoints.rulers(60, 40);
+        doc.state.rulers.push(Ruler::oval(eframe::egui::vec2(3.0, 4.0), eframe::egui::vec2(20.0, 30.0)));
+        let path = scratch("rulers.ora");
+        save(&doc, &path).unwrap();
+        let mut back = load(&path, 2).unwrap();
+        assert_eq!(back.state.rulers, doc.state.rulers);
+        // They turn along with the image, and back.
+        back.rotate_quarter(true);
+        assert_ne!(back.state.rulers, doc.state.rulers);
+        back.rotate_quarter(false);
+        assert_eq!(back.state.rulers, doc.state.rulers);
     }
 
     #[test]

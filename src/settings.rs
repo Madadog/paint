@@ -180,6 +180,9 @@ pub struct ViewSettings {
     pub pixel_grid: bool,
     /// Lines between the tiles of a tilemap layer.
     pub tile_grid: bool,
+    /// Rulers are shown, and tools keep to them.
+    pub rulers: bool,
+    pub rulers_hold: bool,
     pub screen: ScreenSettings,
     pub proof: ProofSettings,
     pub print: PrintSettings,
@@ -193,6 +196,8 @@ impl Default for ViewSettings {
         Self {
             pixel_grid: true,
             tile_grid: true,
+            rulers: true,
+            rulers_hold: true,
             screen: ScreenSettings::default(),
             proof: ProofSettings::default(),
             print: PrintSettings::default(),

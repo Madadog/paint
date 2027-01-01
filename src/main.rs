@@ -49,6 +49,7 @@ mod psd_shapes;
 mod psd_text;
 mod recovery;
 mod resample;
+mod rulers;
 mod selection;
 mod settings;
 mod sound;

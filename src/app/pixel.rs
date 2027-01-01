@@ -2,9 +2,11 @@
 //! on a canvas, their options, and the commands of the Pixel menu.
 
 use super::{App, Cmd, dialogs};
+use crate::brush::RawSample;
 use crate::color::Rgba;
 use crate::document::{DocId, Document};
 use crate::pixel::{self, Body, Dither, Ink, MAX_RAMP, Nib, Pattern, PixelStroke, SIZES, ShadeBy, Stamp, Through};
+use crate::rulers::Ruled;
 use crate::tilemap::{Block, Cell};
 use crate::tiles::IRect;
 use crate::tools::{Tool, ToolTab, constrain_shape};
@@ -22,6 +24,10 @@ pub struct PixelDrag {
     stroke: PixelStroke,
     /// What the shape on screen was drawn from.
     shown: Option<(Vec2, Vec2, Modifiers)>,
+    /// Where the pointer itself went down.
+    pressed: Vec2,
+    /// The rulers a tip goes along.
+    pub ruled: Option<Ruled>,
 }
 
 impl PixelDrag {
@@ -134,7 +140,17 @@ impl App {
     }
 
     /// A press with one of the pixel tools.
-    pub(super) fn pixel_press(&mut self, view: ViewId, di: usize, at: Vec2, button: PointerButton, modifiers: Modifiers, pen_eraser: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pixel_press(
+        &mut self,
+        view: ViewId,
+        di: usize,
+        at: Vec2,
+        zoom: f32,
+        button: PointerButton,
+        modifiers: Modifiers,
+        pen_eraser: bool,
+    ) {
         let tool = self.tools.tool;
         let doc = &self.docs[di].doc;
         let id = doc.id;
@@ -182,6 +198,17 @@ impl App {
         };
         let from = self.last_stroke_end.filter(|(d, _)| *d == id && modifiers.shift && matches!(tool, Tool::Pencil | Tool::PixelEraser));
         let label = if erase { "Erase" } else { tool.name() };
+        let pressed = at;
+        let (mut at, mut ruled) = (at, None);
+        if tool.has_nib() && from.is_none() {
+            let mut first = RawSample::new(at.x, at.y, 1.0, 0.0);
+            ruled = self.ruled(di, &mut first, zoom);
+            at = first.pos;
+        } else if let Some((_, from)) = from {
+            at = self.joined_end(di, Tool::PixelLine, from, at, zoom);
+        } else {
+            at = self.joined(di, at, zoom);
+        }
         let mut stroke = PixelStroke::begin(&mut self.docs[di].doc, ink, nib, opt.perfect, label);
         if tool.has_nib() {
             if let Some((_, from)) = from {
@@ -189,7 +216,7 @@ impl App {
             }
             stroke.to(&mut self.docs[di].doc, at);
         }
-        let drag = PixelDrag { view, doc: id, button, tool, start: at, end: at, stroke, shown: None };
+        let drag = PixelDrag { view, doc: id, button, tool, start: at, end: at, stroke, shown: None, pressed, ruled };
         self.drag = super::canvas::Drag::Pixel(Box::new(drag));
     }
 
@@ -199,10 +226,32 @@ impl App {
         (if d.wrap[0] { x.rem_euclid(d.width()) } else { x }, if d.wrap[1] { y.rem_euclid(d.height()) } else { y })
     }
 
-    pub(super) fn pixel_moved(&mut self, drag: &mut PixelDrag, di: usize, at: Vec2) {
-        drag.end = at;
+    pub(super) fn pixel_moved(&mut self, drag: &mut PixelDrag, di: usize, at: Vec2, zoom: f32) {
         if drag.tool.has_nib() {
-            drag.stroke.to(&mut self.docs[di].doc, at);
+            let to: Vec<Vec2> = match &mut drag.ruled {
+                Some(ruled) => ruled.follow(&[RawSample::new(at.x, at.y, 1.0, 0.0)]).iter().map(|s| s.pos).collect(),
+                None => vec![at],
+            };
+            for at in to {
+                drag.stroke.to(&mut self.docs[di].doc, at);
+                drag.end = at;
+            }
+            return;
+        }
+        drag.start = self.joined(di, drag.pressed, zoom);
+        drag.end = self.joined_end(di, drag.tool, drag.start, at, zoom);
+        if matches!(drag.tool, Tool::PixelBox | Tool::PixelOval) {
+            // A guide runs between pixels: a side to the right of a box that
+            // has joined one is made of those on its left.
+            let (from, to) = (drag.pressed, at);
+            let (start, end) = (&mut drag.start, &mut drag.end);
+            for side in 0..2 {
+                if start[side] > end[side] && start[side] != from[side] {
+                    start[side] -= 0.5;
+                } else if end[side] > start[side] && end[side] != to[side] {
+                    end[side] -= 0.5;
+                }
+            }
         }
     }
 

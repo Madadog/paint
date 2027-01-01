@@ -2,6 +2,7 @@
 //! input into painting and navigation.
 
 use super::pixel::{PixelDrag, TileDrag};
+use super::rulers::RulerDrag;
 use super::vector::VectorDrag;
 use super::{App, Cmd};
 use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams, lay_paths};
@@ -10,6 +11,7 @@ use crate::composite::sample_merged;
 use crate::document::{DocId, Document, Layer, StrokeMode, Target};
 use crate::fill::bucket_fill;
 use crate::gradient::{Gradient, GradientOptions, Ramp};
+use crate::rulers::Ruled;
 use crate::selection::{self, SelectOp, Selection};
 use crate::symmetry::{Symmetry, clip_line};
 use crate::tablet::PenSample;
@@ -25,7 +27,7 @@ use std::time::{Duration, Instant};
 const STRIP: f32 = 26.0;
 
 pub struct StrokeDrag {
-    view: ViewId,
+    pub view: ViewId,
     doc: DocId,
     button: PointerButton,
     stroke: Stroke,
@@ -38,6 +40,8 @@ pub struct StrokeDrag {
     last_doc: Vec2,
     last_time: f64,
     erase: bool,
+    /// The rulers it goes along.
+    pub ruled: Option<Ruled>,
 }
 
 /// Everything that decides how a provisional shape comes out. While this
@@ -150,6 +154,8 @@ pub struct MoveDrag {
     /// Several layers, or a group, that are moved together: all of them as
     /// they were.
     rows: Vec<(usize, Layer)>,
+    /// The corners of what is moved, if there are guides for it to join.
+    extent: Option<[Vec2; 2]>,
 }
 
 /// What the pointer is doing on a canvas between press and release.
@@ -182,6 +188,8 @@ pub enum Drag {
     Gradient(Box<GradientDrag>),
     /// One of the tools that paint whole pixels.
     Pixel(Box<PixelDrag>),
+    /// A ruler, or an end of one.
+    Ruler(Box<RulerDrag>),
     /// Tiles being laid.
     Tiles(Box<TileDrag>),
     /// A handle of the transform tool's frame; the tool's session knows which.
@@ -220,6 +228,7 @@ impl Drag {
             Drag::Gradient(g) => Some(g.view),
             Drag::Vector(g) => Some(g.view),
             Drag::Pixel(p) => Some(p.view),
+            Drag::Ruler(g) => Some(g.view),
             Drag::Tiles(p) => Some(p.view),
             Drag::Pan { view, .. }
             | Drag::Rotate { view, .. }
@@ -240,6 +249,7 @@ impl Drag {
             Drag::Gradient(g) => Some(g.doc),
             Drag::Vector(g) => Some(g.doc),
             Drag::Pixel(p) => Some(p.doc),
+            Drag::Ruler(g) => Some(g.doc),
             Drag::Tiles(p) => Some(p.doc),
             _ => None,
         }
@@ -255,6 +265,7 @@ impl Drag {
             Drag::Gradient(g) => Some(g.button),
             Drag::Vector(g) => Some(g.button),
             Drag::Pixel(p) => Some(p.button),
+            Drag::Ruler(g) => Some(g.button),
             Drag::Tiles(p) => Some(p.button),
             Drag::Pan { button, .. }
             | Drag::Rotate { button, .. }
@@ -262,6 +273,24 @@ impl Drag {
             | Drag::Pick { button, .. }
             | Drag::Transform { button, .. }
             | Drag::Text { button, .. } => Some(*button),
+        }
+    }
+}
+
+impl StrokeDrag {
+    /// The pointer has been to some more places.
+    fn go(&mut self, doc: &mut Document, samples: &[RawSample]) {
+        let Some(last) = samples.last() else { return };
+        self.last_time = last.time;
+        match &mut self.ruled {
+            Some(ruled) => {
+                self.stroke.add(doc, &ruled.follow(samples));
+                self.last_doc = ruled.at();
+            }
+            None => {
+                self.stroke.add(doc, samples);
+                self.last_doc = last.pos;
+            }
         }
     }
 }
@@ -697,6 +726,7 @@ impl App {
             self.clear_hover();
             return;
         };
+        let to = self.joined_end(di, Tool::Line, from, to, self.views[vi].zoom);
         let erase = tool == Tool::Eraser || (self.tablet.pen_in_use(now) && self.tablet.pen.eraser);
         let key = self.preview_key(vi, di, Tool::Line, from, to, erase);
         if key.brush.engine == EngineKind::Clone && !erase && key.clone_source.is_none() {
@@ -861,6 +891,7 @@ impl App {
                     && let Some((d, from)) = self.last_stroke_end
                     && d == doc
                 {
+                    let at = self.joined_end(di, Tool::Line, from, at, zoom);
                     let key = self.preview_key(vi, di, Tool::Line, from, at, erase);
                     let seed = self.hover_seed;
                     if let Some(line) = self.lay_preview(di, key, seed) {
@@ -898,11 +929,10 @@ impl App {
                 } else if let Some(f) = force {
                     first.pressure = self.tablet.curve.apply(f);
                 }
+                let ruled = self.ruled(di, &mut first, zoom);
                 let d = &mut self.docs[di].doc;
-                let mut stroke = Stroke::begin(d, params, first);
-                stroke.add(d, &rest);
-                let last = rest.last().copied().unwrap_or(first);
-                self.drag = Drag::Stroke(Box::new(StrokeDrag {
+                let stroke = Stroke::begin(d, params, first);
+                let mut drag = StrokeDrag {
                     view,
                     doc,
                     button,
@@ -910,10 +940,13 @@ impl App {
                     from_pen: pen,
                     contact,
                     released_at: None,
-                    last_doc: last.pos,
-                    last_time: last.time,
+                    last_doc: first.pos,
+                    last_time: first.time,
                     erase,
-                }));
+                    ruled,
+                };
+                drag.go(d, &rest);
+                self.drag = Drag::Stroke(Box::new(drag));
             }
             Tool::Eyedropper => {
                 self.pick(di, at);
@@ -932,22 +965,33 @@ impl App {
                     return;
                 }
                 let seed = self.next_seed();
+                let at = self.joined(di, at, t.zoom);
                 self.drag =
                     Drag::Shape(Box::new(ShapeDrag { view, doc, button, tool, start: at, end: at, seed, moved_at: now, preview: None }));
             }
             Tool::Move => {
+                let guided = self.holding(di).iter().any(|r| r.straight().is_some());
                 let d = &mut self.docs[di].doc;
+                let corners =
+                    |b: IRect| (guided && !b.is_empty()).then(|| [vec2(b.x0 as f32, b.y0 as f32), vec2(b.x1 as f32, b.y1 as f32)]);
                 if moves_rows(d) {
                     let rows = d.picked_layers();
+                    let extent =
+                        if guided { corners(rows.iter().fold(IRect::EMPTY, |b, (_, l)| b.union(l.pixels.content_bounds()))) } else { None };
                     d.checkpoint(if d.several() { "Move layers" } else { "Move layer" });
                     let original = TileLayer::new(1, 1);
-                    let drag = MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted: None, map: None, rows };
+                    let drag = MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted: None, map: None, rows, extent };
                     self.drag = Drag::Move(Box::new(drag));
                     return;
                 }
                 let selection = d.selection().cloned();
                 d.checkpoint(if selection.is_some() { "Move selection" } else { "Move layer" });
                 let original = d.target().clone();
+                let extent = match &selection {
+                    _ if !guided => None,
+                    Some(s) => corners(s.bounds()),
+                    None => corners(original.content_bounds()),
+                };
                 let map = d.active_map().map(|(map, _)| map.clone()).filter(|_| selection.is_none() && !d.editing_mask());
                 let lifted = selection.map(|selection| {
                     let mut rest = original.clone();
@@ -964,6 +1008,7 @@ impl App {
                     lifted,
                     map,
                     rows: Vec::new(),
+                    extent,
                 }));
             }
             Tool::Transform => {
@@ -973,9 +1018,11 @@ impl App {
             }
             Tool::Gradient if self.docs[di].doc.active_vector().is_some() => self.wash_press(view, di, &t, pos, button, modifiers),
             Tool::Gradient => {
+                let at = self.joined(di, at, t.zoom);
                 self.drag = Drag::Gradient(Box::new(GradientDrag { view, doc, button, start: at, end: at, moved_at: now, shown: None }));
             }
             Tool::SelectRect | Tool::SelectEllipse | Tool::Lasso => {
+                let at = if tool == Tool::Lasso { at } else { self.joined(di, at, t.zoom) };
                 self.drag = Drag::Select(Box::new(SelectDrag {
                     view,
                     doc,
@@ -1010,6 +1057,7 @@ impl App {
                 self.vector_press(view, di, &t, pos, button, double, modifiers);
             }
             Tool::Tiles => self.tiles_press(view, di, at, button, modifiers, pen_eraser),
+            Tool::Rulers => self.ruler_press(view, di, &t, pos, button),
             Tool::Pencil
             | Tool::PixelEraser
             | Tool::PixelFill
@@ -1018,7 +1066,7 @@ impl App {
             | Tool::PixelOval
             | Tool::Dither
             | Tool::Shade
-            | Tool::Recolour => self.pixel_press(view, di, at, button, modifiers, pen_eraser),
+            | Tool::Recolour => self.pixel_press(view, di, at, t.zoom, button, modifiers, pen_eraser),
             Tool::Pan => {}
         }
         let _ = ctx;
@@ -1038,17 +1086,15 @@ impl App {
                 if !s.from_pen && s.released_at.is_none() {
                     let pressure = force.map_or(1.0, |f| self.tablet.curve.apply(f));
                     let time = time.max(s.last_time + 1e-4);
-                    s.stroke.add(&mut self.docs[di].doc, &[RawSample::new(at.x, at.y, pressure, time)]);
-                    s.last_doc = at;
-                    s.last_time = time;
+                    s.go(&mut self.docs[di].doc, &[RawSample::new(at.x, at.y, pressure, time)]);
                 }
             }
             Drag::Shape(s) => {
-                s.end = at;
+                s.end = self.joined_end(di, s.tool, s.start, at, t.zoom);
                 s.moved_at = time;
             }
             Drag::Select(s) => {
-                s.end = at;
+                s.end = if s.tool == Tool::Lasso { at } else { self.joined(di, at, t.zoom) };
                 // Points closer together than a screen point or so add nothing.
                 if s.tool == Tool::Lasso && s.points.last().is_none_or(|p| (at - *p).length() * t.zoom >= 1.5) {
                     s.points.push(at);
@@ -1075,14 +1121,18 @@ impl App {
             Drag::Transform { .. } => self.transform_moved(at),
             held @ Drag::Text { .. } => self.text_moved(held, di, at, t.zoom),
             Drag::Gradient(g) => {
-                g.end = at;
+                g.end = self.joined_end(di, Tool::Line, g.start, at, t.zoom);
                 g.moved_at = time;
             }
-            Drag::Vector(g) => g.pointer(at, t.zoom),
-            Drag::Pixel(p) => self.pixel_moved(p, di, at),
+            Drag::Vector(g) => self.vector_moved(g, di, at, t.zoom),
+            Drag::Pixel(p) => self.pixel_moved(p, di, at, t.zoom),
+            Drag::Ruler(g) => g.at = at,
             Drag::Tiles(p) => self.tiles_moved(p, di, at),
             Drag::Move(m) => {
-                let d = at - m.start;
+                let mut d = at - m.start;
+                if let Some([min, max]) = m.extent {
+                    d += self.joined_box(di, min + d, max + d, t.zoom);
+                }
                 let new = [d.x.round() as i32, d.y.round() as i32];
                 if new != m.offset {
                     let old = std::mem::replace(&mut m.offset, new);
@@ -1175,6 +1225,10 @@ impl App {
                 }
             }
             Drag::Pixel(p) => self.pixel_release(*p, di, modifiers),
+            Drag::Ruler(mut g) => {
+                self.ruler_frame(&mut g, di, self.views[vi].zoom, modifiers);
+                self.ruler_released(&g, di);
+            }
             Drag::Tiles(p) => self.tiles_release(*p, di),
             Drag::Transform { .. } => self.transform_release(di, modifiers),
             Drag::Vector(g) => self.vector_release(*g, di, modifiers),
@@ -1202,10 +1256,10 @@ impl App {
             let t = self.views[vi].transform(self.views[vi].canvas_rect);
             let rest: Vec<RawSample> =
                 self.pen_backlog.drain(..).filter(|p| s.contact.is_none_or(|c| c == p.contact)).map(|p| pen_to_raw(&p, &t)).collect();
-            if let Some(last) = rest.last() {
-                s.last_doc = last.pos;
-            }
-            s.stroke.add(&mut self.docs[di].doc, &rest);
+            s.go(&mut self.docs[di].doc, &rest);
+        }
+        if let Some(ruled) = &mut s.ruled {
+            s.stroke.add(&mut self.docs[di].doc, &ruled.finish());
         }
         s.stroke.end(&mut self.docs[di].doc);
         self.last_stroke_end = Some((s.doc, s.last_doc));
@@ -1230,6 +1284,12 @@ impl App {
             }
             Drag::Transform { .. } => return self.transform_drag(di, modifiers),
             Drag::Vector(_) => return self.vector_frame(di, modifiers),
+            Drag::Ruler(_) => {
+                let Drag::Ruler(mut g) = std::mem::replace(&mut self.drag, Drag::None) else { return };
+                self.ruler_frame(&mut g, di, self.views[vi].zoom, modifiers);
+                self.drag = Drag::Ruler(g);
+                return;
+            }
             Drag::Pixel(_) => {
                 let Drag::Pixel(mut p) = std::mem::replace(&mut self.drag, Drag::None) else { return };
                 self.pixel_frame(&mut p, di, modifiers);
@@ -1260,11 +1320,7 @@ impl App {
             let contact = s.contact;
             let samples: Vec<RawSample> =
                 self.pen_backlog.drain(..).filter(|p| Some(p.contact) == contact).map(|p| pen_to_raw(&p, &t)).collect();
-            if let Some(last) = samples.last() {
-                s.last_doc = last.pos;
-                s.last_time = last.time;
-            }
-            s.stroke.add(doc, &samples);
+            s.go(doc, &samples);
         }
         // Airbrushes and sprays keep flowing while the pen rests.
         s.stroke.tick(doc, now);
@@ -1342,6 +1398,7 @@ impl App {
             Drag::Transform { .. } => self.transform_drag_cancel(),
             Drag::Vector(g) => self.vector_drag_cancel(*g),
             Drag::Pixel(p) => self.pixel_cancel(*p),
+            Drag::Ruler(g) => self.ruler_cancel(&g),
             Drag::Tiles(p) => self.tiles_cancel(*p),
             held @ Drag::Text { .. } => self.text_drag_cancel(held),
             Drag::Gradient(g) => {
@@ -1441,6 +1498,10 @@ impl App {
                 painter.circle_stroke(c, 4.0, line);
             }
         }
+
+        // The lines to draw by.
+        let aimed = pointer.filter(|_| hovered || owns);
+        let ruler_icon = self.ruler_overlay(painter, v, &t, rect, di, aimed);
 
         // The shape being dragged out, in outline until it has been painted
         // (which is at once, unless the brush is a slow one).
@@ -1559,7 +1620,7 @@ impl App {
             CursorIcon::Move
         } else if let Some(icon) = transform_icon {
             icon
-        } else if let Some(icon) = vector_icon {
+        } else if let Some(icon) = vector_icon.or(ruler_icon) {
             icon
         } else if tool == Tool::Text {
             self.text_cursor(di, t.screen_to_doc(pointer), t.zoom, ctx.input(|i| i.modifiers))

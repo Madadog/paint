@@ -15,6 +15,7 @@ use crate::indexed::Indexed;
 use crate::layers::Picks;
 use crate::looks::Style;
 use crate::resample::{self, Filter};
+use crate::rulers::Ruler;
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
 use crate::sound::Sound;
 use crate::symmetry::{Arm, Symmetry};
@@ -175,6 +176,8 @@ pub struct DocState {
     pub tilesets: Vec<Arc<Tileset>>,
     /// The palette that all paint keeps to, if the image has one.
     pub indexed: Option<Arc<Indexed>>,
+    /// The lines to draw by.
+    pub rulers: Vec<Ruler>,
 }
 
 impl DocState {
@@ -500,6 +503,7 @@ impl Document {
                 sounds: Vec::new(),
                 tilesets: Vec::new(),
                 indexed: None,
+                rulers: Vec::new(),
             },
             overlay: None,
             symmetry: Symmetry::default(),
@@ -1858,6 +1862,7 @@ impl Document {
             }
         }
         self.state.selection = self.state.selection.take().map(|s| g(&s)).filter(|s| !s.is_empty()).map(Arc::new);
+        self.state.rulers.iter_mut().for_each(|r| *r = r.transformed(&m));
         if (w, h) != (self.state.width, self.state.height) {
             self.state.width = w;
             self.state.height = h;

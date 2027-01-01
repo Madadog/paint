@@ -557,6 +557,15 @@ impl App {
                     if ui.checkbox(&mut self.ui.tile_grid, "Tile Grid on Tilemap Layers").clicked() {
                         ui.close();
                     }
+                    let held = [
+                        (&mut self.ui.rulers, "Rulers", Action::Rulers),
+                        (&mut self.ui.rulers_hold, "Keep to the Rulers", Action::RulersHold),
+                    ];
+                    for (on, name, action) in held {
+                        if ui.add(egui::Checkbox::new(on, (name, egui::Atom::grow(), key(action)))).clicked() {
+                            ui.close();
+                        }
+                    }
                     if ui
                         .checkbox(&mut self.ui.timeline, "Timeline")
                         .on_hover_text("Shown in pixel mode, and for images with frames")
@@ -745,6 +754,7 @@ impl App {
                                 .on_hover_text("Pick the colour you see rather than what is on the active layer");
                         }
                         Tool::Transform => self.transform_options(ui),
+                        Tool::Rulers => self.ruler_options(ui),
                         Tool::Text => self.text_options(ui),
                         Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => self.vector_options(ui),
                         Tool::Gradient => {

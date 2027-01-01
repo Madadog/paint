@@ -20,6 +20,7 @@ use crate::psd_adjust;
 use crate::psd_looks;
 use crate::psd_shapes;
 use crate::psd_text;
+use crate::rulers::{self, Ruler, RulerKind};
 use crate::tiles::{IRect, TileLayer};
 use crate::vector::Vector;
 use eframe::egui::{Vec2, vec2};
@@ -423,6 +424,7 @@ pub fn read(
         match what {
             1039 => profile = Some(data.0),
             1037 => light = Bytes(data.0).i32().ok(),
+            1032 => doc.state.rulers = guides(data, w, h).unwrap_or_default(),
             _ => {}
         }
     }
@@ -894,6 +896,19 @@ impl Writer {
     }
 }
 
+/// The guides of a file.
+fn guides(mut b: Bytes, w: i32, h: i32) -> Result<Vec<Ruler>, String> {
+    b.take(12)?;
+    let count = b.i32()?.clamp(0, rulers::MOST as i32);
+    let (w, h) = (w as f32, h as f32);
+    let guide = |_| {
+        let at = b.i32()? as f32 / 32.0;
+        let ends = if b.u8()? == 0 { [vec2(at, 0.0), vec2(at, h)] } else { [vec2(0.0, at), vec2(w, at)] };
+        Ok(Ruler::new(RulerKind::Guide, &ends))
+    };
+    (0..count).map(guide).collect()
+}
+
 fn put_rect(out: &mut Vec<u8>, r: IRect) {
     for v in [r.y0, r.x0, r.y1, r.x1] {
         out.extend(v.to_be_bytes());
@@ -961,6 +976,20 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
         resources.extend(b"8BIM\x04\x0f\0\0");
         resources.extend((icc.len() as u32).to_be_bytes());
         resources.extend(icc);
+        resources.resize(resources.len().next_multiple_of(2), 0);
+    }
+    let guides: Vec<(usize, f32)> = st.rulers.iter().filter_map(Ruler::straight).collect();
+    if !guides.is_empty() {
+        resources.extend(b"8BIM\x04\x08\0\0");
+        resources.extend((16 + 5 * guides.len() as u32).to_be_bytes());
+        // First how far apart the lines of a grid are, as they are to begin with.
+        for n in [1, 576, 576, guides.len() as u32] {
+            resources.extend(n.to_be_bytes());
+        }
+        for (side, at) in guides {
+            resources.extend(((at * 32.0).round() as i32).to_be_bytes());
+            resources.push(side as u8);
+        }
         resources.resize(resources.len().next_multiple_of(2), 0);
     }
     out.extend((resources.len() as u32).to_be_bytes());
@@ -1150,6 +1179,20 @@ mod tests {
         let (back, _) = again(&d);
         assert!(back.state.deep && back.state.space == d.state.space);
         same(&d, &back);
+    }
+
+    #[test]
+    fn guides_come_back() {
+        let mut d = sample();
+        d.state.rulers = crate::rulers::Layout::Thirds.rulers(90, 70);
+        d.state.rulers[2] = d.state.rulers[2].moved(vec2(0.0, -0.3));
+        let guides = |d: &Document| d.state.rulers.iter().map(|r| r.straight().unwrap()).collect::<Vec<_>>();
+        let (before, after) = (guides(&d), guides(&again(&d).0));
+        assert_eq!(before.len(), after.len());
+        assert!(before.iter().zip(&after).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() <= 1.0 / 64.0));
+        // Other rulers are not for such files.
+        d.state.rulers = crate::rulers::Layout::OnePoint.rulers(90, 70);
+        assert!(again(&d).0.state.rulers.is_empty());
     }
 
     #[test]

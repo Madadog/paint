@@ -18,6 +18,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   Shift is held.
 - **Symmetry** — paint across a mirror, four ways, or as a kaleidoscope
   round a centre, with every brush and with the shape tools.
+- **Rulers** — guides, vanishing points, directions and ovals that strokes keep to
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
   selection; move, cut, copy and paste (to and from other programs too).
@@ -98,7 +99,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 477 tests
+cargo test                       # 484 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -397,6 +398,31 @@ that depend on chance — scatter, bristles, spray — are alike rather than
 identical. Symmetry belongs to the image's window, not to the picture: it is
 not saved with the file and undo leaves it alone. **Edit ▸ Keyboard
 Shortcuts…** can give turning it on and off a key.
+
+## Rulers
+
+The **Rulers** tool (Shift+R) puts lines over the image for strokes to keep to:
+
+- a **guide** is a line. A stroke that begins near it runs along it. Boxes,
+  selections, gradients and shapes join up with guides, and so does what is
+  moved, by its sides or its middle;
+- a **parallel** ruler is a direction: strokes run that way wherever they begin;
+- a **vanishing point** is what strokes head for or come from, for drawing in
+  perspective;
+- an **oval** leads strokes round its middle, in ovals of its shape, large and
+  small.
+
+Drag to put one down; drag its line or its ends to change it, or type numbers
+into the tool bar; Del removes it. **Lay out** has whole sets: the middle, thirds,
+and perspectives of one, two and three points. With several rulers a stroke goes
+by the one it first heads along, which is settled within a few pixels; the ways
+it could go are shown under the pointer. The line tools, and the line that
+Shift+click draws, turn to a ruler only if they nearly run by it already.
+
+**View ▸ Rulers** (Ctrl+;) hides them, and **Keep to the Rulers** (Ctrl+Shift+;)
+leaves them showing without holding anything to them. They belong to the image:
+they are undone with it, turn and scale along with it, and are saved in `.ora`
+files. Upright and level guides go to and from `.psd` files too.
 
 ## Gradients
 
@@ -1300,6 +1326,7 @@ src/
   terrain.rs       tiles that choose themselves to join up
   ground.rs        tiles in which several kinds of ground meet
   gradient.rs      gradient fills
+  rulers.rs        lines to draw by: guides, vanishing points, ovals
   symmetry.rs      mirror lines and turns for painting in several places at once
   text/            the system's fonts, what a text says and how its parts look, setting it
                    in lines: shaping, directions, wrapping; its outlines, where the caret goes
