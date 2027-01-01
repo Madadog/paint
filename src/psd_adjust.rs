@@ -223,7 +223,7 @@ pub fn colour(o: &Object, space: &ColorSpace) -> Option<Rgba> {
 }
 
 /// Inks, from none to all of each, as a colour of the image.
-fn inks(sent: [f32; 4], space: &ColorSpace) -> Option<Rgba> {
+pub fn inks(sent: [f32; 4], space: &ColorSpace) -> Option<Rgba> {
     let device = Which::Press(Press::default()).device().ok()?;
     let sent = sent.map(|v| (v.clamp(0.0, 1.0) * 65535.0) as u16);
     let c = Taking::new(&device, space).ok()?.take(&sent).ok()?;

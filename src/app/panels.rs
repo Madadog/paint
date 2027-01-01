@@ -1504,43 +1504,6 @@ impl App {
                                 }
                             }
                         }
-                        let renaming = self.ui.rename.as_ref().is_some_and(|(rid, _, _)| *rid == id);
-                        if renaming {
-                            let (_, text, focus) = self.ui.rename.as_mut().unwrap();
-                            let resp = ui.add(egui::TextEdit::singleline(text).desired_width(150.0));
-                            if *focus {
-                                resp.request_focus();
-                                *focus = false;
-                            }
-                            if resp.lost_focus() {
-                                let (_, text, _) = self.ui.rename.take().unwrap();
-                                let text = text.trim();
-                                let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                if !cancelled && !text.is_empty() && text != doc.state.layers[index].name {
-                                    doc.checkpoint("Rename layer");
-                                    doc.state.layers[index].name = text.to_owned();
-                                }
-                            }
-                        } else {
-                            let name = doc.state.layers[index].name.clone();
-                            let mut text = RichText::new(&name);
-                            if group.is_some() {
-                                text = text.strong();
-                            }
-                            if !shown {
-                                text = text.weak();
-                            }
-                            let resp = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click_and_drag()));
-                            taken_hold |= resp.drag_started();
-                            if resp.double_clicked() && !busy {
-                                self.ui.rename = Some((id, name, true));
-                            } else if resp.clicked() && !busy {
-                                click(doc, index);
-                            }
-                            resp.on_hover_text(
-                                "Click to select, double-click to rename, drag to put it elsewhere. Ctrl+click and Shift+click select several.",
-                            );
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if doc.state.layers[index].vector.is_some() {
                                 ui.label(RichText::new("shapes").small().weak())
@@ -1597,15 +1560,55 @@ impl App {
                             if !notes.is_empty() {
                                 ui.label(RichText::new(notes.join(" · ")).weak().small());
                             }
-                            // Clicking the empty part of the row selects it too.
-                            let rest = ui.available_size();
-                            if rest.x > 4.0 {
-                                let (_, resp) = ui.allocate_exact_size(rest, Sense::click_and_drag());
-                                taken_hold |= resp.drag_started();
-                                if resp.clicked() && !busy {
-                                    click(doc, index);
+                            // The name has what room is left.
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let renaming = self.ui.rename.as_ref().is_some_and(|(rid, _, _)| *rid == id);
+                                if renaming {
+                                    let (_, text, focus) = self.ui.rename.as_mut().unwrap();
+                                    let resp = ui.add(egui::TextEdit::singleline(text).desired_width(150.0));
+                                    if *focus {
+                                        resp.request_focus();
+                                        *focus = false;
+                                    }
+                                    if resp.lost_focus() {
+                                        let (_, text, _) = self.ui.rename.take().unwrap();
+                                        let text = text.trim();
+                                        let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        if !cancelled && !text.is_empty() && text != doc.state.layers[index].name {
+                                            doc.checkpoint("Rename layer");
+                                            doc.state.layers[index].name = text.to_owned();
+                                        }
+                                    }
+                                } else {
+                                    let name = doc.state.layers[index].name.clone();
+                                    let mut text = RichText::new(&name);
+                                    if group.is_some() {
+                                        text = text.strong();
+                                    }
+                                    if !shown {
+                                        text = text.weak();
+                                    }
+                                    let resp = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click_and_drag()));
+                                    taken_hold |= resp.drag_started();
+                                    if resp.double_clicked() && !busy {
+                                        self.ui.rename = Some((id, name, true));
+                                    } else if resp.clicked() && !busy {
+                                        click(doc, index);
+                                    }
+                                    resp.on_hover_text(
+                                        "Click to select, double-click to rename, drag to put it elsewhere. Ctrl+click and Shift+click select several.",
+                                    );
                                 }
-                            }
+                                    // Clicking the empty part of the row selects it too.
+                                    let rest = ui.available_size();
+                                    if rest.x > 4.0 {
+                                        let (_, resp) = ui.allocate_exact_size(rest, Sense::click_and_drag());
+                                        taken_hold |= resp.drag_started();
+                                        if resp.clicked() && !busy {
+                                            click(doc, index);
+                                        }
+                                    }
+                            });
                         });
                     });
                 });

@@ -609,6 +609,15 @@ impl Object {
         }
     }
 
+    /// The lines it is drawn with, which a text has none of.
+    pub fn paths(&self) -> &[Path] {
+        match &self.kind {
+            Kind::Path(path) => std::slice::from_ref(path),
+            Kind::Joined(paths) => paths,
+            Kind::Text(_) => &[],
+        }
+    }
+
     pub fn path_mut(&mut self) -> Option<&mut Path> {
         match &mut self.kind {
             Kind::Path(path) => Some(path),

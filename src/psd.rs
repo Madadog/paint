@@ -3,9 +3,10 @@
 //!
 //! The format is described at
 //! <https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>. What one
-//! program has and the other has not goes as paint (text, shapes, tiles) or
-//! stays behind (bevels), and both ways the person is told so. Adjustments
-//! are in [`crate::psd_adjust`], and effects in [`crate::psd_looks`].
+//! program has and the other has not goes as paint (tiles, bent text) or stays
+//! behind (bevels), and both ways the person is told so. Adjustments are in
+//! [`crate::psd_adjust`], effects in [`crate::psd_looks`], text in
+//! [`crate::psd_text`] and shapes in [`crate::psd_shapes`].
 
 use crate::adobe::{Bytes, Object, unpack_bits};
 use crate::blend::BlendMode;
@@ -17,7 +18,11 @@ use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_
 use crate::looks::Style;
 use crate::psd_adjust;
 use crate::psd_looks;
+use crate::psd_shapes;
+use crate::psd_text;
 use crate::tiles::{IRect, TileLayer};
+use crate::vector::Vector;
+use eframe::egui::{Vec2, vec2};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -156,10 +161,20 @@ struct Record<'a> {
     /// The settings of a layer that is one colour all over.
     colour: Option<Bytes<'a>>,
     /// Whether a path cuts it to shape.
-    path: bool,
+    /// The lines that make it a shape, what that is filled with, and how it
+    /// is outlined.
+    path: Option<Bytes<'a>>,
+    content: Option<Bytes<'a>>,
+    stroke: Option<Bytes<'a>>,
+    /// The mask someone painted, where the other has the lines in it too.
+    own_mask: Option<Mask>,
+    /// What text it is, unless that is as the oldest versions wrote it.
+    type_tool: Option<Bytes<'a>>,
     /// How much of the paint shows beside its effects.
     fill: u8,
     looks: Option<Bytes<'a>>,
+    /// Those are not in the place where groups have theirs.
+    old_looks: bool,
 }
 
 /// Whether the file says it is Photoshop's.
@@ -235,12 +250,16 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
     let (opacity, clip, flags) = (b.u8()?, b.u8()? != 0, b.u8()?);
     b.u8()?;
     let mut extra = b.part(false)?;
-    let mut mask = None;
+    let (mut mask, mut own_mask) = (None, None);
     let mut about = extra.part(false)?;
     if about.0.len() >= 18 {
         let rect = about.rect()?;
         let (outside, flags) = (about.u8()?, about.u8()?);
         mask = Some(Mask { rect, outside, off: flags & 2 != 0, inverted: flags & 4 != 0 });
+        if channels.iter().any(|c| c.0 == -3) && about.0.len() >= 18 {
+            let (flags, outside) = (about.u8()?, about.u8()?);
+            own_mask = Some(Mask { rect: about.rect()?, outside, off: flags & 2 != 0, inverted: flags & 4 != 0 });
+        }
     }
     extra.part(false)?;
     let n = extra.u8()? as usize;
@@ -259,9 +278,14 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
         text: false,
         adjusts: Vec::new(),
         colour: None,
-        path: false,
+        path: None,
+        content: None,
+        stroke: None,
+        own_mask,
+        type_tool: None,
         fill: 255,
         looks: None,
+        old_looks: false,
     };
     while extra.0.len() >= 12 {
         let sign = extra.take(4)?;
@@ -286,13 +310,28 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
                     out.blend = data.take(4)?.try_into().unwrap();
                 }
             }
-            b"TySh" | b"tySh" => out.text = true,
-            b"SoCo" => out.colour = Some(data),
-            b"vmsk" | b"vsms" => out.path = true,
+            b"TySh" | b"tySh" => {
+                out.text = true;
+                out.type_tool = (&what == b"TySh").then_some(data);
+            }
+            b"SoCo" | b"GdFl" | b"PtFl" => {
+                out.colour = (&what == b"SoCo").then_some(data);
+                out.content = Some(data);
+            }
+            // The same, where there is an outline too.
+            b"vscg" => {
+                out.colour = (data.take(4)? == b"SoCo").then_some(data);
+                out.content = Some(data);
+            }
+            b"vstk" => out.stroke = Some(data),
+            b"vmsk" | b"vsms" => out.path = Some(data),
             b"iOpa" => out.fill = data.u8()?,
             // The second is there when there are several of a kind, and the
             // third on groups.
-            b"lfx2" | b"lmfx" | b"lfxs" => out.looks = Some(data),
+            b"lfx2" | b"lmfx" | b"lfxs" => {
+                out.old_looks = &what != b"lfxs";
+                out.looks = Some(data);
+            }
             b"lrFX" if out.looks.is_none() => out.looks = Some(Bytes(&[])),
             name if psd_adjust::NAMES.contains(&name) => out.adjusts.push((what, data)),
             _ => {}
@@ -387,7 +426,7 @@ pub fn read(
             _ => {}
         }
     }
-    let mut lost: Vec<&str> = Vec::new();
+    let mut lost = Lost::default();
     let mut about = None;
     let meaning = match colours {
         1 | 8 => {
@@ -440,33 +479,39 @@ pub fn read(
         // The picture at the end is there still.
         log::warn!("cannot read the layers of {name}: {e}");
         doc.state.layers.clear();
-        lost = vec!["its layers make no sense, and this is the flattened picture"];
+        lost = Lost { what: vec!["its layers make no sense, and this is the flattened picture"], fonts: Vec::new() };
     }
     if doc.state.layers.iter().all(|l| !l.has_paint()) {
         doc.state.layers.clear();
         let pixels = flat(b, doc.bounds(), channels, kind, &meaning, &doc.state.space, (colours == 2).then_some(table.0))?;
         doc.push_layer("Layer 1", pixels);
-        lost.retain(|l| !l.contains("adjustments"));
+        lost.what.retain(|l| !l.contains("adjustments"));
     }
     doc.state.active = doc.state.layers.iter().rposition(|l| l.has_paint()).unwrap_or(0);
     doc.state.tidy();
-    lost.sort_unstable();
-    lost.dedup();
-    let note = (!lost.is_empty()).then(|| format!("Not all could be taken over: {}.", lost.join("; ")));
-    let notes: Vec<String> = about.into_iter().chain(note).collect();
+    let Lost { mut what, mut fonts } = lost;
+    what.sort_unstable();
+    what.dedup();
+    let note = (!what.is_empty()).then(|| format!("Not all could be taken over: {}.", what.join("; ")));
+    fonts.sort_unstable();
+    fonts.dedup();
+    let missing = (!fonts.is_empty())
+        .then(|| format!("These fonts are not on this computer: {}. Text in them keeps its look until it is changed.", fonts.join(", ")));
+    let notes: Vec<String> = about.into_iter().chain(note).chain(missing).collect();
     Ok((doc, (!notes.is_empty()).then(|| notes.join(" "))))
+}
+
+/// What could not be taken over.
+#[derive(Default)]
+struct Lost {
+    what: Vec<&'static str>,
+    /// Fonts that are not there.
+    fonts: Vec<String>,
 }
 
 /// Make layers of those in the file.
 /// The `light` is where it comes from for all effects that share one.
-fn take_layers(
-    mut layers: Bytes,
-    doc: &mut Document,
-    kind: Kind,
-    meaning: &Meaning,
-    light: f32,
-    lost: &mut Vec<&str>,
-) -> Result<(), String> {
+fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, meaning: &Meaning, light: f32, lost: &mut Lost) -> Result<(), String> {
     let (w, h) = (doc.width(), doc.height());
     let count = (layers.u16()? as i16).unsigned_abs();
     let mut records = Vec::new();
@@ -477,7 +522,7 @@ fn take_layers(
     for r in &records {
         let mut planes: [Vec<u8>; 4] = Default::default();
         let mut alpha = Vec::new();
-        let mut mask_plane = None;
+        let (mut mask_plane, mut own_plane) = (None, None);
         let rect = sane(r.rect)?;
         for &(which, length) in &r.channels {
             let data = Bytes(layers.take(length)?);
@@ -487,11 +532,12 @@ fn take_layers(
                 0.. if !rect.is_empty() && (which as usize) < meaning.channels() => {
                     planes[which as usize] = channel(data, size(rect).0, size(rect).1, kind)?;
                 }
-                -2 => {
-                    if let Some(m) = &r.mask {
+                -2 | -3 => {
+                    let (mask, plane) = if which == -2 { (&r.mask, &mut mask_plane) } else { (&r.own_mask, &mut own_plane) };
+                    if let Some(m) = mask {
                         let rect = sane(m.rect)?;
                         let (cw, ch) = size(rect);
-                        mask_plane = Some((rect, channel(data, cw, ch, kind)?));
+                        *plane = Some((rect, channel(data, cw, ch, kind)?));
                     }
                 }
                 _ => {}
@@ -517,18 +563,37 @@ fn take_layers(
                 if by_channel { None } else { psd_adjust::read(name, *data, &doc.state.space).ok().flatten() }
             };
             let Some(found) = r.adjusts.iter().rev().find_map(understood) else {
-                lost.push("adjustments of a kind there is not here were left out");
+                lost.what.push("adjustments of a kind there is not here were left out");
                 continue;
             };
             if found.near || inks {
-                lost.push("some adjustments only come near what they were");
+                lost.what.push("some adjustments only come near what they were");
             }
             adjust = Some(found.effect);
         }
         // One colour all over: where, its mask says.
-        let fill = r.colour.filter(|_| rect.is_empty() && !group && (!r.path || mask_plane.is_some()));
+        let empty = rect.is_empty() || !alpha.is_empty() && alpha.iter().all(|a| *a == 0);
+        let shape = r.path.zip(r.content).filter(|_| !group).map(|(path, fill)| {
+            let parts = psd_shapes::Parts { path, fill, stroke: r.stroke };
+            psd_shapes::read(parts, vec2(w as f32, h as f32), &doc.state.space).unwrap_or_else(|e| {
+                log::warn!("the shape of “{}” cannot be read: {e}", r.name);
+                None
+            })
+        });
+        let strange = shape.as_ref().is_some_and(Option::is_none);
+        let shape = shape.flatten();
+        if strange || r.content.is_some() && r.colour.is_none() && shape.is_none() {
+            lost.what.push("some shapes are paint now");
+        }
+        if shape.as_ref().is_some_and(|s| s.near) {
+            lost.what.push("some shapes only come near what they were");
+        }
+        let fill = r.colour.filter(|_| empty && !group && shape.is_none() && (r.path.is_none() || mask_plane.is_some()));
         let fill = fill.and_then(|mut b| psd_adjust::colour(Object::read(&mut b).ok()?.object("Clr")?, &doc.state.space));
-        let pixels = if let Some(colour) = fill {
+        let pixels = if let Some(shape) = shape.as_ref().filter(|s| empty || s.outline.is_some() || s.unpainted) {
+            // The file need not have a picture of it.
+            shape.vector.render(w, h, &doc.state.space)
+        } else if let Some(colour) = fill {
             let mut all = TileLayer::new(w, h);
             all.fill(colour.to_px());
             all
@@ -540,22 +605,34 @@ fn take_layers(
             paint(w, h, rect, &planes, kind)
         };
         if !rect.is_empty() && rect.intersect(doc.bounds()) != rect && !group {
-            lost.push("what lay outside the canvas was cut off");
+            lost.what.push("what lay outside the canvas was cut off");
         }
-        if r.text {
-            lost.push("text is paint now");
+        let text = r.type_tool.map(|data| psd_text::read(data, &doc.state.space)).transpose();
+        let text = text.unwrap_or_else(|e| {
+            log::warn!("the text of “{}” cannot be read: {e}", r.name);
+            None
+        });
+        let text = text.flatten().map(|text| {
+            if text.near {
+                lost.what.push("some text is set a little differently once it is changed");
+            }
+            lost.fonts.extend(text.missing);
+            text.vector
+        });
+        if r.text && text.is_none() {
+            lost.what.push("bent text, and text along paths, is paint now");
         }
         let blend = mode(&r.blend);
         if !matches!(meaning, Meaning::Rgb | Meaning::Grey) && meaning.channels() > 1 && blend.is_some_and(|b| b != BlendMode::Normal) {
-            lost.push("layers that are blended mix light now, and look a little different");
+            lost.what.push("layers that are blended mix light now, and look a little different");
         }
         if blend.is_none() && r.blend != *b"pass" {
-            lost.push("a layer is blended in a way there is not here, and is normal now");
+            lost.what.push("a layer is blended in a way there is not here, and is normal now");
         }
         let mut style = match r.looks {
-            Some(data) if adjust.is_none() => psd_looks::read(data, light, &doc.state.space, lost).unwrap_or_else(|e| {
+            Some(data) if adjust.is_none() => psd_looks::read(data, light, &doc.state.space, &mut lost.what).unwrap_or_else(|e| {
                 log::warn!("the effects of “{}” cannot be read: {e}", r.name);
-                lost.push("layer effects that cannot be read were left out");
+                lost.what.push("layer effects that cannot be read were left out");
                 Style::default()
             }),
             _ => Style::default(),
@@ -563,8 +640,24 @@ fn take_layers(
         if adjust.is_none() {
             style.fill = r.fill as f32 / 255.0;
         }
+        if group && r.old_looks {
+            // From when groups had none: they were kept, and not to be seen.
+            style.on = false;
+        }
+        if let Some(shape) = &shape {
+            if !style.on && (shape.outline.is_some() || shape.unpainted) {
+                style.looks.iter_mut().for_each(|l| l.on = false);
+                style.on = true;
+            }
+            style.looks.extend(shape.outline);
+            if shape.unpainted {
+                style.fill = 0.0;
+            }
+        }
         let layer = doc.push_layer(r.name.clone(), pixels);
         layer.style = (!style.is_nothing()).then(|| Arc::new(style));
+        // It keeps the picture that is in the file until it is changed.
+        layer.vector = text.or(shape.map(|s| s.vector)).map(Arc::new);
         layer.visible = !r.hidden;
         layer.opacity = r.opacity as f32 / 255.0;
         if adjust.is_some() {
@@ -575,7 +668,9 @@ fn take_layers(
         layer.adjust = adjust;
         layer.depth = level.min(MAX_DEPTH);
         layer.group = group.then_some(Group { isolate: r.blend != *b"pass", folded: r.section == 2 });
-        if let (Some(m), Some((rect, plane))) = (&r.mask, mask_plane) {
+        // The lines of a shape are in the one mask, and not in the other.
+        let (mask, plane) = if layer.vector.is_some() && r.path.is_some() { (&r.own_mask, own_plane) } else { (&r.mask, mask_plane) };
+        if let (Some(m), Some((rect, plane))) = (mask, plane) {
             let shade = |v: u16| {
                 let v = if m.inverted { 65535 - v } else { v };
                 [v, v, v, 65535]
@@ -694,6 +789,7 @@ struct Writer {
     count: i16,
     deep: bool,
     space: ColorSpace,
+    size: Vec2,
 }
 
 /// What a record is besides a layer.
@@ -705,6 +801,14 @@ enum Part {
 }
 
 impl Writer {
+    /// What makes a layer a text or a shape, if it is one that can be said.
+    fn said(&self, vector: &Vector) -> Vec<psd_shapes::Part> {
+        match psd_text::write(vector, &self.space) {
+            Some(text) => vec![(b"TySh", text)],
+            None => psd_shapes::write(vector, self.size, &self.space).unwrap_or_default(),
+        }
+    }
+
     fn row(&mut self, layer: &Layer, part: Part) {
         self.count += 1;
         let bytes = 1 + self.deep as usize;
@@ -727,6 +831,7 @@ impl Writer {
             put_rect(&mut about_mask, rect);
             about_mask.extend([255, if mask.on { 0 } else { 2 }, 0, 0]);
         }
+        let said = layer.vector.as_ref().map(|v| self.said(v)).unwrap_or_default();
         let out = &mut self.records;
         put_rect(out, rect);
         out.extend((channels.len() as u16).to_be_bytes());
@@ -773,6 +878,10 @@ impl Writer {
             data.resize(data.len().next_multiple_of(4), 0);
             block(&mut extra, name, &data);
         }
+        for (name, mut data) in said {
+            data.resize(data.len().next_multiple_of(4), 0);
+            block(&mut extra, name, &data);
+        }
         if let Some(style) = layer.style.as_ref().filter(|_| part != Part::GroupEnd) {
             if let Some((name, mut data)) = psd_looks::write(style, part == Part::Group, &self.space) {
                 data.resize(data.len().next_multiple_of(4), 0);
@@ -806,7 +915,7 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
     }
     let deep = st.deep;
     let mut lost: Vec<&str> = Vec::new();
-    let mut w = Writer { deep, space: st.space.clone(), ..Writer::default() };
+    let mut w = Writer { deep, space: st.space.clone(), size: vec2(st.width as f32, st.height as f32), ..Writer::default() };
     let mut open = 0;
     for layer in &st.layers {
         if let Some(effect) = &layer.adjust
@@ -814,8 +923,8 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
         {
             lost.push("gradient maps lost what was see-through in them");
         }
-        if layer.vector.is_some() {
-            lost.push("shapes and text went as paint");
+        if layer.vector.as_ref().is_some_and(|v| w.said(v).is_empty() && !v.objects.is_empty()) {
+            lost.push("layers of more than one shape or text, and those that no such file has words for, went as paint");
         }
         if layer.map.is_some() {
             lost.push("tiles went as paint");

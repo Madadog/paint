@@ -114,8 +114,11 @@ pub enum Value {
     List(Vec<Value>),
     Raw(Vec<u8>),
     /// A number with what it counts, and a choice with what it is a choice
-    /// of: only to be written. Read, they are a number and a choice.
+    /// of: only to be written. Read, they are a number and a choice, but for
+    /// one in points, which are not as large everywhere.
     Unit(&'static [u8; 4], f64),
+    /// A number that is never written as a whole one.
+    Real(f64),
     Of(&'static str, &'static str),
     /// Something that is of no use here.
     Other,
@@ -157,10 +160,7 @@ impl Object {
     }
 
     pub fn number(&self, name: &str) -> Option<f32> {
-        match self.get(name)? {
-            Value::Number(v) if v.is_finite() => Some(*v as f32),
-            _ => None,
-        }
+        self.get(name)?.number()
     }
 
     /// Whether something is so. What is not said is not.
@@ -193,6 +193,13 @@ impl Object {
 }
 
 impl Value {
+    pub fn number(&self) -> Option<f32> {
+        match self {
+            Value::Number(v) | Value::Unit(_, v) if v.is_finite() => Some(*v as f32),
+            _ => None,
+        }
+    }
+
     fn read(b: &mut Bytes, depth: usize) -> Result<Value, String> {
         if depth > DEEPEST {
             return Err("its settings lie too deep within one another".to_owned());
@@ -208,10 +215,10 @@ impl Value {
                 Value::List(list)
             }
             b"doub" => Value::Number(b.f64()?),
-            b"UntF" => {
-                b.take(4)?;
-                Value::Number(b.f64()?)
-            }
+            b"UntF" => match (b.take(4)?, b.f64()?) {
+                (b"#Pnt", v) => Value::Unit(b"#Pnt", v),
+                (_, v) => Value::Number(v),
+            },
             b"UnFl" => {
                 b.take(4)?;
                 Value::Number(f32::from_bits(b.u32()?) as f64)
@@ -290,7 +297,7 @@ pub mod made {
         match v {
             Value::Bool(v) => out.extend([b"bool".as_slice(), &[*v as u8]].concat()),
             Value::Number(v) if v.fract() == 0.0 && v.abs() < 1e9 => out.extend([b"long".as_slice(), &(*v as i32).to_be_bytes()].concat()),
-            Value::Number(v) => out.extend([b"doub".as_slice(), &v.to_be_bytes()].concat()),
+            Value::Number(v) | Value::Real(v) => out.extend([b"doub".as_slice(), &v.to_be_bytes()].concat()),
             Value::Text(v) => {
                 out.extend(b"TEXT");
                 text(out, v);
@@ -333,7 +340,7 @@ pub mod made {
             match v {
                 // The parts of a colour are never whole numbers to Photoshop,
                 // nor are the points of a curve.
-                Value::Number(v) if matches!(o.class.as_str(), "RGBC" | "CrPt") => {
+                Value::Number(v) if matches!(o.class.as_str(), "RGBC" | "CrPt" | "warp") => {
                     out.extend([b"doub".as_slice(), &v.to_be_bytes()].concat())
                 }
                 _ => value(out, v),

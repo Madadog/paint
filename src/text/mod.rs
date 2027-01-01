@@ -13,6 +13,8 @@ use crate::vector::{Affine, Swatch};
 use harfrust::font::glyph::bitmap::BitmapSource;
 use harfrust::font::name::Name;
 use harfrust::{Font, GlyphId, Tag};
+use read_fonts::TableProvider;
+use read_fonts::types::NameId;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -217,6 +219,9 @@ pub struct Library {
     others: HashMap<Script, Vec<Arc<Face>>>,
     /// The system's fonts of emoji in colour, once they were asked for.
     emoji: Option<Vec<Arc<Face>>>,
+    /// Families by what their fonts are called in other programs' files,
+    /// once that was asked for.
+    named: Option<HashMap<String, String>>,
     /// Specks' own fonts, which stand in for letters a font lacks.
     own: [Arc<Face>; 3],
 }
@@ -358,7 +363,7 @@ impl Library {
         families.splice(0..0, BUILT_IN.map(str::to_owned));
         let own = [epaint_default_fonts::UBUNTU_LIGHT, epaint_default_fonts::HACK_REGULAR, epaint_default_fonts::NOTO_EMOJI_REGULAR]
             .map(|data| Arc::new(Face::built_in(data)));
-        Self { collection, families, faces: HashMap::new(), loaded: HashMap::new(), others: HashMap::new(), emoji: None, own }
+        Self { collection, families, faces: HashMap::new(), loaded: HashMap::new(), others: HashMap::new(), emoji: None, named: None, own }
     }
 
     /// Family names: Specks' own first, then the system's in order.
@@ -441,6 +446,83 @@ impl Library {
         };
         let far = |e: &&FaceEntry| ((e.width - now.width).abs() * 1000.0 + (e.weight - want).abs() + unlike(e) * 2000.0) as i32;
         entries.iter().filter(fits).min_by_key(far).map_or(face, |e| e.label.as_str()).to_owned()
+    }
+
+    /// How high the lines of a look are, and how far apart its font wants them.
+    pub fn line_of(&mut self, look: &Look) -> layout::Measure {
+        layout::measure(self, look, 1.0)
+    }
+
+    /// What one of the system's fonts calls itself where other programs write
+    /// down which font it was: "DejaVuSans-Bold".
+    fn postscript_of(entry: &FaceEntry) -> Option<String> {
+        let font = read(&entry.info)?;
+        let names = font.names();
+        if entry.at.is_empty() {
+            return words_of(names.get(NameId::POSTSCRIPT_NAME));
+        }
+        let whole = [NameId::VARIATIONS_POSTSCRIPT_NAME_PREFIX, NameId::TYPOGRAPHIC_FAMILY_NAME, NameId::FAMILY_NAME];
+        let family = whole.into_iter().find_map(|id| words_of(names.get(id)))?;
+        Some(format!("{}-{}", family.replace(' ', ""), entry.label.replace(' ', "")))
+    }
+
+    /// That name for a look. One whose font is not there keeps its own.
+    pub fn postscript(&mut self, look: &Look) -> String {
+        if let Some(at) = BUILT_IN.iter().position(|name| *name == look.family) {
+            return ["Ubuntu-Light", "Hack-Regular"][at].to_owned();
+        }
+        let entries = self.entries(&look.family);
+        let entry = entries.iter().find(|e| e.label == look.face).or(entries.first());
+        entry.and_then(Self::postscript_of).unwrap_or_else(|| look.family.replace(' ', ""))
+    }
+
+    /// The family and the face that are called that.
+    pub fn by_postscript(&mut self, name: &str) -> Option<(String, String)> {
+        let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        let (before, after) = name.split_once('-').unwrap_or((name, ""));
+        let mut families: Vec<String> = self.families.iter().filter(|f| plain(f) == plain(before)).cloned().collect();
+        let built_in = ["Ubuntu-Light", "Hack-Regular"].iter().position(|n| *n == name).map(|at| BUILT_IN[at].to_owned());
+        if families.is_empty() {
+            families.extend(built_in.or_else(|| self.named().get(name).cloned()));
+        }
+        for family in &families {
+            if BUILT_IN.contains(&family.as_str()) {
+                return Some((family.clone(), REGULAR.to_owned()));
+            }
+            if let Some(e) = self.entries(family).iter().find(|e| Self::postscript_of(e).as_deref() == Some(name)) {
+                return Some((family.clone(), e.label.clone()));
+            }
+        }
+        // Not all that say "Bold" or "Roman" do so in the same words.
+        let family = families.into_iter().next()?;
+        let want = match plain(after).as_str() {
+            "" | "roman" | "book" | "normal" => plain(REGULAR),
+            other => other.replace("oblique", "italic"),
+        };
+        let found = self.entries(&family).iter().find(|e| plain(&e.label).replace("oblique", "italic") == want);
+        found.map(|e| e.label.clone()).map(|face| (family, face))
+    }
+
+    /// The families of all fonts by what the fonts call themselves. To find
+    /// out takes a moment, and is rarely needed.
+    fn named(&mut self) -> &HashMap<String, String> {
+        if self.named.is_none() {
+            let mut named = HashMap::new();
+            for family in self.families.clone() {
+                let Some(info) = self.collection.family_by_name(&family) else { continue };
+                for font in info.fonts() {
+                    let Some(data) = font.load(None) else { continue };
+                    let Ok(font) = read_fonts::FontRef::from_index(data.data(), font.index()) else { continue };
+                    let Ok(names) = font.name() else { continue };
+                    let own = names.name_record().iter().filter(|r| r.name_id() == NameId::POSTSCRIPT_NAME);
+                    for name in own.filter_map(|r| r.string(names.string_data()).ok()) {
+                        named.entry(name.to_string()).or_insert_with(|| family.clone());
+                    }
+                }
+            }
+            self.named = Some(named);
+        }
+        self.named.get_or_insert_default()
     }
 
     /// What of a face slides. Nothing, for most.

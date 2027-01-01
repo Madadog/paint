@@ -113,14 +113,14 @@ pub struct Caret {
 
 /// How far the letters of a look rise and fall, and how far its lines are
 /// apart.
-struct Measure {
-    ascent: f32,
-    descent: f32,
-    advance: f32,
+pub struct Measure {
+    pub ascent: f32,
+    pub descent: f32,
+    pub advance: f32,
     tab: f32,
 }
 
-fn measure(library: &mut Library, look: &Look, line_height: f32) -> Measure {
+pub fn measure(library: &mut Library, look: &Look, line_height: f32) -> Measure {
     let face = library.font(look);
     let (font, unit) = (&face.font, unit(&face, look.size));
     let line = font.metrics().h_line().unwrap_or_default();

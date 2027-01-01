@@ -98,7 +98,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 456 tests
+cargo test                       # 462 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1238,7 +1238,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Layer effects: shadows, glows, colour and outlines; bevels, satin, and gradients and patterns over a layer are left out. Text and shapes come as paint; photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Layer effects: shadows, glows, colour and outlines; bevels, satin, and gradients and patterns over a layer are left out. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint; photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains of one kind, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
@@ -1300,6 +1300,8 @@ src/
   psd.rs           Photoshop's files
   psd_adjust.rs    its adjustment layers
   psd_looks.rs     its layer effects
+  psd_shapes.rs    its shapes
+  psd_text.rs      its text, and the notation that is written in
   svg.rs           SVG drawings
   aseprite.rs      reading Aseprite's files
   tiled.rs         maps of the Tiled editor, read and written
@@ -1327,7 +1329,7 @@ the format.
 
 - Moving or resizing the window with the pen on Wayland desktops where Specks
   draws its own title bar.
-- Text in Photoshop files as text.
+- Gradients and patterns laid over a layer, bevels and satin.
 - Painting in inks as such, HDR, and telling a Wayland desktop that a window's
   colours go beyond sRGB.
 - More for pixel art: terrains that go over into each other, such as grass into

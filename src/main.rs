@@ -43,6 +43,8 @@ mod proof;
 mod psd;
 mod psd_adjust;
 mod psd_looks;
+mod psd_shapes;
+mod psd_text;
 mod recovery;
 mod resample;
 mod selection;

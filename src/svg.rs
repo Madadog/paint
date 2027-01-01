@@ -387,7 +387,7 @@ fn runs_round(line: &[Vec2]) -> bool {
 
 /// Shapes here are filled wherever their lines wind round a place. Where
 /// every other line is to be a hole, run them so that it comes to that.
-fn make_holes(paths: &mut [Path]) {
+pub fn make_holes(paths: &mut [Path]) {
     let size = paths.iter().flat_map(|p| &p.nodes).map(|n| n.pos().x.abs().max(n.pos().y.abs())).fold(1.0, f32::max);
     let lines: Vec<Vec<Vec2>> = paths.iter().map(|p| p.flatten(size * 1e-3)).collect();
     if lines.len() > 2000 {
