@@ -52,8 +52,12 @@ Darwin)
     cp target/release/specks.exe README.md "$work/specks/"
     licences "$work/specks" x86_64-pc-windows-msvc
     "$work/specks/specks.exe" --brush-sheet "$work/brushes.png"
+    # The build goes on without an icon if it cannot be put in.
+    python -c 'import sys; exe, icon = (open(f, "rb").read() for f in sys.argv[1:]); sys.exit(icon not in exe and "the program has no icon")' \
+        target/release/specks.exe packaging/specks.png
     (cd "$work" && 7z a -tzip specks.zip specks > /dev/null)
     cp "$work/specks.zip" "dist/$name.zip"
     ;;
 esac
+(cd "$work" && find . -type f -exec ls -l {} +)
 ls -l dist
