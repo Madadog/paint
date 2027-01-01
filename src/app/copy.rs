@@ -18,6 +18,7 @@ const PANE: Vec2 = vec2(560.0, 420.0);
 pub struct CopyDialog {
     flat: Arc<TileLayer>,
     space: ColorSpace,
+    ppi: Option<f32>,
     what: CopySettings,
     work: Option<(CopySettings, JoinHandle<Result<Copy, String>>)>,
     /// What was last made, and by which settings.
@@ -45,6 +46,7 @@ impl App {
         let dialog = CopyDialog {
             flat: Arc::new(flatten_to_layer(d.source())),
             space: d.state.space.clone(),
+            ppi: d.state.ppi,
             what,
             work: None,
             made: None,
@@ -118,7 +120,13 @@ impl App {
             Some(go) => {
                 self.copy_choice = d.what.clone();
                 if let (true, Some((_, Ok(made)))) = (go, d.made) {
-                    self.copy_bytes = Arc::new(made.copy.bytes);
+                    // It is as large on paper as the image, with other pixels.
+                    let ppi = d.ppi.map(|v| v * made.copy.size[0] as f32 / d.flat.width() as f32);
+                    let bytes = made.copy.bytes;
+                    self.copy_bytes = Arc::new(match ppi.filter(|v| *v >= 10.0) {
+                        Some(ppi) => crate::paper::stamp(bytes, ppi),
+                        None => bytes,
+                    });
                     self.cmds.push(Cmd::Export(ExportKind::Copy(d.what.format)));
                 }
             }

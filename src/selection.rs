@@ -686,11 +686,13 @@ impl Selection {
     pub fn reshaped(&self, change: Reshape) -> Selection {
         // Steps come from files too, and may say anything.
         const MOST: i32 = 4096;
+        // From any place in the image so far is beyond all of it.
+        let all = self.w.saturating_add(self.h).min(MOST);
         match change {
-            Reshape::Grow(r) => self.grown(r.min(MOST)),
-            Reshape::Shrink { by, from_edges } => self.shrunk(by.min(MOST), from_edges),
+            Reshape::Grow(r) => self.grown(r.min(all)),
+            Reshape::Shrink { by, from_edges } => self.shrunk(by.min(all), from_edges),
             Reshape::Feather(radius) => self.feathered(radius.min(MOST as f32)),
-            Reshape::Border(width) => self.border(width.min(MOST)),
+            Reshape::Border(width) => self.border(width.min(2 * all)),
         }
     }
 

@@ -380,6 +380,9 @@ struct UiState {
     ramp_steps: usize,
     /// New images keep 16 bits per channel in their files.
     deep_new: bool,
+    /// How many of their pixels go to an inch, and what sizes are told in.
+    ppi_new: f32,
+    unit: crate::paper::Unit,
     /// The space the colour pickers' numbers are in: the active image's.
     picker_space: ColorSpace,
 }
@@ -625,6 +628,8 @@ impl App {
                 tile_form: tiles::TileForm::default(),
                 ramp_steps: 5,
                 deep_new: false,
+                ppi_new: crate::paper::USUAL,
+                unit: Default::default(),
                 picker_space: ColorSpace::srgb(),
             },
             tools,
@@ -876,6 +881,8 @@ impl App {
             },
             files: settings::FileSettings {
                 sixteen_bits: self.ui.deep_new,
+                ppi: self.ui.ppi_new,
+                unit: self.ui.unit,
                 name_pattern: self.name_pattern.clone(),
                 recovery_minutes: self.copies.every,
                 record_new: self.record_new,
@@ -961,6 +968,9 @@ impl App {
         self.print_choice = s.view.print.clone();
         self.copy_choice = s.view.copy.clone();
         self.ui.deep_new = s.files.sixteen_bits;
+        let sizes = crate::paper::RANGE;
+        self.ui.ppi_new = if s.files.ppi.is_finite() { s.files.ppi.clamp(*sizes.start(), *sizes.end()) } else { crate::paper::USUAL };
+        self.ui.unit = s.files.unit;
         self.name_pattern = s.files.name_pattern.clone();
         self.copies.every = s.files.recovery_minutes;
         self.record_new = s.files.record_new;
@@ -1021,10 +1031,17 @@ impl App {
         self.new_document_in(w, h, background, ColorSpace::srgb())
     }
 
+    /// What sizes are told in. Pixel art is never on paper.
+    fn unit(&self) -> crate::paper::Unit {
+        if self.pixel_mode() { Default::default() } else { self.ui.unit }
+    }
+
     fn new_document_in(&mut self, w: i32, h: i32, background: Option<Rgba>, space: ColorSpace) -> DocId {
         let name = self.untitled_name(&self.name_pattern, None);
         let mut doc = Document::new_in(0, name, w, h, background, space);
         doc.state.deep = self.ui.deep_new;
+        // Pixel art is not for any size of paper.
+        doc.state.ppi = (!self.pixel_mode()).then_some(self.ui.ppi_new);
         if self.record_new {
             doc.recording = Some(Arc::new(crate::timelapse::Recording::new(w, h, self.film_side)));
         }
@@ -1781,7 +1798,9 @@ impl App {
             }
         }
         match cmd {
-            Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::new(self.ui.deep_new, self.pixel_mode())),
+            Cmd::NewDialog => {
+                self.dialogs.new_image = Some(dialogs::NewImage::new(self.ui.deep_new, self.pixel_mode(), self.unit(), self.ui.ppi_new))
+            }
             Cmd::Open => self.ask_open(ctx),
             Cmd::References(paths) => self.open_references(ctx, paths, false),
             Cmd::OpenPaths(paths) => self.open_paths(&paths),
@@ -2062,13 +2081,13 @@ impl App {
             Cmd::Paste | Cmd::Pasted => self.paste(ctx, cmd == Cmd::Paste),
             Cmd::CanvasSizeDialog => {
                 if let Some(d) = self.active_doc() {
-                    self.dialogs.canvas_size = Some(dialogs::CanvasSize::new(d.id, d.width(), d.height()));
+                    self.dialogs.canvas_size = Some(dialogs::CanvasSize::new(d, self.unit()));
                 }
             }
             Cmd::ScaleImageDialog => {
                 let filter = if self.pixel_mode() { crate::resample::Filter::Nearest } else { self.tools.scale_filter };
                 if let Some(d) = self.active_doc() {
-                    self.dialogs.scale_image = Some(dialogs::ScaleImage::new(d.id, d.width(), d.height(), filter));
+                    self.dialogs.scale_image = Some(dialogs::ScaleImage::new(d, self.unit(), filter));
                 }
             }
             Cmd::ColorSpaceDialog => {

@@ -13,6 +13,7 @@ use crate::color::{Model, Rgba};
 use crate::colorspace::{ColorSpace, Standard};
 use crate::fill::FillOptions;
 use crate::gradient::{GradientOptions, Stop, Stops};
+use crate::paper::Unit;
 use crate::pixel::PixelOptions;
 use crate::print::PrintSettings;
 use crate::proof::ProofSettings;
@@ -282,6 +283,10 @@ impl ScreenSettings {
 pub struct FileSettings {
     /// New images keep 16 bits per channel in their files.
     pub sixteen_bits: bool,
+    /// How many pixels of new images go to an inch, and what sizes are
+    /// told in.
+    pub ppi: f32,
+    pub unit: Unit,
     /// What new images are called: see `filename.rs`.
     pub name_pattern: String,
     /// How often to put a copy of unsaved work aside, in minutes; 0 is never.
@@ -296,6 +301,8 @@ impl Default for FileSettings {
     fn default() -> Self {
         Self {
             sixteen_bits: false,
+            ppi: crate::paper::USUAL,
+            unit: Unit::default(),
             name_pattern: crate::filename::DEFAULT.to_owned(),
             recovery_minutes: 2,
             record_new: false,
@@ -538,6 +545,7 @@ mod tests {
         s.view.pixel_grid = false;
         s.view.screen = ScreenSettings { space: Standard::DisplayP3, profile: Some(PathBuf::from("/no/such/screen.icc")), by_system: true };
         s.files.sixteen_bits = true;
+        (s.files.ppi, s.files.unit) = (350.0, Unit::Millimetres);
         s.tools.text.family = "Hack".to_owned();
         s.window = WindowSettings {
             size: [1000.0, 700.0],

@@ -86,7 +86,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be converted to another, and the profile goes back out with the file.
   The pickers reach every colour the image can hold, and a wide-gamut screen
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
-  printer would print it, **File ▸ Save for Print…** writes it in the inks of a
+  printer would print it, sheets and sizes in millimetres or inches, **File ▸ Save for Print…** writes it in the inks of a
   press as PDF, TIFF or PSD, and CMYK files open.
 - **Brushes and colours at the pen** — a pop-up with a colour wheel, the last
   colours and twelve brushes, opened by a key or a pen button.
@@ -137,7 +137,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 596 tests
+cargo test                       # 599 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -836,6 +836,15 @@ step to undo. The selection ends up where its pixels went.
 and the selection — to a new size in pixels or per cent, by bicubic, Lanczos,
 linear or nearest-pixel resampling. **Image ▸ Canvas Size…** changes the size
 without scaling anything.
+
+An image knows how large it is **on paper**: how many of its pixels go to an inch.
+**File ▸ New** makes one of a sheet's size (A4, B5, Letter and others) at the
+resolution you set, and there, in Scale Image and in Canvas Size, sizes can be typed
+in millimetres or inches as well. To print the same pixels larger or smaller, tick
+**Keep the pixels as they are** in Scale Image and type the size. `.ora`, `.psd`,
+PNG, JPEG, TIFF and BMP files carry it, both ways, and Save for Print starts from
+it. Point at the size in the status bar to see it. Pixel mode leaves all this
+out.
 
 ## Cropping
 
@@ -1712,6 +1721,7 @@ src/
   timelapse.rs     recording how an image is painted, and cutting that to length
   video/           VP8 in WebM files, written and read
   mixing.rs        colour balance, selective colour, the channel mixer
+  paper.rs         how large an image is on paper, and where files say so
   photo.rs         exposure, vibrance, black and white, photo filters
   resample.rs      scaling layers; placing pixels at another size and angle
   colouring.rs     colouring line art from a few dabs

@@ -49,6 +49,7 @@ mod mixing;
 mod monitor;
 mod noise;
 mod palette;
+mod paper;
 mod photo;
 mod pigment;
 mod pixel;

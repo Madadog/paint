@@ -17,6 +17,7 @@ use crate::kept::Kept;
 use crate::layers::Picks;
 use crate::likeness::Cast;
 use crate::looks::{self, Style};
+use crate::paper;
 use crate::resample::{self, Filter};
 use crate::rulers::Ruler;
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
@@ -177,6 +178,8 @@ pub struct DocState {
     /// Files of the image keep all 16 bits of each channel, where their
     /// type can hold them, instead of 8.
     pub deep: bool,
+    /// How many pixels go to an inch on paper, if that is known.
+    pub ppi: Option<f32>,
     /// The frames of an animation. An image that is none has one.
     pub frames: Vec<Frame>,
     /// The frame whose paint is in the layers.
@@ -523,6 +526,7 @@ impl Document {
                 selection: None,
                 space: ColorSpace::srgb(),
                 deep: false,
+                ppi: None,
                 frames: vec![Frame::default()],
                 frame: 0,
                 tags: Vec::new(),
@@ -2195,6 +2199,17 @@ impl Document {
     }
 
     /// Have files of the image keep 16 bits per channel, or only 8.
+    /// Say how large the image is on paper, which changes no pixel of it.
+    pub fn set_ppi(&mut self, ppi: f32) -> bool {
+        let ppi = Some(ppi.clamp(*paper::RANGE.start(), *paper::RANGE.end()));
+        if ppi == self.state.ppi {
+            return false;
+        }
+        self.checkpoint("Size on paper");
+        self.state.ppi = ppi;
+        true
+    }
+
     pub fn set_deep(&mut self, deep: bool) -> bool {
         if deep == self.state.deep {
             return false;

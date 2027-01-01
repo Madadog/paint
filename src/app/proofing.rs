@@ -292,7 +292,10 @@ pub struct PrintDialog {
 impl App {
     pub(super) fn open_print(&mut self) {
         let Some(d) = self.active_doc() else { return };
-        let what = self.print_choice.clone();
+        let mut what = self.print_choice.clone();
+        if let Some(ppi) = d.state.ppi {
+            what.ppi = ppi.round() as u32;
+        }
         self.dialogs.print = Some(PrintDialog { doc: d.id, picker: DevicePicker::new(&what.device), what });
     }
 

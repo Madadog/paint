@@ -437,6 +437,10 @@ pub fn read(
         resources.take((data.0.len() % 2).min(resources.0.len()))?;
         match what {
             1039 => profile = Some(data.0),
+            1005 => {
+                let ppi = Bytes(data.0).i32().map_or(0.0, |v| v as f32 / 65536.0);
+                doc.state.ppi = (10.0..=*crate::paper::RANGE.end()).contains(&ppi).then_some(ppi);
+            }
             1037 => light = Bytes(data.0).i32().ok(),
             1006 => names = pascal(data),
             1045 => wide_names = units(data),
@@ -1116,6 +1120,10 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
         resources.extend(icc);
         resources.resize(resources.len().next_multiple_of(2), 0);
     }
+    if let Some(ppi) = st.ppi {
+        resources.extend(b"8BIM\x03\xed\0\0\0\0\0\x10");
+        resources.extend(across(ppi).repeat(2));
+    }
     let guides: Vec<(usize, f32)> = st.rulers.iter().filter_map(Ruler::straight).collect();
     if !guides.is_empty() {
         resources.extend(b"8BIM\x04\x08\0\0");
@@ -1202,6 +1210,11 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
     Ok((out, (!lost.is_empty()).then(|| lost.join("; "))))
 }
 
+/// So many pixels to an inch, and to be shown in inches.
+fn across(ppi: f32) -> Vec<u8> {
+    [&((f64::from(ppi) * 65536.0).round() as u32).to_be_bytes()[..], &[0, 1, 0, 1]].concat()
+}
+
 /// A file of one picture without layers, its channels (`sent`, pixel by
 /// pixel) being what `device` is to be sent.
 pub fn write_sent(w: u32, h: u32, sent: &[u16], device: &Device, deep: bool, ppi: u32) -> Result<Vec<u8>, String> {
@@ -1221,8 +1234,7 @@ pub fn write_sent(w: u32, h: u32, sent: &[u16], device: &Device, deep: bool, ppi
     out.extend([0, if deep { 16 } else { 8 }, 0, mode]);
     out.extend(0u32.to_be_bytes());
     let mut resources = Vec::new();
-    // So many pixels to an inch, both ways, and to be shown in inches.
-    let across = [&(ppi << 16).to_be_bytes()[..], &[0, 1, 0, 1]].concat();
+    let across = across(ppi as f32);
     for (number, data) in [(1005u16, [&across[..], &across].concat()), (1039, device.icc().to_vec())] {
         resources.extend(b"8BIM");
         resources.extend(number.to_be_bytes());

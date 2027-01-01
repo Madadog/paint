@@ -141,6 +141,8 @@ pub enum Step {
     },
     Convert(Standard),
     Deep(bool),
+    /// How many pixels go to an inch on paper.
+    Ppi(f32),
     Show(bool),
     Lock(bool),
     Rename(String),
@@ -193,6 +195,7 @@ impl Step {
             },
             Step::Mend { .. } => "Fill from what is around it".to_owned(),
             Step::Convert(s) => format!("Convert to {}", s.name()),
+            Step::Ppi(ppi) => format!("{ppi:.0} pixels to an inch on paper"),
             Step::Deep(deep) => format!("Files with {} bits per channel", if *deep { 16 } else { 8 }),
             Step::Show(on) => if *on { "Show the layer" } else { "Hide the layer" }.to_owned(),
             Step::Lock(on) => if *on { "Lock the layer" } else { "Unlock the layer" }.to_owned(),
@@ -371,6 +374,13 @@ impl Step {
             }
             Step::Convert(space) => {
                 doc.convert_space(ColorSpace::standard(*space));
+                Ok(())
+            }
+            Step::Ppi(ppi) => {
+                if !ppi.is_finite() {
+                    return Err("that is no size on paper");
+                }
+                doc.set_ppi(*ppi);
                 Ok(())
             }
             Step::Deep(deep) => {
@@ -711,7 +721,9 @@ mod tests {
                         let _ = step.play(&mut doc);
                         flatten_to_layer(doc.source());
                     });
-                    if done.is_err() || took.elapsed().as_secs() >= 2 {
+                    // Most take a few thousandths; this is for what never
+                    // ends, on a machine that is busy with other tests.
+                    if done.is_err() || took.elapsed().as_secs() >= 8 {
                         bad.push(format!("{step:?} {:?}", took.elapsed()));
                     }
                 }

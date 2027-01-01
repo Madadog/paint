@@ -17,6 +17,7 @@ use crate::keymap::{self, Action};
 use crate::likeness::{Cast, Likeness};
 use crate::mixing::{Balance, Inks, Mixer};
 use crate::noise::Scan;
+use crate::paper::{self, Measure, Unit};
 use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
@@ -42,8 +43,7 @@ pub enum Background {
 }
 
 pub struct NewImage {
-    width: i32,
-    height: i32,
+    size: Measure,
     background: Background,
     space: Standard,
     /// Its files keep 16 bits per channel.
@@ -52,9 +52,10 @@ pub struct NewImage {
 
 impl NewImage {
     /// In pixel mode an image starts out small, with nothing on it.
-    pub fn new(deep: bool, pixel: bool) -> Self {
+    pub fn new(deep: bool, pixel: bool, unit: Unit, ppi: f32) -> Self {
         let (width, height, background) = if pixel { (64, 64, Background::Transparent) } else { (1920, 1080, Background::White) };
-        Self { width, height, background, space: Standard::Srgb, deep }
+        let size = Measure::new(width, height, unit, ppi);
+        Self { size, background, space: Standard::Srgb, deep }
     }
 }
 
@@ -178,41 +179,46 @@ impl ScreenDialog {
 
 pub struct CanvasSize {
     doc: DocId,
-    width: i32,
-    height: i32,
+    size: Measure,
     old: (i32, i32),
     /// Which part of the old image stays put: 0 = start, 1 = middle, 2 = end.
     anchor: (i32, i32),
 }
 
 impl CanvasSize {
-    pub fn new(doc: DocId, w: i32, h: i32) -> Self {
-        Self { doc, width: w, height: h, old: (w, h), anchor: (1, 1) }
+    pub fn new(doc: &Document, unit: Unit) -> Self {
+        let (w, h) = (doc.width(), doc.height());
+        Self { doc: doc.id, size: Measure::new(w, h, unit, doc.state.ppi.unwrap_or(paper::USUAL)), old: (w, h), anchor: (1, 1) }
     }
 }
 
 /// Scaling the whole image.
 pub struct ScaleImage {
     doc: DocId,
-    width: i32,
-    height: i32,
+    size: Measure,
     old: (i32, i32),
+    /// How many pixels went to an inch, if that was known.
+    was: Option<f32>,
+    /// No pixel changes, only how large they are on paper.
+    kept: bool,
     /// Width and height change together.
     linked: bool,
     filter: Filter,
 }
 
 impl ScaleImage {
-    pub fn new(doc: DocId, w: i32, h: i32, filter: Filter) -> Self {
-        Self { doc, width: w, height: h, old: (w, h), linked: true, filter }
+    pub fn new(doc: &Document, unit: Unit, filter: Filter) -> Self {
+        let (w, h) = (doc.width(), doc.height());
+        let was = doc.state.ppi;
+        let size = Measure::new(w, h, unit, was.unwrap_or(paper::USUAL));
+        Self { doc: doc.id, size, old: (w, h), was, kept: false, linked: true, filter }
     }
 
     /// Both sides at `factor` times the old size, as near as the limits allow.
     fn set_factor(&mut self, factor: f64) {
         let (w, h) = (self.old.0 as f64, self.old.1 as f64);
         let factor = factor.min(MAX_SIDE as f64 / w.max(h)).max(1.0 / w.min(h));
-        self.width = ((w * factor).round() as i32).clamp(1, MAX_SIDE);
-        self.height = ((h * factor).round() as i32).clamp(1, MAX_SIDE);
+        self.size.size = [w * factor, h * factor];
     }
 }
 
@@ -1169,15 +1175,61 @@ fn stops_bar(ui: &mut egui::Ui, gradient: &mut Stops, picked: &mut usize, mix: M
     }
 }
 
-fn size_fields(ui: &mut egui::Ui, width: &mut i32, height: &mut i32) {
-    egui::Grid::new("size-fields").num_columns(2).show(ui, |ui| {
-        ui.label("Width");
-        ui.add(egui::DragValue::new(width).range(1..=MAX_SIDE).suffix(" px").speed(4.0));
+/// Width and height in the unit chosen; which of them was changed.
+fn side_fields(ui: &mut egui::Ui, m: &mut Measure, units: bool) -> [bool; 2] {
+    let one = m.unit.pixels(m.ppi);
+    [0, 1].map(|side| {
+        ui.label(["Width", "Height"][side]);
+        // Just what was typed, or the field would write it anew.
+        let mut v = (m.size[side] / one * 1e6).round() / 1e6;
+        let speed = if m.unit == Unit::Pixels { 4.0 } else { 4.0 / one };
+        let field = egui::DragValue::new(&mut v).range(1.0 / one..=f64::from(MAX_SIDE) / one).suffix(m.unit.short());
+        let changed = ui.add(field.speed(speed).max_decimals(m.unit.decimals())).changed();
+        if changed {
+            m.size[side] = v * one;
+        }
+        if side == 0 && units {
+            unit_box(ui, &mut m.unit);
+        } else if m.unit != Unit::Pixels {
+            let (w, h) = m.whole(MAX_SIDE);
+            ui.weak(format!("{w} × {h} px"));
+        }
         ui.end_row();
-        ui.label("Height");
-        ui.add(egui::DragValue::new(height).range(1..=MAX_SIDE).suffix(" px").speed(4.0));
-        ui.end_row();
+        changed
+    })
+}
+
+fn unit_box(ui: &mut egui::Ui, unit: &mut Unit) {
+    egui::ComboBox::from_id_salt("specks-unit").selected_text(unit.name()).width(100.0).show_ui(ui, |ui| {
+        for u in Unit::ALL {
+            ui.selectable_value(unit, u, u.name());
+        }
     });
+}
+
+/// How many pixels go to an inch. It changes once it is typed, not with
+/// each digit.
+fn ppi_field(ui: &mut egui::Ui, ppi: &mut f32) -> bool {
+    let field = egui::DragValue::new(ppi).range(paper::RANGE).speed(1.0).max_decimals(2).suffix(" ppi");
+    let hint =
+        "How many pixels go to an inch on paper. 300 is usual for what is seen from near, 600 for line art, and 72 will do for a banner.";
+    ui.add(field.update_while_editing(false)).on_hover_text(hint).changed()
+}
+
+/// The rows about paper of a size's table.
+fn paper_rows(ui: &mut egui::Ui, m: &mut Measure) {
+    ui.label("Resolution");
+    let mut ppi = m.ppi;
+    if ppi_field(ui, &mut ppi) {
+        m.set_ppi(ppi);
+    }
+    ui.end_row();
+    if m.unit == Unit::Pixels {
+        let (w, h) = m.whole(MAX_SIDE);
+        ui.label("On paper");
+        ui.weak(paper::told(w, h, m.ppi));
+        ui.end_row();
+    }
 }
 
 /// OK / Cancel row. Returns `Some(true)` for OK, `Some(false)` for Cancel.
@@ -1251,13 +1303,18 @@ impl App {
         let pixel = self.pixel_mode();
         let mut result = None;
         egui::Modal::new(egui::Id::unique("specks-new-image")).show(ctx, |ui| {
-            ui.set_width(300.0);
+            ui.set_width(320.0);
             ui.heading("New Image");
             ui.add_space(6.0);
-            size_fields(ui, &mut d.width, &mut d.height);
+            egui::Grid::new("size-fields").num_columns(3).show(ui, |ui| {
+                side_fields(ui, &mut d.size, !pixel);
+                if !pixel {
+                    paper_rows(ui, &mut d.size);
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 let sizes = if pixel {
-                    [
+                    vec![
                         ("16²", 16, 16),
                         ("32²", 32, 32),
                         ("64²", 64, 64),
@@ -1267,23 +1324,31 @@ impl App {
                         ("320×180", 320, 180),
                     ]
                 } else {
-                    [
+                    vec![
                         ("1280×720", 1280, 720),
                         ("1920×1080", 1920, 1080),
                         ("3840×2160", 3840, 2160),
                         ("1024²", 1024, 1024),
                         ("2048²", 2048, 2048),
                         ("4096²", 4096, 4096),
-                        ("A4 300 dpi", 2480, 3508),
                     ]
                 };
                 for (label, w, h) in sizes {
                     if ui.small_button(label).clicked() {
-                        (d.width, d.height) = (w, h);
+                        d.size = Measure::new(w, h, Unit::Pixels, d.size.ppi);
                     }
                 }
                 if ui.small_button("Swap").on_hover_text("Swap width and height").clicked() {
-                    std::mem::swap(&mut d.width, &mut d.height);
+                    d.size.size.swap(0, 1);
+                }
+                if !pixel {
+                    egui::ComboBox::from_id_salt("specks-new-sheet").selected_text("Paper").show_ui(ui, |ui| {
+                        for (name, w, h) in paper::SHEETS {
+                            if ui.selectable_label(false, name).on_hover_text(format!("{w} × {h} mm")).clicked() {
+                                d.size.set_sheet(w, h);
+                            }
+                        }
+                    });
                 }
             });
             ui.add_space(6.0);
@@ -1327,7 +1392,11 @@ impl App {
                 };
                 // The next new image starts out the same way.
                 self.ui.deep_new = d.deep;
-                self.new_document_in(d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE), background, ColorSpace::standard(d.space));
+                if !pixel {
+                    (self.ui.unit, self.ui.ppi_new) = (d.size.unit, d.size.ppi);
+                }
+                let (w, h) = d.size.whole(MAX_SIDE);
+                self.new_document_in(w, h, background, ColorSpace::standard(d.space));
             }
             Some(false) => {}
             None => self.dialogs.new_image = Some(d),
@@ -1336,13 +1405,17 @@ impl App {
 
     fn canvas_size_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.canvas_size.take() else { return };
+        let pixel = self.pixel_mode();
         let mut result = None;
         egui::Modal::new(egui::Id::unique("specks-canvas-size")).show(ctx, |ui| {
             ui.set_width(280.0);
             ui.heading("Canvas Size");
             ui.label(RichText::new(format!("Currently {} × {} px. The image is not scaled.", d.old.0, d.old.1)).weak());
             ui.add_space(6.0);
-            size_fields(ui, &mut d.width, &mut d.height);
+            egui::Grid::new("canvas-fields").num_columns(3).show(ui, |ui| side_fields(ui, &mut d.size, !pixel));
+            if d.size.unit != Unit::Pixels {
+                ui.weak(format!("At {:.0} pixels to an inch", d.size.ppi));
+            }
             ui.add_space(6.0);
             ui.label("Keep the image at");
             egui::Grid::new("anchor").spacing(vec2(2.0, 2.0)).show(ui, |ui| {
@@ -1361,7 +1434,10 @@ impl App {
         });
         match result {
             Some(true) => {
-                let (w, h) = (d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE));
+                let (w, h) = d.size.whole(MAX_SIDE);
+                if !pixel {
+                    self.ui.unit = d.size.unit;
+                }
                 // Split the change in size according to the anchor.
                 let dx = (w - d.old.0) * d.anchor.0 / 2;
                 let dy = (h - d.old.1) * d.anchor.1 / 2;
@@ -1385,6 +1461,7 @@ impl App {
 
     fn scale_image_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.scale_image.take() else { return };
+        let pixel = self.pixel_mode();
         let mut result = None;
         let mut filter = d.filter;
         egui::Modal::new(egui::Id::unique("specks-scale-image")).show(ctx, |ui| {
@@ -1395,36 +1472,56 @@ impl App {
                     .weak(),
             );
             ui.add_space(6.0);
-            let (ow, oh) = (d.old.0 as f64, d.old.1 as f64);
-            egui::Grid::new("scale-fields").num_columns(2).show(ui, |ui| {
-                ui.label("Width");
-                let w = ui.add(egui::DragValue::new(&mut d.width).range(1..=MAX_SIDE).suffix(" px").speed(4.0));
-                ui.end_row();
-                ui.label("Height");
-                let h = ui.add(egui::DragValue::new(&mut d.height).range(1..=MAX_SIDE).suffix(" px").speed(4.0));
-                ui.end_row();
-                if d.linked && w.changed() {
-                    d.height = ((d.width as f64 * oh / ow).round() as i32).clamp(1, MAX_SIDE);
-                } else if d.linked && h.changed() {
-                    d.width = ((d.height as f64 * ow / oh).round() as i32).clamp(1, MAX_SIDE);
+            let old = [f64::from(d.old.0), f64::from(d.old.1)];
+            egui::Grid::new("scale-fields").num_columns(3).show(ui, |ui| {
+                let changed = side_fields(ui, &mut d.size, !pixel);
+                if let Some(side) = changed.iter().position(|c| *c) {
+                    if d.kept {
+                        // The same pixels over so much paper.
+                        let ppi = f64::from(d.size.ppi) * old[side] / d.size.size[side];
+                        d.size.ppi = (ppi as f32).clamp(*paper::RANGE.start(), *paper::RANGE.end());
+                    } else if d.linked {
+                        d.set_factor(d.size.size[side] / old[side]);
+                    }
+                }
+                if !pixel {
+                    paper_rows(ui, &mut d.size);
                 }
                 ui.label("Scale");
-                let mut percent = d.width as f64 / ow * 100.0;
+                let mut percent = d.size.size[0] / old[0] * 100.0;
                 let field = egui::DragValue::new(&mut percent).range(0.1..=10000.0).suffix(" %").speed(0.5).max_decimals(1);
-                if ui.add(field).on_hover_text("Both sides, as a share of the present size").changed() {
+                let hint = "Both sides, as a share of the present size";
+                if ui.add_enabled(!d.kept, field).on_hover_text(hint).changed() {
                     d.set_factor(percent / 100.0);
                 }
                 ui.end_row();
             });
-            if ui.checkbox(&mut d.linked, "Keep the proportions").changed() && d.linked {
-                d.height = ((d.width as f64 * oh / ow).round() as i32).clamp(1, MAX_SIDE);
+            let hint = "No pixel changes, only how large they are on paper";
+            if !pixel
+                && ui.checkbox(&mut d.kept, "Keep the pixels as they are").on_hover_text(hint).changed()
+                && d.kept
+                && d.size.unit == Unit::Pixels
+            {
+                d.size.unit = Unit::Millimetres;
             }
-            ui.horizontal_wrapped(|ui| {
-                for (label, factor) in [("25%", 0.25), ("50%", 0.5), ("100%", 1.0), ("200%", 2.0), ("400%", 4.0)] {
-                    if ui.small_button(label).clicked() {
-                        d.set_factor(factor);
-                    }
+            if d.kept {
+                d.size.size = old;
+                // There is nothing to say about pixels that stay.
+                if d.size.unit == Unit::Pixels {
+                    d.kept = false;
                 }
+            }
+            ui.add_enabled_ui(!d.kept, |ui| {
+                if ui.checkbox(&mut d.linked, "Keep the proportions").changed() && d.linked {
+                    d.set_factor(d.size.size[0] / old[0]);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (label, factor) in [("25%", 0.25), ("50%", 0.5), ("100%", 1.0), ("200%", 2.0), ("400%", 4.0)] {
+                        if ui.small_button(label).clicked() {
+                            d.set_factor(factor);
+                        }
+                    }
+                });
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1445,11 +1542,27 @@ impl App {
         }
         match result {
             Some(true) => {
-                let (w, h) = (d.width.clamp(1, MAX_SIDE), d.height.clamp(1, MAX_SIDE));
-                if let Some(di) = self.doc_index(d.doc)
-                    && let was = (self.docs[di].doc.width(), self.docs[di].doc.height())
-                    && self.docs[di].doc.scale_image(w, h, filter)
-                {
+                let (w, h) = d.size.whole(MAX_SIDE);
+                let on_paper = d.size.unit != self.ui.unit || d.size.unit != Unit::Pixels;
+                if !self.pixel_mode() {
+                    self.ui.unit = d.size.unit;
+                }
+                let Some(di) = self.doc_index(d.doc) else { return };
+                let doc = &mut self.docs[di].doc;
+                let was = (doc.width(), doc.height());
+                let scaled = doc.scale_image(w, h, filter);
+                // It is not made known by looking at it.
+                let ppi = (d.was != Some(d.size.ppi) && (d.was.is_some() || on_paper || d.size.ppi != paper::USUAL)).then_some(d.size.ppi);
+                if let Some(ppi) = ppi {
+                    if scaled {
+                        // One step for both.
+                        doc.state.ppi = Some(ppi);
+                    } else {
+                        doc.set_ppi(ppi);
+                        self.notify(format!("On paper it is {} now", paper::told(w, h, ppi)));
+                    }
+                }
+                if scaled {
                     let id = d.doc;
                     // In proportion, for images of other sizes; what was
                     // meant can be set there.
@@ -1462,6 +1575,9 @@ impl App {
                         v.auto_fit = true;
                     }
                     self.notify(format!("Scaled to {w} × {h} px"));
+                }
+                if let Some(ppi) = ppi {
+                    self.record(d.doc, Step::Ppi(ppi));
                 }
             }
             Some(false) => {}

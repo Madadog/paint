@@ -780,6 +780,7 @@ fn settings(ui: &mut egui::Ui, step: &mut Step, aids: Aids) {
             ui.checkbox(layer, "In the layer alone");
             how_selected(ui, op);
         }
+        Step::Ppi(ppi) => drop(ui.add(DragValue::new(ppi).range(crate::paper::RANGE).suffix(" to an inch"))),
         Step::Plain(_) | Step::Style(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => {}
     }
 }

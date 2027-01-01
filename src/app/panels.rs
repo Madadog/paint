@@ -967,7 +967,13 @@ impl App {
                     let v = &self.views[vi];
                     if let Some(di) = self.doc_index(v.doc) {
                         let d = &self.docs[di].doc;
-                        ui.label(format!("{} × {} px", d.width(), d.height()));
+                        let size = ui.label(format!("{} × {} px", d.width(), d.height()));
+                        if let Some(ppi) = d.state.ppi {
+                            size.on_hover_text(format!(
+                                "{} on paper, at {ppi:.0} pixels to an inch",
+                                crate::paper::told(d.width(), d.height(), ppi)
+                            ));
+                        }
                         ui.separator();
                         ui.label(format!("{:.0}%", v.zoom * ppp * 100.0));
                         ui.separator();

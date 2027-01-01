@@ -311,6 +311,7 @@ fn load_flat(path: &Path, id: DocId) -> Result<(Document, Option<String>), Strin
     doc.state.space = tagged.space;
     // A file that came with 16 bits per channel goes back out with them.
     doc.state.deep = deep;
+    doc.state.ppi = std::fs::File::open(path).ok().and_then(|f| crate::paper::read(std::io::BufReader::new(f)));
     doc.push_layer("Layer 1", pixels);
     doc.file_palette = indexed::palette_of_png(path);
     let frames = moving_pictures(path);
@@ -624,6 +625,9 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
     }
 
     let mut doc = Document::empty(id, file_stem(path), w, h);
+    // Programs that do not know how large it is on paper write 72.
+    let said = own_attribute(root, "ppi").or(root.attribute("xres").filter(|v| *v != "72"));
+    doc.state.ppi = said.and_then(|v| v.parse().ok()).filter(|v| (10.0..=*crate::paper::RANGE.end()).contains(v));
     let mut active = None;
     let mut note = None;
     let mut space_known = false;
@@ -897,7 +901,13 @@ fn colours_for(space: &ColorSpace, format: ImageFormat) -> Colours {
 /// The file is put together beside the one it replaces, so a save that fails
 /// cannot destroy the previous version.
 pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
-    crate::files::replace(path, |part| write_image(doc, path, part))
+    crate::files::replace(path, |part| {
+        let note = write_image(doc, path, part)?;
+        if let Some(ppi) = doc.state.ppi.filter(|_| !keeps_layers(path)) {
+            crate::paper::stamp_file(part, ppi).map_err(|e| e.to_string())?;
+        }
+        Ok(note)
+    })
 }
 
 /// Write the document to `file`, in the format that `path` asks for.
@@ -1126,7 +1136,11 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
     let mut stack = String::new();
     stack.push_str("<?xml version='1.0' encoding='UTF-8'?>\n");
     let link = if has_extras { " specks-extras=\"data/specks.json\"" } else { "" };
-    stack.push_str(&format!("<image version=\"0.0.3\" w=\"{}\" h=\"{}\" xres=\"72\" yres=\"72\"{link}>\n  <stack>\n", st.width, st.height));
+    let (across, own) = st.ppi.map_or((72, String::new()), |v| (v.round() as u32, format!(" specks-ppi=\"{v}\"")));
+    stack.push_str(&format!(
+        "<image version=\"0.0.3\" w=\"{}\" h=\"{}\" xres=\"{across}\" yres=\"{across}\"{own}{link}>\n  <stack>\n",
+        st.width, st.height
+    ));
     // How many groups are open as the rows go by, top first.
     let mut open = 0;
     let close = |stack: &mut String, open: &mut u8, to: u8| {
@@ -1925,5 +1939,22 @@ mod tests {
         assert!(load(&path, 1).is_err());
         assert!(save(&sample(), &scratch("x.unknown")).is_err());
         assert!(is_supported(Path::new("a.ORA")) && is_supported(Path::new("b.JpEg")) && !is_supported(Path::new("c.txt")));
+    }
+
+    #[test]
+    fn files_keep_how_large_an_image_is_on_paper() {
+        for name in ["paper.ora", "paper.png", "paper.jpg", "paper.tif", "paper.bmp", "paper.psd"] {
+            let path = scratch(name);
+            let mut doc = Document::new(1, "a", 40, 30, Some(Rgba::WHITE));
+            save(&doc, &path).unwrap();
+            let unsaid = if name.ends_with("psd") { doc.state.ppi } else { None };
+            assert_eq!(load(&path, 1).unwrap().state.ppi, unsaid, "{name}");
+            for ppi in [350.0, 72.0] {
+                doc.set_ppi(ppi);
+                save(&doc, &path).unwrap();
+                let back = load(&path, 1).unwrap();
+                assert_eq!((back.state.ppi, back.width()), (Some(ppi), 40), "{name}");
+            }
+        }
     }
 }
