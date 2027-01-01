@@ -287,6 +287,7 @@ const STEPS: usize = 1024;
 
 /// The colours along a gradient, ready to look up: premultiplied, in the
 /// colour space of the image they are for.
+#[derive(Debug)]
 pub struct Ramp {
     colours: Vec<Pf>,
 }

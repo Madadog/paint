@@ -26,7 +26,7 @@ use crate::colorspace::ColorSpace;
 use crate::document::{Clip, DocId, Document, Target};
 use crate::filename;
 use crate::filters::{Effect, EffectKind};
-use crate::gradient::Stops;
+use crate::gradient::{Fade, Stops};
 use crate::io;
 use crate::keymap::{Action, Keymap, Shortcut};
 use crate::palette::Palette;
@@ -34,6 +34,7 @@ use crate::projection::{Projection, Quad};
 use crate::settings::{self, Settings};
 use crate::tablet::{BackendChoice, PenSample, Tablet};
 use crate::tiles::IRect;
+use crate::tones::GradientMap;
 use crate::tools::ToolState;
 use crate::view::{View, ViewId};
 use canvas::{Drag, Preview};
@@ -1659,7 +1660,8 @@ impl App {
                 self.notify("A layer for shapes. The Vector tab's tools draw on it.");
             }
             Cmd::LayerAdjust(kind) => {
-                self.edit_doc(|d| d.add_adjustment(kind.start()));
+                let effect = self.first_of(kind);
+                self.edit_doc(|d| d.add_adjustment(effect));
                 self.notify(if kind.has_options() {
                     "An adjustment of everything below it: set it in the Layers panel. Give it a mask to say where it works."
                 } else {
@@ -1779,7 +1781,7 @@ impl App {
                 None => {}
             },
             Cmd::EffectDialog(kind) => self.open_effect(kind),
-            Cmd::RepeatEffect => match self.last_effect {
+            Cmd::RepeatEffect => match self.last_effect.clone() {
                 Some(effect) => self.run_effect(effect),
                 None => self.notify("No filter has been used yet"),
             },
@@ -1890,6 +1892,19 @@ impl App {
         }
     }
 
+    /// An effect as it is before anything about it is set. A gradient map
+    /// begins with the saved gradient in use, or one that flatters.
+    fn first_of(&self, kind: EffectKind) -> Effect {
+        if kind != EffectKind::GradientMap {
+            return kind.start();
+        }
+        let in_use = self.ui.gradients.get(self.ui.gradient).filter(|_| self.tools.gradient.fade == Fade::Saved);
+        match in_use.cloned().or_else(|| Stops::builtin().into_iter().find(|g| g.name == "Sunset")) {
+            Some(gradient) => Effect::GradientMap(GradientMap::new(gradient, self.tools.gradient.mix)),
+            None => kind.start(),
+        }
+    }
+
     /// Show the settings of an effect, with the image changing as they
     /// are moved; one without settings is simply done.
     fn open_effect(&mut self, kind: EffectKind) {
@@ -1897,7 +1912,7 @@ impl App {
             self.run_effect(kind.start());
             return;
         }
-        let effect = self.effects.get(&kind).copied().unwrap_or_else(|| kind.start());
+        let effect = self.effects.get(&kind).cloned().unwrap_or_else(|| self.first_of(kind));
         if !self.can_edit() {
             return;
         }

@@ -24,8 +24,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Gradients** — linear, radial, conical or mirrored, of any number of
   colours you can edit and keep, or just into the background colour or into
   nothing, mixed perceptually, and shown as you drag.
-- **Filters and adjustments** — brightness, hue, levels, blur, sharpen and
-  more, shown on the image while you move the sliders.
+- **Filters and adjustments** — brightness, hue, levels, curves, gradient
+  maps, blur, sharpen and more, shown on the image while you move the sliders.
 - **Transform and scale** — a frame with handles moves, scales, turns and
   flips the selection or a whole layer, or pulls it into perspective by
   its corners, shown live; **Image ▸ Scale Image**
@@ -57,7 +57,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be sent them as they are.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
-- Layers with 18 blend modes, opacity and alpha lock, in **groups** that fade,
+- Layers with 26 blend modes, opacity and alpha lock, in **groups** that fade,
   blend and hide as one, with **masks** that hide part of a layer or group
   without rubbing it out; unlimited-feeling undo (100 steps, copy-on-write so
   it stays cheap); 16-bit-per-channel pixels, kept in PNG, TIFF and
@@ -86,7 +86,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 349 tests
+cargo test                       # 356 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -269,8 +269,8 @@ a small arrow marks their rows.
 
 **Adjustment layers.** **Adjust** under the list, or **Layer ▸ New Adjustment
 Layer**, adds a row that has no paint but changes the colours of all that is
-below it: brightness, hue, levels and the other colour adjustments of the
-Filter menu. Pick the row and its sliders show under the list, to be set
+below it: brightness, hue, levels, curves and the other colour adjustments of
+the Filter menu. Pick the row and its settings show under the list, to be set
 differently at any time. It has an opacity and a mask like any other (with
 something selected, a new one works only there), it can be clipped to change
 just one layer, and inside a group with **Isolate** on it changes only that
@@ -396,6 +396,14 @@ does the last one again with the same settings.
   **Levels** (Ctrl+`L`), which shows how the layer's tones are spread and
   lets you set the black point, white point and midtones, and how dark and
   light the result may get.
+- **Curves** (Ctrl+`M`) — a line from dark to light to pull about: up where the
+  image should be lighter, down where darker. Click the line for a point, drag
+  it, double-click it to take it out. **All** works on red, green and blue
+  alike, after what each of them has of its own.
+- **Gradient map** — gives each colour the one a gradient has at its
+  brightness: the gradient's start for the darks, its end for the lights. Pick
+  a saved gradient or make one there, as in the gradient editor. Where the
+  gradient is see-through, the colour stays as it was.
 - **Invert colours** (Ctrl+Shift+`I`), **Desaturate**, **Posterise** and
   **Threshold**.
 - **Gaussian blur**, **Sharpen** (an unsharp mask: amount, radius and a
@@ -997,7 +1005,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Text and shapes come as paint; adjustments and effects are left out. Not CMYK, Lab or 32 bits | The same. Adjustments are left out, so what was under one looks as it does without |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold; nearly, and it says so, for exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects, colour balance, selective colour, photo filters and channel mixers are left out. Not CMYK, Lab or 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
 | **SVG** | Paths, boxes, ovals, lines, text, pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on. Gradients become one colour each, and outlines get round corners and ends; filters, patterns, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
 
@@ -1036,6 +1044,7 @@ src/
   text.rs          the system's fonts, setting lines of text, their outlines, painting them
   vector.rs        shapes that stay shapes: paths, text, matrices, outlines, the rasteriser
   filters.rs       filters and colour adjustments
+  tones.rs         curves and gradient maps
   resample.rs      scaling layers; placing pixels at another size and angle
   tools.rs         tools, shape construction, selection areas
   palette.rs       palettes and the files they come in
@@ -1044,6 +1053,7 @@ src/
   io.rs            flat image formats and OpenRaster, with their colour profiles
   adobe.rs         what Photoshop's kinds of files have in common
   psd.rs           Photoshop's files
+  psd_adjust.rs    its adjustment layers
   svg.rs           SVG drawings
   aseprite.rs      reading Aseprite's files
   base64.rs        bytes as letters, for pictures inside text files
@@ -1080,8 +1090,8 @@ the format.
   or right-to-left lines. No box that wraps its lines.
 - More for shapes: picking several at once, joining and cutting paths, and
   gradients and brushes on fills and outlines.
-- Curves and gradient maps among the adjustments; moving a layer and its mask
-  together.
+- Moving a layer and its mask together. Colour balance, selective colour and
+  a mixer of channels among the adjustments.
 - Finding out the screen's colour profile by itself, or telling the system
   what a window's colours are: the screen's space is set by hand (see Colour
   spaces). No HDR, no soft-proofing, and no CMYK images.

@@ -340,7 +340,8 @@ pub fn read_preset(bytes: &[u8], fallback: &str, stock: &mut Stock) -> Result<(B
     Ok((brush, notes))
 }
 
-fn blend_of(name: &str) -> crate::blend::BlendMode {
+/// What Krita calls a blend mode.
+pub fn blend_of(name: &str) -> crate::blend::BlendMode {
     use crate::blend::BlendMode as B;
     match name {
         "multiply" => B::Multiply,
@@ -356,6 +357,14 @@ fn blend_of(name: &str) -> crate::blend::BlendMode {
         "exclusion" => B::Exclusion,
         "add" | "linear_dodge" => B::Add,
         "subtract" => B::Subtract,
+        "divide" => B::Divide,
+        "linear_burn" => B::LinearBurn,
+        "linear light" | "linear_light" => B::LinearLight,
+        "vivid_light" => B::VividLight,
+        "pin_light" => B::PinLight,
+        "hard mix" | "hard_mix" | "hard_mix_photoshop" => B::HardMix,
+        "darker color" => B::DarkerColor,
+        "lighter color" => B::LighterColor,
         "hue" => B::Hue,
         "saturation" => B::Saturation,
         "color" => B::Color,

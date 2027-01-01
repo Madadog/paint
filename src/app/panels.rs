@@ -52,8 +52,11 @@ pub(super) fn size_slider(ui: &mut egui::Ui, value: &mut f32) -> egui::Response 
 
 pub(super) fn blend_combo(ui: &mut egui::Ui, salt: &str, mode: &mut BlendMode) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt(salt).selected_text(mode.name()).width(108.0).height(420.0).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(salt).selected_text(mode.name()).width(108.0).height(760.0).show_ui(ui, |ui| {
         for m in BlendMode::ALL {
+            if m.begins_a_kind() {
+                ui.separator();
+            }
             changed |= ui.selectable_value(mode, m, m.name()).changed();
         }
     });
@@ -498,7 +501,7 @@ impl App {
                 ui.menu_button("Animation", |ui| self.animation_menu(ui, &|a| key(a).to_owned()));
                 ui.menu_button("Pixel", |ui| self.pixel_menu(ui, &|a| key(a).to_owned()));
                 ui.menu_button("Filter", |ui| {
-                    let repeat = self.last_effect.map_or("Repeat Last".to_owned(), |e| format!("Repeat {}", e.name()));
+                    let repeat = self.last_effect.as_ref().map_or("Repeat Last".to_owned(), |e| format!("Repeat {}", e.name()));
                     if item(ui, has_doc && self.last_effect.is_some(), &repeat, key(Action::RepeatEffect)) {
                         cmds.push(Cmd::RepeatEffect);
                     }
@@ -1194,10 +1197,20 @@ impl App {
         egui::Panel::right("specks-right").resizable(false).exact_size(292.0).show(ui, |ui| {
             // Layers take the lower part; brushes get the rest.
             let wanted = self.ui.layers_height;
-            let layers = egui::Panel::bottom("specks-layers").resizable(true).default_size(wanted).min_size(150.0).show(ui, |ui| {
+            // An adjustment with much to set needs the room, and gives it
+            // back: each of these remembers a height of its own.
+            let kind = self.active_doc().and_then(|d| d.active_layer().adjust.as_ref()).map(|e| e.kind());
+            let (name, least) = match kind {
+                Some(EffectKind::Curves) => ("specks-layers-tall", 430.0),
+                Some(EffectKind::Levels | EffectKind::GradientMap) => ("specks-layers-adjust", 310.0),
+                _ => ("specks-layers", 150.0),
+            };
+            let layers = egui::Panel::bottom(name).resizable(true).default_size(wanted.max(least)).min_size(least).show(ui, |ui| {
                 self.layers_panel(ui);
             });
-            self.ui.layers_height = layers.response.rect.height();
+            if name == "specks-layers" {
+                self.ui.layers_height = layers.response.rect.height();
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.ui.right_tab, RightTab::Brushes, "Brushes");
@@ -1300,14 +1313,14 @@ impl App {
             ui.spacing_mut().slider_width = 120.0;
             let layer = doc.active_layer();
             let (mut blend, mut opacity, mut lock, group) = (layer.blend, layer.opacity, layer.alpha_lock, layer.group);
-            let adjust = layer.adjust;
+            let adjust = layer.adjust.is_some();
             ui.horizontal(|ui| {
                 if blend_combo(ui, "layer-blend", &mut blend) {
                     doc.checkpoint("Layer blend mode");
                     doc.for_picked(|l| l.blend = blend);
                 }
                 match group {
-                    None if adjust.is_some() => {}
+                    None if adjust => {}
                     None => {
                         if ui.checkbox(&mut lock, "Lock alpha").on_hover_text("Paint only where the layer already has paint").clicked() {
                             doc.checkpoint("Lock alpha");
@@ -1364,7 +1377,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label("Paint on");
                     // A group has no paint: its mask is all there is to paint on.
-                    if !row.group && adjust.is_none() && ui.selectable_label(!row.editing_mask, "Layer").clicked() {
+                    if !row.group && !adjust && ui.selectable_label(!row.editing_mask, "Layer").clicked() {
                         cmds.push(Cmd::MaskEdit(false));
                     }
                     if ui
@@ -1382,13 +1395,14 @@ impl App {
         });
         ui.separator();
 
+        let aids = super::dialogs::Aids { gradients: &self.ui.gradients, ..Default::default() };
         // Below the list, which so stays where it is as rows are picked.
-        if let Some(mut effect) = doc.active_layer().adjust.filter(|e| e.kind().has_options() && !row.several) {
+        if let Some(mut effect) = doc.active_layer().adjust.clone().filter(|e| e.kind().has_options() && !row.several) {
             egui::Panel::bottom("specks-adjust").show_separator_line(true).resizable(false).show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.spacing_mut().slider_width = 110.0;
-                    super::dialogs::effect_controls(ui, &mut effect, None);
+                    super::dialogs::effect_controls(ui, &mut effect, aids);
                 });
                 ui.add_space(2.0);
             });

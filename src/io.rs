@@ -15,7 +15,7 @@ use crate::color::{Px, Rgba};
 use crate::colorspace::{self, ColorSpace, Converter};
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
-use crate::filters::Effect;
+use crate::filters::{Effect, EffectKind};
 use crate::indexed::{self, Indexed};
 use crate::palette::Palette;
 use crate::terrain::Terrain;
@@ -510,7 +510,10 @@ fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLay
             still: own("still") == Some("true"),
             adjust: own("adjust").filter(|_| !stack).and_then(|text| {
                 let effect = serde_json::from_str::<Effect>(text);
-                effect.map_err(|e| log::warn!("an adjustment cannot be read ({e})")).ok().filter(|e| e.recolour().is_some())
+                effect
+                    .map_err(|e| log::warn!("an adjustment cannot be read ({e})"))
+                    .ok()
+                    .filter(|e| EffectKind::ADJUSTMENTS.contains(&e.kind()))
             }),
             clip: own("clip") == Some("true"),
         });
@@ -621,7 +624,7 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         layer.still = l.still;
         layer.clip = l.clip;
         if l.adjust.is_some() {
-            (layer.adjust, layer.vector) = (l.adjust, None);
+            (layer.adjust, layer.vector) = (l.adjust.clone(), None);
             layer.pixels.clear();
         }
         if l.selected {
@@ -1118,14 +1121,14 @@ mod tests {
         let mut doc = Document::new(1, "t", 40, 30, Some(Rgba::WHITE));
         doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 20, 30), Rgba::rgb(0.2, 0.4, 0.6).to_px());
         let effect = Effect::HueSaturation { hue: 40.0, saturation: -0.5, lightness: 0.125 };
-        doc.add_adjustment(effect);
+        doc.add_adjustment(effect.clone());
         doc.toggle_clip();
         doc.add_adjustment(Effect::Invert);
         doc.add_mask();
         let path = std::env::temp_dir().join(format!("specks-adjust-{}.ora", std::process::id()));
         save(&doc, &path).unwrap();
         let back = load(&path, 2).unwrap();
-        let rows: Vec<_> = back.state.layers.iter().map(|l| (l.adjust, l.clip, l.mask.is_some())).collect();
+        let rows: Vec<_> = back.state.layers.iter().map(|l| (l.adjust.clone(), l.clip, l.mask.is_some())).collect();
         assert_eq!(rows, [(None, false, false), (None, false, false), (Some(effect), true, false), (Some(Effect::Invert), false, true)]);
         for x in [5, 30] {
             assert_eq!(flatten_to_layer(back.source()).get(x, 5), flatten_to_layer(doc.source()).get(x, 5));

@@ -6,11 +6,12 @@ use super::tiles::TileSizeDialog;
 use super::timeline::{ExportDialog, SheetDialog, TagDialog};
 use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
+use crate::curve::Curve;
 use crate::document::{DocId, Document, Target};
 use crate::export::FrameExport;
 use crate::filename;
 use crate::filters::{self, Effect};
-use crate::gradient::{Fade, MAX_STOPS, Stop, Stops};
+use crate::gradient::{Fade, MAX_STOPS, Mix, Stop, Stops};
 use crate::keymap::{self, Action};
 use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
@@ -18,7 +19,8 @@ use crate::selection::Reshape;
 use crate::settings::ScreenSettings;
 use crate::tablet::PenButtonAction;
 use crate::tiles::TileLayer;
-use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, pos2, vec2};
+use crate::tones::{Curves, GradientMap};
+use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, Vec2, pos2, vec2};
 use std::path::PathBuf;
 
 const MAX_SIDE: i32 = 16384;
@@ -246,8 +248,8 @@ pub struct EffectDialog {
     preview: bool,
     /// How long working it out took last time, in seconds.
     cost: f64,
-    /// How much of the picture is at each brightness, for Levels.
-    histogram: Option<Vec<f32>>,
+    /// How much of the picture is at each brightness, for levels and curves.
+    histograms: Option<[Vec<f32>; 4]>,
 }
 
 impl EffectDialog {
@@ -256,7 +258,7 @@ impl EffectDialog {
         let target = doc.active_target();
         let original = doc.picture(target)?.clone();
         let source = doc.effect_source(target)?;
-        let histogram = matches!(effect, Effect::Levels { .. }).then(|| filters::histogram(&source));
+        let histograms = matches!(effect, Effect::Levels { .. } | Effect::Curves(_)).then(|| filters::histograms(&source));
         Some(Self {
             doc: doc.id,
             target,
@@ -267,7 +269,7 @@ impl EffectDialog {
             shown: None,
             preview: true,
             cost: 0.0,
-            histogram,
+            histograms,
         })
     }
 }
@@ -292,8 +294,127 @@ fn level(ui: &mut egui::Ui, value: &mut f32, label: &str) {
     );
 }
 
+/// What there is to help with setting an effect.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Aids<'a> {
+    /// Of the picture it is for: see [`filters::histograms`].
+    pub histograms: Option<&'a [Vec<f32>; 4]>,
+    /// The saved gradients, to pick one from.
+    pub gradients: &'a [Stops],
+}
+
+fn bars(painter: &egui::Painter, rect: egui::Rect, bins: &[f32], colour: Color32) {
+    let wide = rect.width() / bins.len().max(1) as f32;
+    for (i, bin) in bins.iter().enumerate() {
+        // The square root keeps the small bins visible beside a big one.
+        let x = rect.left() + (i as f32 + 0.5) * wide;
+        let top = rect.bottom() - bin.sqrt() * rect.height();
+        painter.line_segment([pos2(x, rect.bottom()), pos2(x, top)], egui::Stroke::new(wide.max(1.0), colour));
+    }
+}
+
+/// The four curves, one at a time.
+fn curves_controls(ui: &mut egui::Ui, curves: &mut Curves, aids: Aids) {
+    const COLOURS: [Color32; 4] =
+        [Color32::from_gray(225), Color32::from_rgb(255, 110, 100), Color32::from_rgb(110, 215, 110), Color32::from_rgb(120, 160, 255)];
+    let id = ui.scope_id().with("curves-channel");
+    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    ui.horizontal(|ui| {
+        for (i, name) in Curves::NAMES.into_iter().enumerate() {
+            let changed = !curves.channel(i).is_plain();
+            let text = RichText::new(name).color(if at == i { Color32::WHITE } else { COLOURS[i] });
+            let hover = if i == 0 { "All three channels, after what their own curves do" } else { "This channel by itself" };
+            if ui.selectable_label(at == i, if changed { text.strong().underline() } else { text }).on_hover_text(hover).clicked() {
+                at = i;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, at));
+    // In the Layers panel it has to leave room for the layers.
+    let size = if aids.histograms.is_some() { Vec2::splat(256.0) } else { vec2(ui.available_width(), 170.0) };
+    let mut curve = curves.channel(at).clone();
+    super::curves::curve_edit(ui, ["all", "red", "green", "blue"][at], &mut curve, size, COLOURS[at], |painter, rect| {
+        if let Some(bins) = aids.histograms {
+            bars(painter, rect, &bins[at], COLOURS[at].gamma_multiply(0.22));
+        }
+        // Where the other channels' curves go.
+        for i in (0..4).filter(|i| *i != at && !curves.channel(*i).is_plain()) {
+            let line = curves.channel(i).table(64).into_iter().enumerate();
+            let place = |(x, y): (usize, f32)| pos2(rect.left() + x as f32 / 63.0 * rect.width(), rect.bottom() - y * rect.height());
+            painter.add(egui::Shape::line(line.map(place).collect(), egui::Stroke::new(1.0, COLOURS[i].gamma_multiply(0.45))));
+        }
+    });
+    if curve != *curves.channel(at) {
+        curves.set_channel(at, curve);
+    }
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!curves.channel(at).is_plain(), egui::Button::new("Straighten")).clicked() {
+            curves.set_channel(at, Curve::default());
+        }
+        ui.label(RichText::new("Click for a point, double-click it away.").weak().small());
+    });
+}
+
+/// The gradient whose colours go to the dark and the light.
+fn map_controls(ui: &mut egui::Ui, map: &mut GradientMap, aids: Aids) {
+    let id = ui.scope_id().with("map-stop");
+    let mut picked = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    let (mut gradient, mut mix) = (map.gradient().clone(), map.mix());
+    let wide = ui.available_width().min(256.0) - 14.0;
+    stops_bar(ui, &mut gradient, &mut picked, mix, wide);
+    picked = picked.min(gradient.stops.len().saturating_sub(1));
+    ui.horizontal(|ui| {
+        let count = gradient.stops.len();
+        if let Some(stop) = gradient.stops.get_mut(picked) {
+            stop_colour(ui, stop);
+            let mut percent = stop.at * 100.0;
+            let place = egui::DragValue::new(&mut percent).range(0.0..=100.0).suffix(" %").max_decimals(1).speed(0.2);
+            if ui.add(place).on_hover_text("The brightness that gets this colour").changed() {
+                stop.at = percent / 100.0;
+            }
+        }
+        if ui.add_enabled(count > 2, egui::Button::new("Remove")).on_hover_text("Take this colour out").clicked() {
+            gradient.stops.remove(picked);
+            picked = picked.saturating_sub(1);
+        }
+        if ui.button("Turn round").on_hover_text("Swap what goes to the dark and to the light").clicked() {
+            gradient.stops.iter_mut().for_each(|s| s.at = 1.0 - s.at);
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, picked));
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("map-gradients").selected_text("Saved gradients").width(130.0).show_ui(ui, |ui| {
+            for saved in aids.gradients {
+                ui.horizontal(|ui| {
+                    let (rect, bar) = ui.allocate_exact_size(vec2(70.0, 16.0), Sense::click());
+                    super::panels::paint_gradient(ui.painter(), rect, &saved.in_order(), mix);
+                    if ui.selectable_label(gradient.stops == saved.stops, &saved.name).clicked() || bar.clicked() {
+                        gradient = saved.clone();
+                        ui.close();
+                    }
+                });
+            }
+        });
+        let mut even = mix == Mix::Perceptual;
+        if ui.checkbox(&mut even, "Even").on_hover_text(Mix::Perceptual.description()).changed() {
+            mix = if even { Mix::Perceptual } else { Mix::Plain };
+        }
+    });
+    if gradient != *map.gradient() || mix != map.mix() {
+        *map = GradientMap::new(gradient, mix);
+    }
+}
+
+fn stop_colour(ui: &mut egui::Ui, stop: &mut Stop) {
+    let [r, g, b] = stop.colour.to_rgb8();
+    let mut rgba = [r, g, b, (stop.colour.a.clamp(0.0, 1.0) * 255.0).round() as u8];
+    if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
+        stop.colour = Rgba { a: rgba[3] as f32 / 255.0, ..Rgba::from_u8(rgba[0], rgba[1], rgba[2]) };
+    }
+}
+
 /// The sliders for an effect.
-pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, histogram: Option<&[f32]>) {
+pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids) {
     match effect {
         Effect::BrightnessContrast { brightness, contrast } => {
             swing(ui, brightness, "Brightness");
@@ -305,16 +426,11 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, histogram:
             swing(ui, lightness, "Lightness");
         }
         Effect::Levels { black, white, gamma, out_black, out_white } => {
-            if let Some(bins) = histogram {
+            if let Some([bins, ..]) = aids.histograms {
                 let (rect, _) = ui.allocate_exact_size(vec2(256.0, 56.0), Sense::hover());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 2.0, Color32::from_gray(18));
-                for (i, bin) in bins.iter().enumerate() {
-                    // The square root keeps the small bins visible beside a big one.
-                    let x = rect.left() + i as f32 + 0.5;
-                    let top = rect.bottom() - bin.sqrt() * rect.height();
-                    painter.line_segment([pos2(x, rect.bottom()), pos2(x, top)], egui::Stroke::new(1.0, Color32::from_gray(170)));
-                }
+                bars(&painter, rect, bins, Color32::from_gray(170));
                 for (at, colour) in [(*black, Color32::from_rgb(90, 160, 255)), (*white, Color32::from_rgb(255, 200, 90))] {
                     let x = rect.left() + at * 255.0 + 0.5;
                     painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], egui::Stroke::new(1.0, colour));
@@ -334,6 +450,8 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, histogram:
             ui.add(Slider::new(levels, 2..=32).text("Levels"));
         }
         Effect::Threshold { level: at } => level(ui, at, "Level"),
+        Effect::Curves(curves) => curves_controls(ui, curves, aids),
+        Effect::GradientMap(map) => map_controls(ui, map, aids),
         Effect::Blur { radius } => {
             ui.add(Slider::new(radius, 0.2..=250.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
         }
@@ -571,8 +689,8 @@ impl Dialogs {
 /// A gradient drawn as a bar, with a marker under it for each of its
 /// colours: click a marker to pick it, drag it to move it, click between
 /// them for a new one.
-fn stops_bar(ui: &mut egui::Ui, gradient: &mut Stops, picked: &mut usize, mix: crate::gradient::Mix) {
-    let (width, bar_height, marker) = (360.0, 30.0, 14.0);
+fn stops_bar(ui: &mut egui::Ui, gradient: &mut Stops, picked: &mut usize, mix: Mix, width: f32) {
+    let (bar_height, marker) = (30.0, 14.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width + marker, bar_height + marker + 4.0), Sense::click_and_drag());
     let bar = egui::Rect::from_min_size(rect.min + vec2(marker / 2.0, 0.0), vec2(width, bar_height));
     super::panels::paint_gradient(ui.painter(), bar, &gradient.in_order(), mix);
@@ -915,7 +1033,8 @@ impl App {
                 ui.heading(d.effect.name());
                 ui.add_space(4.0);
                 ui.spacing_mut().slider_width = 150.0;
-                effect_controls(ui, &mut d.effect, d.histogram.as_deref());
+                let aids = Aids { histograms: d.histograms.as_ref(), gradients: &self.ui.gradients };
+                effect_controls(ui, &mut d.effect, aids);
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut d.preview, "Preview");
@@ -937,28 +1056,28 @@ impl App {
         match result {
             Some(true) => {
                 // What is on show will do if it is what was asked for.
-                let pixels = match (d.shown, doc.picture(target)) {
-                    (Some(shown), Some(picture)) if shown == d.effect => picture.clone(),
-                    _ => d.effect.apply_for(&d.source, doc.selection().map(|s| &**s), d.lock),
+                let pixels = match (&d.shown, doc.picture(target)) {
+                    (Some(shown), Some(picture)) if *shown == d.effect => picture.clone(),
+                    _ => d.effect.apply_for(&d.source, &doc.state.space, doc.selection().map(|s| &**s), d.lock),
                 };
                 // Undo goes back to the picture as it was before any of this.
                 show(doc, d.original);
                 if !doc.replace_pixels_of(target, d.effect.name(), pixels) {
                     self.notify("That changed nothing");
                 }
-                self.effects.insert(d.effect.kind(), d.effect);
+                self.effects.insert(d.effect.kind(), d.effect.clone());
                 self.last_effect = Some(d.effect);
             }
             Some(false) => show(doc, d.original),
             None => {
-                let want = d.preview.then_some(d.effect);
+                let want = d.preview.then(|| d.effect.clone());
                 if want != d.shown {
                     // A slow effect waits for the slider to be let go.
                     if d.cost < 0.08 || !ctx.input(|i| i.pointer.any_down()) {
-                        match want {
+                        match &want {
                             Some(effect) => {
                                 let started = std::time::Instant::now();
-                                let pixels = effect.apply_for(&d.source, doc.selection().map(|s| &**s), d.lock);
+                                let pixels = effect.apply_for(&d.source, &doc.state.space, doc.selection().map(|s| &**s), d.lock);
                                 show(doc, pixels);
                                 d.cost = started.elapsed().as_secs_f64();
                             }
@@ -1858,7 +1977,7 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut gradient.name).desired_width(240.0));
                     });
                     ui.add_space(4.0);
-                    stops_bar(ui, gradient, picked, mix);
+                    stops_bar(ui, gradient, picked, mix, 360.0);
                     ui.label(RichText::new("Click under the bar for another colour; drag a marker to move it.").weak().small());
                     ui.add_space(4.0);
                     *picked = (*picked).min(gradient.stops.len().saturating_sub(1));
@@ -1866,11 +1985,7 @@ impl App {
                     if let Some(stop) = gradient.stops.get_mut(*picked) {
                         ui.horizontal(|ui| {
                             ui.label("Colour");
-                            let [r, g, b] = stop.colour.to_rgb8();
-                            let mut rgba = [r, g, b, (stop.colour.a.clamp(0.0, 1.0) * 255.0).round() as u8];
-                            if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
-                                stop.colour = Rgba { a: rgba[3] as f32 / 255.0, ..Rgba::from_u8(rgba[0], rgba[1], rgba[2]) };
-                            }
+                            stop_colour(ui, stop);
                             if ui.button("Foreground").on_hover_text("Use the foreground colour").clicked() {
                                 stop.colour = Rgba { a: stop.colour.a, ..fg };
                             }

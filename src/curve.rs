@@ -102,6 +102,21 @@ impl Curve {
         (0..n).map(|i| self.at(i as f32 / (n.max(2) - 1) as f32)).collect()
     }
 
+    /// The curve that comes near values given evenly from one end to the
+    /// other, with no more points than that takes.
+    pub fn through(values: &[f32]) -> Curve {
+        let last = values.len().max(2) - 1;
+        let place = |i: usize| [i as f32 / last as f32, values.get(i).copied().unwrap_or(1.0)];
+        let mut out = Curve::new(vec![place(0), place(last)]);
+        loop {
+            let off = |i: usize| (out.at(place(i)[0]) - place(i)[1]).abs();
+            let free = |i: &usize| out.points.iter().all(|p| (p[0] - place(*i)[0]).abs() >= ROOM * 2.0);
+            let worst = (0..=last).filter(free).max_by(|a, b| off(*a).total_cmp(&off(*b)));
+            let Some((next, _)) = worst.filter(|i| off(*i) > 0.003).and_then(|i| out.with(place(i))) else { return out };
+            out = next;
+        }
+    }
+
     /// Put a point in, or `None` if there is no room for one there.
     pub fn with(&self, point: [f32; 2]) -> Option<(Curve, usize)> {
         if self.points.len() >= MOST_POINTS || self.points.iter().any(|p| (p[0] - point[0]).abs() < ROOM * 2.0) {

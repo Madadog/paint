@@ -263,8 +263,7 @@ fn reference(b: &mut Bytes) -> Result<(), String> {
 }
 
 /// Writes descriptors, as Photoshop does.
-#[cfg(test)]
-pub(crate) mod made {
+pub mod made {
     use super::*;
 
     fn id(out: &mut Vec<u8>, name: &str) {
@@ -286,7 +285,8 @@ pub(crate) mod made {
     fn value(out: &mut Vec<u8>, v: &Value) {
         match v {
             Value::Bool(v) => out.extend([b"bool".as_slice(), &[*v as u8]].concat()),
-            Value::Number(v) => out.extend([b"UntF#Prc".as_slice(), &v.to_be_bytes()].concat()),
+            Value::Number(v) if v.fract() == 0.0 && v.abs() < 1e9 => out.extend([b"long".as_slice(), &(*v as i32).to_be_bytes()].concat()),
+            Value::Number(v) => out.extend([b"doub".as_slice(), &v.to_be_bytes()].concat()),
             Value::Text(v) => {
                 out.extend(b"TEXT");
                 text(out, v);
@@ -320,13 +320,23 @@ pub(crate) mod made {
         out.extend((o.items.len() as u32).to_be_bytes());
         for (name, v) in &o.items {
             id(out, name);
-            value(out, v);
+            match v {
+                // The parts of a colour are never whole numbers to Photoshop.
+                Value::Number(v) if o.class == "RGBC" => out.extend([b"doub".as_slice(), &v.to_be_bytes()].concat()),
+                _ => value(out, v),
+            }
         }
     }
 
     pub fn obj<const N: usize>(class: &str, items: [(&str, Value); N]) -> Object {
         Object { class: class.to_owned(), items: items.map(|(n, v)| (n.to_owned(), v)).to_vec() }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::made::{obj, object};
+    use super::*;
 
     #[test]
     fn a_descriptor_is_read_as_it_was_written() {

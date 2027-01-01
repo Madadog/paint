@@ -4,14 +4,16 @@
 //! The format is described at
 //! <https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>. What one
 //! program has and the other has not goes as paint (text, shapes, tiles) or
-//! stays behind (adjustments), and both ways the person is told so.
+//! stays behind (effects), and both ways the person is told so. Adjustments
+//! are in [`crate::psd_adjust`].
 
-use crate::adobe::{Bytes, unpack_bits};
+use crate::adobe::{Bytes, Object, unpack_bits};
 use crate::blend::BlendMode;
 use crate::color::Px;
 use crate::colorspace::ColorSpace;
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
+use crate::psd_adjust;
 use crate::tiles::{IRect, TileLayer};
 use std::io::Read;
 
@@ -20,7 +22,7 @@ const LONGEST: i32 = 30_000;
 
 // ------------------------------------------------------------- blend modes
 
-const MODES: [(&[u8; 4], BlendMode); 18] = [
+const MODES: [(&[u8; 4], BlendMode); 26] = [
     (b"norm", BlendMode::Normal),
     (b"mul ", BlendMode::Multiply),
     (b"scrn", BlendMode::Screen),
@@ -39,6 +41,14 @@ const MODES: [(&[u8; 4], BlendMode); 18] = [
     (b"sat ", BlendMode::Saturation),
     (b"colr", BlendMode::Color),
     (b"lum ", BlendMode::Luminosity),
+    (b"lbrn", BlendMode::LinearBurn),
+    (b"dkCl", BlendMode::DarkerColor),
+    (b"lgCl", BlendMode::LighterColor),
+    (b"vLit", BlendMode::VividLight),
+    (b"lLit", BlendMode::LinearLight),
+    (b"pLit", BlendMode::PinLight),
+    (b"hMix", BlendMode::HardMix),
+    (b"fdiv", BlendMode::Divide),
 ];
 
 fn mode(key: &[u8]) -> Option<BlendMode> {
@@ -69,7 +79,7 @@ struct Mask {
 }
 
 /// A layer as the file describes it, its pictures still packed.
-struct Record {
+struct Record<'a> {
     rect: IRect,
     channels: Vec<(i16, usize)>,
     blend: [u8; 4],
@@ -81,7 +91,12 @@ struct Record {
     /// 1 and 2 for a group, open or folded, 3 for the bottom end of one.
     section: u32,
     text: bool,
-    adjusts: bool,
+    /// The settings of an adjustment, by their names.
+    adjusts: Vec<([u8; 4], Bytes<'a>)>,
+    /// The settings of a layer that is one colour all over.
+    colour: Option<Bytes<'a>>,
+    /// Whether a path cuts it to shape.
+    path: bool,
 }
 
 /// Whether the file says it is Photoshop's.
@@ -144,7 +159,7 @@ fn channel(mut b: Bytes, w: usize, h: usize, kind: Kind) -> Result<Vec<u8>, Stri
     }
 }
 
-fn record(b: &mut Bytes, large: bool) -> Result<Record, String> {
+fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
     let rect = b.rect()?;
     let mut channels = Vec::new();
     for _ in 0..b.u16()? {
@@ -168,8 +183,21 @@ fn record(b: &mut Bytes, large: bool) -> Result<Record, String> {
     let n = extra.u8()? as usize;
     let name = String::from_utf8_lossy(extra.take(n)?).into_owned();
     extra.take((4 - (n + 1) % 4) % 4)?;
-    let mut out =
-        Record { rect, channels, blend, opacity, clip, hidden: flags & 2 != 0, mask, name, section: 0, text: false, adjusts: false };
+    let mut out = Record {
+        rect,
+        channels,
+        blend,
+        opacity,
+        clip,
+        hidden: flags & 2 != 0,
+        mask,
+        name,
+        section: 0,
+        text: false,
+        adjusts: Vec::new(),
+        colour: None,
+        path: false,
+    };
     while extra.0.len() >= 12 {
         let sign = extra.take(4)?;
         if sign != b"8BIM" && sign != b"8B64" {
@@ -194,8 +222,9 @@ fn record(b: &mut Bytes, large: bool) -> Result<Record, String> {
                 }
             }
             b"TySh" | b"tySh" => out.text = true,
-            b"levl" | b"curv" | b"hue " | b"hue2" | b"blnc" | b"brit" | b"expA" | b"nvrt" | b"post" | b"thrs" | b"grdm" | b"selc"
-            | b"vibA" | b"blwh" | b"phfl" | b"mixr" | b"clrL" => out.adjusts = true,
+            b"SoCo" => out.colour = Some(data),
+            b"vmsk" | b"vsms" => out.path = true,
+            name if psd_adjust::NAMES.contains(&name) => out.adjusts.push((what, data)),
             _ => {}
         }
     }
@@ -324,7 +353,7 @@ pub fn read(
         doc.state.layers.clear();
         let pixels = flat(b, w, h, channels, kind, (colours == 2).then_some(table.0))?;
         doc.push_layer("Layer 1", pixels);
-        lost.retain(|l| *l != "adjustment layers were left out");
+        lost.retain(|l| !l.contains("adjustments"));
     }
     doc.state.active = doc.state.layers.iter().rposition(|l| l.has_paint()).unwrap_or(0);
     doc.state.tidy();
@@ -373,11 +402,32 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec
         if group {
             level = level.saturating_sub(1);
         }
-        if r.adjusts && !group {
-            lost.push("adjustment layers were left out");
-            continue;
+        let mut adjust = None;
+        if !r.adjusts.is_empty() && !group {
+            // The last settings that are understood: an old kind of them may
+            // stand beside the new.
+            let understood = |(name, data): &([u8; 4], Bytes)| psd_adjust::read(name, *data, &doc.state.space).ok().flatten();
+            let Some(found) = r.adjusts.iter().rev().find_map(understood) else {
+                lost.push("adjustments of a kind there is not here were left out");
+                continue;
+            };
+            if found.near {
+                lost.push("some adjustments only come near what they were");
+            }
+            adjust = Some(found.effect);
         }
-        let pixels = if group || rect.is_empty() { TileLayer::new(w, h) } else { paint(w, h, rect, &planes, kind) };
+        // One colour all over: where, its mask says.
+        let fill = r.colour.filter(|_| rect.is_empty() && !group && (!r.path || mask_plane.is_some()));
+        let fill = fill.and_then(|mut b| psd_adjust::colour(Object::read(&mut b).ok()?.object("Clr")?));
+        let pixels = if let Some(colour) = fill {
+            let mut all = TileLayer::new(w, h);
+            all.fill(colour.to_px());
+            all
+        } else if group || rect.is_empty() {
+            TileLayer::new(w, h)
+        } else {
+            paint(w, h, rect, &planes, kind)
+        };
         if !rect.is_empty() && rect.intersect(doc.bounds()) != rect && !group {
             lost.push("what lay outside the canvas was cut off");
         }
@@ -393,6 +443,7 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec
         layer.opacity = r.opacity as f32 / 255.0;
         layer.blend = blend.unwrap_or_default();
         layer.clip = r.clip;
+        layer.adjust = adjust;
         layer.depth = level.min(MAX_DEPTH);
         layer.group = group.then_some(Group { isolate: r.blend != *b"pass", folded: r.section == 2 });
         if let (Some(m), Some((rect, plane))) = (&r.mask, mask_plane) {
@@ -506,6 +557,7 @@ struct Writer {
     pictures: Vec<u8>,
     count: i16,
     deep: bool,
+    space: ColorSpace,
 }
 
 /// What a record is besides a layer.
@@ -581,6 +633,10 @@ impl Writer {
             }
             block(&mut extra, b"lsct", &data);
         }
+        if let Some((name, mut data, _)) = layer.adjust.as_ref().and_then(|e| psd_adjust::write(e, &self.space)) {
+            data.resize(data.len().next_multiple_of(4), 0);
+            block(&mut extra, name, &data);
+        }
         out.extend((extra.len() as u32).to_be_bytes());
         out.extend(extra);
     }
@@ -607,12 +663,13 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
     }
     let deep = st.deep;
     let mut lost: Vec<&str> = Vec::new();
-    let mut w = Writer { deep, ..Writer::default() };
+    let mut w = Writer { deep, space: st.space.clone(), ..Writer::default() };
     let mut open = 0;
     for layer in &st.layers {
-        if layer.adjust.is_some() {
-            lost.push("adjustment layers were left out");
-            continue;
+        if let Some(effect) = &layer.adjust
+            && !psd_adjust::write(effect, &st.space).is_some_and(|w| w.2)
+        {
+            lost.push("gradient maps lost what was see-through in them");
         }
         if layer.vector.is_some() {
             lost.push("shapes and text went as paint");
@@ -689,7 +746,10 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
 mod tests {
     use super::*;
     use crate::color::Rgba;
+    use crate::filters::Effect;
+    use crate::gradient::{Mix, Stop, Stops};
     use crate::tiles::px_to_rgba8;
+    use crate::tones::GradientMap;
 
     fn px(hex: &str) -> Px {
         Rgba::parse_hex(hex).unwrap().to_px()
@@ -759,6 +819,26 @@ mod tests {
     }
 
     #[test]
+    fn adjustments_come_back() {
+        for deep in [false, true] {
+            let mut d = sample();
+            d.set_deep(deep);
+            d.state.active = 1;
+            d.add_adjustment(Effect::Levels { black: 0.2, white: 0.8, gamma: 1.5, out_black: 0.0, out_white: 1.0 });
+            d.toggle_clip();
+            d.set_selection(Some(crate::selection::Selection::from_rect(90, 70, IRect::new(20, 0, 60, 70))), "s");
+            d.state.active = d.state.layers.len() - 1;
+            d.add_adjustment(Effect::Invert);
+            let (back, note) = again(&d);
+            assert_eq!(note, None);
+            same(&d, &back);
+            let kinds = |d: &Document| d.state.layers.iter().map(|l| l.adjust.as_ref().map(|e| e.kind())).collect::<Vec<_>>();
+            assert_eq!(kinds(&d), kinds(&back));
+            assert_eq!(kinds(&back).iter().flatten().count(), 2);
+        }
+    }
+
+    #[test]
     fn rows_pack_and_unpack() {
         let mut rng = crate::color::Rng::new(5);
         for n in [1usize, 2, 3, 127, 128, 129, 130, 400] {
@@ -774,10 +854,12 @@ mod tests {
 
     #[test]
     fn what_cannot_go_along_is_told() {
+        let clear = Stops { name: String::new(), stops: vec![Stop { at: 0.0, colour: Rgba { a: 0.5, ..Rgba::WHITE } }] };
+        let clear = Effect::GradientMap(GradientMap::new(clear, Mix::Plain));
         let mut d = sample();
-        d.add_adjustment(crate::filters::Effect::Invert);
+        d.add_adjustment(clear);
         let (bytes, note) = write(&d).unwrap();
-        assert!(note.unwrap().contains("adjustment"));
+        assert!(note.unwrap().contains("gradient map"));
         // Cut short anywhere, a file is refused and does no harm.
         for n in (0..bytes.len()).step_by(7) {
             let _ = read(&bytes[..n], "t", 1, |_| None);

@@ -10,9 +10,11 @@
 //! its colour space — which is what the sliders of every paint program mean.
 
 use crate::color::{PX_ZERO, Px, hsl_to_rgb, rgb_to_hsl};
+use crate::colorspace::ColorSpace;
 use crate::resample::Dense;
 use crate::selection::{MaskTile, Selection};
 use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
+use crate::tones::{Curves, GradientMap};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -33,6 +35,8 @@ pub enum EffectKind {
     Desaturate,
     Posterize,
     Threshold,
+    Curves,
+    GradientMap,
     Blur,
     Sharpen,
     Pixelate,
@@ -40,14 +44,16 @@ pub enum EffectKind {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 11] = [
+    pub const ALL: [EffectKind; 13] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
+        EffectKind::Curves,
         EffectKind::Invert,
         EffectKind::Desaturate,
         EffectKind::Posterize,
         EffectKind::Threshold,
+        EffectKind::GradientMap,
         EffectKind::Blur,
         EffectKind::Sharpen,
         EffectKind::Pixelate,
@@ -63,6 +69,8 @@ impl EffectKind {
             EffectKind::Desaturate => "Desaturate",
             EffectKind::Posterize => "Posterise",
             EffectKind::Threshold => "Threshold",
+            EffectKind::Curves => "Curves",
+            EffectKind::GradientMap => "Gradient map",
             EffectKind::Blur => "Gaussian blur",
             EffectKind::Sharpen => "Sharpen",
             EffectKind::Pixelate => "Pixelate",
@@ -72,14 +80,16 @@ impl EffectKind {
 
     /// The kinds that go colour by colour, and so can be a layer that
     /// adjusts what is below it.
-    pub const ADJUSTMENTS: [EffectKind; 7] = [
+    pub const ADJUSTMENTS: [EffectKind; 9] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
+        EffectKind::Curves,
         EffectKind::Invert,
         EffectKind::Desaturate,
         EffectKind::Posterize,
         EffectKind::Threshold,
+        EffectKind::GradientMap,
     ];
 
     /// True if there is anything to set before it is applied.
@@ -97,6 +107,8 @@ impl EffectKind {
             EffectKind::Desaturate => Effect::Desaturate,
             EffectKind::Posterize => Effect::Posterize { levels: 4 },
             EffectKind::Threshold => Effect::Threshold { level: 0.5 },
+            EffectKind::Curves => Effect::Curves(Curves::default()),
+            EffectKind::GradientMap => Effect::GradientMap(GradientMap::default()),
             EffectKind::Blur => Effect::Blur { radius: 4.0 },
             EffectKind::Sharpen => Effect::Sharpen { amount: 0.6, radius: 1.5 },
             EffectKind::Pixelate => Effect::Pixelate { size: 8 },
@@ -106,7 +118,7 @@ impl EffectKind {
 }
 
 /// A change with its settings.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
     /// Both from −1 to 1.
     BrightnessContrast {
@@ -138,6 +150,10 @@ pub enum Effect {
     Threshold {
         level: f32,
     },
+    /// A curve for each channel.
+    Curves(Curves),
+    /// A gradient's colours, by brightness.
+    GradientMap(GradientMap),
     /// A Gaussian blur of this standard deviation, in pixels.
     Blur {
         radius: f32,
@@ -159,7 +175,7 @@ pub enum Effect {
     },
 }
 
-fn luma([r, g, b]: [f32; 3]) -> f32 {
+pub fn luma([r, g, b]: [f32; 3]) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
@@ -173,6 +189,8 @@ impl Effect {
             Effect::Desaturate => EffectKind::Desaturate,
             Effect::Posterize { .. } => EffectKind::Posterize,
             Effect::Threshold { .. } => EffectKind::Threshold,
+            Effect::Curves(_) => EffectKind::Curves,
+            Effect::GradientMap(_) => EffectKind::GradientMap,
             Effect::Blur { .. } => EffectKind::Blur,
             Effect::Sharpen { .. } => EffectKind::Sharpen,
             Effect::Pixelate { .. } => EffectKind::Pixelate,
@@ -184,8 +202,9 @@ impl Effect {
         self.kind().name()
     }
 
-    /// What the effect makes of one colour, for those that go colour by colour.
-    pub fn recolour(&self) -> Option<Recolour> {
+    /// What the effect makes of one colour of an image in `space`, for those
+    /// that go colour by colour.
+    pub fn recolour(&self, space: &ColorSpace) -> Option<Recolour> {
         Some(match *self {
             Effect::BrightnessContrast { brightness, contrast } => {
                 let slant = ((contrast.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4).tan().min(1e4);
@@ -215,14 +234,16 @@ impl Effect {
                 Box::new(move |rgb| rgb.map(|v| (v * steps).round() / steps))
             }
             Effect::Threshold { level } => Box::new(move |rgb| [if luma(rgb) >= level { 1.0 } else { 0.0 }; 3]),
+            Effect::Curves(ref curves) => Box::new(curves.recolour()),
+            Effect::GradientMap(ref map) => Box::new(map.recolour(space)),
             _ => return None,
         })
     }
 
     /// As [`Effect::apply`], for a layer that may have its transparency
     /// locked: then paint changes colour, but none appears and none goes.
-    pub fn apply_for(&self, layer: &TileLayer, sel: Option<&Selection>, alpha_lock: bool) -> TileLayer {
-        let out = self.apply(layer, sel);
+    pub fn apply_for(&self, layer: &TileLayer, space: &ColorSpace, sel: Option<&Selection>, alpha_lock: bool) -> TileLayer {
+        let out = self.apply(layer, space, sel);
         // Only these move paint about; the rest keep each pixel's alpha anyway.
         if alpha_lock && matches!(self, Effect::Blur { .. } | Effect::Sharpen { .. } | Effect::Pixelate { .. }) {
             keep_alpha(layer, out)
@@ -232,8 +253,8 @@ impl Effect {
     }
 
     /// The layer with the effect worked on it, where `sel` allows.
-    pub fn apply(&self, layer: &TileLayer, sel: Option<&Selection>) -> TileLayer {
-        if let Some(f) = self.recolour() {
+    pub fn apply(&self, layer: &TileLayer, space: &ColorSpace, sel: Option<&Selection>) -> TileLayer {
+        if let Some(f) = self.recolour(space) {
             return map_tiles(layer, sel, true, |_, _, src, dst| {
                 for (d, s) in dst.iter_mut().zip(src.iter()) {
                     if s[3] != 0 {
@@ -449,18 +470,23 @@ fn keep_alpha(old: &TileLayer, mut new: TileLayer) -> TileLayer {
     new
 }
 
-/// How much of a layer is at each of 256 brightnesses, the fullest at 1.
-pub fn histogram(layer: &TileLayer) -> Vec<f32> {
-    let mut bins = vec![0f64; 256];
+/// How much of a layer is at each of 256 brightnesses, and then at each
+/// strength of red, green and blue, the fullest at 1.
+pub fn histograms(layer: &TileLayer) -> [Vec<f32>; 4] {
+    let mut all = [(); 4].map(|_| vec![0f64; 256]);
     layer.for_each_tile(layer.bounds(), |tile, _| {
         for p in tile.iter().filter(|p| p[3] != 0) {
             let a = p[3] as f32;
-            let level = luma([p[0] as f32 / a, p[1] as f32 / a, p[2] as f32 / a]);
-            bins[(level * 255.0 + 0.5).clamp(0.0, 255.0) as usize] += a as f64;
+            let [r, g, b] = [0, 1, 2].map(|c| p[c] as f32 / a);
+            for (bins, level) in all.iter_mut().zip([luma([r, g, b]), r, g, b]) {
+                bins[(level * 255.0 + 0.5).clamp(0.0, 255.0) as usize] += a as f64;
+            }
         }
     });
-    let most = bins.iter().cloned().fold(0.0, f64::max).max(1.0);
-    bins.iter().map(|b| (b / most) as f32).collect()
+    all.map(|bins| {
+        let most = bins.iter().cloned().fold(0.0, f64::max).max(1.0);
+        bins.iter().map(|b| (b / most) as f32).collect()
+    })
 }
 
 // ------------------------------------------------------------------ blur
@@ -611,16 +637,16 @@ mod tests {
         layer.put(30, 30, [10000, 5000, 0, 20000]);
         let tiles = layer.allocated_tiles();
 
-        let inverted = Effect::Invert.apply(&layer, None);
+        let inverted = Effect::Invert.apply(&layer, &ColorSpace::srgb(), None);
         assert_eq!(rgb8(inverted.get(100, 100)), [55, 155, 205]);
         assert_eq!(inverted.get(25, 25), PX_ZERO, "what was empty stays empty");
         assert_eq!(inverted.get(30, 30), [10000, 15000, 20000, 20000], "see-through pixels keep their alpha");
         assert_eq!(inverted.allocated_tiles(), tiles);
         // The tiles of the flat fill were one block of memory and still are.
         assert!(Arc::ptr_eq(inverted.tile_arc(2, 1).unwrap(), inverted.tile_arc(1, 1).unwrap()));
-        assert_eq!(rgb8(Effect::Invert.apply(&inverted, None).get(100, 100)), [200, 100, 50]);
+        assert_eq!(rgb8(Effect::Invert.apply(&inverted, &ColorSpace::srgb(), None).get(100, 100)), [200, 100, 50]);
 
-        assert_eq!(rgb8(Effect::Desaturate.apply(&layer, None).get(100, 100)), [118, 118, 118]);
+        assert_eq!(rgb8(Effect::Desaturate.apply(&layer, &ColorSpace::srgb(), None).get(100, 100)), [118, 118, 118]);
         let neutral = [
             Effect::BrightnessContrast { brightness: 0.0, contrast: 0.0 },
             Effect::HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0 },
@@ -628,16 +654,20 @@ mod tests {
             Effect::Posterize { levels: 256 },
         ];
         for effect in neutral {
-            let same = effect.apply(&layer, None).get(100, 100);
+            let same = effect.apply(&layer, &ColorSpace::srgb(), None).get(100, 100);
             assert!(same.iter().zip(px(200, 100, 50)).all(|(a, b)| a.abs_diff(b) <= 2), "{effect:?} {same:?}");
         }
-        let turned = Effect::HueSaturation { hue: 120.0, saturation: 0.0, lightness: 0.0 }.apply(&layer, None).get(100, 100);
+        let turned =
+            Effect::HueSaturation { hue: 120.0, saturation: 0.0, lightness: 0.0 }.apply(&layer, &ColorSpace::srgb(), None).get(100, 100);
         assert_eq!(rgb8(turned), [50, 200, 100], "a third of a turn moves red to green");
-        assert_eq!(rgb8(Effect::BrightnessContrast { brightness: 1.0, contrast: 0.0 }.apply(&layer, None).get(100, 100)), [255; 3]);
-        assert_eq!(rgb8(Effect::Threshold { level: 0.5 }.apply(&layer, None).get(100, 100)), [0; 3]);
-        assert_eq!(rgb8(Effect::Posterize { levels: 2 }.apply(&layer, None).get(100, 100)), [255, 0, 0]);
+        assert_eq!(
+            rgb8(Effect::BrightnessContrast { brightness: 1.0, contrast: 0.0 }.apply(&layer, &ColorSpace::srgb(), None).get(100, 100)),
+            [255; 3]
+        );
+        assert_eq!(rgb8(Effect::Threshold { level: 0.5 }.apply(&layer, &ColorSpace::srgb(), None).get(100, 100)), [0; 3]);
+        assert_eq!(rgb8(Effect::Posterize { levels: 2 }.apply(&layer, &ColorSpace::srgb(), None).get(100, 100)), [255, 0, 0]);
         let stretched = Effect::Levels { black: 0.2, white: 0.8, gamma: 1.0, out_black: 0.0, out_white: 1.0 };
-        assert_eq!(rgb8(stretched.apply(&layer, None).get(100, 100))[2], 0);
+        assert_eq!(rgb8(stretched.apply(&layer, &ColorSpace::srgb(), None).get(100, 100))[2], 0);
     }
 
     #[test]
@@ -646,8 +676,8 @@ mod tests {
         layer.fill_rect(IRect::new(40, 30, 100, 100), px(200, 100, 50));
         layer.fill_rect(IRect::new(100, 30, 160, 100), [0, 0, 20000, 20000]);
         for effect in [Effect::Blur { radius: 8.0 }, Effect::Pixelate { size: 16 }, Effect::Sharpen { amount: 2.0, radius: 3.0 }] {
-            let free = effect.apply(&layer, None);
-            let out = effect.apply_for(&layer, None, true);
+            let free = effect.apply(&layer, &ColorSpace::srgb(), None);
+            let out = effect.apply_for(&layer, &ColorSpace::srgb(), None, true);
             for (x, y) in [(39, 60), (40, 60), (99, 60), (100, 60), (159, 60), (160, 60), (70, 29), (70, 100), (5, 5)] {
                 assert_eq!(out.get(x, y)[3], layer.get(x, y)[3], "{effect:?} at {x},{y}");
             }
@@ -658,7 +688,10 @@ mod tests {
             }
         }
         // Nothing to hold on to: adjustments never touch alpha.
-        assert_eq!(Effect::Invert.apply_for(&layer, None, true).get(120, 60), Effect::Invert.apply(&layer, None).get(120, 60));
+        assert_eq!(
+            Effect::Invert.apply_for(&layer, &ColorSpace::srgb(), None, true).get(120, 60),
+            Effect::Invert.apply(&layer, &ColorSpace::srgb(), None).get(120, 60)
+        );
     }
 
     #[test]
@@ -667,13 +700,13 @@ mod tests {
         layer.fill(px(200, 100, 50));
         let sel = Selection::from_fn(200, 130, IRect::new(40, 30, 140, 100), |x, _| if x < 90 { 255 } else { 128 });
         for effect in [Effect::Invert, Effect::Blur { radius: 6.0 }, Effect::Pixelate { size: 10 }, EffectKind::Noise.start()] {
-            let out = effect.apply(&layer, Some(&sel));
+            let out = effect.apply(&layer, &ColorSpace::srgb(), Some(&sel));
             assert_eq!(out.get(39, 60), layer.get(39, 60), "{effect:?}");
             assert_eq!(out.get(150, 60), layer.get(150, 60), "{effect:?}");
             assert_eq!(out.get(60, 110), layer.get(60, 110), "{effect:?}");
             assert_eq!(out.get(199, 129)[3], 65535, "{effect:?}");
         }
-        let out = Effect::Invert.apply(&layer, Some(&sel));
+        let out = Effect::Invert.apply(&layer, &ColorSpace::srgb(), Some(&sel));
         assert_eq!(rgb8(out.get(60, 60)), [55, 155, 205]);
         let half = rgb8(out.get(120, 60));
         assert!(half[0].abs_diff(127) <= 1 && half[2].abs_diff(128) <= 1, "half selected is half changed: {half:?}");
@@ -688,7 +721,7 @@ mod tests {
             (b.y0..b.y1).flat_map(|y| (b.x0..b.x1).map(move |x| (x, y))).map(|(x, y)| l.get(x, y)[3] as u64).sum()
         };
         for radius in [1.0, 8.0] {
-            let soft = Effect::Blur { radius }.apply(&layer, None);
+            let soft = Effect::Blur { radius }.apply(&layer, &ColorSpace::srgb(), None);
             assert_eq!(soft.get(150, 100), px(255, 0, 0), "the middle is untouched at radius {radius}");
             let (inside, outside) = (soft.get(100, 100)[3] as i32, soft.get(99, 100)[3] as i32);
             assert!(inside > 32768 && outside < 32768 && (inside + outside - 65535).abs() < 700, "{inside} {outside}");
@@ -701,12 +734,16 @@ mod tests {
         // A fill that reaches the image's edge is not eaten away there.
         let mut full = TileLayer::new(300, 200);
         full.fill(px(10, 200, 30));
-        let soft = Effect::Blur { radius: 12.0 }.apply(&full, None);
+        let soft = Effect::Blur { radius: 12.0 }.apply(&full, &ColorSpace::srgb(), None);
         assert_eq!((soft.get(0, 0), soft.get(299, 100)), (px(10, 200, 30), px(10, 200, 30)));
 
         // Sharpening leaves flat areas alone and steepens edges.
-        let crisp = Effect::Sharpen { amount: 1.0, radius: 2.0 }.apply(&Effect::Blur { radius: 3.0 }.apply(&layer, None), None);
-        let soft = Effect::Blur { radius: 3.0 }.apply(&layer, None);
+        let crisp = Effect::Sharpen { amount: 1.0, radius: 2.0 }.apply(
+            &Effect::Blur { radius: 3.0 }.apply(&layer, &ColorSpace::srgb(), None),
+            &ColorSpace::srgb(),
+            None,
+        );
+        let soft = Effect::Blur { radius: 3.0 }.apply(&layer, &ColorSpace::srgb(), None);
         assert_eq!(crisp.get(150, 100), px(255, 0, 0));
         assert!(crisp.get(101, 100)[3] > soft.get(101, 100)[3] && crisp.get(97, 100)[3] < soft.get(97, 100)[3]);
     }
@@ -719,7 +756,7 @@ mod tests {
                 layer.put(x, y, px((x * 2) as u8, (y * 3) as u8, 0));
             }
         }
-        let out = Effect::Pixelate { size: 8 }.apply(&layer, None);
+        let out = Effect::Pixelate { size: 8 }.apply(&layer, &ColorSpace::srgb(), None);
         assert_eq!(out.get(16, 16), out.get(23, 23));
         assert_ne!(out.get(23, 23), out.get(24, 23));
         // The mean of 32, 34 … 46 is 39; of 48, 51 … 69 is 58.5.
@@ -735,9 +772,15 @@ mod tests {
     fn noise_is_repeatable_and_centred() {
         let mut layer = TileLayer::new(128, 128);
         layer.fill(px(128, 128, 128));
-        let noisy = Effect::Noise { amount: 0.2, coloured: true, seed: 7 }.apply(&layer, None);
-        assert_eq!(noisy.get(40, 50), Effect::Noise { amount: 0.2, coloured: true, seed: 7 }.apply(&layer, None).get(40, 50));
-        assert_ne!(noisy.get(40, 50), Effect::Noise { amount: 0.2, coloured: true, seed: 8 }.apply(&layer, None).get(40, 50));
+        let noisy = Effect::Noise { amount: 0.2, coloured: true, seed: 7 }.apply(&layer, &ColorSpace::srgb(), None);
+        assert_eq!(
+            noisy.get(40, 50),
+            Effect::Noise { amount: 0.2, coloured: true, seed: 7 }.apply(&layer, &ColorSpace::srgb(), None).get(40, 50)
+        );
+        assert_ne!(
+            noisy.get(40, 50),
+            Effect::Noise { amount: 0.2, coloured: true, seed: 8 }.apply(&layer, &ColorSpace::srgb(), None).get(40, 50)
+        );
         let (mut sum, mut differ) = (0f64, 0);
         for y in 0..128 {
             for x in 0..128 {
@@ -749,7 +792,7 @@ mod tests {
         }
         assert!((sum / 16384.0 - 128.0 / 255.0).abs() < 0.01, "the grain averages out: {}", sum / 16384.0);
         assert!(differ > 15000, "coloured grain differs between channels");
-        let grey = Effect::Noise { amount: 0.2, coloured: false, seed: 7 }.apply(&layer, None).get(40, 50);
+        let grey = Effect::Noise { amount: 0.2, coloured: false, seed: 7 }.apply(&layer, &ColorSpace::srgb(), None).get(40, 50);
         assert!(grey[0] == grey[1] && grey[1] == grey[2]);
     }
 }

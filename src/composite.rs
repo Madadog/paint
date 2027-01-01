@@ -169,7 +169,7 @@ fn composite_rows(
         }
         let op = layer.opacity.min(1.0);
         if let Some(effect) = &layer.adjust {
-            if any && let Some(recolour) = effect.recolour() {
+            if any && let Some(recolour) = effect.recolour(&src.state.space) {
                 for (i, a) in acc.iter_mut().enumerate() {
                     let through = cover.map_or(op, |m| op * mask_cover(m[i]));
                     *a = adjust(*a, &recolour, through, layer.blend);
@@ -402,7 +402,7 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
         let cover = layer.mask_on().map_or(1.0, |m| mask_cover(f_to_px(stroked(m.get_f(x, y), true))));
         let op = layer.opacity.min(1.0);
         if let Some(effect) = &layer.adjust {
-            if let Some(recolour) = effect.recolour() {
+            if let Some(recolour) = effect.recolour(&src.state.space) {
                 acc = adjust(acc, &recolour, op * cover, layer.blend);
             }
             continue;

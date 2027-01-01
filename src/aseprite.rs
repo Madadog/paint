@@ -309,7 +309,7 @@ fn blend_mode(number: u16) -> Option<BlendMode> {
     use BlendMode::*;
     let all = [
         Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue,
-        Saturation, Color, Luminosity, Add, Subtract,
+        Saturation, Color, Luminosity, Add, Subtract, Divide,
     ];
     all.get(number as usize).copied()
 }

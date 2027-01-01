@@ -291,14 +291,14 @@ fn masked(pixels: &TileLayer, mask: &TileLayer) -> TileLayer {
 
 /// The paint of two layers as one: each as its mask lets it show, the
 /// upper laid on the lower, or its adjustment worked on it.
-fn merged(upper: &Layer, lower: &Layer) -> TileLayer {
+fn merged(upper: &Layer, lower: &Layer, space: &ColorSpace) -> TileLayer {
     let seen = |layer: &Layer| match layer.mask_on() {
         Some(mask) => masked(&layer.pixels, mask),
         None => layer.pixels.clone(),
     };
     let mut out = seen(lower);
     let op = upper.opacity.min(1.0);
-    if let Some(recolour) = upper.adjust.and_then(|e| e.recolour()) {
+    if let Some(recolour) = upper.adjust.as_ref().and_then(|e| e.recolour(space)) {
         for ty in 0..out.tiles_high() {
             for tx in 0..out.tiles_wide() {
                 if out.tile(tx, ty).is_none() {
@@ -1088,7 +1088,7 @@ impl Document {
     /// Set the active adjustment differently. Calls in quick succession are
     /// one undo step.
     pub fn set_adjustment(&mut self, effect: Effect) {
-        if self.active_layer().adjust.is_none_or(|e| e == effect) {
+        if self.active_layer().adjust.as_ref().is_none_or(|e| *e == effect) {
             return;
         }
         let key = self.active_layer().id ^ 0xAD_0000_0000;
@@ -1386,7 +1386,7 @@ impl Document {
             return;
         }
         self.checkpoint("Merge down");
-        let (pixels, cels) = self.state.compose_frames(top - 1..top + 1, |st| merged(&st.layers[top], &st.layers[top - 1]));
+        let (pixels, cels) = self.state.compose_frames(top - 1..top + 1, |st| merged(&st.layers[top], &st.layers[top - 1], &st.space));
         let still = self.stays_still(top - 1..top + 1, &cels);
         self.state.layers.remove(top);
         let lower = &mut self.state.layers[top - 1];
@@ -1592,7 +1592,7 @@ impl Document {
         }
         let target = self.active_target();
         let Some(source) = self.effect_source(target) else { return false };
-        let pixels = effect.apply_for(&source, self.state.selection.as_deref(), self.target_lock());
+        let pixels = effect.apply_for(&source, &self.state.space, self.state.selection.as_deref(), self.target_lock());
         self.replace_pixels_of(target, effect.name(), pixels)
     }
 

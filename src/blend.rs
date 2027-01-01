@@ -25,29 +25,52 @@ pub enum BlendMode {
     Saturation,
     Color,
     Luminosity,
+    LinearBurn,
+    DarkerColor,
+    LighterColor,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
+    Divide,
 }
 
 impl BlendMode {
-    pub const ALL: [BlendMode; 18] = [
+    /// In the order they are listed: those that darken, those that lighten,
+    /// those that do both, those that compare, and those of colour.
+    pub const ALL: [BlendMode; 26] = [
         BlendMode::Normal,
-        BlendMode::Multiply,
-        BlendMode::Screen,
-        BlendMode::Overlay,
         BlendMode::Darken,
-        BlendMode::Lighten,
-        BlendMode::ColorDodge,
+        BlendMode::Multiply,
         BlendMode::ColorBurn,
-        BlendMode::HardLight,
+        BlendMode::LinearBurn,
+        BlendMode::DarkerColor,
+        BlendMode::Lighten,
+        BlendMode::Screen,
+        BlendMode::ColorDodge,
+        BlendMode::Add,
+        BlendMode::LighterColor,
+        BlendMode::Overlay,
         BlendMode::SoftLight,
+        BlendMode::HardLight,
+        BlendMode::VividLight,
+        BlendMode::LinearLight,
+        BlendMode::PinLight,
+        BlendMode::HardMix,
         BlendMode::Difference,
         BlendMode::Exclusion,
-        BlendMode::Add,
         BlendMode::Subtract,
+        BlendMode::Divide,
         BlendMode::Hue,
         BlendMode::Saturation,
         BlendMode::Color,
         BlendMode::Luminosity,
     ];
+
+    /// Whether a list of them has a line before this one.
+    pub fn begins_a_kind(self) -> bool {
+        matches!(self, BlendMode::Darken | BlendMode::Lighten | BlendMode::Overlay | BlendMode::Difference | BlendMode::Hue)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -69,6 +92,14 @@ impl BlendMode {
             BlendMode::Saturation => "Saturation",
             BlendMode::Color => "Color",
             BlendMode::Luminosity => "Luminosity",
+            BlendMode::LinearBurn => "Linear Burn",
+            BlendMode::DarkerColor => "Darker Color",
+            BlendMode::LighterColor => "Lighter Color",
+            BlendMode::VividLight => "Vivid Light",
+            BlendMode::LinearLight => "Linear Light",
+            BlendMode::PinLight => "Pin Light",
+            BlendMode::HardMix => "Hard Mix",
+            BlendMode::Divide => "Divide",
         }
     }
 
@@ -93,12 +124,24 @@ impl BlendMode {
             BlendMode::Saturation => "svg:saturation",
             BlendMode::Color => "svg:color",
             BlendMode::Luminosity => "svg:luminosity",
+            BlendMode::LinearBurn => "specks:linear-burn",
+            BlendMode::DarkerColor => "specks:darker-color",
+            BlendMode::LighterColor => "specks:lighter-color",
+            BlendMode::VividLight => "specks:vivid-light",
+            BlendMode::LinearLight => "specks:linear-light",
+            BlendMode::PinLight => "specks:pin-light",
+            BlendMode::HardMix => "specks:hard-mix",
+            BlendMode::Divide => "specks:divide",
         }
     }
 
     pub fn from_svg_name(s: &str) -> BlendMode {
         // What files called it when the program was called Daub.
         let s = if s == "daub:subtract" { BlendMode::Subtract.svg_name() } else { s };
+        // And what Krita calls those that the standard has not.
+        if let Some(own) = s.strip_prefix("krita:") {
+            return crate::krita::blend_of(own);
+        }
         BlendMode::ALL.into_iter().find(|m| m.svg_name() == s).unwrap_or(BlendMode::Normal)
     }
 }
@@ -112,22 +155,30 @@ fn separable(mode: BlendMode, cb: f32, cs: f32) -> f32 {
         BlendMode::Overlay => hard_light(cs, cb),
         BlendMode::Darken => cb.min(cs),
         BlendMode::Lighten => cb.max(cs),
-        BlendMode::ColorDodge => {
-            if cb <= 0.0 {
-                0.0
-            } else if cs >= 1.0 {
-                1.0
+        BlendMode::ColorDodge => dodge(cb, cs),
+        BlendMode::ColorBurn => burn(cb, cs),
+        BlendMode::LinearBurn => (cb + cs - 1.0).max(0.0),
+        BlendMode::VividLight => {
+            if cs <= 0.5 {
+                burn(cb, 2.0 * cs)
             } else {
-                (cb / (1.0 - cs)).min(1.0)
+                dodge(cb, 2.0 * cs - 1.0)
             }
         }
-        BlendMode::ColorBurn => {
-            if cb >= 1.0 {
+        BlendMode::LinearLight => (cb + 2.0 * cs - 1.0).clamp(0.0, 1.0),
+        BlendMode::PinLight => cb.clamp(2.0 * cs - 1.0, 2.0 * cs),
+        BlendMode::HardMix => {
+            if cb + cs >= 1.0 {
                 1.0
-            } else if cs <= 0.0 {
-                0.0
             } else {
-                1.0 - ((1.0 - cb) / cs).min(1.0)
+                0.0
+            }
+        }
+        BlendMode::Divide => {
+            if cs <= 0.0 {
+                if cb > 0.0 { 1.0 } else { 0.0 }
+            } else {
+                (cb / cs).min(1.0)
             }
         }
         BlendMode::HardLight => hard_light(cb, cs),
@@ -144,7 +195,34 @@ fn separable(mode: BlendMode, cb: f32, cs: f32) -> f32 {
         BlendMode::Add => (cb + cs).min(1.0),
         BlendMode::Subtract => (cb - cs).max(0.0),
         // Non-separable modes are handled elsewhere.
-        BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => cs,
+        BlendMode::Hue
+        | BlendMode::Saturation
+        | BlendMode::Color
+        | BlendMode::Luminosity
+        | BlendMode::DarkerColor
+        | BlendMode::LighterColor => cs,
+    }
+}
+
+#[inline(always)]
+fn dodge(cb: f32, cs: f32) -> f32 {
+    if cb <= 0.0 {
+        0.0
+    } else if cs >= 1.0 {
+        1.0
+    } else {
+        (cb / (1.0 - cs)).min(1.0)
+    }
+}
+
+#[inline(always)]
+fn burn(cb: f32, cs: f32) -> f32 {
+    if cb >= 1.0 {
+        1.0
+    } else if cs <= 0.0 {
+        0.0
+    } else {
+        1.0 - ((1.0 - cb) / cs).min(1.0)
     }
 }
 
@@ -209,6 +287,8 @@ fn non_separable(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
         BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
         BlendMode::Color => set_lum(cs, lum(cb)),
         BlendMode::Luminosity => set_lum(cb, lum(cs)),
+        BlendMode::DarkerColor if lum(cb) < lum(cs) => cb,
+        BlendMode::LighterColor if lum(cb) > lum(cs) => cb,
         _ => cs,
     }
 }
@@ -239,7 +319,12 @@ pub fn blend(dst: Pf, src: Pf, mode: BlendMode, atop: bool) -> Pf {
     let cs = [src[0] / sa, src[1] / sa, src[2] / sa];
     let cb = [dst[0] / ba, dst[1] / ba, dst[2] / ba];
     let mixed = match mode {
-        BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => non_separable(mode, cb, cs),
+        BlendMode::Hue
+        | BlendMode::Saturation
+        | BlendMode::Color
+        | BlendMode::Luminosity
+        | BlendMode::DarkerColor
+        | BlendMode::LighterColor => non_separable(mode, cb, cs),
         _ => [separable(mode, cb[0], cs[0]), separable(mode, cb[1], cs[1]), separable(mode, cb[2], cs[2])],
     };
     let both = sa * ba;
@@ -296,6 +381,14 @@ mod tests {
         assert!(close(blend(b, s, BlendMode::Lighten, false), [0.5, 0.5, 1.0, 1.0]));
         assert!(close(blend(b, s, BlendMode::Difference, false), [0.0, 0.25, 0.5, 1.0]));
         assert!(close(blend(b, s, BlendMode::Add, false), [1.0, 0.75, 1.0, 1.0]));
+        assert!(close(blend(b, s, BlendMode::LinearBurn, false), [0.0, 0.0, 0.5, 1.0]));
+        assert!(close(blend(b, s, BlendMode::Divide, false), [1.0, 0.5, 1.0, 1.0]));
+        assert!(close(blend(b, s, BlendMode::LinearLight, false), b) && close(blend(b, s, BlendMode::VividLight, false), b));
+        assert!(close(blend(b, s, BlendMode::PinLight, false), b));
+        assert!(close(blend(b, s, BlendMode::HardMix, false), [1.0, 0.0, 1.0, 1.0]));
+        // These take one colour or the other, whole.
+        assert!(close(blend(b, s, BlendMode::DarkerColor, false), if lum([0.5, 0.25, 1.0]) < 0.5 { b } else { s }));
+        assert!(close(blend(b, s, BlendMode::LighterColor, false), if lum([0.5, 0.25, 1.0]) > 0.5 { b } else { s }));
         // Hard light with mid grey is the identity; so is overlay of grey over grey.
         assert!(close(blend(b, s, BlendMode::HardLight, false), b));
     }
@@ -335,6 +428,7 @@ mod tests {
         for m in BlendMode::ALL {
             assert_eq!(BlendMode::from_svg_name(m.svg_name()), m);
         }
+        assert_eq!(BlendMode::from_svg_name("krita:linear_burn"), BlendMode::LinearBurn);
         assert_eq!(BlendMode::from_svg_name("something-else"), BlendMode::Normal);
     }
 }
