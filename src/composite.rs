@@ -3,8 +3,9 @@
 
 use crate::blend::{BlendMode, blend};
 use crate::color::{PF_ZERO, PX_ZERO, Pf, f_to_px, px_to_f, scale_pf};
-use crate::document::{DocState, Layer, StrokeMode, StrokeOverlay, mask_cover};
+use crate::document::{DocState, StrokeMode, StrokeOverlay, mask_cover};
 use crate::filters::Recolour;
+use crate::looks::{self, Memo};
 use crate::proof::Way;
 use crate::selection::MaskTile;
 use crate::tiles::{TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer};
@@ -19,6 +20,57 @@ pub const MAX_LOD: u8 = TILE_SHIFT as u8;
 pub struct Source<'a> {
     pub state: &'a DocState,
     pub overlay: Option<&'a StrokeOverlay>,
+}
+
+/// A [`Source`] being flattened, with what has been found out on the way.
+pub struct Work<'a> {
+    pub state: &'a DocState,
+    pub overlay: Option<&'a StrokeOverlay>,
+    pub memo: Memo,
+}
+
+impl<'a> Work<'a> {
+    pub fn new(src: Source<'a>) -> Self {
+        Self { state: src.state, overlay: src.overlay, memo: Memo::default() }
+    }
+
+    /// A tile of a row's paint, or of its mask, with the stroke on it if there
+    /// is one. `merged` is where the two go to become one.
+    fn tile<'b>(&'b self, index: usize, mask: bool, tx: i32, ty: i32, merged: &'b mut Option<Box<TileData>>) -> Option<&'b TileData> {
+        let layer = &self.state.layers[index];
+        let picture = if mask { layer.mask_on()? } else { &layer.pixels };
+        let tile = picture.tile(tx, ty);
+        let Some(ov) = self.overlay.filter(|ov| ov.layer == index && ov.on_mask == mask) else { return tile };
+        let Some(stroke) = ov.buf.tile(tx, ty) else { return tile };
+        let within = ov.mask.as_ref().map_or(MaskTile::Full, |m| m.tile(tx, ty));
+        if matches!(within, MaskTile::Empty) {
+            return tile;
+        }
+        let out = merged.insert(Box::new([PX_ZERO; TILE_AREA]));
+        merge_stroke_tile(tile, stroke, ov.opacity, ov.mode, ov.alpha_lock, within, out);
+        Some(out)
+    }
+}
+
+/// How solid what a row shows is, tile by tile: its paint, or what is in the
+/// group, as far as its mask lets it show. None if there is nothing.
+pub fn shape_tile(work: &Work, index: usize, tx: i32, ty: i32) -> Option<Box<[f32]>> {
+    let layer = &work.state.layers[index];
+    let (mut merged, mut merged_mask) = (None, None);
+    let mut out: Box<[f32]> = if layer.group.is_some() {
+        let start = work.state.unit_start(index);
+        let mut inner = Box::new([PF_ZERO; TILE_AREA]);
+        if !composite_rows(work, start, index, layer.depth + 1, tx, ty, &mut inner, false, false) {
+            return None;
+        }
+        inner.iter().map(|p| p[3].min(1.0)).collect()
+    } else {
+        work.tile(index, false, tx, ty, &mut merged)?.iter().map(|p| p[3] as f32 / 65535.0).collect()
+    };
+    if let Some(cover) = work.tile(index, true, tx, ty, &mut merged_mask) {
+        out.iter_mut().zip(cover).for_each(|(v, m)| *v *= mask_cover(*m));
+    }
+    Some(out)
 }
 
 /// Combine one layer tile with the in-progress stroke over it. The stroke
@@ -128,7 +180,7 @@ fn clipped_end(state: &DocState, index: usize, mut at: usize, to: usize, depth: 
 /// `atop` the rows are ones clipped to what is there.
 #[allow(clippy::too_many_arguments)]
 fn composite_rows(
-    src: Source<'_>,
+    src: &Work<'_>,
     from: usize,
     to: usize,
     depth: u8,
@@ -138,8 +190,7 @@ fn composite_rows(
     mut any: bool,
     atop: bool,
 ) -> bool {
-    let mut merged: Box<TileData>;
-    let mut merged_mask: Box<TileData>;
+    let (mut merged, mut merged_mask) = (None, None);
     let mut at = from;
     while at < to {
         let index = next_row(src.state, at, to, depth);
@@ -152,21 +203,8 @@ fn composite_rows(
         if !layer.visible || layer.opacity <= 0.0 {
             continue;
         }
-        let stroke = src.overlay.filter(|ov| ov.layer == index).and_then(|ov| {
-            let stroke = ov.buf.tile(tx, ty)?;
-            let mask = ov.mask.as_ref().map_or(MaskTile::Full, |m| m.tile(tx, ty));
-            (!matches!(mask, MaskTile::Empty)).then_some((ov, stroke, mask))
-        });
         // How much shows: the mask, with a stroke on it if there is one.
-        let mut cover = layer.mask_on().and_then(|m| m.tile(tx, ty));
-        if let Some((ov, stroke, mask)) = stroke
-            && ov.on_mask
-            && layer.mask_on().is_some()
-        {
-            merged_mask = Box::new([PX_ZERO; TILE_AREA]);
-            merge_stroke_tile(cover, stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged_mask);
-            cover = Some(&*merged_mask);
-        }
+        let cover = src.tile(index, true, tx, ty, &mut merged_mask);
         let op = layer.opacity.min(1.0);
         if let Some(effect) = &layer.adjust {
             if any && let Some(recolour) = effect.recolour(&src.state.space) {
@@ -178,27 +216,26 @@ fn composite_rows(
             continue;
         }
         if layer.group.is_some() {
-            if !layer.isolated() && !atop && clipped.is_empty() {
+            if !layer.isolated() && !atop && clipped.is_empty() && layer.style_on().is_none() {
                 any = composite_rows(src, held.start, held.end, depth + 1, tx, ty, acc, any, false);
                 continue;
             }
             let mut inner = Box::new([PF_ZERO; TILE_AREA]);
-            if !composite_rows(src, held.start, held.end, depth + 1, tx, ty, &mut inner, false, false) {
+            if !composite_rows(src, held.start, held.end, depth + 1, tx, ty, &mut inner, false, false) && layer.style_on().is_none() {
                 continue;
             }
-            lay_with(src, acc, &mut any, layer, op, cover, atop, clipped, tx, ty, |i| (inner[i][3] != 0.0).then_some(inner[i]));
+            lay_with(src, acc, &mut any, index, op, cover, atop, clipped, tx, ty, |i| (inner[i][3] != 0.0).then_some(inner[i]));
             continue;
         }
-        let mut tile = layer.pixels.tile(tx, ty);
-        if let Some((ov, stroke, mask)) = stroke
-            && !ov.on_mask
-        {
-            merged = Box::new([PX_ZERO; TILE_AREA]);
-            merge_stroke_tile(tile, stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
-            tile = Some(&*merged);
+        match src.tile(index, false, tx, ty, &mut merged) {
+            Some(tile) => {
+                let source = |i: usize| (tile[i][3] != 0).then(|| px_to_f(tile[i]));
+                lay_with(src, acc, &mut any, index, op, cover, atop, clipped, tx, ty, source);
+            }
+            // There may be a shadow even so.
+            None if layer.style_on().is_some() => lay_with(src, acc, &mut any, index, op, cover, atop, clipped, tx, ty, |_| None),
+            None => {}
         }
-        let Some(tile) = tile else { continue };
-        lay_with(src, acc, &mut any, layer, op, cover, atop, clipped, tx, ty, |i| (tile[i][3] != 0).then(|| px_to_f(tile[i])));
     }
     any
 }
@@ -207,10 +244,10 @@ fn composite_rows(
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn lay_with(
-    src: Source<'_>,
+    src: &Work<'_>,
     acc: &mut [Pf; TILE_AREA],
     any: &mut bool,
-    layer: &Layer,
+    index: usize,
     opacity: f32,
     cover: Option<&TileData>,
     atop: bool,
@@ -219,7 +256,13 @@ fn lay_with(
     ty: i32,
     source: impl Fn(usize) -> Option<Pf>,
 ) {
-    if clipped.is_empty() {
+    let layer = &src.state.layers[index];
+    if layer.style_on().is_some() {
+        let mut own = Box::new([PF_ZERO; TILE_AREA]);
+        lay(&mut own, true, 1.0, BlendMode::Normal, cover, false, source);
+        composite_rows(src, clipped.start, clipped.end, layer.depth, tx, ty, &mut own, true, true);
+        looks::lay_styled(src, index, tx, ty, acc, &own, atop);
+    } else if clipped.is_empty() {
         lay(acc, !*any, opacity, layer.blend, cover, atop, source);
     } else {
         // The layer and what is clipped to it make one picture, and its
@@ -233,7 +276,7 @@ fn lay_with(
 }
 
 /// Flatten one 64×64 cell of the document. Returns false if it is empty.
-pub fn composite_cell(src: Source<'_>, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA]) -> bool {
+fn composite_cell(src: &Work<'_>, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA]) -> bool {
     acc.fill(PF_ZERO);
     composite_rows(src, 0, src.state.layers.len(), 0, tx, ty, acc, false, false)
 }
@@ -294,10 +337,11 @@ pub fn render_cells(
     if w == 0 || h == 0 {
         return (out, [w, h]);
     }
+    let work = Work::new(src);
     let cells: Vec<(i32, i32)> = (cy0..cy1).flat_map(|cy| (cx0..cx1).map(move |cx| (cx, cy))).collect();
     let render_one = |&(cx, cy): &(i32, i32)| -> Option<Vec<Color32>> {
         let mut acc = Box::new([PF_ZERO; TILE_AREA]);
-        if !composite_cell(src, cx, cy, &mut acc) {
+        if !composite_cell(&work, cx, cy, &mut acc) {
             return None;
         }
         let len = downsample_cell(&mut acc, lod);
@@ -329,6 +373,7 @@ pub fn flatten_to_layer(src: Source<'_>) -> TileLayer {
 /// group holds, or every row there is, into a single layer.
 pub fn flatten_rows(src: Source<'_>, from: usize, to: usize) -> TileLayer {
     let st = src.state;
+    let work = Work::new(src);
     let mut out = TileLayer::new(st.width, st.height);
     let depth = st.layers[from..to].iter().map(|l| l.depth).min().unwrap_or(0);
     let (tw, th) = (out.tiles_wide(), out.tiles_high());
@@ -337,7 +382,7 @@ pub fn flatten_rows(src: Source<'_>, from: usize, to: usize) -> TileLayer {
         .par_iter()
         .map(|&(tx, ty)| {
             let mut acc = Box::new([PF_ZERO; TILE_AREA]);
-            if !composite_rows(src, from, to, depth, tx, ty, &mut acc, false, false) {
+            if !composite_rows(&work, from, to, depth, tx, ty, &mut acc, false, false) {
                 return None;
             }
             let mut t = Box::new([PX_ZERO; TILE_AREA]);
@@ -367,6 +412,12 @@ pub fn sample_merged(src: Source<'_>, x: i32, y: i32) -> Pf {
     let st = src.state;
     if x < 0 || y < 0 || x >= st.width || y >= st.height {
         return PF_ZERO;
+    }
+    if st.layers.iter().any(|l| l.visible && l.style_on().is_some()) {
+        // Effects look at more than one pixel.
+        let mut acc = Box::new([PF_ZERO; TILE_AREA]);
+        composite_cell(&Work::new(src), x >> TILE_SHIFT, y >> TILE_SHIFT, &mut acc);
+        return acc[crate::tiles::tile_index(x, y)];
     }
     sample_rows(src, 0, st.layers.len(), 0, x, y, PF_ZERO, false)
 }

@@ -1601,6 +1601,9 @@ pub fn write(doc: &Document, encode: Encode) -> Result<(String, Option<String>),
     // A group's own row comes after what is in it; its tag comes before.
     let mut open: Vec<usize> = Vec::new();
     for i in 0..st.layers.len() {
+        if st.layers[i].style_on().is_some() {
+            lost.insert("layer effects were left out");
+        }
         let depth = open.len();
         if (st.layers[i].depth as usize) + st.layers[i].group.is_some() as usize > depth {
             // The groups that begin with this row, outermost first.

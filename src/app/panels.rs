@@ -471,6 +471,9 @@ impl App {
                     if item(ui, row.clip || row.can_clip, clip, key(Action::LayerClip)) {
                         cmds.push(Cmd::LayerClip);
                     }
+                    if item(ui, has_doc, "Layer Effects…", key(Action::LayerEffects)) {
+                        self.act(Action::LayerEffects);
+                    }
                     ui.separator();
                     mask_items(ui, row, has_doc, &key, &mut cmds);
                 });
@@ -1392,6 +1395,11 @@ impl App {
                     ui.menu_button("Adjust", |ui| adjustment_items(ui, true, &mut cmds)).response.on_hover_text(
                         "A new layer that changes the colours of everything below it, and can be set differently at any time",
                     );
+                    if !adjust
+                        && ui.button("fx").on_hover_text("Effects: shadows, glows and outlines that follow what is on the layer").clicked()
+                    {
+                        self.dialogs.effects.open = !self.dialogs.effects.open;
+                    }
                 });
             });
             if row.mask {
@@ -1541,6 +1549,17 @@ impl App {
                             if let Some(effect) = &doc.state.layers[index].adjust {
                                 ui.label(RichText::new("adjusts").small().weak())
                                     .on_hover_text(format!("{}: changes the colours of what is below it", effect.name()));
+                            }
+                            if let Some(style) = &doc.state.layers[index].style {
+                                let text = RichText::new("fx").small();
+                                let text = if style.on { text.strong() } else { text.weak().strikethrough() };
+                                let names: Vec<&str> = style.looks.iter().filter(|l| l.on).map(|l| l.kind.name()).collect();
+                                let hint = format!("Its effects: {}. Click to set them.", names.join(", "));
+                                let resp = ui.add(egui::Label::new(text).selectable(false).sense(Sense::click())).on_hover_text(hint);
+                                if resp.clicked() && !busy {
+                                    click(doc, index);
+                                    self.dialogs.effects.open = true;
+                                }
                             }
                             if doc.state.layers[index].map.is_some() {
                                 ui.label(RichText::new("tiles").small().weak())

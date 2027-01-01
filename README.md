@@ -34,6 +34,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   everything with a choice of methods.
 - **Adjustment layers and clipping** — change the colours of everything below a
   layer, and change your mind later; keep a layer inside the one under it.
+- **Layer effects** — shadows, glows, outlines and a colour over a layer or
+  group, that follow the paint under the pen.
 - **Reference images** — pictures to look at while painting, in windows that
   stay in front; a click takes a colour from them.
 - **Shapes that stay shapes** — a **Vector** tab in the toolbox, apart from
@@ -96,7 +98,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 444 tests
+cargo test                       # 456 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -307,6 +309,17 @@ differently at any time. It has an opacity and a mask like any other (with
 something selected, a new one works only there), it can be clipped to change
 just one layer, and inside a group with **Isolate** on it changes only that
 group.
+
+**Effects.** **fx** under the list, or **Layer ▸ Layer Effects**, opens a window
+that shows the effects of the layer or group that is picked: a shadow, a glow,
+a colour all over it, a glow or a shadow along the inside of its edges, and an
+outline outside, inside or across the edge. They are made from what the layer
+shows, its mask included, each time it changes, so they follow a stroke as it
+is drawn. There can be several of each, each with a colour, an opacity, a blend
+mode and a size. **Paint** fades the paint and leaves the effects: at 0% only
+the shadow or the outline is left. **Copy** and **Paste** take them from layer
+to layer, and **To Paint** makes them part of the paint, as merging the layer
+does. Rows with effects are marked **fx**.
 
 **Several at once.** Ctrl+click picks another row, Shift+click all up to it.
 What the buttons and the Layer menu do is then done to all of them: group,
@@ -1225,7 +1238,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects and photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Layer effects: shadows, glows, colour and outlines; bevels, satin, and gradients and patterns over a layer are left out. Text and shapes come as paint; photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains of one kind, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
@@ -1249,6 +1262,7 @@ src/
   tiles.rs         sparse copy-on-write tile layers (64×64, 16-bit premultiplied)
   blend.rs         blend modes
   composite.rs     layer stack → display pixels at any level of detail
+  looks.rs         layer effects: shadows, glows, outlines
   document.rs      layers, undo history, damage tracking, image operations
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, what moves them, stroke path smoothing, the
@@ -1285,6 +1299,7 @@ src/
   adobe.rs         what Photoshop's kinds of files have in common
   psd.rs           Photoshop's files
   psd_adjust.rs    its adjustment layers
+  psd_looks.rs     its layer effects
   svg.rs           SVG drawings
   aseprite.rs      reading Aseprite's files
   tiled.rs         maps of the Tiled editor, read and written

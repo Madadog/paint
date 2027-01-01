@@ -5,6 +5,7 @@ mod canvas;
 pub mod colors;
 mod curves;
 mod dialogs;
+mod effects;
 mod indexed;
 mod panels;
 mod pixel;
@@ -2346,6 +2347,10 @@ impl App {
             }
             Action::ProofColors => {
                 self.toggle_proof();
+                return;
+            }
+            Action::LayerEffects => {
+                self.dialogs.effects.open = !self.dialogs.effects.open;
                 return;
             }
             Action::ProofSetup => {

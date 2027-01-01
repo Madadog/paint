@@ -353,7 +353,8 @@ fn meld_of(name: &str) -> Meld {
     }
 }
 
-fn blend_of(name: &str) -> (crate::blend::BlendMode, bool) {
+/// A way of blending by its name in settings, and whether that is "clear".
+pub fn blend_of(name: &str) -> (crate::blend::BlendMode, bool) {
     use crate::blend::BlendMode as B;
     let mode = match name {
         "Mltp" => B::Multiply,

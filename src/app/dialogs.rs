@@ -766,6 +766,7 @@ pub struct Dialogs {
     pub shortcuts: bool,
     pub keys: KeyEditor,
     pub gradients: GradientEditor,
+    pub effects: super::effects::EffectsWindow,
     pub about: bool,
 }
 
@@ -919,6 +920,7 @@ impl App {
         self.tablet_window(ctx);
         self.shortcuts_window(ctx);
         self.gradients_window(ctx);
+        self.effects_window(ctx);
         self.about_window(ctx);
         self.paint_pen_cursor(ctx);
     }

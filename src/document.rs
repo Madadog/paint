@@ -13,6 +13,7 @@ use crate::composite::{self, Source, merge_stroke_tile};
 use crate::filters::Effect;
 use crate::indexed::Indexed;
 use crate::layers::Picks;
+use crate::looks::Style;
 use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
 use crate::sound::Sound;
@@ -86,6 +87,8 @@ pub struct Layer {
     /// The layer's picture in each frame, if there is more than one frame
     /// and it is not still. The current frame's is out of date: see `anim.rs`.
     pub cels: Vec<Cel>,
+    /// Shadows, outlines and the like, made from what the row shows.
+    pub style: Option<Arc<Style>>,
 }
 
 impl Layer {
@@ -175,6 +178,11 @@ pub struct DocState {
 }
 
 impl DocState {
+    /// Some layers flattened as if they were all there is.
+    fn flattened(&self, layers: Vec<Layer>) -> TileLayer {
+        composite::flatten_to_layer(Source { state: &DocState { layers, active: 0, ..self.clone() }, overlay: None })
+    }
+
     pub fn bounds(&self) -> IRect {
         IRect::from_size(self.width, self.height)
     }
@@ -539,6 +547,7 @@ impl Document {
             map: None,
             still: false,
             cels: Vec::new(),
+            style: None,
         });
         self.state.active = self.state.layers.len() - 1;
         self.damage_all();
@@ -652,7 +661,13 @@ impl Document {
 
     /// Fetch and reset the region that needs redisplay.
     pub fn take_damage(&mut self) -> Damage {
-        let d = Damage { rect: self.damage, resized: self.resized };
+        let mut rect = self.damage;
+        // A stroke changes one layer, and other things may change any.
+        let reach = self.overlay.as_ref().map_or_else(|| self.state.reach(), |ov| self.state.reach_of(ov.layer));
+        if reach > 0 && !rect.is_empty() {
+            rect = IRect::new(rect.x0 - reach, rect.y0 - reach, rect.x1 + reach, rect.y1 + reach).intersect(self.bounds());
+        }
+        let d = Damage { rect, resized: self.resized };
         self.damage = IRect::EMPTY;
         self.resized = false;
         d
@@ -843,6 +858,7 @@ impl Document {
                 || a.depth != b.depth
                 || a.clip != b.clip
                 || a.adjust != b.adjust
+                || a.style != b.style
                 || !same_mask
                 || !same_group
             {
@@ -1017,6 +1033,7 @@ impl Document {
             map: None,
             still: false,
             cels: Vec::new(),
+            style: None,
         }
     }
 
@@ -1099,6 +1116,44 @@ impl Document {
         self.checkpoint_coalesced("Adjustment settings", key);
         self.active_layer_mut().adjust = Some(effect);
         self.damage_all();
+    }
+
+    /// Give the picked layers other effects; with nothing in them, none. Calls
+    /// in quick succession are one undo step.
+    pub fn set_style(&mut self, style: Style) {
+        let style = (!style.is_nothing()).then(|| Arc::new(style.checked()));
+        let layer = self.active_layer();
+        if layer.adjust.is_some() || layer.style == style {
+            return;
+        }
+        let key = layer.id ^ 0xFE_0000_0000;
+        self.checkpoint_coalesced("Layer effects", key);
+        self.for_picked(|l| {
+            if l.adjust.is_none() {
+                l.style.clone_from(&style);
+            }
+        });
+    }
+
+    /// Make the active layer's effects part of its paint.
+    pub fn bake_style(&mut self) -> bool {
+        let row = self.state.active.min(self.state.layers.len() - 1);
+        let layer = &self.state.layers[row];
+        if layer.style.is_none() || !layer.has_paint() {
+            return false;
+        }
+        self.checkpoint("Layer effects to paint");
+        let (pixels, cels) = self.state.compose_frames(row..row + 1, |st| {
+            let alone = Layer { opacity: 1.0, blend: BlendMode::Normal, clip: false, visible: true, depth: 0, ..st.layers[row].clone() };
+            st.flattened(vec![alone])
+        });
+        let layer = &mut self.state.layers[row];
+        (layer.vector, layer.map, layer.mask, layer.style) = (None, None, None, None);
+        (layer.pixels, layer.cels) = (pixels, cels);
+        self.edit_mask = false;
+        self.damage_all();
+        self.keep_all_to_palette();
+        true
     }
 
     /// Whether clipping the active layer would have anything to clip it to.
@@ -1392,7 +1447,15 @@ impl Document {
             return;
         }
         self.checkpoint("Merge down");
-        let (pixels, cels) = self.state.compose_frames(top - 1..top + 1, |st| merged(&st.layers[top], &st.layers[top - 1], &st.space));
+        let (pixels, cels) = self.state.compose_frames(top - 1..top + 1, |st| {
+            let (upper, lower) = (&st.layers[top], &st.layers[top - 1]);
+            if upper.style.is_none() && lower.style.is_none() {
+                return merged(upper, lower, &st.space);
+            }
+            let lower = Layer { opacity: 1.0, blend: BlendMode::Normal, clip: false, visible: true, depth: 0, ..lower.clone() };
+            let clip = upper.clip && !st.layers[top - 1].clip;
+            st.flattened(vec![lower, Layer { clip, visible: true, depth: 0, ..upper.clone() }])
+        });
         let still = self.stays_still(top - 1..top + 1, &cels);
         self.state.layers.remove(top);
         let lower = &mut self.state.layers[top - 1];
@@ -1400,7 +1463,7 @@ impl Document {
         (lower.vector, lower.map) = (None, None);
         // Masks are worked into the paint: the two layers' paint becomes
         // one, which neither mask would suit.
-        lower.mask = None;
+        (lower.mask, lower.style) = (None, None);
         lower.still = still;
         (lower.pixels, lower.cels) = (pixels, cels);
         self.state.active = top - 1;
@@ -1848,7 +1911,8 @@ impl Document {
             return false;
         }
         self.checkpoint("Scale image");
-        let m = Affine::scale(w as f32 / self.state.width as f32, h as f32 / self.state.height as f32);
+        let (across, down) = (w as f32 / self.state.width as f32, h as f32 / self.state.height as f32);
+        let m = Affine::scale(across, down);
         self.replace_pixels(
             (w, h),
             Reframe::Scale(filter),
@@ -1856,6 +1920,9 @@ impl Document {
             |p| resample::scale_layer(p, w, h, filter),
             |s| resample::scale_selection(s, w, h, filter),
         );
+        for layer in &mut self.state.layers {
+            layer.style = layer.style.take().map(|s| Arc::new(s.scaled((across * down).sqrt())));
+        }
         self.keep_all_to_palette();
         true
     }
@@ -1864,7 +1931,13 @@ impl Document {
     pub fn trim_to_content(&mut self) -> bool {
         let mut b = IRect::EMPTY;
         for l in &self.state.layers {
-            l.for_each_cel(self.state.frame, |cel| b.add(cel.pixels.content_bounds()));
+            let around = l.style_on().map_or(0, Style::reach);
+            l.for_each_cel(self.state.frame, |cel| {
+                let c = cel.pixels.content_bounds();
+                if !c.is_empty() {
+                    b.add(IRect::new(c.x0 - around, c.y0 - around, c.x1 + around, c.y1 + around).intersect(self.state.bounds()));
+                }
+            });
         }
         if b.is_empty() || b == self.bounds() {
             return false;

@@ -4,8 +4,8 @@
 //! The format is described at
 //! <https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>. What one
 //! program has and the other has not goes as paint (text, shapes, tiles) or
-//! stays behind (effects), and both ways the person is told so. Adjustments
-//! are in [`crate::psd_adjust`].
+//! stays behind (bevels), and both ways the person is told so. Adjustments
+//! are in [`crate::psd_adjust`], and effects in [`crate::psd_looks`].
 
 use crate::adobe::{Bytes, Object, unpack_bits};
 use crate::blend::BlendMode;
@@ -14,9 +14,12 @@ use crate::colorspace::{ColorSpace, Standard};
 use crate::composite::flatten_to_layer;
 use crate::device::{self, Device, Press, Taking, Which};
 use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
+use crate::looks::Style;
 use crate::psd_adjust;
+use crate::psd_looks;
 use crate::tiles::{IRect, TileLayer};
 use std::io::Read;
+use std::sync::Arc;
 
 /// The longest side the format has room for.
 const LONGEST: i32 = 30_000;
@@ -154,6 +157,9 @@ struct Record<'a> {
     colour: Option<Bytes<'a>>,
     /// Whether a path cuts it to shape.
     path: bool,
+    /// How much of the paint shows beside its effects.
+    fill: u8,
+    looks: Option<Bytes<'a>>,
 }
 
 /// Whether the file says it is Photoshop's.
@@ -254,6 +260,8 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
         adjusts: Vec::new(),
         colour: None,
         path: false,
+        fill: 255,
+        looks: None,
     };
     while extra.0.len() >= 12 {
         let sign = extra.take(4)?;
@@ -281,6 +289,11 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
             b"TySh" | b"tySh" => out.text = true,
             b"SoCo" => out.colour = Some(data),
             b"vmsk" | b"vsms" => out.path = true,
+            b"iOpa" => out.fill = data.u8()?,
+            // The second is there when there are several of a kind, and the
+            // third on groups.
+            b"lfx2" | b"lmfx" | b"lfxs" => out.looks = Some(data),
+            b"lrFX" if out.looks.is_none() => out.looks = Some(Bytes(&[])),
             name if psd_adjust::NAMES.contains(&name) => out.adjusts.push((what, data)),
             _ => {}
         }
@@ -359,7 +372,7 @@ pub fn read(
     let table = b.part(false)?;
     let mut doc = Document::empty(id, name, w, h);
     doc.state.deep = depth == 16;
-    let mut profile = None;
+    let (mut profile, mut light) = (None, None);
     let mut resources = b.part(false)?;
     while resources.0.len() >= 12 {
         resources.take(4)?;
@@ -368,8 +381,10 @@ pub fn read(
         resources.take(n + (n + 1) % 2)?;
         let data = resources.part(false)?;
         resources.take((data.0.len() % 2).min(resources.0.len()))?;
-        if what == 1039 {
-            profile = Some(data.0);
+        match what {
+            1039 => profile = Some(data.0),
+            1037 => light = Bytes(data.0).i32().ok(),
+            _ => {}
         }
     }
     let mut lost: Vec<&str> = Vec::new();
@@ -420,7 +435,7 @@ pub fn read(
     // Indexed images have no layers, though some programs write one.
     if layers.0.len() >= 2
         && colours != 2
-        && let Err(e) = take_layers(layers, &mut doc, kind, &meaning, &mut lost)
+        && let Err(e) = take_layers(layers, &mut doc, kind, &meaning, light.unwrap_or(30) as f32, &mut lost)
     {
         // The picture at the end is there still.
         log::warn!("cannot read the layers of {name}: {e}");
@@ -443,7 +458,15 @@ pub fn read(
 }
 
 /// Make layers of those in the file.
-fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, meaning: &Meaning, lost: &mut Vec<&str>) -> Result<(), String> {
+/// The `light` is where it comes from for all effects that share one.
+fn take_layers(
+    mut layers: Bytes,
+    doc: &mut Document,
+    kind: Kind,
+    meaning: &Meaning,
+    light: f32,
+    lost: &mut Vec<&str>,
+) -> Result<(), String> {
     let (w, h) = (doc.width(), doc.height());
     let count = (layers.u16()? as i16).unsigned_abs();
     let mut records = Vec::new();
@@ -529,9 +552,24 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, meaning: &Mean
         if blend.is_none() && r.blend != *b"pass" {
             lost.push("a layer is blended in a way there is not here, and is normal now");
         }
+        let mut style = match r.looks {
+            Some(data) if adjust.is_none() => psd_looks::read(data, light, &doc.state.space, lost).unwrap_or_else(|e| {
+                log::warn!("the effects of “{}” cannot be read: {e}", r.name);
+                lost.push("layer effects that cannot be read were left out");
+                Style::default()
+            }),
+            _ => Style::default(),
+        };
+        if adjust.is_none() {
+            style.fill = r.fill as f32 / 255.0;
+        }
         let layer = doc.push_layer(r.name.clone(), pixels);
+        layer.style = (!style.is_nothing()).then(|| Arc::new(style));
         layer.visible = !r.hidden;
         layer.opacity = r.opacity as f32 / 255.0;
+        if adjust.is_some() {
+            layer.opacity *= r.fill as f32 / 255.0;
+        }
         layer.blend = blend.unwrap_or_default();
         layer.clip = r.clip;
         layer.adjust = adjust;
@@ -735,6 +773,13 @@ impl Writer {
             data.resize(data.len().next_multiple_of(4), 0);
             block(&mut extra, name, &data);
         }
+        if let Some(style) = layer.style.as_ref().filter(|_| part != Part::GroupEnd) {
+            if let Some((name, mut data)) = psd_looks::write(style, part == Part::Group, &self.space) {
+                data.resize(data.len().next_multiple_of(4), 0);
+                block(&mut extra, name, &data);
+            }
+            block(&mut extra, b"iOpa", &[(style.fill * 255.0 + 0.5) as u8, 0, 0, 0]);
+        }
         out.extend((extra.len() as u32).to_be_bytes());
         out.extend(extra);
     }
@@ -774,6 +819,9 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
         }
         if layer.map.is_some() {
             lost.push("tiles went as paint");
+        }
+        if layer.style.as_ref().is_some_and(|s| psd_looks::more_than_fit(s)) {
+            lost.push("only one glow of each kind was kept on a layer");
         }
         // The bottom end of each group comes before what is in it.
         let depth = layer.depth + layer.group.is_some() as u8;
@@ -940,6 +988,40 @@ mod tests {
         d.active_layer_mut().visible = false;
         d.active_layer_mut().group = Some(Group { isolate: true, folded: true });
         d
+    }
+
+    #[test]
+    fn effects_come_back_on_layers_and_groups() {
+        use crate::looks::{Look, LookKind, Style};
+        let mut d = Document::new(1, "t", 120, 90, Some(Rgba::WHITE));
+        let red = Rgba::from_u8(220, 30, 30).to_px();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(20, 20, 60, 50), red);
+        let looks = LookKind::ALL.map(|k| Look { size: 6.0, ..Look::new(k) }).to_vec();
+        d.set_style(Style { looks, fill: 0.4, ..Style::default() });
+        d.add_layer();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(70, 30, 100, 70), red);
+        d.group_layer();
+        let two = vec![Look::new(LookKind::Shadow), Look { distance: 2.0, ..Look::new(LookKind::Shadow) }];
+        d.set_style(Style { looks: two.clone(), ..Style::default() });
+        d.state.active = d.state.layers.iter().position(|l| l.group.is_some()).unwrap();
+        d.set_style(Style { looks: two, ..Style::default() });
+        for deep in [false, true] {
+            d.state.deep = deep;
+            let (bytes, note) = write(&d).unwrap();
+            assert_eq!(note, None);
+            if !deep && let Ok(to) = std::env::var("SPECKS_KEEP_PSD") {
+                std::fs::write(to, &bytes).unwrap();
+            }
+            let (back, note) = read(&bytes, "t", 2, |_| None).unwrap();
+            assert_eq!(note, None);
+            let (a, b) = (flatten_to_layer(d.source()), flatten_to_layer(back.source()));
+            for y in 0..90 {
+                for x in 0..120 {
+                    let apart = a.get(x, y).iter().zip(b.get(x, y)).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                    assert!(apart <= 400, "{x} {y} {apart}");
+                }
+            }
+        }
     }
 
     #[test]

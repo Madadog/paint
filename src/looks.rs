@@ -1,0 +1,802 @@
+//! Layer effects: shadows, glows, outlines and a colour over the paint, made
+//! from the shape of what a layer or group shows, every time it is shown. The
+//! paint itself stays as it is.
+//!
+//! What an effect puts where depends on paint some way off. It is worked out
+//! in blocks of a few tiles, for each of which the shape is taken from a
+//! larger area around it.
+
+use crate::blend::{BlendMode, blend};
+use crate::color::{Pf, Rgba, scale_pf};
+use crate::composite::{Work, shape_tile};
+use crate::document::{DocState, Layer};
+use crate::tiles::{IRect, TILE, TILE_AREA};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The most of any effect there can be on a layer.
+pub const MOST: usize = 24;
+pub const LARGEST: f32 = 250.0;
+pub const FURTHEST: f32 = 500.0;
+
+/// Where an outline goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Place {
+    #[default]
+    Outside,
+    Centre,
+    Inside,
+}
+
+impl Place {
+    pub const ALL: [Place; 3] = [Place::Outside, Place::Centre, Place::Inside];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Place::Outside => "Outside",
+            Place::Centre => "Centre",
+            Place::Inside => "Inside",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LookKind {
+    Shadow,
+    Glow,
+    Colour,
+    InnerGlow,
+    InnerShadow,
+    Outline,
+}
+
+impl LookKind {
+    /// In the order they are laid down.
+    pub const ALL: [LookKind; 6] =
+        [LookKind::Shadow, LookKind::Glow, LookKind::Colour, LookKind::InnerGlow, LookKind::InnerShadow, LookKind::Outline];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LookKind::Shadow => "Shadow",
+            LookKind::Glow => "Glow",
+            LookKind::Colour => "Colour",
+            LookKind::InnerGlow => "Inner Glow",
+            LookKind::InnerShadow => "Inner Shadow",
+            LookKind::Outline => "Outline",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            LookKind::Shadow => "What the layer throws on what is below it",
+            LookKind::Glow => "Light around it",
+            LookKind::Colour => "One colour all over it",
+            LookKind::InnerGlow => "Light along its edges, on the inside",
+            LookKind::InnerShadow => "A shadow of its edges on it, as if it were cut out",
+            LookKind::Outline => "A line around it",
+        }
+    }
+
+    pub fn has_direction(self) -> bool {
+        matches!(self, LookKind::Shadow | LookKind::InnerShadow)
+    }
+
+    pub fn has_spread(self) -> bool {
+        !matches!(self, LookKind::Colour | LookKind::Outline)
+    }
+
+    pub fn has_size(self) -> bool {
+        self != LookKind::Colour
+    }
+
+    /// Whether it goes by where the layer is not.
+    fn inner(self) -> bool {
+        matches!(self, LookKind::InnerGlow | LookKind::InnerShadow)
+    }
+}
+
+mod hex {
+    use crate::color::Rgba;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(c: &Rgba, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&c.hex())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Rgba, D::Error> {
+        Ok(Rgba::parse_hex(&String::deserialize(d)?).unwrap_or(Rgba::BLACK))
+    }
+}
+
+/// One effect.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub on: bool,
+    pub kind: LookKind,
+    /// In sRGB, as the pickers and the files have it.
+    #[serde(with = "hex")]
+    pub colour: Rgba,
+    pub opacity: f32,
+    pub blend: BlendMode,
+    /// How far it goes, or how wide the outline is, in pixels.
+    pub size: f32,
+    /// How much of that is solid, from 0 to 1.
+    pub spread: f32,
+    /// Where the light comes from, in degrees: 0 is the right and 90 above.
+    pub angle: f32,
+    pub distance: f32,
+    pub place: Place,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look::new(LookKind::Shadow)
+    }
+}
+
+impl Look {
+    pub fn new(kind: LookKind) -> Self {
+        let plain = Self {
+            on: true,
+            kind,
+            colour: Rgba::BLACK,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            size: 8.0,
+            spread: 0.0,
+            angle: 120.0,
+            distance: 0.0,
+            place: Place::Outside,
+        };
+        match kind {
+            LookKind::Shadow | LookKind::InnerShadow => Self { opacity: 0.6, blend: BlendMode::Multiply, distance: 8.0, ..plain },
+            LookKind::Glow | LookKind::InnerGlow => Self { colour: Rgba::from_u8(255, 240, 170), opacity: 0.8, size: 16.0, ..plain },
+            LookKind::Colour => Self { colour: Rgba::from_u8(200, 60, 50), ..plain },
+            LookKind::Outline => Self { size: 4.0, ..plain },
+        }
+    }
+
+    /// As it can be worked with, whatever a file says.
+    pub fn checked(mut self) -> Self {
+        let new = Look::new(self.kind);
+        let fix = |v: &mut f32, least: f32, most: f32, otherwise: f32| *v = if v.is_finite() { v.clamp(least, most) } else { otherwise };
+        fix(&mut self.opacity, 0.0, 1.0, new.opacity);
+        fix(&mut self.size, 0.0, LARGEST, new.size);
+        fix(&mut self.spread, 0.0, 1.0, new.spread);
+        fix(&mut self.angle, -360.0, 360.0, new.angle);
+        fix(&mut self.distance, 0.0, FURTHEST, new.distance);
+        let Rgba { r, g, b, .. } = self.colour;
+        if ![r, g, b].iter().all(|v| v.is_finite()) {
+            self.colour = new.colour;
+        }
+        self
+    }
+
+    fn shown(&self) -> bool {
+        self.on && self.opacity > 0.0 && (!self.kind.has_size() || self.size > 0.0 || self.kind.has_direction())
+    }
+
+    /// Where a shadow falls, in whole pixels.
+    fn offset(&self) -> (i32, i32) {
+        if !self.kind.has_direction() {
+            return (0, 0);
+        }
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        ((-cos * self.distance).round() as i32, (sin * self.distance).round() as i32)
+    }
+
+    /// How far off paint can change what it puts somewhere.
+    fn reach(&self) -> i32 {
+        let (dx, dy) = self.offset();
+        self.around() + dx.abs().max(dy.abs())
+    }
+
+    /// The same without the way a shadow is moved.
+    fn around(&self) -> i32 {
+        match self.kind {
+            LookKind::Colour => 0,
+            LookKind::Outline => self.size.ceil() as i32 + 2,
+            _ => {
+                let solid = self.spread * self.size;
+                (solid + 3.0 * (half_box(self.size - solid) + 1.0)).ceil() as i32 + 8
+            }
+        }
+    }
+}
+
+/// All the effects of a layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Style {
+    pub on: bool,
+    /// How much of the paint itself shows: the effects do in any case.
+    pub fill: f32,
+    pub looks: Vec<Look>,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self { on: true, fill: 1.0, looks: Vec::new() }
+    }
+}
+
+impl Style {
+    pub fn checked(mut self) -> Self {
+        self.fill = if self.fill.is_finite() { self.fill.clamp(0.0, 1.0) } else { 1.0 };
+        self.looks.truncate(MOST);
+        self.looks.iter_mut().for_each(|l| *l = l.checked());
+        self
+    }
+
+    /// Whether a layer with it looks as it would without.
+    pub fn is_nothing(&self) -> bool {
+        self.fill >= 1.0 && self.looks.is_empty()
+    }
+
+    pub fn reach(&self) -> i32 {
+        if !self.on { 0 } else { self.looks.iter().filter(|l| l.shown()).map(Look::reach).max().unwrap_or(0) }
+    }
+
+    /// The effects to be shown, the first laid down first, with their places
+    /// in the list. Of one kind, the first in the list ends up on top.
+    fn shown(&self) -> impl Iterator<Item = (usize, &Look)> {
+        let of = move |kind| self.looks.iter().enumerate().rev().filter(move |(_, l)| l.kind == kind && l.shown());
+        LookKind::ALL.into_iter().flat_map(of)
+    }
+
+    /// The same for an image of which the sides are `by` times as long.
+    pub fn scaled(&self, by: f32) -> Style {
+        let look = |l: &Look| Look { size: l.size * by, distance: l.distance * by, ..*l }.checked();
+        Style { looks: self.looks.iter().map(look).collect(), ..self.clone() }
+    }
+}
+
+impl Layer {
+    /// Its effects, if there are any to be shown.
+    pub fn style_on(&self) -> Option<&Style> {
+        self.style.as_deref().filter(|s| s.on && self.adjust.is_none() && (s.fill < 1.0 || s.looks.iter().any(Look::shown)))
+    }
+}
+
+impl DocState {
+    /// How far a change to the paint of the row at `index` is seen around
+    /// it, by its own effects and those of the groups it is in.
+    pub fn reach_of(&self, index: usize) -> i32 {
+        let Some(layer) = self.layers.get(index) else { return 0 };
+        let (mut depth, mut sum) = (layer.depth, layer.style_on().map_or(0, Style::reach));
+        for above in &self.layers[index + 1..] {
+            if above.depth < depth {
+                depth = above.depth;
+                sum += above.style_on().map_or(0, Style::reach);
+            }
+        }
+        sum
+    }
+
+    /// The most that is so of any row.
+    pub fn reach(&self) -> i32 {
+        if self.layers.iter().all(|l| l.style.is_none()) {
+            return 0;
+        }
+        (0..self.layers.len()).map(|i| self.reach_of(i)).max().unwrap_or(0)
+    }
+}
+
+// ------------------------------------------------------------------- fields
+
+/// Something being worked out by one while the others wait for it.
+type Slot<T> = Arc<OnceLock<T>>;
+type Slots<K, T> = Mutex<HashMap<K, Slot<Option<T>>>>;
+
+/// What has been worked out while flattening an image, to do so once.
+#[derive(Default)]
+pub struct Memo {
+    /// How solid a row's picture is, by the row and the tile. None for a
+    /// tile with nothing in it.
+    shapes: Slots<(usize, i32, i32), Box<[f32]>>,
+    /// How much of an effect is where, by the row, the effect and the block.
+    fields: Slots<(usize, usize, i32, i32), Vec<f32>>,
+}
+
+fn slot<K: std::hash::Hash + Eq, T>(all: &Slots<K, T>, key: K) -> Slot<Option<T>> {
+    all.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone()
+}
+
+/// The tiles along the side of a block that an effect is worked out for: the
+/// more there are to look at around it, the more are done at once.
+fn side(look: &Look) -> i32 {
+    match look.around() {
+        ..16 => 1,
+        16..96 => 2,
+        _ => 4,
+    }
+}
+
+/// How solid the picture of the row at `index` is over an area. Beyond the
+/// canvas it goes on as it is at its edge, so that what fills the canvas has
+/// no edge there.
+fn shape(work: &Work, index: usize, area: IRect) -> Option<Vec<f32>> {
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    let (right, bottom) = (work.state.width - 1, work.state.height - 1);
+    let mut out = vec![0.0f32; w * h];
+    let mut any = false;
+    let within = |from: i32, to: i32, last: i32| (from.clamp(0, last) / TILE, (to - 1).clamp(0, last) / TILE);
+    let (tx0, tx1) = within(area.x0, area.x1, right);
+    let (ty0, ty1) = within(area.y0, area.y1, bottom);
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let found = slot(&work.memo.shapes, (index, tx, ty));
+            let Some(tile) = found.get_or_init(|| shape_tile(work, index, tx, ty)) else { continue };
+            any = true;
+            // All that lies nearest to this tile.
+            let x0 = if tx == 0 { area.x0 } else { (tx * TILE).max(area.x0) };
+            let x1 = if (tx + 1) * TILE > right { area.x1 } else { ((tx + 1) * TILE).min(area.x1) };
+            let y0 = if ty == 0 { area.y0 } else { (ty * TILE).max(area.y0) };
+            let y1 = if (ty + 1) * TILE > bottom { area.y1 } else { ((ty + 1) * TILE).min(area.y1) };
+            for y in y0..y1 {
+                let row = ((y.clamp(0, bottom) - ty * TILE) * TILE) as usize;
+                let to = (y - area.y0) as usize * w;
+                for x in x0..x1 {
+                    out[to + (x - area.x0) as usize] = tile[row + (x.clamp(0, right) - tx * TILE) as usize];
+                }
+            }
+        }
+    }
+    any.then_some(out)
+}
+
+/// How many pixels each way are taken as one for what is so soft that it
+/// makes no difference.
+fn grain(look: &Look) -> usize {
+    match look.size * (1.0 - look.spread) {
+        _ if look.kind == LookKind::Outline => 1,
+        ..24.0 => 1,
+        24.0..72.0 => 2,
+        _ => 4,
+    }
+}
+
+/// How much of an effect there is over an area; none if there is none of it.
+fn field(work: &Work, index: usize, look: &Look, area: IRect) -> Option<Vec<f32>> {
+    let (dx, dy) = look.offset();
+    let grain = grain(look);
+    let pad = (look.around() + 3) / 4 * 4;
+    let wide = IRect::new(area.x0 - dx - pad, area.y0 - dy - pad, area.x1 - dx + pad, area.y1 - dy + pad);
+    let mut of = shape(work, index, wide)?;
+    let (mut w, mut h) = (wide.width() as usize, wide.height() as usize);
+    if look.kind == LookKind::Outline {
+        let (from, to) = match look.place {
+            Place::Outside => (f32::NEG_INFINITY, look.size),
+            Place::Centre => (-look.size / 2.0, look.size / 2.0),
+            Place::Inside => (-look.size, f32::INFINITY),
+        };
+        let cover = |d: f32| (to - d + 0.5).clamp(0.0, 1.0).min((d - from + 0.5).clamp(0.0, 1.0));
+        of = distances(&of, w, h).into_iter().map(cover).collect();
+    } else {
+        if look.kind.inner() {
+            of.iter_mut().for_each(|v| *v = 1.0 - *v);
+        }
+        if grain > 1 {
+            of = coarser(&of, w, grain);
+            (w, h) = (w / grain, h / grain);
+        }
+        let (size, solid) = (look.size / grain as f32, look.spread * look.size / grain as f32);
+        if solid > 0.0 {
+            of = distances(&of, w, h).into_iter().map(|d| (solid - d + 0.5).clamp(0.0, 1.0)).collect();
+        }
+        blur(&mut of, w, h, size - solid);
+    }
+    Some(part(&of, w, pad as usize, area.width() as usize, area.height() as usize, grain))
+}
+
+/// Each square of `n` by `n` as one: what it is on the whole.
+fn coarser(of: &[f32], w: usize, n: usize) -> Vec<f32> {
+    let share = 1.0 / (n * n) as f32;
+    let mut out = Vec::with_capacity(of.len() / (n * n));
+    for rows in of.chunks_exact(w * n) {
+        out.extend((0..w / n).map(|x| (0..n).map(|y| rows[y * w + x * n..][..n].iter().sum::<f32>()).sum::<f32>() * share));
+    }
+    out
+}
+
+/// What is left within a border of `pad` pixels, with `n` of them each way for
+/// each of those there are.
+fn part(of: &[f32], w: usize, pad: usize, width: usize, height: usize, n: usize) -> Vec<f32> {
+    if n == 1 {
+        return (pad..pad + height).flat_map(|y| &of[y * w + pad..][..width]).copied().collect();
+    }
+    let near = |i: usize| {
+        let at = (pad + i) as f32 / n as f32 + 0.5 / n as f32 - 0.5;
+        (at as usize, at.fract())
+    };
+    let across: Vec<(usize, f32)> = (0..width).map(near).collect();
+    let mut out = Vec::with_capacity(width * height);
+    for (y, v) in (0..height).map(near) {
+        let (upper, lower) = (&of[y * w..][..w], &of[(y + 1) * w..][..w]);
+        out.extend(across.iter().map(|&(x, u)| {
+            let on = |row: &[f32]| row[x] + (row[x + 1] - row[x]) * u;
+            on(upper) + (on(lower) - on(upper)) * v
+        }));
+    }
+    out
+}
+
+/// Lay the picture of a row (`own`, as solid as it is shown) with its effects
+/// onto what is below it.
+pub fn lay_styled(work: &Work, index: usize, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA], own: &[Pf; TILE_AREA], atop: bool) {
+    let layer = &work.state.layers[index];
+    let Some(style) = layer.style_on() else { return };
+    let opacity = layer.opacity.min(1.0);
+    // What is beside the picture, and the picture itself: with what there is
+    // of each, they become one. Everything in them is solid where it is.
+    let mut under = Box::new(*acc);
+    let mut inside = Box::new([[0.0f32; 4]; TILE_AREA]);
+    for (i, p) in inside.iter_mut().enumerate() {
+        if own[i][3] > 0.0 {
+            *p = scale_pf(own[i], style.fill / own[i][3]);
+        }
+    }
+    for (n, look) in style.shown() {
+        let c = work.state.space.color_from_srgb(look.colour);
+        let colour = [c.r, c.g, c.b, 1.0];
+        let side = side(look);
+        let (bx, by) = (tx.div_euclid(side), ty.div_euclid(side));
+        let held;
+        let found = if look.kind == LookKind::Colour {
+            None
+        } else {
+            held = slot(&work.memo.fields, (index, n, bx, by));
+            let block = IRect::new(bx * side * TILE, by * side * TILE, (bx + 1) * side * TILE, (by + 1) * side * TILE);
+            match held.get_or_init(|| field(work, index, look, block)) {
+                Some(f) => Some(f),
+                None => continue,
+            }
+        };
+        let (left, top, across) = ((tx - bx * side) * TILE, (ty - by * side) * TILE, (side * TILE) as usize);
+        let at = |i: usize| {
+            let (x, y) = (i % TILE as usize, i / TILE as usize);
+            found.map_or(1.0, |f| f[(top as usize + y) * across + left as usize + x])
+        };
+        let (outer, inner) = match look.kind {
+            LookKind::Shadow | LookKind::Glow => (true, false),
+            LookKind::Outline => (look.place != Place::Inside, look.place != Place::Outside),
+            _ => (false, true),
+        };
+        for i in 0..TILE_AREA {
+            let (beside, on) = (outer && own[i][3] < 1.0, inner && own[i][3] > 0.0);
+            if !beside && !on {
+                continue;
+            }
+            let much = at(i) * look.opacity;
+            if much <= 0.0 {
+                continue;
+            }
+            if beside {
+                under[i] = blend(under[i], scale_pf(colour, much * opacity), look.blend, atop);
+            }
+            if on {
+                inside[i] = blend(inside[i], scale_pf(colour, much), look.blend, false);
+            }
+        }
+    }
+    for (i, a) in acc.iter_mut().enumerate() {
+        let solid = own[i][3].min(1.0);
+        let p = if solid > 0.0 { blend(*a, scale_pf(inside[i], opacity), layer.blend, atop) } else { [0.0; 4] };
+        for c in 0..4 {
+            a[c] = under[i][c] * (1.0 - solid) + p[c] * solid;
+        }
+    }
+}
+
+// --------------------------------------------------------------------- work
+
+/// Half the width of the box that, used three times, blurs as far as an
+/// effect of a size does.
+fn half_box(size: f32) -> f32 {
+    ((size * size + 1.0).sqrt() - 1.0) / 2.0
+}
+
+/// Blur numbers in rows of `w`. What is beyond them counts as nothing.
+fn blur(all: &mut Vec<f32>, w: usize, h: usize, size: f32) {
+    let half = half_box(size.max(0.0));
+    if half < 0.01 {
+        return;
+    }
+    let (whole, part) = (half as usize, half.fract());
+    let share = 1.0 / (2.0 * half + 1.0);
+    let mut line = vec![0.0f32; w.max(h)];
+    let mut along = |all: &mut [f32], w: usize| {
+        for row in all.chunks_exact_mut(w) {
+            for _ in 0..3 {
+                let get = |i: isize| if i >= 0 && (i as usize) < w { row[i as usize] } else { 0.0 };
+                let mut sum: f64 = (0..whole.min(w)).map(|i| row[i] as f64).sum();
+                for (x, out) in line[..w].iter_mut().enumerate() {
+                    let (x, n) = (x as isize, whole as isize);
+                    sum += get(x + n) as f64;
+                    *out = (sum as f32 + part * (get(x - n - 1) + get(x + n + 1))) * share;
+                    sum -= get(x - n) as f64;
+                }
+                row.copy_from_slice(&line[..w]);
+            }
+        }
+    };
+    along(all, w);
+    let mut turned = turn(all, w, h);
+    along(&mut turned, h);
+    *all = turn(&turned, h, w);
+}
+
+/// Rows become columns.
+fn turn(all: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = vec![0.0; w * h];
+    for (y, row) in all.chunks_exact(w).enumerate() {
+        for (x, v) in row.iter().enumerate() {
+            out[x * h + y] = *v;
+        }
+    }
+    out
+}
+
+const NONE: u32 = u32::MAX;
+
+/// How far each pixel is from the edge of a shape: above zero outside of it
+/// and below inside. Where the edge runs through a pixel, by how much of that
+/// is covered.
+fn distances(shape: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let some = nearest(w, h, |i| shape[i] > 0.0);
+    let gaps = nearest(w, h, |i| shape[i] < 1.0);
+    let apart = |i: usize, j: usize| {
+        let (dx, dy) = ((i % w) as f32 - (j % w) as f32, (i / w) as f32 - (j / w) as f32);
+        (dx * dx + dy * dy).sqrt()
+    };
+    let far = |i: usize, near: u32, left: fn(f32) -> f32| match near {
+        NONE => f32::INFINITY,
+        near => apart(i, near as usize) + left(shape[near as usize]),
+    };
+    let of = |i: usize| match shape[i] {
+        ..=0.0 => far(i, some[i], |a| 0.5 - a),
+        1.0.. => -far(i, gaps[i], |a| a - 0.5),
+        a => 0.5 - a,
+    };
+    (0..w * h).map(of).collect()
+}
+
+/// For each pixel, the nearest of those that `is` picks, after Felzenszwalb
+/// and Huttenlocher.
+fn nearest(w: usize, h: usize, is: impl Fn(usize) -> bool) -> Vec<u32> {
+    // First within each column, then along the rows between the columns.
+    let mut out = vec![NONE; w * h];
+    for i in 0..w * h {
+        out[i] = match () {
+            _ if is(i) => i as u32,
+            _ if i >= w => out[i - w],
+            _ => NONE,
+        };
+    }
+    for i in (0..w * (h - 1)).rev() {
+        let (near, below) = (out[i], out[i + w]);
+        let rows = |to: u32| (to as usize / w).abs_diff(i / w);
+        if below != NONE && (near == NONE || rows(below) < rows(near)) {
+            out[i] = below;
+        }
+    }
+    let (mut at, mut until, mut row) = (vec![0usize; w], vec![0.0f32; w + 1], vec![NONE; w]);
+    for (y, line) in out.chunks_exact_mut(w).enumerate() {
+        row.copy_from_slice(line);
+        let high = |x: usize| (row[x] as usize / w) as f32 - y as f32;
+        let mut n = 0;
+        for x in (0..w).filter(|x| row[*x] != NONE) {
+            let mut from = f32::NEG_INFINITY;
+            while n > 0 {
+                let p = at[n - 1];
+                let (a, b) = (high(p), high(x));
+                from = (b * b - a * a + ((x * x) as f32 - (p * p) as f32)) / (2 * (x - p)) as f32;
+                if from > until[n - 1] {
+                    break;
+                }
+                n -= 1;
+                from = f32::NEG_INFINITY;
+            }
+            (at[n], until[n]) = (x, from);
+            n += 1;
+        }
+        if n == 0 {
+            continue;
+        }
+        until[n] = f32::INFINITY;
+        let mut k = 0;
+        for (x, v) in line.iter_mut().enumerate() {
+            while until[k + 1] < x as f32 {
+                k += 1;
+            }
+            *v = row[at[k]];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composite::{Source, flatten_to_layer, sample_merged};
+    use crate::document::{Document, Group};
+    use crate::tiles::TileLayer;
+
+    /// White, and a red square on a layer of its own with some effects.
+    fn doc(looks: &[Look]) -> Document {
+        let mut d = Document::new(1, "t", 300, 200, Some(Rgba::WHITE));
+        d.active_layer_mut().pixels.fill_rect(IRect::new(100, 60, 180, 120), Rgba::from_u8(255, 0, 0).to_px());
+        d.set_style(Style { looks: looks.to_vec(), ..Style::default() });
+        d
+    }
+
+    fn at(d: &Document, x: i32, y: i32) -> [i32; 4] {
+        sample_merged(d.source(), x, y).map(|v| (v * 255.0).round() as i32)
+    }
+
+    const RED: [i32; 4] = [255, 0, 0, 255];
+    const WHITE: [i32; 4] = [255; 4];
+
+    #[test]
+    fn a_shadow_falls_away_from_the_light() {
+        let sharp = Look { size: 0.0, distance: 20.0, angle: 180.0, opacity: 0.5, ..Look::new(LookKind::Shadow) };
+        let d = doc(&[sharp]);
+        // Light from the left: it falls to the right.
+        assert_eq!((at(&d, 99, 90), at(&d, 110, 90), at(&d, 179, 90)), (WHITE, RED, RED));
+        assert_eq!((at(&d, 190, 90), at(&d, 201, 90)), ([128, 128, 128, 255], WHITE));
+        // A soft one fades out evenly, and has gone where it says it ends.
+        let soft = Look { size: 20.0, distance: 0.0, opacity: 1.0, ..sharp };
+        let d = doc(&[soft]);
+        let row: Vec<i32> = (180..215).map(|x| at(&d, x, 90)[0]).collect();
+        assert!(row.windows(2).all(|w| w[0] <= w[1]) && (110..150).contains(&row[0]) && row[34] > 253, "{row:?}");
+    }
+
+    #[test]
+    fn outlines_are_as_wide_as_they_say() {
+        for (place, outside, inside) in [(Place::Outside, 6, 0), (Place::Centre, 3, 3), (Place::Inside, 0, 6)] {
+            let d = doc(&[Look { size: 6.0, place, ..Look::new(LookKind::Outline) }]);
+            let black = |x: i32| at(&d, x, 90) == [0, 0, 0, 255];
+            assert_eq!((60..100).filter(|x| black(*x)).count(), outside, "{place:?}");
+            assert_eq!((100..140).filter(|x| black(*x)).count(), inside, "{place:?}");
+            assert_eq!(at(&d, 140, 90), RED);
+        }
+        // Round at the corners, and there is none at the edge of the canvas.
+        let mut d = doc(&[Look { size: 10.0, ..Look::new(LookKind::Outline) }]);
+        assert_eq!((at(&d, 92, 52), at(&d, 94, 54)), (WHITE, [0, 0, 0, 255]));
+        d.active_layer_mut().pixels.fill(Rgba::from_u8(255, 0, 0).to_px());
+        let inner = Look { place: Place::Inside, ..d.active_layer().style.as_ref().unwrap().looks[0] };
+        d.set_style(Style { looks: vec![inner], ..Style::default() });
+        assert_eq!(at(&d, 0, 0), RED);
+    }
+
+    #[test]
+    fn without_its_paint_only_the_effects_are_left() {
+        let mut d = doc(&[Look { size: 5.0, ..Look::new(LookKind::Outline) }, Look { distance: 0.0, ..Look::new(LookKind::Shadow) }]);
+        let style = d.active_layer().style.as_deref().cloned().unwrap();
+        d.set_style(Style { fill: 0.0, ..style });
+        assert_eq!((at(&d, 97, 90), at(&d, 102, 90), at(&d, 140, 90)), ([0, 0, 0, 255], WHITE, WHITE));
+        // A colour over it is an effect too.
+        let colour = Look { colour: Rgba::from_u8(0, 0, 255), ..Look::new(LookKind::Colour) };
+        d.set_style(Style { fill: 0.0, looks: vec![colour], ..Style::default() });
+        assert_eq!(at(&d, 140, 90), [0, 0, 255, 255]);
+        d.set_style(Style::default());
+        assert!(d.active_layer().style.is_none() && at(&d, 140, 90) == RED);
+    }
+
+    fn all() -> Vec<Look> {
+        LookKind::ALL.map(|kind| Look { size: 14.0, spread: 0.3, opacity: 0.7, place: Place::Centre, ..Look::new(kind) }).to_vec()
+    }
+
+    #[test]
+    fn a_group_looks_as_its_layers_made_one_do() {
+        let mut d = doc(&[]);
+        d.active_layer_mut().pixels.fill_rect(IRect::new(150, 100, 250, 150), Rgba::from_u8(0, 90, 0).to_px());
+        let mut apart = doc(&[]);
+        let mut more = TileLayer::new(300, 200);
+        more.fill_rect(IRect::new(150, 100, 250, 150), Rgba::from_u8(0, 90, 0).to_px());
+        apart.push_layer("more", more).depth = 1;
+        apart.state.layers[1].depth = 1;
+        apart.push_layer("group", TileLayer::new(300, 200)).group = Some(Group::default());
+        for d in [&mut d, &mut apart] {
+            d.set_style(Style { looks: all(), ..Style::default() });
+        }
+        let (one, two) = (flatten_to_layer(d.source()), flatten_to_layer(apart.source()));
+        for y in 0..200 {
+            for x in 0..300 {
+                assert!(one.get(x, y).iter().zip(two.get(x, y)).all(|(a, b)| a.abs_diff(b) < 40), "{x} {y}");
+            }
+        }
+        // And as paint they look the same as before.
+        assert!(d.bake_style() && d.active_layer().style.is_none());
+        let baked = flatten_to_layer(d.source());
+        for y in (0..200).step_by(3) {
+            for x in (0..300).step_by(3) {
+                // Except for what was blended with what is below.
+                let (a, b) = (one.get(x, y), baked.get(x, y));
+                assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 400), "{x} {y} {a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn whatever_changes_is_shown_anew() {
+        let mut d = doc(&all());
+        d.take_damage();
+        let before = flatten_to_layer(d.source());
+        d.active_layer_mut().pixels.fill_rect(IRect::new(130, 20, 131, 21), Rgba::BLACK.to_px());
+        d.damage(IRect::new(130, 20, 131, 21));
+        let damage = d.take_damage().rect;
+        let after = flatten_to_layer(d.source());
+        let changed = before.diff_rect(&after);
+        assert!(!changed.is_empty() && changed.intersect(damage) != IRect::EMPTY);
+        let changes = (0..200).flat_map(|y| (0..300).map(move |x| (x, y))).filter(|(x, y)| before.get(*x, *y) != after.get(*x, *y));
+        assert!(changes.into_iter().all(|(x, y)| damage.contains(x, y)), "{damage:?}");
+    }
+
+    #[test]
+    fn blocks_join_up() {
+        // The same worked out for the whole canvas and for its blocks.
+        for look in [
+            Look { size: 90.0, distance: 33.0, ..Look::new(LookKind::Shadow) },
+            Look { size: 20.0, spread: 0.5, ..Look::new(LookKind::InnerGlow) },
+            Look { size: 9.0, ..Look::new(LookKind::Outline) },
+        ] {
+            let d = doc(&[look]);
+            let src = Source { state: &d.state, overlay: None };
+            let whole = field(&Work::new(src), 1, &look, IRect::new(0, 0, 320, 256)).unwrap();
+            for (bx, by) in [(1, 1), (2, 1), (2, 2)] {
+                let part = field(&Work::new(src), 1, &look, IRect::new(bx * 64, by * 64, bx * 64 + 64, by * 64 + 64)).unwrap();
+                for (i, got) in part.iter().enumerate() {
+                    let (x, y) = (i % 64, i / 64);
+                    let want = whole[(by as usize * 64 + y) * 320 + bx as usize * 64 + x];
+                    assert!((got - want).abs() < 1e-3, "{look:?} {bx} {by} {x} {y} {got} {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soft_effects_are_as_good_when_coarse() {
+        let mut shape = vec![0.0f32; 512 * 512];
+        for y in 200..290 {
+            shape[y * 512 + 180..y * 512 + 331].fill(1.0);
+        }
+        for (n, size) in [(2, 24.0), (4, 72.0)] {
+            let mut fine = shape.clone();
+            blur(&mut fine, 512, 512, size);
+            let mut coarse = coarser(&shape, 512, n);
+            blur(&mut coarse, 512 / n, 512 / n, size / n as f32);
+            let coarse = part(&coarse, 512 / n, 8, 496, 496, n);
+            let worst = (0..496 * 496).map(|i| (coarse[i] - fine[(i / 496 + 8) * 512 + i % 496 + 8]).abs()).fold(0.0, f32::max);
+            assert!(worst < 0.006, "{n} {worst}");
+        }
+    }
+
+    #[test]
+    fn distances_are_those_to_the_nearest_edge() {
+        let (w, h) = (23, 17);
+        let mut shape = vec![0.0f32; w * h];
+        for i in [3 * w + 4, 3 * w + 5, 4 * w + 4, 12 * w + 20] {
+            shape[i] = 1.0;
+        }
+        shape[9 * w + 9] = 0.25;
+        for (i, got) in distances(&shape, w, h).into_iter().enumerate().filter(|(i, _)| shape[*i] == 0.0) {
+            let to = |j: usize| ((i % w) as f32 - (j % w) as f32).hypot((i / w) as f32 - (j / w) as f32);
+            let near = (0..w * h).filter(|j| shape[*j] > 0.0).map(to).fold(f32::MAX, f32::min);
+            assert!((got - near).abs() <= 0.5001, "{i} {got} {near}");
+        }
+        assert!(distances(&[0.0; 6], 3, 2).iter().all(|v| *v == f32::INFINITY));
+    }
+
+    #[test]
+    fn what_makes_no_sense_in_a_file_is_put_right() {
+        let text = r##"{"looks":[{"kind":"Glow","size":1e9,"opacity":-3,"colour":"#nope"},{"kind":"Outline"}],"fill":7}"##;
+        let style = serde_json::from_str::<Style>(text).unwrap().checked();
+        assert!(style.on && style.fill == 1.0 && style.looks.len() == 2);
+        assert!(style.looks[0].size == LARGEST && style.looks[0].opacity == 0.0);
+        let again: Style = serde_json::from_str(&serde_json::to_string(&style).unwrap()).unwrap();
+        assert_eq!(again, style);
+    }
+}

@@ -18,6 +18,7 @@ use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
 use crate::filters::{Effect, EffectKind};
 use crate::grid::Grid;
 use crate::indexed::{self, Indexed};
+use crate::looks::Style;
 use crate::palette::Palette;
 use crate::sound::{Clip, LOUDEST, Sound};
 use crate::terrain::Terrain;
@@ -390,6 +391,7 @@ struct OraLayer {
     /// What the row does to the colours below it, in place of a picture.
     adjust: Option<Effect>,
     clip: bool,
+    style: Option<Arc<Style>>,
 }
 
 /// What Specks keeps in an OpenRaster file beside what the format has a place
@@ -567,6 +569,10 @@ fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLay
                     .filter(|e| EffectKind::ADJUSTMENTS.contains(&e.kind()))
             }),
             clip: own("clip") == Some("true"),
+            style: own("effects").and_then(|text| {
+                let style = serde_json::from_str::<Style>(text).map_err(|e| log::warn!("layer effects cannot be read ({e})")).ok()?;
+                Some(Arc::new(style.checked()))
+            }),
         });
         if stack {
             collect_layers(child, depth + 1, out);
@@ -695,6 +701,7 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         layer.mask = mask;
         layer.still = l.still;
         layer.clip = l.clip;
+        layer.style.clone_from(&l.style);
         if l.adjust.is_some() {
             (layer.adjust, layer.vector) = (l.adjust.clone(), None);
             layer.pixels.clear();
@@ -1104,6 +1111,10 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         if layer.clip {
             attrs.push_str(" specks-clip=\"true\"");
         }
+        if let Some(style) = &layer.style {
+            let text = serde_json::to_string(style.as_ref()).map_err(|e| e.to_string())?;
+            attrs.push_str(&format!(" specks-effects=\"{}\"", xml_escape(&text)));
+        }
         if index == st.active {
             attrs.push_str(" selected=\"true\"");
         }
@@ -1203,6 +1214,21 @@ mod tests {
         assert!(back.show_variant(0));
         assert_eq!(back.target().get(1, 1), rgb("#ff0000").to_px());
         assert_eq!(back.target().get(2, 1), rgb("#00ff00").to_px());
+    }
+
+    #[test]
+    fn openraster_keeps_layer_effects() {
+        use crate::looks::{Look, LookKind, Style};
+        let mut doc = Document::new(1, "t", 64, 48, Some(Rgba::WHITE));
+        let looks = LookKind::ALL.map(|k| Look { spread: 0.3, colour: Rgba::from_u8(12, 200, 99), ..Look::new(k) }).to_vec();
+        let style = Style { looks, fill: 0.5, on: false };
+        doc.set_style(style.clone());
+        let path = std::env::temp_dir().join(format!("specks-effects-{}.ora", std::process::id()));
+        save(&doc, &path).unwrap();
+        let back = load(&path, 2).unwrap();
+        std::fs::remove_file(&path).ok();
+        let kept: Vec<_> = back.state.layers.iter().map(|l| l.style.as_deref().cloned()).collect();
+        assert_eq!(kept, [None, Some(style)]);
     }
 
     #[test]

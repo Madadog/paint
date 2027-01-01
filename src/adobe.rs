@@ -113,6 +113,10 @@ pub enum Value {
     Object(Object),
     List(Vec<Value>),
     Raw(Vec<u8>),
+    /// A number with what it counts, and a choice with what it is a choice
+    /// of: only to be written. Read, they are a number and a choice.
+    Unit(&'static [u8; 4], f64),
+    Of(&'static str, &'static str),
     /// Something that is of no use here.
     Other,
 }
@@ -296,6 +300,12 @@ pub mod made {
                 id(out, "BlnM");
                 id(out, v);
             }
+            Value::Unit(unit, v) => out.extend([b"UntF".as_slice(), *unit, &v.to_be_bytes()].concat()),
+            Value::Of(kind, v) => {
+                out.extend(b"enum");
+                id(out, kind);
+                id(out, v);
+            }
             Value::Object(v) => {
                 out.extend(b"Objc");
                 object(out, v);
@@ -321,8 +331,11 @@ pub mod made {
         for (name, v) in &o.items {
             id(out, name);
             match v {
-                // The parts of a colour are never whole numbers to Photoshop.
-                Value::Number(v) if o.class == "RGBC" => out.extend([b"doub".as_slice(), &v.to_be_bytes()].concat()),
+                // The parts of a colour are never whole numbers to Photoshop,
+                // nor are the points of a curve.
+                Value::Number(v) if matches!(o.class.as_str(), "RGBC" | "CrPt") => {
+                    out.extend([b"doub".as_slice(), &v.to_be_bytes()].concat())
+                }
                 _ => value(out, v),
             }
         }
