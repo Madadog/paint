@@ -213,10 +213,10 @@ impl Sprite {
                     return Err("the palette makes no sense".to_owned());
                 }
                 self.palette.resize(count, Rgba::BLACK);
-                for i in first..=last {
+                for entry in &mut self.palette[first..=last] {
                     let named = b.u16()? & 1 != 0;
                     let c = b.take(4)?;
-                    self.palette[i] = Rgba::from_u8(c[0], c[1], c[2]);
+                    *entry = Rgba::from_u8(c[0], c[1], c[2]);
                     if named {
                         b.text()?;
                     }

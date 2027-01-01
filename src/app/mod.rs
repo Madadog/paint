@@ -960,6 +960,7 @@ impl App {
                 .set_file_name(suggested)
                 .add_filter("OpenRaster, keeps layers and frames (*.ora)", &["ora"])
                 .add_filter("PNG (*.png)", &["png"])
+                .add_filter("Photoshop, keeps layers (*.psd)", &["psd"])
                 .add_filter("JPEG (*.jpg)", &["jpg", "jpeg"])
                 .add_filter("WebP (*.webp)", &["webp"])
                 .add_filter("GIF, keeps frames (*.gif)", &["gif"])

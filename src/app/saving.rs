@@ -108,7 +108,7 @@ impl App {
         self.clear_hover();
         let Some(di) = self.doc_index(doc) else { return };
         let d = &self.docs[di].doc;
-        if !io::is_supported(&path) {
+        if !io::is_supported(&path) || io::only_read(&path) {
             // No (or an unknown) extension: choose by whether layers matter.
             let mut name = path.file_name().unwrap_or_default().to_owned();
             name.push(if d.state.needs_layers() { ".ora" } else { ".png" });
@@ -119,6 +119,8 @@ impl App {
             None
         } else if frames > 1 && !io::keeps_frames(&path) {
             Some(format!("only the frame showing. Use .ora to keep all {frames}."))
+        } else if io::holds_layers(&path) {
+            None
         } else if layers > 1 {
             Some(format!("a flattened image. Use .ora to keep the {layers} layers."))
         } else {

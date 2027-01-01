@@ -25,6 +25,7 @@ mod layers;
 mod palette;
 mod pixel;
 mod projection;
+mod psd;
 mod recovery;
 mod resample;
 mod selection;

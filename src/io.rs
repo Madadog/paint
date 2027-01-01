@@ -31,13 +31,21 @@ use std::sync::Arc;
 pub const FLAT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga", "tif", "tiff", "gif", "qoi"];
 pub const LAYERED_EXTENSION: &str = "ora";
 /// Files of other programs that are read whole but not written.
-pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase"];
+pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb"];
+/// Photoshop's: holds layers, though not all that one can have here.
+pub const PHOTOSHOP_EXTENSION: &str = "psd";
 
 fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
-/// True if saving to this path keeps layers.
+/// True if the layers go to a file of this kind, if perhaps not all about
+/// them.
+pub fn holds_layers(path: &Path) -> bool {
+    keeps_layers(path) || extension(path) == PHOTOSHOP_EXTENSION
+}
+
+/// True if saving to this path keeps layers, and all else there is.
 pub fn keeps_layers(path: &Path) -> bool {
     extension(path) == LAYERED_EXTENSION
 }
@@ -49,7 +57,7 @@ pub fn keeps_frames(path: &Path) -> bool {
 
 /// The endings of all files that can be opened.
 pub fn readable() -> impl Iterator<Item = &'static str> {
-    FLAT_EXTENSIONS.iter().copied().chain([LAYERED_EXTENSION]).chain(FOREIGN_EXTENSIONS.iter().copied())
+    FLAT_EXTENSIONS.iter().copied().chain([LAYERED_EXTENSION, PHOTOSHOP_EXTENSION]).chain(FOREIGN_EXTENSIONS.iter().copied())
 }
 
 /// True if a file of this kind can be read but not written.
@@ -199,11 +207,16 @@ pub fn load(path: &Path, id: DocId) -> Result<Document, String> {
 /// Open a file. Along with the document comes anything worth telling
 /// about how its colours were read.
 pub fn load_noted(path: &Path, id: DocId) -> Result<(Document, Option<String>), String> {
-    if only_read(path) {
+    if only_read(path) || extension(path) == PHOTOSHOP_EXTENSION {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        // It has no file of its own yet, only the name of the one it is from.
+        // It has no file of its own yet, only the name of the one it is
+        // from: saving must not take away what was not understood.
         let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Untitled");
-        let (mut doc, note) = crate::aseprite::read(&bytes, name, id)?;
+        let (mut doc, note) = if crate::psd::is_one(&bytes) {
+            crate::psd::read(&bytes, name, id, |icc| ColorSpace::from_icc(icc).ok())?
+        } else {
+            crate::aseprite::read(&bytes, name, id)?
+        };
         doc.mark_saved();
         return Ok((doc, note));
     }
@@ -727,6 +740,11 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
 fn write_image(doc: &Document, path: &Path, file: &Path) -> Result<Option<String>, String> {
     if keeps_layers(path) {
         return save_ora(doc, file).map(|()| None);
+    }
+    if extension(path) == PHOTOSHOP_EXTENSION {
+        let (bytes, note) = crate::psd::write(doc)?;
+        std::fs::write(file, bytes).map_err(|e| e.to_string())?;
+        return Ok(note);
     }
     let format = ImageFormat::from_path(path).map_err(|_| format!("unknown image type “.{}”", extension(path)))?;
     if format == ImageFormat::Gif && doc.state.animated() {

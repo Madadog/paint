@@ -1,0 +1,851 @@
+//! Photoshop's files: layers, groups, masks, clipping and blending, read and
+//! written.
+//!
+//! The format is described at
+//! <https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>. What one
+//! program has and the other has not goes as paint (text, shapes, tiles) or
+//! stays behind (adjustments), and both ways the person is told so.
+
+use crate::blend::BlendMode;
+use crate::color::Px;
+use crate::colorspace::ColorSpace;
+use crate::composite::flatten_to_layer;
+use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
+use crate::tiles::{IRect, TileLayer};
+use std::io::Read;
+
+/// The longest side the format has room for.
+const LONGEST: i32 = 30_000;
+
+/// The bytes of a part of the file, taken off from the front. Numbers have
+/// their large end first.
+#[derive(Clone, Copy)]
+struct Bytes<'a>(&'a [u8]);
+
+impl<'a> Bytes<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let (head, rest) = self.0.split_at_checked(n).ok_or("the file ends too soon")?;
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn i32(&mut self) -> Result<i32, String> {
+        Ok(self.u32()? as i32)
+    }
+
+    /// A length, which the format for large files has more room for.
+    fn length(&mut self, large: bool) -> Result<usize, String> {
+        if large {
+            let n = u64::from_be_bytes(self.take(8)?.try_into().unwrap());
+            usize::try_from(n).map_err(|_| "a length makes no sense".to_owned())
+        } else {
+            Ok(self.u32()? as usize)
+        }
+    }
+
+    fn part(&mut self, large: bool) -> Result<Bytes<'a>, String> {
+        let n = self.length(large)?;
+        Ok(Bytes(self.take(n)?))
+    }
+
+    fn rect(&mut self) -> Result<IRect, String> {
+        let (y0, x0, y1, x1) = (self.i32()?, self.i32()?, self.i32()?, self.i32()?);
+        Ok(IRect::new(x0, y0, x1, y1))
+    }
+}
+
+// ------------------------------------------------------------- blend modes
+
+const MODES: [(&[u8; 4], BlendMode); 18] = [
+    (b"norm", BlendMode::Normal),
+    (b"mul ", BlendMode::Multiply),
+    (b"scrn", BlendMode::Screen),
+    (b"over", BlendMode::Overlay),
+    (b"dark", BlendMode::Darken),
+    (b"lite", BlendMode::Lighten),
+    (b"div ", BlendMode::ColorDodge),
+    (b"idiv", BlendMode::ColorBurn),
+    (b"hLit", BlendMode::HardLight),
+    (b"sLit", BlendMode::SoftLight),
+    (b"diff", BlendMode::Difference),
+    (b"smud", BlendMode::Exclusion),
+    (b"lddg", BlendMode::Add),
+    (b"fsub", BlendMode::Subtract),
+    (b"hue ", BlendMode::Hue),
+    (b"sat ", BlendMode::Saturation),
+    (b"colr", BlendMode::Color),
+    (b"lum ", BlendMode::Luminosity),
+];
+
+fn mode(key: &[u8]) -> Option<BlendMode> {
+    MODES.iter().find(|(k, _)| *k == key).map(|(_, m)| *m)
+}
+
+fn key(mode: BlendMode) -> &'static [u8; 4] {
+    MODES.iter().find(|(_, m)| *m == mode).map_or(b"norm", |(k, _)| k)
+}
+
+// ------------------------------------------------------------------- read
+
+/// What kind of picture the whole file is.
+#[derive(Clone, Copy)]
+struct Kind {
+    large: bool,
+    /// Bytes to a number: 1 or 2.
+    bytes: usize,
+    grey: bool,
+}
+
+struct Mask {
+    rect: IRect,
+    /// What the mask is outside its box.
+    outside: u8,
+    off: bool,
+    inverted: bool,
+}
+
+/// A layer as the file describes it, its pictures still packed.
+struct Record {
+    rect: IRect,
+    channels: Vec<(i16, usize)>,
+    blend: [u8; 4],
+    opacity: u8,
+    clip: bool,
+    hidden: bool,
+    mask: Option<Mask>,
+    name: String,
+    /// 1 and 2 for a group, open or folded, 3 for the bottom end of one.
+    section: u32,
+    text: bool,
+    adjusts: bool,
+}
+
+/// Whether the file says it is Photoshop's.
+pub fn is_one(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"8BPS")
+}
+
+/// One number of a picture as 16 bits.
+fn wide(data: &[u8], i: usize, bytes: usize) -> u16 {
+    match bytes {
+        1 => data.get(i).map_or(0, |v| *v as u16 * 257),
+        _ => data.get(i * 2..i * 2 + 2).map_or(0, |v| u16::from_be_bytes([v[0], v[1]])),
+    }
+}
+
+/// Unpack rows that each begin with how many times to repeat what.
+fn unpack_bits(packed: &[u8], row: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    let end = out.len() + row;
+    let mut b = Bytes(packed);
+    while out.len() < end {
+        match b.u8()? as i8 {
+            -128 => {}
+            n if n < 0 => {
+                let v = b.u8()?;
+                out.resize(out.len() + (1 - n as i32) as usize, v);
+            }
+            n => out.extend(b.take(n as usize + 1)?),
+        }
+    }
+    out.truncate(end);
+    Ok(())
+}
+
+/// The numbers of one channel, `w` × `h` of them, as bytes.
+fn channel(mut b: Bytes, w: usize, h: usize, kind: Kind) -> Result<Vec<u8>, String> {
+    let row = w * kind.bytes;
+    let size = row * h;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    match b.u16()? {
+        0 => Ok(b.take(size)?.to_vec()),
+        1 => {
+            let mut counts = Vec::with_capacity(h);
+            for _ in 0..h {
+                counts.push(if kind.large { b.u32()? as usize } else { b.u16()? as usize });
+            }
+            let mut out = Vec::new();
+            for n in counts {
+                unpack_bits(b.take(n)?, row, &mut out)?;
+            }
+            Ok(out)
+        }
+        how @ (2 | 3) => {
+            let mut out = Vec::new();
+            let unpacked = flate2::read::ZlibDecoder::new(b.0).take(size as u64).read_to_end(&mut out);
+            unpacked.map_err(|e| format!("a layer cannot be unpacked: {e}"))?;
+            if out.len() < size {
+                return Err("a layer is cut short".to_owned());
+            }
+            if how == 3 {
+                // Each number is how far it is from the one before.
+                for line in out.chunks_exact_mut(row) {
+                    for x in 1..w {
+                        if kind.bytes == 1 {
+                            line[x] = line[x].wrapping_add(line[x - 1]);
+                        } else {
+                            let at = |x: usize| u16::from_be_bytes([line[x * 2], line[x * 2 + 1]]);
+                            let v = at(x).wrapping_add(at(x - 1)).to_be_bytes();
+                            (line[x * 2], line[x * 2 + 1]) = (v[0], v[1]);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(format!("a layer is packed in a way that is not known ({other})")),
+    }
+}
+
+fn record(b: &mut Bytes, large: bool) -> Result<Record, String> {
+    let rect = b.rect()?;
+    let mut channels = Vec::new();
+    for _ in 0..b.u16()? {
+        channels.push((b.u16()? as i16, b.length(large)?));
+    }
+    if b.take(4)? != b"8BIM" {
+        return Err("a layer is not where it should be".to_owned());
+    }
+    let blend = b.take(4)?.try_into().unwrap();
+    let (opacity, clip, flags) = (b.u8()?, b.u8()? != 0, b.u8()?);
+    b.u8()?;
+    let mut extra = b.part(false)?;
+    let mut mask = None;
+    let mut about = extra.part(false)?;
+    if about.0.len() >= 18 {
+        let rect = about.rect()?;
+        let (outside, flags) = (about.u8()?, about.u8()?);
+        mask = Some(Mask { rect, outside, off: flags & 2 != 0, inverted: flags & 4 != 0 });
+    }
+    extra.part(false)?;
+    let n = extra.u8()? as usize;
+    let name = String::from_utf8_lossy(extra.take(n)?).into_owned();
+    extra.take((4 - (n + 1) % 4) % 4)?;
+    let mut out =
+        Record { rect, channels, blend, opacity, clip, hidden: flags & 2 != 0, mask, name, section: 0, text: false, adjusts: false };
+    while extra.0.len() >= 12 {
+        let sign = extra.take(4)?;
+        if sign != b"8BIM" && sign != b"8B64" {
+            break;
+        }
+        let what: [u8; 4] = extra.take(4)?.try_into().unwrap();
+        let long = large
+            && [b"LMsk", b"Lr16", b"Lr32", b"Layr", b"Mt16", b"Mt32", b"Mtrn", b"Alph", b"FMsk", b"lnk2", b"FEid", b"FXid", b"PxSD"]
+                .contains(&&what);
+        let mut data = extra.part(long)?;
+        match &what {
+            b"luni" => {
+                let n = data.u32()? as usize;
+                let units: Vec<u16> = data.take(n * 2)?.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
+                out.name = String::from_utf16_lossy(&units).trim_end_matches('\0').to_owned();
+            }
+            b"lsct" | b"lsdk" => {
+                out.section = data.u32()?;
+                if data.0.len() >= 8 {
+                    data.take(4)?;
+                    out.blend = data.take(4)?.try_into().unwrap();
+                }
+            }
+            b"TySh" | b"tySh" => out.text = true,
+            b"levl" | b"curv" | b"hue " | b"hue2" | b"blnc" | b"brit" | b"expA" | b"nvrt" | b"post" | b"thrs" | b"grdm" | b"selc"
+            | b"vibA" | b"blwh" | b"phfl" | b"mixr" | b"clrL" => out.adjusts = true,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Turns the numbers of a picture, channel by channel, into paint.
+fn paint(w: i32, h: i32, rect: IRect, planes: &[Vec<u8>; 4], kind: Kind) -> TileLayer {
+    let mut out = TileLayer::new(w, h);
+    let wide_row = rect.width() as usize;
+    out.for_each_tile_mut(rect, |t, r| {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let i = (y - rect.y0) as usize * wide_row + (x - rect.x0) as usize;
+                let get = |p: &Vec<u8>| wide(p, i, kind.bytes);
+                let a = if planes[3].is_empty() { 65535 } else { get(&planes[3]) as u32 };
+                let on = |v: u16| ((v as u32 * a + 32767) / 65535) as u16;
+                let (r, g, b) = if kind.grey {
+                    let v = get(&planes[0]);
+                    (v, v, v)
+                } else {
+                    (get(&planes[0]), get(&planes[1]), get(&planes[2]))
+                };
+                t[crate::tiles::tile_index(x, y)] = [on(r), on(g), on(b), a as u16];
+            }
+        }
+    });
+    out.compact(rect);
+    out
+}
+
+/// A box a picture is in has to be one, and no larger than the format has
+/// room for.
+fn sane(rect: IRect) -> Result<IRect, String> {
+    if rect.is_empty() {
+        return Ok(IRect::EMPTY);
+    }
+    let (w, h) = (rect.x1 as i64 - rect.x0 as i64, rect.y1 as i64 - rect.y0 as i64);
+    if w > 300_000 || h > 300_000 { Err("the size of a layer makes no sense".to_owned()) } else { Ok(rect) }
+}
+
+/// Read a file. With the image comes what there is to say about what could
+/// not be taken over. `space` makes a colour space of a profile.
+pub fn read(
+    bytes: &[u8],
+    name: &str,
+    id: DocId,
+    space: impl Fn(&[u8]) -> Option<ColorSpace>,
+) -> Result<(Document, Option<String>), String> {
+    let mut b = Bytes(bytes);
+    if b.take(4)? != b"8BPS" {
+        return Err("it is not a Photoshop file".to_owned());
+    }
+    let large = match b.u16()? {
+        1 => false,
+        2 => true,
+        other => return Err(format!("it is of version {other}, which is not known")),
+    };
+    b.take(6)?;
+    let channels = b.u16()? as usize;
+    let (h, w) = (b.i32()?, b.i32()?);
+    let (depth, colours) = (b.u16()?, b.u16()?);
+    if !(1..=65536).contains(&w) || !(1..=65536).contains(&h) {
+        return Err(format!("it is {w} × {h} pixels, which cannot be"));
+    }
+    let grey = match colours {
+        1 | 8 => true,
+        2 | 3 => false,
+        4 => return Err("it is in CMYK. Save it in RGB there to open it here".to_owned()),
+        other => return Err(format!("its colours are kept in a way that is not known (mode {other})")),
+    };
+    if depth != 8 && depth != 16 {
+        return Err(format!("it has {depth} bits per channel. Only 8 and 16 can be read"));
+    }
+    let kind = Kind { large, bytes: depth as usize / 8, grey };
+    let table = b.part(false)?;
+    let mut doc = Document::empty(id, name, w, h);
+    doc.state.deep = depth == 16;
+    let mut resources = b.part(false)?;
+    while resources.0.len() >= 12 {
+        resources.take(4)?;
+        let what = resources.u16()?;
+        let n = resources.u8()? as usize;
+        resources.take(n + (n + 1) % 2)?;
+        let data = resources.part(false)?;
+        resources.take((data.0.len() % 2).min(resources.0.len()))?;
+        if what == 1039
+            && !grey
+            && let Some(space) = space(data.0)
+        {
+            doc.state.space = space;
+        }
+    }
+
+    let mut lost: Vec<&str> = Vec::new();
+    let mut all = b.part(large)?;
+    let mut layers = if all.0.is_empty() { Bytes(&[]) } else { all.part(large)? };
+    if layers.0.len() < 2 && all.0.len() >= 4 {
+        // Files of 16 bits have their layers further on, under a name.
+        all.part(false)?;
+        while all.0.len() >= 12 {
+            let sign = all.take(4)?;
+            if sign != b"8BIM" && sign != b"8B64" {
+                break;
+            }
+            let what = all.take(4)?;
+            let data = all.part(large && matches!(what, b"Lr16" | b"Lr32" | b"Mt16" | b"Mt32" | b"Mtrn" | b"LMsk" | b"Layr"))?;
+            if what == b"Lr16" || what == b"Layr" {
+                layers = data;
+                break;
+            }
+            all.take(((4 - data.0.len() % 4) % 4).min(all.0.len()))?;
+        }
+    }
+    if layers.0.len() >= 2
+        && let Err(e) = take_layers(layers, &mut doc, kind, &mut lost)
+    {
+        // The picture at the end is there still.
+        log::warn!("cannot read the layers of {name}: {e}");
+        doc.state.layers.clear();
+        lost = vec!["its layers make no sense, and this is the flattened picture"];
+    }
+    if doc.state.layers.iter().all(|l| !l.has_paint()) {
+        doc.state.layers.clear();
+        let pixels = flat(b, w, h, channels, kind, (colours == 2).then_some(table.0))?;
+        doc.push_layer("Layer 1", pixels);
+        lost.retain(|l| *l != "adjustment layers were left out");
+    }
+    doc.state.active = doc.state.layers.iter().rposition(|l| l.has_paint()).unwrap_or(0);
+    doc.state.tidy();
+    lost.sort_unstable();
+    lost.dedup();
+    let note = (!lost.is_empty()).then(|| format!("Not all could be taken over: {}.", lost.join("; ")));
+    Ok((doc, note))
+}
+
+/// Make layers of those in the file.
+fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec<&str>) -> Result<(), String> {
+    let (w, h) = (doc.width(), doc.height());
+    let count = (layers.u16()? as i16).unsigned_abs();
+    let mut records = Vec::new();
+    for _ in 0..count {
+        records.push(record(&mut layers, kind.large)?);
+    }
+    let mut level = 0u8;
+    for r in &records {
+        let mut planes: [Vec<u8>; 4] = Default::default();
+        let mut mask_plane = None;
+        let rect = sane(r.rect)?;
+        for &(which, length) in &r.channels {
+            let data = Bytes(layers.take(length)?);
+            let size = |r: IRect| (r.width().max(0) as usize, r.height().max(0) as usize);
+            match which {
+                0..=2 | -1 if !rect.is_empty() => {
+                    let (cw, ch) = size(rect);
+                    planes[if which < 0 { 3 } else { which as usize }] = channel(data, cw, ch, kind)?;
+                }
+                -2 => {
+                    if let Some(m) = &r.mask {
+                        let rect = sane(m.rect)?;
+                        let (cw, ch) = size(rect);
+                        mask_plane = Some((rect, channel(data, cw, ch, kind)?));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if r.section == 3 {
+            level += 1;
+            continue;
+        }
+        let group = matches!(r.section, 1 | 2);
+        if group {
+            level = level.saturating_sub(1);
+        }
+        if r.adjusts && !group {
+            lost.push("adjustment layers were left out");
+            continue;
+        }
+        let pixels = if group || rect.is_empty() { TileLayer::new(w, h) } else { paint(w, h, rect, &planes, kind) };
+        if !rect.is_empty() && rect.intersect(doc.bounds()) != rect && !group {
+            lost.push("what lay outside the canvas was cut off");
+        }
+        if r.text {
+            lost.push("text is paint now");
+        }
+        let blend = mode(&r.blend);
+        if blend.is_none() && r.blend != *b"pass" {
+            lost.push("a layer is blended in a way there is not here, and is normal now");
+        }
+        let layer = doc.push_layer(r.name.clone(), pixels);
+        layer.visible = !r.hidden;
+        layer.opacity = r.opacity as f32 / 255.0;
+        layer.blend = blend.unwrap_or_default();
+        layer.clip = r.clip;
+        layer.depth = level.min(MAX_DEPTH);
+        layer.group = group.then_some(Group { isolate: r.blend != *b"pass", folded: r.section == 2 });
+        if let (Some(m), Some((rect, plane))) = (&r.mask, mask_plane) {
+            let shade = |v: u16| {
+                let v = if m.inverted { 65535 - v } else { v };
+                [v, v, v, 65535]
+            };
+            let mut pixels = TileLayer::new(w, h);
+            let outside = shade(m.outside as u16 * 257);
+            // White is the same as nothing there.
+            if outside[0] != 65535 {
+                pixels.fill(outside);
+            }
+            pixels.for_each_tile_mut(rect, |t, r| {
+                for y in r.y0..r.y1 {
+                    for x in r.x0..r.x1 {
+                        let i = (y - rect.y0) as usize * rect.width() as usize + (x - rect.x0) as usize;
+                        t[crate::tiles::tile_index(x, y)] = shade(wide(&plane, i, kind.bytes));
+                    }
+                }
+            });
+            layer.mask = Some(LayerMask { pixels, on: !m.off });
+        }
+    }
+    Ok(())
+}
+
+/// The picture at the end of the file, for one without layers.
+fn flat(mut b: Bytes, w: i32, h: i32, channels: usize, kind: Kind, table: Option<&[u8]>) -> Result<TileLayer, String> {
+    // The channels are packed as if they were one tall picture.
+    let data = channel(b, w as usize, h as usize * channels, kind)?;
+    b.take(2)?;
+    let size = (w * h) as usize * kind.bytes;
+    let plane = |n: usize| data.get(n * size..(n + 1) * size).map(<[u8]>::to_vec).unwrap_or_default();
+    let own = if kind.grey || table.is_some() { 1 } else { 3 };
+    if channels < own {
+        return Err("it has too few channels".to_owned());
+    }
+    let rect = IRect::from_size(w, h);
+    if let Some(table) = table.filter(|t| t.len() >= 768) {
+        let places = plane(0);
+        let of = |n: usize| places.iter().map(|p| table[n * 256 + *p as usize]).collect();
+        return Ok(paint(w, h, rect, &[of(0), of(1), of(2), Vec::new()], kind));
+    }
+    let mut planes = [plane(0), Vec::new(), Vec::new(), Vec::new()];
+    if own == 3 {
+        (planes[1], planes[2]) = (plane(1), plane(2));
+    }
+    Ok(paint(w, h, rect, &planes, kind))
+}
+
+// ------------------------------------------------------------------ write
+
+/// Pack a row: runs of one value, and stretches with none.
+fn pack_bits(row: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < row.len() {
+        let run = row[i..].iter().take(128).take_while(|v| **v == row[i]).count();
+        if run >= 2 {
+            out.extend([(1 - run as i32) as i8 as u8, row[i]]);
+            i += run;
+            continue;
+        }
+        // On until three alike begin: two alike cost no more this way.
+        let mut n = 1;
+        while i + n < row.len() && n < 128 && !(i + n + 2 < row.len() && row[i + n] == row[i + n + 1] && row[i + n] == row[i + n + 2]) {
+            n += 1;
+        }
+        out.push(n as u8 - 1);
+        out.extend(&row[i..i + n]);
+        i += n;
+    }
+}
+
+/// Channels one after the other, packed row by row.
+fn packed(planes: &[Vec<u8>], row: usize) -> Vec<u8> {
+    let (mut counts, mut data) = (Vec::new(), Vec::new());
+    for line in planes.iter().flat_map(|p| p.chunks(row.max(1))) {
+        let before = data.len();
+        pack_bits(line, &mut data);
+        counts.extend(((data.len() - before) as u16).to_be_bytes());
+    }
+    [&[0, 1][..], &counts, &data].concat()
+}
+
+/// The numbers of a picture, channel by channel: red, green, blue, alpha.
+fn planes(pixels: &TileLayer, rect: IRect, deep: bool, look: impl Fn(Px) -> [u16; 4]) -> [Vec<u8>; 4] {
+    let mut out: [Vec<u8>; 4] = Default::default();
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            for (plane, v) in out.iter_mut().zip(look(pixels.get(x, y))) {
+                if deep { plane.extend(v.to_be_bytes()) } else { plane.push(((v as u32 * 255 + 32767) / 65535) as u8) }
+            }
+        }
+    }
+    out
+}
+
+fn straight(p: Px) -> [u16; 4] {
+    let a = p[3] as u32;
+    if a == 0 {
+        return [0; 4];
+    }
+    let un = |c: u16| ((c as u32 * 65535 + a / 2) / a).min(65535) as u16;
+    [un(p[0]), un(p[1]), un(p[2]), p[3]]
+}
+
+#[derive(Default)]
+struct Writer {
+    records: Vec<u8>,
+    pictures: Vec<u8>,
+    count: i16,
+    deep: bool,
+}
+
+/// What a record is besides a layer.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Layer,
+    Group,
+    GroupEnd,
+}
+
+impl Writer {
+    fn row(&mut self, layer: &Layer, part: Part) {
+        self.count += 1;
+        let bytes = 1 + self.deep as usize;
+        let rect = if part == Part::Layer { layer.pixels.content_bounds() } else { IRect::EMPTY };
+        let rect = if rect.is_empty() { IRect::new(0, 0, 0, 0) } else { rect };
+        let mut channels: Vec<(i16, Vec<u8>)> = Vec::new();
+        let [r, g, b, a] = planes(&layer.pixels, rect, self.deep, straight);
+        for (id, plane) in [(-1i16, a), (0, r), (1, g), (2, b)] {
+            let data = if plane.is_empty() { vec![0, 0] } else { packed(&[plane], rect.width() as usize * bytes) };
+            channels.push((id, data));
+        }
+        let mut about_mask = Vec::new();
+        if let Some(mask) = layer.mask.as_ref().filter(|_| part != Part::GroupEnd) {
+            let rect = mask.pixels.content_bounds();
+            let rect = if rect.is_empty() { IRect::new(0, 0, 0, 0) } else { rect };
+            let cover = |p: Px| [(mask_cover(p) * 65535.0 + 0.5) as u16; 4];
+            let [plane, ..] = planes(&mask.pixels, rect, self.deep, cover);
+            let data = if plane.is_empty() { vec![0, 0] } else { packed(&[plane], rect.width() as usize * bytes) };
+            channels.push((-2, data));
+            put_rect(&mut about_mask, rect);
+            about_mask.extend([255, if mask.on { 0 } else { 2 }, 0, 0]);
+        }
+        let out = &mut self.records;
+        put_rect(out, rect);
+        out.extend((channels.len() as u16).to_be_bytes());
+        for (id, data) in &channels {
+            out.extend(id.to_be_bytes());
+            out.extend((data.len() as u32).to_be_bytes());
+            self.pictures.extend(data);
+        }
+        let through = part == Part::Group && layer.group.is_some_and(|g| !g.isolate) && layer.blend == BlendMode::Normal;
+        let name = if part == Part::GroupEnd { "</Layer group>" } else { &layer.name };
+        out.extend(b"8BIM");
+        out.extend(if part == Part::GroupEnd { b"norm" } else { key(layer.blend) });
+        if part == Part::GroupEnd {
+            out.extend([255, 0, 0, 0]);
+        } else {
+            let opacity = (layer.opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            out.extend([opacity, layer.clip as u8, if layer.visible { 0 } else { 2 }, 0]);
+        }
+        let mut extra = Vec::new();
+        extra.extend((about_mask.len() as u32).to_be_bytes());
+        extra.extend(&about_mask);
+        extra.extend(0u32.to_be_bytes());
+        // The short name has room for plain letters only; the other is whole.
+        let short: Vec<u8> = name.chars().take(31).map(|c| if c.is_ascii() && !c.is_control() { c as u8 } else { b'_' }).collect();
+        extra.push(short.len() as u8);
+        extra.extend(&short);
+        extra.resize(extra.len().next_multiple_of(4), 0);
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut whole = (units.len() as u32).to_be_bytes().to_vec();
+        whole.extend(units.iter().flat_map(|u| u.to_be_bytes()));
+        whole.resize(whole.len().next_multiple_of(4), 0);
+        block(&mut extra, b"luni", &whole);
+        if part != Part::Layer {
+            let folded = layer.group.is_some_and(|g| g.folded);
+            let section: u32 = if part == Part::GroupEnd { 3 } else { 1 + folded as u32 };
+            let mut data = section.to_be_bytes().to_vec();
+            if part == Part::Group {
+                data.extend(b"8BIM");
+                data.extend(if through { b"pass" } else { key(layer.blend) });
+            }
+            block(&mut extra, b"lsct", &data);
+        }
+        out.extend((extra.len() as u32).to_be_bytes());
+        out.extend(extra);
+    }
+}
+
+fn put_rect(out: &mut Vec<u8>, r: IRect) {
+    for v in [r.y0, r.x0, r.y1, r.x1] {
+        out.extend(v.to_be_bytes());
+    }
+}
+
+fn block(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
+    out.extend(b"8BIM");
+    out.extend(name);
+    out.extend((data.len() as u32).to_be_bytes());
+    out.extend(data);
+}
+
+/// The image as a file, and what there is to say about what it has not.
+pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
+    let st = &doc.state;
+    if st.width.max(st.height) > LONGEST {
+        return Err(format!("a .psd file holds no more than {LONGEST} pixels each way"));
+    }
+    let deep = st.deep;
+    let mut lost: Vec<&str> = Vec::new();
+    let mut w = Writer { deep, ..Writer::default() };
+    let mut open = 0;
+    for layer in &st.layers {
+        if layer.adjust.is_some() {
+            lost.push("adjustment layers were left out");
+            continue;
+        }
+        if layer.vector.is_some() {
+            lost.push("shapes and text went as paint");
+        }
+        if layer.map.is_some() {
+            lost.push("tiles went as paint");
+        }
+        // The bottom end of each group comes before what is in it.
+        let depth = layer.depth + layer.group.is_some() as u8;
+        while open < depth {
+            w.row(layer, Part::GroupEnd);
+            open += 1;
+        }
+        if layer.group.is_some() {
+            w.row(layer, Part::Group);
+            open -= 1;
+        } else {
+            w.row(layer, Part::Layer);
+        }
+    }
+    let flat = flatten_to_layer(doc.source());
+    let bounds = doc.bounds();
+    let clear = (0..st.height).any(|y| (0..st.width).any(|x| flat.get(x, y)[3] < 65535));
+
+    let mut out = b"8BPS\0\x01\0\0\0\0\0\0".to_vec();
+    out.extend((3 + clear as u16).to_be_bytes());
+    out.extend(st.height.to_be_bytes());
+    out.extend(st.width.to_be_bytes());
+    out.extend([0, if deep { 16 } else { 8 }, 0, 3]);
+    out.extend(0u32.to_be_bytes());
+    let mut resources = Vec::new();
+    if !st.space.is_srgb() {
+        let icc = st.space.icc();
+        resources.extend(b"8BIM\x04\x0f\0\0");
+        resources.extend((icc.len() as u32).to_be_bytes());
+        resources.extend(icc);
+        resources.resize(resources.len().next_multiple_of(2), 0);
+    }
+    out.extend((resources.len() as u32).to_be_bytes());
+    out.extend(resources);
+
+    // A count below zero says that the picture at the end has a channel
+    // for what is clear.
+    let mut layers = if clear { -w.count } else { w.count }.to_be_bytes().to_vec();
+    layers.append(&mut w.records);
+    layers.append(&mut w.pictures);
+    layers.resize(layers.len().next_multiple_of(4), 0);
+    let mut section = Vec::new();
+    if deep {
+        section.extend([0; 8]);
+        block(&mut section, b"Lr16", &layers);
+    } else {
+        section.extend((layers.len() as u32).to_be_bytes());
+        section.extend(layers);
+        section.extend([0; 4]);
+    }
+    out.extend(u32::try_from(section.len()).map_err(|_| "the image is too large for a .psd file")?.to_be_bytes());
+    out.extend(section);
+
+    // The flat picture is on white, with what is clear beside it.
+    let on_white = |p: Px| {
+        let under = 65535 - p[3];
+        [p[0].saturating_add(under), p[1].saturating_add(under), p[2].saturating_add(under), p[3]]
+    };
+    let [r, g, b, a] = planes(&flat, bounds, deep, on_white);
+    let all = if clear { vec![r, g, b, a] } else { vec![r, g, b] };
+    out.extend(packed(&all, st.width as usize * (1 + deep as usize)));
+    lost.sort_unstable();
+    lost.dedup();
+    Ok((out, (!lost.is_empty()).then(|| lost.join("; "))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Rgba;
+    use crate::tiles::px_to_rgba8;
+
+    fn px(hex: &str) -> Px {
+        Rgba::parse_hex(hex).unwrap().to_px()
+    }
+
+    fn again(d: &Document) -> (Document, Option<String>) {
+        let (bytes, _) = write(d).unwrap();
+        read(&bytes, "back", 2, |icc| ColorSpace::from_icc(icc).ok()).unwrap()
+    }
+
+    fn same(a: &Document, b: &Document) {
+        assert_eq!((a.width(), a.height(), a.state.layers.len()), (b.width(), b.height(), b.state.layers.len()));
+        for (x, y) in a.state.layers.iter().zip(&b.state.layers) {
+            assert_eq!((&x.name, x.depth, x.clip, x.visible, x.blend, x.group), (&y.name, y.depth, y.clip, y.visible, y.blend, y.group));
+            assert!((x.opacity - y.opacity).abs() < 0.003);
+            let bounds = a.bounds();
+            let mut places = (bounds.y0..bounds.y1).flat_map(|py| (bounds.x0..bounds.x1).map(move |px| (px, py)));
+            assert!(places.all(|(px, py)| x.pixels.get(px, py) == y.pixels.get(px, py)), "{}", x.name);
+            assert_eq!(x.mask.as_ref().map(|m| m.on), y.mask.as_ref().map(|m| m.on));
+        }
+        let (fa, fb) = (flatten_to_layer(a.source()), flatten_to_layer(b.source()));
+        for (x, y) in (0..a.height()).flat_map(|y| (0..a.width()).map(move |x| (x, y))) {
+            let (p, q) = (px_to_rgba8(fa.get(x, y)), px_to_rgba8(fb.get(x, y)));
+            assert!(p.iter().zip(q).all(|(p, q)| p.abs_diff(q) <= 1), "{x}, {y}: {p:?} {q:?}");
+        }
+    }
+
+    fn sample() -> Document {
+        let mut d = Document::new(1, "t", 90, 70, Some(Rgba::WHITE));
+        d.target_mut().fill_rect(IRect::new(3, 4, 70, 60), px("#ff8000"));
+        d.add_layer();
+        d.target_mut().fill_rect(IRect::new(10, 10, 80, 30), px("#0040ff"));
+        d.active_layer_mut().name = "Größe — 絵".to_owned();
+        d.active_layer_mut().blend = BlendMode::Multiply;
+        d.active_layer_mut().opacity = 0.6;
+        d.set_selection(Some(crate::selection::Selection::from_rect(90, 70, IRect::new(20, 0, 60, 70))), "s");
+        d.add_mask();
+        d.deselect();
+        d.group_layer();
+        d.add_layer();
+        d.target_mut().fill_rect(IRect::new(0, 0, 90, 20), px("#20c020"));
+        d.toggle_clip();
+        d.add_layer();
+        d.group_layer();
+        d.active_layer_mut().visible = false;
+        d.active_layer_mut().group = Some(Group { isolate: true, folded: true });
+        d
+    }
+
+    #[test]
+    fn layers_come_back_as_they_went() {
+        let d = sample();
+        let (back, note) = again(&d);
+        assert_eq!(note, None);
+        same(&d, &back);
+        assert!(!back.state.deep);
+    }
+
+    #[test]
+    fn sixteen_bits_and_a_colour_space_come_back() {
+        let mut d = sample();
+        d.set_deep(true);
+        d.convert_space(ColorSpace::standard(crate::colorspace::Standard::DisplayP3));
+        let (back, _) = again(&d);
+        assert!(back.state.deep && back.state.space == d.state.space);
+        same(&d, &back);
+    }
+
+    #[test]
+    fn rows_pack_and_unpack() {
+        let mut rng = crate::color::Rng::new(5);
+        for n in [1usize, 2, 3, 127, 128, 129, 130, 400] {
+            for few in [2, 3, 200] {
+                let row: Vec<u8> = (0..n).map(|_| (rng.f32() * few as f32) as u8).collect();
+                let (mut packed, mut back) = (Vec::new(), Vec::new());
+                pack_bits(&row, &mut packed);
+                unpack_bits(&packed, n, &mut back).unwrap();
+                assert_eq!(row, back);
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_go_along_is_told() {
+        let mut d = sample();
+        d.add_adjustment(crate::filters::Effect::Invert);
+        let (bytes, note) = write(&d).unwrap();
+        assert!(note.unwrap().contains("adjustment"));
+        // Cut short anywhere, a file is refused and does no harm.
+        for n in (0..bytes.len()).step_by(7) {
+            let _ = read(&bytes[..n], "t", 1, |_| None);
+        }
+        assert!(read(&bytes[..bytes.len() / 2], "t", 1, |_| None).is_err());
+    }
+}
