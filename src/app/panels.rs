@@ -310,6 +310,9 @@ impl App {
                     if item(ui, has_doc, "Save for Print…", key(Action::SaveForPrint)) {
                         self.open_print();
                     }
+                    if item(ui, has_doc, "Time-lapse…", "") {
+                        self.dialogs.timelapse.open = true;
+                    }
                     ui.menu_button("Recovery Copies", |ui| {
                         ui.weak("Unsaved work is put aside this often,\nto get it back after a crash.");
                         for (minutes, text) in
@@ -886,6 +889,7 @@ impl App {
                         }
                         let deep = d.saves_deep();
                         let memory = d.memory_bytes();
+                        let filming = d.recording.as_ref().is_some_and(|r| r.on);
                         self.proof_note(ui);
                         if deep {
                             ui.label("16-bit").on_hover_text("PNG, TIFF and OpenRaster files of this image keep 16 bits per channel");
@@ -893,6 +897,13 @@ impl App {
                         ui.separator();
                         ui.label(format!("{:.0} MB", memory as f64 / (1024.0 * 1024.0)))
                             .on_hover_text("Memory used by this image's layers");
+                        if filming {
+                            ui.separator();
+                            let rec = egui::Label::new(RichText::new("⏺ Rec").color(super::timelapse::RED)).sense(Sense::click());
+                            if ui.add(rec).on_hover_text("How this image is painted is being recorded").clicked() {
+                                self.dialogs.timelapse.open = true;
+                            }
+                        }
                     }
                 }
                 // Small images are written before anyone could read this.

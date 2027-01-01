@@ -26,6 +26,7 @@ use crate::sound::{Clip, LOUDEST, Sound};
 use crate::terrain::Terrain;
 use crate::tilemap::{Cell, TILE_SIDES, Tilemap, Tileset};
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
+use crate::timelapse::Recording;
 use crate::vector::Vector;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat};
 use std::io::{BufRead, Read, Seek, Write};
@@ -418,6 +419,9 @@ struct Extras {
     deep: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rulers: Vec<Ruler>,
+    /// A film of how the image came to be, and whether it goes on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timelapse: Option<(String, bool)>,
 }
 
 /// A sound, whose file is in the image's just as it was.
@@ -658,6 +662,17 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
             Err(e) => {
                 log::warn!("the sound “{}” cannot be read: {e}", saved.name);
                 lost.push(format!("The sound “{}” cannot be read.", saved.name));
+            }
+        }
+    }
+    if let Some((src, on)) = extras.as_ref().and_then(|e| e.timelapse.as_ref()) {
+        let mut bytes = Vec::new();
+        let read = zip.by_name(src).map_err(|e| e.to_string()).and_then(|mut f| f.read_to_end(&mut bytes).map_err(|e| e.to_string()));
+        match read.and_then(|_| Recording::read(&bytes, *on)) {
+            Ok(recording) => doc.recording = Some(Arc::new(recording)),
+            Err(e) => {
+                log::warn!("the time-lapse cannot be read: {e}");
+                lost.push("Its time-lapse cannot be read.".to_owned());
             }
         }
     }
@@ -1052,7 +1067,18 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         extras.sounds.push(SavedSound { name, src, from, skip, volume, muted });
     }
     extras.rulers.clone_from(&st.rulers);
-    let has_extras = st.animated() || !st.sounds.is_empty() || !st.tilesets.is_empty() || st.indexed.is_some() || !st.rulers.is_empty();
+    if let Some(recording) = &doc.recording {
+        let src = "data/timelapse.webm".to_owned();
+        zip.start_file(src.as_str(), stored).map_err(err)?;
+        zip.write_all(&recording.file()).map_err(io)?;
+        extras.timelapse = Some((src, recording.on));
+    }
+    let has_extras = st.animated()
+        || !st.sounds.is_empty()
+        || !st.tilesets.is_empty()
+        || st.indexed.is_some()
+        || !st.rulers.is_empty()
+        || extras.timelapse.is_some();
     let mut picture = |name: &str, pixels: &TileLayer, colours: bool| picture(&mut zip, name, pixels, colours);
     for (index, layer) in st.layers.iter().enumerate() {
         let mut saved = SavedLayer { map: layer.map.as_ref().map(|m| SavedMap::of(m)), cels: Vec::new() };

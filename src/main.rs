@@ -65,10 +65,12 @@ mod text;
 mod tiled;
 mod tilemap;
 mod tiles;
+mod timelapse;
 mod tones;
 mod tools;
 mod vector;
 mod veil;
+mod video;
 mod view;
 
 use eframe::egui;

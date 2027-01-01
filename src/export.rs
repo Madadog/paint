@@ -10,6 +10,8 @@ use crate::document::{DocState, Document};
 use crate::io;
 use crate::tilemap::Tileset;
 use crate::tiles::{IRect, TileLayer};
+use crate::video::vp8::{CLEAN, Packer, Picture};
+use crate::video::{Film, LARGEST, webm};
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
 use serde_json::{Value, json};
@@ -21,16 +23,18 @@ use std::sync::Arc;
 pub enum FrameFile {
     #[default]
     Gif,
+    Video,
     Sheet,
     Sequence,
 }
 
 impl FrameFile {
-    pub const ALL: [FrameFile; 3] = [FrameFile::Gif, FrameFile::Sheet, FrameFile::Sequence];
+    pub const ALL: [FrameFile; 4] = [FrameFile::Gif, FrameFile::Video, FrameFile::Sheet, FrameFile::Sequence];
 
     pub fn name(self) -> &'static str {
         match self {
             FrameFile::Gif => "Animated GIF",
+            FrameFile::Video => "WebM video",
             FrameFile::Sheet => "Sprite sheet",
             FrameFile::Sequence => "A picture for each frame",
         }
@@ -39,13 +43,20 @@ impl FrameFile {
     pub fn hint(self) -> &'static str {
         match self {
             FrameFile::Gif => "One file that plays anywhere. It holds 256 colours to a frame, and pixels are either there or not.",
+            FrameFile::Video => {
+                "Plays in browsers and most players, in all its colours. What can be seen through gets a white ground, and fine lines in strong colours blur a little: a larger scale helps. It has no sound."
+            }
             FrameFile::Sheet => "All frames side by side in one PNG, for games",
             FrameFile::Sequence => "PNG files with numbers at the end of their names",
         }
     }
 
     pub fn extension(self) -> &'static str {
-        if self == FrameFile::Gif { "gif" } else { "png" }
+        match self {
+            FrameFile::Gif => "gif",
+            FrameFile::Video => "webm",
+            FrameFile::Sheet | FrameFile::Sequence => "png",
+        }
     }
 }
 
@@ -136,6 +147,10 @@ pub fn animation(doc: &Document, what: &FrameExport, path: &Path) -> Result<Stri
             let count = gif(&doc.state, what, &path)?;
             Ok(format!("Wrote {count} frames to {}", path.display()))
         }
+        FrameFile::Video => {
+            let count = video(&doc.state, what, &path)?;
+            Ok(format!("Wrote {count} frames to {}", path.display()))
+        }
         FrameFile::Sheet => {
             let count = sheet(&doc.state, what, &path)?;
             Ok(format!("Wrote a sheet of {count} frames to {}", path.display()))
@@ -172,6 +187,33 @@ fn write_gif(state: &DocState, frames: Vec<(usize, Arc<TileLayer>)>, what: &Fram
         encoder.encode_frame(Frame::from_parts(image, 0, 0, delay)).map_err(|e| e.to_string())?;
     }
     Ok(count)
+}
+
+/// Write a video, playing once as the tag says it plays.
+fn video(state: &DocState, what: &FrameExport, path: &Path) -> Result<usize, String> {
+    let frames = pictures(state, what, &state.play_order(what.tag));
+    let (w, h) = frames.first().map_or((1, 1), |(_, p)| (p.width(), p.height()));
+    if w.max(h) > LARGEST {
+        return Err(format!("videos can be {LARGEST} pixels wide and high, and this would be {w} × {h}"));
+    }
+    let mut packer = Packer::new(w, h, CLEAN);
+    let mut film = Film { w, h, frames: Vec::new() };
+    let (mut times, mut now) = (Vec::new(), 0);
+    for (n, picture) in &frames {
+        let on_white =
+            |p: &[u8; 4]| [0, 1, 2].map(|c| ((u32::from(p[c]) * u32::from(p[3]) + 255 * (255 - u32::from(p[3])) + 127) / 255) as u8);
+        let rgb: Vec<[u8; 3]> = picture.to_rgba8().as_chunks::<4>().0.iter().map(on_white).collect();
+        let packed = packer.pack(Picture::from_rgb(&rgb, w, h), false);
+        film.frames.push(packed.unwrap_or_else(|| packer.again()));
+        times.push(now);
+        now += u64::from(state.frames[*n].duration);
+    }
+    // Some players are done as soon as the last frame begins.
+    let last = times.last().copied().unwrap_or(0);
+    film.frames.push(packer.again());
+    times.extend([(last + now) / 2, now]);
+    crate::files::replace_with(path, &webm::write(&film, &times))?;
+    Ok(frames.len())
 }
 
 /// Where the frames of a sheet go, and how large it is.
@@ -348,6 +390,27 @@ mod tests {
         let flat = back.state.flat_frames();
         assert_eq!((flat[1].get(2, 4), flat[1].get(3, 5), flat[1].get(0, 4)), (px("#00ff00"), px("#00ff00"), [0; 4]));
         assert_eq!(flat[2].get(4, 4), px("#0000ff"));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_video_shows_the_frames_on_white() {
+        let d = walk();
+        let path = scratch("video").join("walk.webm");
+        animation(&d, &FrameExport { file: FrameFile::Video, scale: 8, ..Default::default() }, &path).unwrap();
+        let film = webm::read(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((film.w, film.h, film.frames.len()), (d.width() * 8, d.height() * 8, d.state.frames.len() + 1));
+        let mut unpacker = crate::video::vp8::Unpacker::new(film.w, film.h);
+        for (n, frame) in film.frames.iter().enumerate().take(d.state.frames.len()) {
+            let shown = unpacker.unpack(&frame.bytes).unwrap().rgb(film.w, film.h);
+            let flat = d.state.flat_frames()[n].to_rgba8();
+            for (i, p) in flat.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i as i32 % d.width() * 8 + 4, i as i32 / d.width() * 8 + 4);
+                let want = if p[3] == 0 { [255; 3] } else { [p[0], p[1], p[2]] };
+                let got = shown[(y * film.w + x) as usize];
+                assert!(want.iter().zip(got).all(|(a, b)| a.abs_diff(b) < 12), "{n} {x} {y} {want:?} {got:?}");
+            }
+        }
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

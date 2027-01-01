@@ -22,6 +22,7 @@ use crate::sound::Sound;
 use crate::symmetry::{Arm, Symmetry};
 use crate::tilemap::{Reframe, TileEditing, Tilemap, Tileset};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
+use crate::timelapse::Recording;
 use crate::vector::{Affine, Vector};
 use eframe::egui::vec2;
 use std::path::PathBuf;
@@ -380,6 +381,7 @@ pub enum StrokeMode {
 /// [`Document::cancel_stroke`] leaves the document exactly as it was. Shape
 /// previews rely on that — they are strokes that are redrawn as the pointer
 /// moves and only ended when the button comes up.
+#[derive(Clone)]
 pub struct StrokeOverlay {
     pub layer: usize,
     /// The stroke is on the layer's mask, not on its paint.
@@ -439,6 +441,8 @@ pub struct Document {
     pub wrap: [bool; 2],
     /// The colours of the palette that the image's file came with.
     pub file_palette: Option<Vec<Rgba>>,
+    /// How it came to be, if that is being recorded.
+    pub recording: Option<Arc<Recording>>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
     /// What could be redone before the latest step was taken, kept in
@@ -519,6 +523,7 @@ impl Document {
             tile_editing: TileEditing::default(),
             wrap: [false; 2],
             file_palette: None,
+            recording: None,
             undo: Vec::new(),
             redo: Vec::new(),
             withdrawn: Vec::new(),
@@ -945,6 +950,7 @@ impl Document {
     pub fn snapshot(&self) -> Document {
         let mut copy = Document::empty(self.id, self.name.clone(), self.state.width, self.state.height);
         copy.path = self.path.clone();
+        copy.recording = self.recording.clone();
         copy.state = self.state.clone();
         copy.state.settle_quick_mask();
         copy

@@ -668,6 +668,8 @@ pub enum ExportKind {
     Tiled,
     /// The picture in inks.
     Print(crate::print::PrintFile),
+    /// How the image came to be.
+    Timelapse(crate::timelapse::Cut),
 }
 
 impl ExportKind {
@@ -677,6 +679,7 @@ impl ExportKind {
             ExportKind::Tileset(_) => "png",
             ExportKind::Tiled => "tmj",
             ExportKind::Print(file) => file.extension(),
+            ExportKind::Timelapse(cut) => cut.extension(),
         }
     }
 }
@@ -719,6 +722,7 @@ impl PathPurpose {
             PathPurpose::Export(_, ExportKind::Tileset(_)) => "Export Tileset",
             PathPurpose::Export(_, ExportKind::Tiled) => "Export Tilemap for Tiled",
             PathPurpose::Export(_, ExportKind::Print(_)) => "Save for Print",
+            PathPurpose::Export(_, ExportKind::Timelapse(_)) => "Save Time-lapse",
             PathPurpose::ImportTiles(_) => "Import Tileset",
             PathPurpose::ImportFrames(_) => "Add Images as Frames",
             PathPurpose::ImportSound(_) => "Add Sound",
@@ -819,6 +823,7 @@ pub struct Dialogs {
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
     pub names: Option<NamesDialog>,
+    pub timelapse: super::timelapse::TimelapseWindow,
     pub recover: Option<super::saving::RecoverDialog>,
     pub reduce: Option<ReduceDialog>,
     pub sound: Option<SoundDialog>,
@@ -990,6 +995,7 @@ impl App {
         self.shortcuts_window(ctx);
         self.gradients_window(ctx);
         self.effects_window(ctx);
+        self.timelapse_window(ctx);
         self.about_window(ctx);
         self.paint_pen_cursor(ctx);
     }

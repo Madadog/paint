@@ -111,7 +111,7 @@ impl App {
         if !io::is_supported(&path) || io::only_read(&path) {
             // No (or an unknown) extension: choose by whether layers matter.
             let mut name = path.file_name().unwrap_or_default().to_owned();
-            name.push(if d.state.needs_layers() { ".ora" } else { ".png" });
+            name.push(if d.state.needs_layers() || d.recording.is_some() { ".ora" } else { ".png" });
             path.set_file_name(name);
         }
         let (layers, frames) = (d.state.layers.len(), d.state.frames.len());
@@ -123,8 +123,11 @@ impl App {
             None
         } else if layers > 1 {
             Some(format!("a flattened image. Use .ora to keep the {layers} layers."))
+        } else if d.state.layers.iter().any(|l| l.map.is_some()) {
+            Some("the picture. Use .ora to keep the tiles too.".to_owned())
         } else {
-            d.state.layers.iter().any(|l| l.map.is_some()).then(|| "the picture. Use .ora to keep the tiles too.".to_owned())
+            let filmed = d.recording.as_ref().is_some_and(|r| !r.film.frames.is_empty());
+            filmed.then(|| "the picture. Use .ora to keep the time-lapse too.".to_owned())
         };
         let (copy, to) = (d.snapshot(), path.clone());
         let purpose = Purpose::Save { doc, path, version: d.version(), left_out };
@@ -147,6 +150,10 @@ impl App {
                     dialogs::ExportKind::Tileset(id) => crate::export::tileset(&copy, id, &to),
                     dialogs::ExportKind::Tiled => crate::tiled::write(&copy, &to),
                     dialogs::ExportKind::Print(_) => crate::print::write(&copy, &print, &to),
+                    dialogs::ExportKind::Timelapse(cut) => match &copy.recording {
+                        Some(recording) => crate::timelapse::save(recording, cut, &to),
+                        None => Err("nothing has been recorded".to_owned()),
+                    },
                 };
                 done.map(Some)
             }),

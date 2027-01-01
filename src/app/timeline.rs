@@ -40,7 +40,7 @@ pub enum FrameCmd {
 
 /// An animation that is playing.
 pub struct Playing {
-    doc: DocId,
+    pub doc: DocId,
     /// The frame it goes back to.
     home: usize,
     order: Vec<usize>,

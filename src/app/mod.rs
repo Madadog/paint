@@ -18,6 +18,7 @@ mod saving;
 mod sound;
 mod text;
 mod tiles;
+mod timelapse;
 mod timeline;
 mod vector;
 pub use panels::RightTab;
@@ -66,12 +67,16 @@ pub struct Options {
 pub struct DocEntry {
     pub doc: Document,
     pub proj: Projection,
+    /// What has changed since its time-lapse last had a picture, and when
+    /// that was.
+    unfilmed: IRect,
+    filmed_at: f64,
 }
 
 impl DocEntry {
     fn new(doc: Document) -> Self {
         let proj = Projection::new(format!("doc{}", doc.id), doc.width(), doc.height());
-        Self { doc, proj }
+        Self { unfilmed: doc.bounds(), filmed_at: f64::NEG_INFINITY, doc, proj }
     }
 
     /// Pass document changes on to the display cache. True if there were any.
@@ -79,12 +84,14 @@ impl DocEntry {
         let d = self.doc.take_damage();
         if d.resized {
             self.proj.resize(self.doc.width(), self.doc.height());
+            self.unfilmed = self.doc.bounds();
             return true;
         }
         if d.rect.is_empty() {
             return false;
         }
         self.proj.invalidate(d.rect);
+        self.unfilmed.add(d.rect);
         true
     }
 }
@@ -362,6 +369,10 @@ pub struct App {
     print_choice: crate::print::PrintSettings,
     references: Vec<reference::Reference>,
     writer: saving::Writer,
+    recorder: crate::timelapse::Recorder,
+    /// Record how new images are painted, and how large.
+    record_new: bool,
+    film_side: i32,
     copies: saving::Copies,
     /// An animation that is playing.
     playing: Option<timeline::Playing>,
@@ -567,6 +578,9 @@ impl App {
             print_choice: Default::default(),
             references: Vec::new(),
             writer: saving::Writer::new(cc.egui_ctx.clone()),
+            recorder: crate::timelapse::Recorder::new(cc.egui_ctx.clone()),
+            record_new: false,
+            film_side: 1280,
             copies: saving::Copies::default(),
             playing: None,
             player: None,
@@ -789,6 +803,8 @@ impl App {
                 sixteen_bits: self.ui.deep_new,
                 name_pattern: self.name_pattern.clone(),
                 recovery_minutes: self.copies.every,
+                record_new: self.record_new,
+                film_side: self.film_side,
             },
             window: settings::WindowSettings {
                 panels: self.ui.show_panels,
@@ -867,6 +883,8 @@ impl App {
         self.ui.deep_new = s.files.sixteen_bits;
         self.name_pattern = s.files.name_pattern.clone();
         self.copies.every = s.files.recovery_minutes;
+        self.record_new = s.files.record_new;
+        self.film_side = s.files.film_side.clamp(64, crate::video::LARGEST);
         self.window = s.window.clone();
         self.ui.show_panels = s.window.panels;
         self.ui.right_tab = s.window.right_tab;
@@ -925,6 +943,9 @@ impl App {
         let name = self.untitled_name(&self.name_pattern, None);
         let mut doc = Document::new_in(0, name, w, h, background, space);
         doc.state.deep = self.ui.deep_new;
+        if self.record_new {
+            doc.recording = Some(Arc::new(crate::timelapse::Recording::new(w, h, self.film_side)));
+        }
         self.add_document(doc)
     }
 
@@ -1431,6 +1452,7 @@ impl App {
         self.views.retain(|v| v.doc != doc);
         self.docs.retain(|e| e.doc.id != doc);
         self.skins.retain(|s| s.doc != doc);
+        self.recorder.forget(doc);
         self.tile_sheets.retain(|s| s.doc != doc);
         if self.tools.clone_source.is_some_and(|(d, _)| d == doc) {
             self.tools.clone_source = None;
@@ -2626,6 +2648,7 @@ impl eframe::App for App {
         }
         self.make_thumbnails(&ctx);
         self.keep_copies(&ctx);
+        self.film(&ctx);
         self.store_settings(Some(&ctx));
         self.popup_open = ctx.any_popup_open();
         // Viewport commands cause a repaint, so only send real changes.

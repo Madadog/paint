@@ -274,11 +274,21 @@ pub struct FileSettings {
     pub name_pattern: String,
     /// How often to put a copy of unsaved work aside, in minutes; 0 is never.
     pub recovery_minutes: u32,
+    /// Record how new images are painted.
+    pub record_new: bool,
+    /// The longer side of a time-lapse, in pixels.
+    pub film_side: i32,
 }
 
 impl Default for FileSettings {
     fn default() -> Self {
-        Self { sixteen_bits: false, name_pattern: crate::filename::DEFAULT.to_owned(), recovery_minutes: 2 }
+        Self {
+            sixteen_bits: false,
+            name_pattern: crate::filename::DEFAULT.to_owned(),
+            recovery_minutes: 2,
+            record_new: false,
+            film_side: 1280,
+        }
     }
 }
 

@@ -43,6 +43,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Layer effects** — shadows, glows, outlines, bevels, satin, and colours,
   gradients and patterns over a layer or group, that follow the paint under
   the pen.
+- **Time-lapse** — how a picture was painted, recorded as you go and saved as
+  a video or a GIF.
 - **Reference images** — pictures to look at while painting, in windows that
   stay in front; a click takes a colour from them.
 - **Shapes that stay shapes** — a **Vector** tab in the toolbox, apart from
@@ -105,7 +107,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 504 tests
+cargo test                       # 513 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -368,6 +370,21 @@ front, oldest at the top. Click a step to go back to how the image was after
 it; the steps undone wait below, greyed, and a click on one of them goes
 forward again — until something new is done, which takes their place. Each
 image keeps its last hundred steps.
+
+## Time-lapse
+
+**File ▸ Time-lapse…** records how an image is painted. While **Record this
+image** is ticked, a picture of it is taken whenever it has changed, twice a
+second at most, strokes in progress included; what is only being tried out,
+such as a gradient that is still being dragged, is left out. That is done on
+the side, and painting does not wait for it. An hour of it takes some
+15 MB, which go into the image's `.ora` file, and the recording goes on when
+the file is opened again. **Record new images** starts one with each.
+
+**Play** shows it there and then, and it can be saved in full, at 30 pictures a
+second, or no longer than so many seconds: as WebM (VP8), which browsers and
+most players show, or as a GIF. The finished picture stays for two seconds at
+the end. There is no MP4: what that needs is not free for everyone to use.
 
 ## Shapes and selections
 
@@ -945,7 +962,7 @@ frame by hand, which is how to find the syllable a mouth has to be drawn for.
 What plays backward is silent. The sounds are kept in `.ora` files; the other
 kinds have no place for them.
 
-**Export Animation…** writes an animated GIF, a sprite sheet or a picture for
+**Export Animation…** writes an animated GIF, a WebM video, a sprite sheet or a picture for
 each frame, at up to 32 times the size, of everything or of one tag. A
 sheet gets a `.json` file beside it with each frame's place and time and the
 tags, laid out the way Aseprite does it, which most game engines read.
@@ -1400,6 +1417,8 @@ src/
   filters.rs       filters and colour adjustments
   blurs.rs         motion, radial and lens blur, median, high pass, clouds
   tones.rs         curves and gradient maps
+  timelapse.rs     recording how an image is painted, and cutting that to length
+  video/           VP8 in WebM files, written and read
   mixing.rs        colour balance, selective colour, the channel mixer
   resample.rs      scaling layers; placing pixels at another size and angle
   mesh.rs          bending a block of pixels by a mesh of points
