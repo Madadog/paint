@@ -130,7 +130,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 565 tests
+cargo test                       # 568 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -701,8 +701,9 @@ unasked, and the image itself stays as it is.
 
 What is done to one image can be done to others. **Edit ▸ Record Steps** begins
 keeping what you do: filters and adjustments, adding, merging and moving layers,
-their opacity, mode and effects, masks, turning, trimming and scaling,
-selections made by command, filling from what is around. Undoing takes a step
+their opacity, mode, effects, names and locks, masks, turning, trimming and
+scaling, selections made by command, by colour or kept by name, filling from
+what is around, comic panels. Undoing takes a step
 out again. Strokes and whatever else is drawn by hand are left out.
 
 **Edit ▸ Recorded Steps…** shows what was kept. Each step can be switched off,
@@ -713,6 +714,11 @@ and writes the results to a folder or beside each file, in its format or another
 never over a file that is there. Steps that cannot be done to an image are
 passed over and told of at the end. They are kept in the settings file, and
 Ctrl+K finds them by name.
+
+**Key** gives the steps a key of their own, taken from whatever had it: click it
+and press one. **Export…** saves them to a `.specksteps` file to keep or to give
+to others, and **Import…** reads such files; steps a version of Specks does not
+know are left out, and it says so.
 
 ## Transforming and scaling
 

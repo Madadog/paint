@@ -242,6 +242,8 @@ enum FileResult {
     ImportPalette(PathBuf),
     StepFiles(Vec<PathBuf>),
     StepFolder(PathBuf),
+    Steps(Vec<PathBuf>),
+    ExportSteps(usize, PathBuf),
     BrushTip(PathBuf),
     BrushPaper(PathBuf),
     Pattern(PathBuf),
@@ -1207,6 +1209,8 @@ impl App {
             FileResult::ImportPalette(path) => self.import_palette(&path),
             FileResult::StepFiles(paths) => self.add_step_files(paths),
             FileResult::StepFolder(path) => self.set_step_folder(path),
+            FileResult::Steps(paths) => self.import_steps(paths),
+            FileResult::ExportSteps(which, path) => self.export_steps(which, path),
             FileResult::BrushTip(path) => self.tip_from_file(&path),
             FileResult::BrushPaper(path) => self.paper_from_file(&path),
             FileResult::Pattern(path) => self.pattern_from_file(&path),
@@ -1285,12 +1289,14 @@ impl App {
         let stem = d.map_or_else(String::new, |d| d.path.as_ref().and_then(|p| p.file_stem()?.to_str()).unwrap_or(&d.name).to_owned());
         let stem = match (purpose, d) {
             (PathPurpose::Export(_, ExportKind::Tileset(id)), Some(d)) => d.state.tileset(id).map_or(stem, |t| t.name.clone()),
+            (PathPurpose::ExportSteps(i), _) => self.routines.get(i).map_or(stem, |r| r.name.replace(['/', '\\', ':'], "-")),
             (PathPurpose::ExportBrushes(i), _) => self.ui.library.sets.get(i).map_or(stem, |s| s.name.clone()),
             _ => stem,
         };
         let extension = match purpose {
             PathPurpose::Export(_, what) => what.extension(),
             PathPurpose::ExportBrushes(_) => sets::EXTENSION,
+            PathPurpose::ExportSteps(_) => crate::routine::EXTENSION,
             _ => "",
         };
         if self.simple_dialogs {
@@ -1318,6 +1324,8 @@ impl App {
             }
             if purpose == PathPurpose::ImportBrushes {
                 dialog = dialog.add_filter("Brushes", sets::READABLE).add_filter("All files", &["*"]);
+            } else if purpose == PathPurpose::ImportSteps {
+                dialog = dialog.add_filter("Recorded steps", &[crate::routine::EXTENSION]).add_filter("All files", &["*"]);
             } else if matches!(purpose, PathPurpose::ImportSound(_)) {
                 dialog = dialog.add_filter("Sounds", crate::sound::EXTENSIONS).add_filter("All files", &["*"]);
             } else if !purpose.saves() {
@@ -1348,6 +1356,13 @@ impl App {
                 }
                 PathPurpose::ImportBrushes => {
                     pollster::block_on(dialog.pick_files()).map(|f| FileResult::Brushes(f.into_iter().map(one).collect()))
+                }
+                PathPurpose::ExportSteps(which) => {
+                    let dialog = dialog.set_file_name(format!("{stem}.{extension}")).add_filter(format!("*.{extension}"), &[extension]);
+                    pollster::block_on(dialog.save_file()).map(|f| FileResult::ExportSteps(which, one(f)))
+                }
+                PathPurpose::ImportSteps => {
+                    pollster::block_on(dialog.pick_files()).map(|f| FileResult::Steps(f.into_iter().map(one).collect()))
                 }
                 PathPurpose::StepFiles => {
                     pollster::block_on(dialog.pick_files()).map(|f| FileResult::StepFiles(f.into_iter().map(one).collect()))
@@ -2259,7 +2274,7 @@ impl App {
     // ----- shortcuts -----------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialogs.keys.capture.is_some() {
+        if self.dialogs.keys.capture.is_some() || self.dialogs.steps.capture && self.dialogs.steps.open {
             self.capture_shortcut(ctx);
             return;
         }
@@ -2299,6 +2314,15 @@ impl App {
             i.events.retain(|event| {
                 let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else { return true };
                 let pressed = Shortcut::pressed(*modifiers, *key);
+                if let Some(at) = self.steps_on(pressed) {
+                    if typing || popup && pressed.is_typing() {
+                        return true;
+                    }
+                    if !*repeat {
+                        out.push(Cmd::PlaySteps(at));
+                    }
+                    return false;
+                }
                 let Some(action) = self.keymap.action_for(pressed) else { return true };
                 if (typing && !(action.while_typing() && !pressed.is_typing())) || (popup && pressed.is_typing()) {
                     return true;
@@ -2336,7 +2360,6 @@ impl App {
 
     /// The shortcut editor is waiting for a key: the next one pressed is it.
     fn capture_shortcut(&mut self, ctx: &egui::Context) {
-        let Some((action, slot)) = self.dialogs.keys.capture else { return };
         let mut pressed = None;
         ctx.input_mut(|i| {
             i.events.retain(|event| match event {
@@ -2353,12 +2376,18 @@ impl App {
             });
         });
         let Some(key) = pressed else { return };
-        self.dialogs.keys.capture = None;
+        let Some((action, slot)) = self.dialogs.keys.capture.take() else { return self.steps_key(key) };
         if key == Shortcut::plain(Key::Escape) && self.keymap.owner(key) != Some(action) && slot.is_some() {
             // Escape backs out of changing a key. (To put something on
             // Escape itself, add it as a new key with +.)
             self.dialogs.keys.message = String::new();
             return;
+        }
+        // Recorded steps that were on it lose it.
+        if key.reserved().is_none()
+            && let Some(at) = self.steps_on(key)
+        {
+            self.routines[at].key = None;
         }
         self.dialogs.keys.message = match self.keymap.bind(action, slot, key) {
             Ok(Some(loser)) => format!("{} is now {}. It was taken from {}.", key.label(), action.name(), loser.name()),

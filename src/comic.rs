@@ -11,14 +11,14 @@ use std::sync::Arc;
 /// The most rows of a page, and panels of a row.
 pub const MOST: usize = 12;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Row {
     pub panels: usize,
     /// How tall it is beside the others.
     pub height: f32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Page {
     pub rows: Vec<Row>,
     /// Room round all of them, in pixels.
@@ -97,7 +97,8 @@ fn cover(path: &Kind, matrix: Affine, d: &Document) -> TileLayer {
 impl Document {
     /// Lay the page out in panels: a layer with their outlines, and folders
     /// under it if asked for. False if there is no room for them.
-    pub fn add_panels(&mut self, page: &Page, style: Style) -> bool {
+    pub fn add_panels(&mut self, page: &Page) -> bool {
+        let style = Style::new(None, (page.line > 0.0).then_some(Rgba::BLACK), page.line);
         let panels = page.panels(self.width(), self.height());
         if panels.is_empty() {
             return false;
@@ -202,8 +203,7 @@ mod tests {
     #[test]
     fn what_is_drawn_in_a_folder_stays_in_its_panel() {
         let mut d = Document::new(1, "x", 104, 148, Some(Rgba::WHITE));
-        let line = Style::new(None, Some(Rgba::BLACK), 2.0);
-        assert!(d.add_panels(&page(&[(2, 1.0), (1, 2.0)]), line));
+        assert!(d.add_panels(&page(&[(2, 1.0), (1, 2.0)])));
         let names: Vec<&str> = d.state.layers.iter().rev().map(|l| l.name.as_str()).collect();
         assert_eq!(names[..4], ["Panels 1", "Panel 1", "Panel 1 drawing", "Panel 2"]);
         let rows = names.len();

@@ -982,6 +982,15 @@ impl Keymap {
         Ok(loser)
     }
 
+    /// Take a key away from whatever has it.
+    pub fn take(&mut self, key: Shortcut) {
+        if let Some(action) = self.owner(key)
+            && let Some(slot) = self.keys(action).iter().position(|k| *k == key)
+        {
+            self.unbind(action, slot);
+        }
+    }
+
     /// Take a key away from an action. The clipboard's own keys stay.
     pub fn unbind(&mut self, action: Action, slot: usize) {
         let mut keys = self.keys(action);

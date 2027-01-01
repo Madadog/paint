@@ -4,6 +4,7 @@
 use super::App;
 use super::dialogs::confirm_row;
 use crate::document::DocId;
+use crate::routine::Step;
 use crate::selection::SelectOp;
 use eframe::egui::{self, RichText};
 
@@ -55,7 +56,10 @@ impl App {
         });
         match result {
             Some(true) if !k.name.trim().is_empty() => {
-                self.docs[di].doc.keep_selection(k.name.trim());
+                let name = k.name.trim().to_owned();
+                if self.docs[di].doc.keep_selection(&name) {
+                    self.record(k.doc, Step::Keep(name));
+                }
             }
             Some(false) => {}
             _ => self.dialogs.keep = Some(k),
@@ -68,6 +72,7 @@ impl App {
             ui.add_enabled_ui(false, |ui| ui.menu_button("Kept Selections", |_| {}));
             return;
         };
+        let (doc, mut done) = (d.id, None);
         ui.menu_button("Kept Selections", |ui| {
             let selected = d.selection().is_some();
             for at in 0..d.state.kept.len() {
@@ -81,13 +86,16 @@ impl App {
                         ("Keep What Is in Both", SelectOp::Intersect, true),
                     ] {
                         if ui.add_enabled(selected || !needs, egui::Button::new(text)).clicked() {
-                            d.select_kept(at, op);
+                            if d.select_kept(at, op) {
+                                done = Some(Step::Kept { name: name.clone(), op });
+                            }
                             ui.close();
                         }
                     }
                     ui.separator();
                     if ui.add_enabled(selected, egui::Button::new("Put the Selection in Its Place")).clicked() {
                         d.keep_selection(&name);
+                        done = Some(Step::Keep(name.clone()));
                         ui.close();
                     }
                     if ui.button("Delete").clicked() {
@@ -101,5 +109,8 @@ impl App {
                 }
             }
         });
+        if let Some(step) = done {
+            self.record(doc, step);
+        }
     }
 }

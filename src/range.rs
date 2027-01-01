@@ -7,7 +7,7 @@ use crate::tiles::{TILE, TILE_SHIFT, TileLayer, tile_index};
 use rayon::prelude::*;
 
 /// What to select.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Wanted {
     /// Colours that were picked.
     #[default]
@@ -67,7 +67,7 @@ impl Wanted {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ColourRange {
     pub wanted: Wanted,
     /// Colours to have, and colours not to, in the image's numbers.
@@ -169,6 +169,15 @@ impl Judge {
 }
 
 impl ColourRange {
+    /// The same with its colours in other numbers.
+    pub fn with_colours(&self, change: impl Fn(crate::color::Rgba) -> crate::color::Rgba) -> ColourRange {
+        let to = |c: &[f32; 3]| {
+            let c = change(crate::color::Rgba::rgb(c[0], c[1], c[2]));
+            [c.r, c.g, c.b]
+        };
+        ColourRange { has: self.has.iter().map(to).collect(), not: self.not.iter().map(to).collect(), ..self.clone() }
+    }
+
     /// How much of each of some pixels is selected.
     pub fn parts(&self, pixels: &[Pf]) -> Vec<f32> {
         let judge = Judge::of(self);

@@ -206,7 +206,11 @@ impl App {
             Some(true) => {
                 let area = d.range.select(d.source());
                 let op = if selected { d.op } else { SelectOp::Replace };
-                self.docs[di].doc.select(area, op, "Select colours");
+                let doc = &mut self.docs[di].doc;
+                if doc.select(area, op, "Select colours") {
+                    let range = d.range.with_colours(|c| doc.state.space.color_to_srgb(c));
+                    self.record(d.doc, crate::routine::Step::Colours { range, op, layer: d.from_layer });
+                }
                 if self.docs[di].doc.selection().is_none() {
                     self.notify("Nothing is selected");
                 }

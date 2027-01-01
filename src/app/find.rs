@@ -5,7 +5,7 @@ use super::brushes::Ask;
 use super::dialogs::ABOVE_IMAGES;
 use super::{App, Cmd};
 use crate::filters::EffectKind;
-use crate::keymap::{Action, GROUPS};
+use crate::keymap::{Action, GROUPS, Shortcut};
 use eframe::egui::{self, Align, Color32, Key, Modifiers, RichText, Sense, vec2};
 use std::path::PathBuf;
 
@@ -269,6 +269,11 @@ impl App {
                             && let Some(key) = keys.get(&action).filter(|k| !k.is_empty())
                         {
                             ui.label(RichText::new(key).monospace().small());
+                        }
+                        if let What::Play(i) = f.what
+                            && let Some(key) = self.routines[i].key.as_ref().and_then(|k| k.parse::<Shortcut>().ok())
+                        {
+                            ui.label(RichText::new(key.label()).monospace().small());
                         }
                         ui.label(RichText::new(&f.group).weak().small());
                     });

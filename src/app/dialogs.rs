@@ -769,6 +769,9 @@ pub enum PathPurpose {
     /// Files to do recorded steps to, and the folder for what comes of it.
     StepFiles,
     StepFolder,
+    ImportSteps,
+    /// Which of them.
+    ExportSteps(usize),
     Export(DocId, ExportKind),
     /// A sheet to cut tiles from.
     ImportTiles(DocId),
@@ -787,7 +790,14 @@ pub enum PathPurpose {
 
 impl PathPurpose {
     pub fn saves(self) -> bool {
-        matches!(self, PathPurpose::Save(_) | PathPurpose::ExportPalette | PathPurpose::ExportBrushes(_) | PathPurpose::Export(..))
+        matches!(
+            self,
+            PathPurpose::Save(_)
+                | PathPurpose::ExportPalette
+                | PathPurpose::ExportSteps(_)
+                | PathPurpose::ExportBrushes(_)
+                | PathPurpose::Export(..)
+        )
     }
 
     pub fn title(self) -> &'static str {
@@ -797,6 +807,8 @@ impl PathPurpose {
             PathPurpose::ImportPalette => "Import Palette",
             PathPurpose::StepFiles => "Files to Do the Steps To",
             PathPurpose::StepFolder => "Folder for the New Files",
+            PathPurpose::ImportSteps => "Import Recorded Steps",
+            PathPurpose::ExportSteps(_) => "Export Recorded Steps",
             PathPurpose::ExportPalette => "Export Palette",
             PathPurpose::Export(_, ExportKind::Frames(_)) => "Export Animation",
             PathPurpose::Export(_, ExportKind::Tileset(_)) => "Export Tileset",
@@ -1790,7 +1802,8 @@ impl App {
                 PathPurpose::ImportSound(_) => "A .wav, .ogg, .mp3, .flac, .m4a or .aiff file.",
                 PathPurpose::ImportFrames(_) => "An image, or an animated GIF for all of its frames.",
                 PathPurpose::StepFiles => "An image, or a folder for all the images in it.",
-                PathPurpose::StepFolder => "",
+                PathPurpose::StepFolder | PathPurpose::ExportSteps(_) => "",
+                PathPurpose::ImportSteps => "A file of steps saved from here (.specksteps).",
                 PathPurpose::Reference => "A picture to keep in view while painting.",
                 PathPurpose::BrushTip => "Dark shapes on light paper, a picture with clear parts, or a GIMP brush (.gbr, .gih).",
                 PathPurpose::Pattern => "It repeats, side by side. A GIMP pattern (.pat) will do too.",
@@ -1818,6 +1831,8 @@ impl App {
                     PathPurpose::ImportPalette => super::FileResult::ImportPalette(path),
                     PathPurpose::StepFiles => super::FileResult::StepFiles(vec![path]),
                     PathPurpose::StepFolder => super::FileResult::StepFolder(path),
+                    PathPurpose::ImportSteps => super::FileResult::Steps(vec![path]),
+                    PathPurpose::ExportSteps(i) => super::FileResult::ExportSteps(i, path),
                     PathPurpose::ExportPalette => super::FileResult::ExportPalette(path),
                     PathPurpose::Export(doc, what) => super::FileResult::Export(doc, what, path),
                     PathPurpose::ImportTiles(doc) => super::FileResult::Tiles(doc, path),

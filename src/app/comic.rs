@@ -2,10 +2,9 @@
 
 use super::App;
 use super::dialogs::confirm_row;
-use crate::color::Rgba;
 use crate::comic::{MOST, Page, Row};
 use crate::document::DocId;
-use crate::vector::Style;
+use crate::routine::{Plain, Step};
 use eframe::egui::{self, Color32, DragValue, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 
 pub struct PanelsDialog {
@@ -30,7 +29,11 @@ impl App {
             return self.notify("Pick the layer the panels are on first.");
         }
         let layer = d.active_layer().id;
-        match d.add_panel_folders(layer) {
+        let (doc, made) = (d.id, d.add_panel_folders(layer));
+        if made > 0 {
+            self.record(doc, Step::Plain(Plain::PanelFolders));
+        }
+        match made {
             0 => self.notify("Every panel of this layer has a folder already, or there are none."),
             1 => self.notify("A folder for one panel"),
             n => self.notify(format!("Folders for {n} panels")),
@@ -89,8 +92,9 @@ impl App {
         });
         match result {
             Some(true) => {
-                let style = Style::new(None, (p.page.line > 0.0).then_some(Rgba::BLACK), p.page.line);
-                self.docs[di].doc.add_panels(&p.page, style);
+                if self.docs[di].doc.add_panels(&p.page) {
+                    self.record(p.doc, Step::Panels(p.page.clone()));
+                }
                 self.picked = None;
                 // Parting one of them leaves as much room as there is here.
                 self.tools.vector.gap = p.page.between[1];

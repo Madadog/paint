@@ -3,14 +3,16 @@
 use crate::blend::BlendMode;
 use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
+use crate::comic::Page;
 use crate::composite::flatten_to_layer;
 use crate::document::Document;
 use crate::filters::Effect;
 use crate::io;
 use crate::looks::Style;
 use crate::mend::{self, Near};
+use crate::range::ColourRange;
 use crate::resample::Filter;
-use crate::selection::Reshape;
+use crate::selection::{Reshape, SelectOp};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +48,7 @@ pub enum Plain {
     Deselect,
     InvertSelection,
     SelectLayer,
+    PanelFolders,
 }
 
 impl Plain {
@@ -76,6 +79,7 @@ impl Plain {
             Plain::Deselect => "Deselect",
             Plain::InvertSelection => "Invert the selection",
             Plain::SelectLayer => "Select the layer's contents",
+            Plain::PanelFolders => "Folders for the panels",
         }
     }
 }
@@ -137,6 +141,24 @@ pub enum Step {
     },
     Convert(Standard),
     Deep(bool),
+    Show(bool),
+    Lock(bool),
+    Rename(String),
+    /// Select by colour, the colours in sRGB: in the image, or in the layer.
+    Colours {
+        range: ColourRange,
+        op: SelectOp,
+        layer: bool,
+    },
+    /// Keep the selection by a name.
+    Keep(String),
+    /// Select what is kept by a name.
+    Kept {
+        name: String,
+        op: SelectOp,
+    },
+    /// Lay the page out in panels.
+    Panels(Page),
 }
 
 impl Step {
@@ -172,6 +194,13 @@ impl Step {
             Step::Mend { .. } => "Fill from what is around it".to_owned(),
             Step::Convert(s) => format!("Convert to {}", s.name()),
             Step::Deep(deep) => format!("Files with {} bits per channel", if *deep { 16 } else { 8 }),
+            Step::Show(on) => if *on { "Show the layer" } else { "Hide the layer" }.to_owned(),
+            Step::Lock(on) => if *on { "Lock the layer" } else { "Unlock the layer" }.to_owned(),
+            Step::Rename(name) => format!("Call the layer “{name}”"),
+            Step::Colours { range, .. } => format!("Select by colour: {}", range.wanted.name()),
+            Step::Keep(name) => format!("Keep the selection as “{name}”"),
+            Step::Kept { name, .. } => format!("Select “{name}”"),
+            Step::Panels(page) => format!("Comic panels in {} row{}", page.rows.len(), if page.rows.len() == 1 { "" } else { "s" }),
         }
     }
 
@@ -184,6 +213,9 @@ impl Step {
                 | (Blend(_), Blend(_))
                 | (Style(_), Style(_))
                 | (Pick(_), Pick(_))
+                | (Show(_), Show(_))
+                | (Lock(_), Lock(_))
+                | (Rename(_), Rename(_))
                 | (SetAdjust(_), SetAdjust(_) | Adjust(_))
         )
     }
@@ -219,6 +251,10 @@ impl Step {
             Step::Plain(plain) => {
                 match plain {
                     Plain::AddLayer => doc.add_layer(),
+                    Plain::PanelFolders => {
+                        let made = doc.active_vector().is_some() && doc.add_panel_folders(doc.active_layer().id) > 0;
+                        return could(made, "the layer has no panels without a folder");
+                    }
                     Plain::DuplicateLayer => doc.duplicate_layer(),
                     Plain::DeleteLayer => doc.delete_layer(),
                     Plain::MergeDown => doc.merge_down(),
@@ -326,6 +362,43 @@ impl Step {
                 doc.set_deep(*deep);
                 Ok(())
             }
+            Step::Show(on) => {
+                doc.checkpoint(if *on { "Show layer" } else { "Hide layer" });
+                doc.active_layer_mut().visible = *on;
+                doc.damage_all();
+                Ok(())
+            }
+            Step::Lock(on) => {
+                if doc.active_layer().locked != *on {
+                    doc.toggle_lock();
+                }
+                Ok(())
+            }
+            Step::Rename(name) => {
+                doc.checkpoint("Rename layer");
+                doc.active_layer_mut().name = name.clone();
+                Ok(())
+            }
+            Step::Colours { range, op, layer } => {
+                if *layer && !doc.has_picture() {
+                    return Err(NO_PAINT);
+                }
+                let range = range.with_colours(|c| doc.state.space.color_from_srgb(c));
+                let area = if *layer { range.select(doc.target()) } else { range.select(&flatten_to_layer(doc.source())) };
+                doc.select(area, *op, "Select colours");
+                could(doc.selection().is_some(), "nothing has those colours")
+            }
+            Step::Keep(name) => {
+                if doc.selection().is_none() {
+                    return Err(NONE);
+                }
+                could(doc.keep_selection(name), "the image keeps as many selections as it can")
+            }
+            Step::Kept { name, op } => {
+                let at = doc.state.kept.iter().position(|k| k.name == *name);
+                could(at.is_some_and(|at| doc.select_kept(at, *op)), "no selection is kept by that name")
+            }
+            Step::Panels(page) => could(doc.add_panels(page), "there is no room for the panels"),
         }
     }
 }
@@ -344,6 +417,23 @@ pub struct Routine {
     pub name: String,
     #[serde(deserialize_with = "those_known")]
     pub steps: Vec<Entry>,
+    /// The key that does them, as [`crate::keymap::Shortcut`] writes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// What files with steps in them are called.
+pub const EXTENSION: &str = "specksteps";
+/// No such file is larger than this.
+const LARGEST: u64 = 16 << 20;
+
+/// What is in such a file.
+#[derive(Serialize, Deserialize)]
+struct Shared {
+    /// What kind of file it is, and the version of that.
+    specks_steps: u32,
+    #[serde(flatten)]
+    routine: Routine,
 }
 
 /// The steps that can be read: a file may be from a later version.
@@ -353,6 +443,31 @@ fn those_known<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Entry>, 
 }
 
 impl Routine {
+    /// Write them to a file for others. The key stays here.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let shared = Shared { specks_steps: 1, routine: Routine { key: None, ..self.clone() } };
+        let text = serde_json::to_string_pretty(&shared).map_err(|e| e.to_string())?;
+        crate::files::replace_with(path, text.as_bytes())
+    }
+
+    /// Read such a file. Gives how many steps in it are not known here, too.
+    pub fn load(path: &Path) -> Result<(Routine, usize), String> {
+        const WHAT: &str = "it is not a file of recorded steps";
+        if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > LARGEST {
+            return Err(WHAT.to_owned());
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let all: serde_json::Value = serde_json::from_str(&text).map_err(|_| WHAT)?;
+        let count = all.get("steps").and_then(|s| s.as_array()).map_or(0, Vec::len);
+        let Shared { mut routine, .. } = serde_json::from_value(all).map_err(|_| WHAT)?;
+        routine.key = None;
+        if routine.name.trim().is_empty() {
+            routine.name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        }
+        let missing = count - routine.steps.len();
+        Ok((routine, missing))
+    }
+
     /// Do the steps to an image, as one that can be undone. Says what could
     /// not be done.
     pub fn play(&self, doc: &mut Document) -> Vec<String> {
@@ -433,7 +548,7 @@ mod tests {
             entry(Step::Reshape(Reshape::Grow(3))),
             entry(Step::Plain(Plain::Flatten)),
         ];
-        Routine { name: "Glow".to_owned(), steps }
+        Routine { name: "Glow".to_owned(), steps, key: Some("Ctrl+F5".to_owned()) }
     }
 
     #[test]
@@ -465,13 +580,54 @@ mod tests {
     }
 
     #[test]
+    fn they_go_to_a_file_and_back_without_their_key() {
+        let folder = std::env::temp_dir().join(format!("specks-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (file, other) = (folder.join("a.specksteps"), folder.join("b.specksteps"));
+        sample().save(&file).unwrap();
+        assert_eq!(Routine::load(&file), Ok((Routine { key: None, ..sample() }, 0)));
+        // One from a later version, with no name of its own.
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&other, text.replacen("\"Flatten\"", "\"Levitate\"", 1).replacen("Glow\",", "\",", 1)).unwrap();
+        let (read, missing) = Routine::load(&other).unwrap();
+        assert_eq!((read.name.as_str(), read.steps.len(), missing), ("b", sample().steps.len() - 1, 1));
+        std::fs::write(&other, "{\"name\": \"x\"}").unwrap();
+        assert!(Routine::load(&other).is_err() && Routine::load(&folder.join("none")).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn selections_are_made_by_colour_kept_and_taken_up_again() {
+        let mut doc = Document::new(0, "x", 40, 20, Some(Rgba::WHITE));
+        doc.target_mut().fill_rect(crate::tiles::IRect::new(0, 0, 10, 20), Rgba::rgb(1.0, 0.0, 0.0).to_px());
+        let reds = ColourRange { wanted: crate::range::Wanted::Reds, ..Default::default() };
+        let steps = vec![
+            entry(Step::Colours { range: reds, op: SelectOp::Replace, layer: false }),
+            entry(Step::Keep("red".into())),
+            entry(Step::Plain(Plain::Deselect)),
+            entry(Step::Kept { name: "red".into(), op: SelectOp::Replace }),
+            entry(Step::Kept { name: "blue".into(), op: SelectOp::Replace }),
+            entry(Step::Rename("Ground".into())),
+            entry(Step::Lock(true)),
+            entry(Step::Plain(Plain::Clear)),
+        ];
+        let notes = Routine { name: "Reds".into(), steps, key: None }.play(&mut doc);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("blue") && notes[1].contains("locked"));
+        let sel = doc.selection().unwrap();
+        assert!(sel.get(5, 5) > 200 && sel.get(20, 5) == 0);
+        assert_eq!((doc.active_layer().name.as_str(), doc.active_layer().locked), ("Ground", true));
+    }
+
+    #[test]
     fn files_go_beside_and_never_over_others() {
         let folder = std::env::temp_dir().join(format!("specks-steps-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("a.png");
         io::save(&Document::new(0, "a", 100, 60, Some(Rgba::WHITE)), &file).unwrap();
         let out = Output { folder: None, ending: String::new(), format: None };
-        let half = Routine { name: "Half".into(), steps: vec![entry(Step::Scale { to: Size::Percent(50.0), by: Filter::Linear })] };
+        let half =
+            Routine { name: "Half".into(), steps: vec![entry(Step::Scale { to: Size::Percent(50.0), by: Filter::Linear })], key: None };
         assert_eq!(out.run(&half, &file).unwrap(), (folder.join("a-2.png"), vec![]));
         assert_eq!(io::load(&folder.join("a-2.png"), 0).unwrap().width(), 50);
         assert_eq!(io::load(&file, 0).unwrap().width(), 100);

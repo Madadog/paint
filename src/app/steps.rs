@@ -8,11 +8,12 @@ use crate::color::Rgba;
 use crate::document::Document;
 use crate::filters::Effect;
 use crate::io;
+use crate::keymap::Shortcut;
 use crate::looks::Style;
 use crate::mend::Near;
 use crate::resample::Filter;
-use crate::routine::{Entry, FORMATS, Output, Plain, Routine, Size, Step};
-use crate::selection::Reshape;
+use crate::routine::{EXTENSION, Entry, FORMATS, Output, Plain, Routine, Size, Step};
+use crate::selection::{Reshape, SelectOp};
 use eframe::egui::{self, Color32, DragValue, RichText, vec2};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +31,9 @@ struct Seen {
     blend: BlendMode,
     style: Option<Arc<Style>>,
     adjust: Option<Effect>,
+    visible: bool,
+    locked: bool,
+    name: String,
 }
 
 impl Seen {
@@ -43,6 +47,9 @@ impl Seen {
             blend: l.blend,
             style: l.style.clone(),
             adjust: l.adjust.clone(),
+            visible: l.visible,
+            locked: l.locked,
+            name: l.name.clone(),
         }
     }
 }
@@ -105,6 +112,15 @@ impl Recorder {
         if now.blend != was.blend {
             self.add(doc, Step::Blend(now.blend));
         }
+        if now.visible != was.visible {
+            self.add(doc, Step::Show(now.visible));
+        }
+        if now.locked != was.locked {
+            self.add(doc, Step::Lock(now.locked));
+        }
+        if now.name != was.name {
+            self.add(doc, Step::Rename(now.name.clone()));
+        }
         if now.style != was.style {
             self.add(doc, Step::Style(now.style.unwrap_or_default()));
         }
@@ -140,6 +156,8 @@ pub struct StepsWindow {
     step: Option<usize>,
     /// The name has just been given by the program.
     fresh: bool,
+    /// The next key pressed is for these.
+    pub capture: bool,
     files: FilesWindow,
 }
 
@@ -255,7 +273,7 @@ impl App {
         let taken = |name: &str| self.routines.iter().any(|r| r.name == name);
         let name = (1..).map(|n| format!("Steps {n}")).find(|n| !taken(n)).unwrap_or_default();
         self.notify(format!("Recorded {} step{}", steps.len(), if steps.len() == 1 { "" } else { "s" }));
-        self.routines.push(Routine { name, steps });
+        self.routines.push(Routine { name, steps, key: None });
         let window = &mut self.dialogs.steps;
         (window.open, window.at, window.step, window.fresh) = (true, self.routines.len() - 1, None, true);
     }
@@ -341,6 +359,9 @@ impl App {
         }
         if self.routines.is_empty() {
             ui.weak("What is done to one image can be kept and done to others. Press Record, go through it once, and press Stop.");
+            if ui.button("Import…").on_hover_text("Steps that were saved to a file").clicked() {
+                self.ask_file(&ui.ctx().clone(), PathPurpose::ImportSteps);
+            }
             return;
         }
         let was = window.at;
@@ -353,7 +374,7 @@ impl App {
             window.step = None;
         }
         let mut drop_it = false;
-        let mut copy = false;
+        let (mut copy, mut ask) = (false, None);
         ui.horizontal(|ui| {
             ui.label("Name");
             let name = &mut self.routines[window.at].name;
@@ -368,6 +389,27 @@ impl App {
             copy = ui.button("Copy").on_hover_text("Another like it, to change").clicked();
             ui.menu_button("Delete", |ui| {
                 drop_it = ui.button("Delete these steps").clicked();
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Key");
+            let routine = &mut self.routines[window.at];
+            let key = routine.key.as_ref().and_then(|k| k.parse::<Shortcut>().ok()).map(|k| k.label());
+            let text = if window.capture { "press a key…" } else { key.as_deref().unwrap_or("none") };
+            let button = ui.add(egui::Button::new(RichText::new(text).monospace()).selected(window.capture));
+            if button.on_hover_text("Click, then press the key that is to do these steps").clicked() {
+                window.capture = !window.capture;
+            }
+            if key.is_some() && ui.small_button("✕").on_hover_text("No key").clicked() {
+                (routine.key, window.capture) = (None, false);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Export…").on_hover_text("Save these steps to a file, for others to use").clicked() {
+                    ask = Some(PathPurpose::ExportSteps(window.at));
+                }
+                if ui.button("Import…").clicked() {
+                    ask = Some(PathPurpose::ImportSteps);
+                }
             });
         });
         ui.add_space(4.0);
@@ -420,12 +462,86 @@ impl App {
         if copy {
             let mut more = routine.clone();
             more.name += " copy";
+            more.key = None;
             self.routines.insert(window.at + 1, more);
             window.at += 1;
         }
         if drop_it {
             self.routines.remove(window.at);
             (window.at, window.step) = (window.at.saturating_sub(1), None);
+        }
+        if let Some(ask) = ask {
+            self.ask_file(&ui.ctx().clone(), ask);
+        }
+    }
+
+    /// The key pressed for the steps being shown: it is taken from whatever
+    /// had it.
+    pub(super) fn steps_key(&mut self, key: Shortcut) {
+        self.dialogs.steps.capture = false;
+        if key == Shortcut::plain(egui::Key::Escape) {
+            return;
+        }
+        if let Some(why) = key.reserved() {
+            return self.notify(format!("{} {why}.", key.label()));
+        }
+        let at = self.dialogs.steps.at;
+        let mut loser = None;
+        for (i, r) in self.routines.iter_mut().enumerate() {
+            if i != at && r.key.take_if(|k| k.parse() == Ok(key)).is_some() {
+                loser = Some(r.name.clone());
+            }
+        }
+        if let Some(action) = self.keymap.owner(key) {
+            self.keymap.take(key);
+            loser = Some(action.name().to_owned());
+        }
+        let Some(routine) = self.routines.get_mut(at) else { return };
+        routine.key = Some(key.to_string());
+        let (key, name) = (key.label(), routine.name.clone());
+        self.notify(match loser {
+            Some(loser) => format!("{key} does “{name}” now. It was taken from “{loser}”."),
+            None => format!("{key} does “{name}” now"),
+        });
+    }
+
+    /// Which steps a key does.
+    pub(super) fn steps_on(&self, key: Shortcut) -> Option<usize> {
+        self.routines.iter().position(|r| r.key.as_ref().is_some_and(|k| k.parse() == Ok(key)))
+    }
+
+    pub(super) fn export_steps(&mut self, which: usize, mut path: PathBuf) {
+        let Some(routine) = self.routines.get(which) else { return };
+        if path.extension().is_none() {
+            path.set_extension(EXTENSION);
+        }
+        match routine.save(&path) {
+            Ok(()) => self.notify(format!("Saved the steps to {}", path.display())),
+            Err(e) => self.dialogs.error = Some(format!("Could not save {}:\n{e}.", path.display())),
+        }
+    }
+
+    pub(super) fn import_steps(&mut self, paths: Vec<PathBuf>) {
+        let mut lines = Vec::new();
+        for path in paths {
+            let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match Routine::load(&path) {
+                Ok((mut routine, missing)) => {
+                    let taken = |name: &str| self.routines.iter().any(|r| r.name == name);
+                    let names = (1..).map(|n| if n == 1 { routine.name.clone() } else { format!("{} {n}", routine.name) });
+                    routine.name = names.into_iter().find(|n| !taken(n)).unwrap_or_default();
+                    if missing > 0 {
+                        lines.push(format!("{file}: {missing} of its steps are not known to this version and were left out"));
+                    }
+                    self.routines.push(routine);
+                    let window = &mut self.dialogs.steps;
+                    (window.at, window.step) = (self.routines.len() - 1, None);
+                }
+                Err(e) => lines.push(format!("{file} could not be read: {e}")),
+            }
+        }
+        if !lines.is_empty() {
+            self.dialogs.notes = Some(Notes { title: "Recorded steps".to_owned(), lines });
         }
     }
 
@@ -594,7 +710,7 @@ fn start(routine: Routine, files: Vec<PathBuf>, output: Output, ctx: egui::Conte
 fn settable(step: &Step) -> bool {
     match step {
         Step::Effect(e) | Step::Adjust(e) | Step::SetAdjust(e) => e.kind().has_options(),
-        Step::Plain(_) | Step::Style(_) | Step::Convert(_) | Step::Deep(_) => false,
+        Step::Plain(_) | Step::Style(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => false,
         _ => true,
     }
 }
@@ -651,8 +767,35 @@ fn settings(ui: &mut egui::Ui, step: &mut Step, aids: Aids) {
             ui.checkbox(all, "From all layers");
             ui.checkbox(fresh, "On a layer of its own");
         }
-        Step::Plain(_) | Step::Style(_) | Step::Convert(_) | Step::Deep(_) => {}
+        Step::Show(on) => drop(ui.checkbox(on, "Shown")),
+        Step::Lock(on) => drop(ui.checkbox(on, "Locked")),
+        Step::Rename(name) | Step::Keep(name) => drop(ui.add(egui::TextEdit::singleline(name).desired_width(170.0))),
+        Step::Kept { name, op } => {
+            ui.add(egui::TextEdit::singleline(name).desired_width(170.0));
+            how_selected(ui, op);
+        }
+        Step::Colours { range, op, layer } => {
+            super::panels::percent(ui, &mut range.reach, "Reach");
+            ui.checkbox(&mut range.invert, "Everything else instead");
+            ui.checkbox(layer, "In the layer alone");
+            how_selected(ui, op);
+        }
+        Step::Plain(_) | Step::Style(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => {}
     }
+}
+
+fn how_selected(ui: &mut egui::Ui, op: &mut SelectOp) {
+    ui.horizontal(|ui| {
+        ui.label("What is selected by then");
+        for (o, name) in [
+            (SelectOp::Replace, "goes"),
+            (SelectOp::Add, "stays"),
+            (SelectOp::Intersect, "is narrowed"),
+            (SelectOp::Subtract, "loses these"),
+        ] {
+            ui.selectable_value(op, o, name);
+        }
+    });
 }
 
 /// What size to bring an image to, and how.
@@ -698,6 +841,22 @@ mod tests {
 
     fn names(r: &Recorder) -> Vec<String> {
         r.steps.iter().map(|(_, s)| s.name()).collect()
+    }
+
+    #[test]
+    fn names_locks_and_hiding_are_noticed_too() {
+        let mut doc = Document::new(0, "x", 20, 20, Some(Rgba::WHITE));
+        let mut r = Recorder::new(&doc);
+        doc.checkpoint("Rename layer");
+        doc.active_layer_mut().name = "Sky".to_owned();
+        r.watch(&doc);
+        doc.toggle_lock();
+        r.watch(&doc);
+        for visible in [false, true, false] {
+            doc.active_layer_mut().visible = visible;
+            r.watch(&doc);
+        }
+        assert_eq!(names(&r), ["Call the layer “Sky”", "Lock the layer", "Hide the layer"]);
     }
 
     #[test]
