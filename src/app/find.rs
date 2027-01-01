@@ -84,6 +84,7 @@ fn also(what: &What) -> &'static str {
             Action::SelectPaint => "quick mask",
             Action::SelectColours => "colour range",
             Action::SeeGreys => "values luminosity monochrome black white colour blind",
+            Action::Harmony => "harmony scheme complementary triad analogous shades tints palette",
             Action::Overview => "navigator minimap values mirror",
             Action::ProofColors => "soft proof",
             Action::SwapColors => "foreground background",

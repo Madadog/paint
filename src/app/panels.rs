@@ -702,6 +702,9 @@ impl App {
                     if item(ui, true, "Overview", key(Action::Overview)) {
                         self.dialogs.overview.open = true;
                     }
+                    if item(ui, true, "Colours That Go Together", key(Action::Harmony)) {
+                        self.dialogs.harmony.open = true;
+                    }
                     if item(ui, true, "Mixing Pad", key(Action::MixingPad)) {
                         self.dialogs.pad.open = true;
                     }

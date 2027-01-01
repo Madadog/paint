@@ -11,6 +11,7 @@ mod curves;
 mod dialogs;
 mod effects;
 mod find;
+mod harmony;
 mod indexed;
 mod interface;
 mod keep;
@@ -2618,6 +2619,10 @@ impl App {
             }
             Action::SeeGreys => {
                 self.ui.seen = if self.ui.seen == Seen::Greys { Seen::Plain } else { Seen::Greys };
+                return;
+            }
+            Action::Harmony => {
+                self.dialogs.harmony.open = !self.dialogs.harmony.open;
                 return;
             }
             Action::Overview => {

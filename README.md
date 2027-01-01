@@ -77,6 +77,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   hexagonal grids.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
+- **Colours that go together** — opposites, neighbours, shades and mixes of the
+  colour in hand, and the main colours of a picture, to click or keep.
 - **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
   ProPhoto RGB, linear light, or whatever ICC profile its file came with; it
   can be converted to another, and the profile goes back out with the file.
@@ -133,7 +135,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 584 tests
+cargo test                       # 587 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1269,6 +1271,16 @@ Up**, or with Alt or the right button at any time, makes the colour there the
 one to paint with. Colours mix on it like paint, and it is there as you left it
 the next time.
 
+**Colours that go together.** The window of that name, under **Window**, takes the
+colour in hand and shows what goes with it: the one opposite, its neighbours,
+or three or four spread round the wheel, each with a lighter and a darker one.
+The wheel has steps that look equally large, or is the painters' with red
+across from green. Below are the colour from dark to light, from grey to vivid,
+and on its way into the background colour. A click takes one up and a right click
+makes it the background; the rest stay until the colour is changed elsewhere.
+**Colours of the Image** finds the few that say most of what the image looks like,
+small ones that stand out among them. Either lot can be made a palette.
+
 OKLCH is the one to reach for when a colour should get lighter or change hue
 without drifting: equal steps look equal, which HSV and HSL only pretend to.
 Asking for more chroma than there is gives the most vivid colour there
@@ -1630,6 +1642,7 @@ src/
   relief.rs        bevels: a slope and the light on it
   document.rs      layers, undo history, damage tracking, image operations
   screentone.rs    tones as dots and lines
+  harmony.rs       colours that go with a colour, and the main ones of a picture
   likeness.rs      the colours of one picture for another
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, what moves them, stroke path smoothing, the

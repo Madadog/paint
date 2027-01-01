@@ -32,6 +32,7 @@ mod gimp;
 mod gradient;
 mod grid;
 mod ground;
+mod harmony;
 mod indexed;
 mod inks;
 mod io;
