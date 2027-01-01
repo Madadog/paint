@@ -5,6 +5,7 @@
 
 mod anim;
 mod app;
+mod aseprite;
 mod blend;
 mod brush;
 mod color;

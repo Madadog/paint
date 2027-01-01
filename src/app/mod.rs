@@ -870,7 +870,7 @@ impl App {
                         self.notify(format!("Opened {}. {note}", doc.name));
                     }
                     let frames = doc.state.frames.len();
-                    if frames > 1 && !io::keeps_frames(path) {
+                    if frames > 1 && !io::keeps_frames(path) && !io::only_read(path) {
                         self.notify(format!("Opened {} frames of {}. They can be saved as .ora or .gif.", frames, path.display()));
                     }
                     self.add_document(doc);
@@ -911,8 +911,7 @@ impl App {
         self.native_dialog_open = true;
         let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let mut all: Vec<&str> = io::FLAT_EXTENSIONS.to_vec();
-            all.push(io::LAYERED_EXTENSION);
+            let all: Vec<&str> = io::readable().collect();
             let dialog = rfd::AsyncFileDialog::new().set_title("Open image").add_filter("Images", &all).add_filter("All files", &["*"]);
             let result = match pollster::block_on(dialog.pick_files()) {
                 Some(files) => FileResult::Open(files.iter().map(|f| f.path().to_owned()).collect()),
@@ -1084,8 +1083,7 @@ impl App {
                 dialog = dialog.set_directory(folder);
             }
             if !purpose.saves() {
-                let mut all: Vec<&str> = io::FLAT_EXTENSIONS.to_vec();
-                all.push(io::LAYERED_EXTENSION);
+                let all: Vec<&str> = io::readable().collect();
                 dialog = dialog.add_filter("Images", &all).add_filter("All files", &["*"]);
             }
             let one = |f: rfd::FileHandle| f.path().to_owned();

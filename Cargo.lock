@@ -3373,6 +3373,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "epaint_default_fonts",
+ "flate2",
  "fontique",
  "image",
  "jiff",

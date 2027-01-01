@@ -35,6 +35,8 @@ rfd = "0.18"
 pollster = "1"
 # The same one that `image` uses, for files with a palette.
 png = "0.18"
+# The same one that `zip` uses, for what is packed inside other files.
+flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 log = "0.4"

@@ -30,6 +30,8 @@ use std::sync::Arc;
 /// Flat formats that can be both read and written.
 pub const FLAT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga", "tif", "tiff", "gif", "qoi"];
 pub const LAYERED_EXTENSION: &str = "ora";
+/// Files of other programs that are read whole but not written.
+pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase"];
 
 fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
@@ -45,9 +47,19 @@ pub fn keeps_frames(path: &Path) -> bool {
     keeps_layers(path) || extension(path) == "gif"
 }
 
+/// The endings of all files that can be opened.
+pub fn readable() -> impl Iterator<Item = &'static str> {
+    FLAT_EXTENSIONS.iter().copied().chain([LAYERED_EXTENSION]).chain(FOREIGN_EXTENSIONS.iter().copied())
+}
+
+/// True if a file of this kind can be read but not written.
+pub fn only_read(path: &Path) -> bool {
+    FOREIGN_EXTENSIONS.contains(&extension(path).as_str())
+}
+
 pub fn is_supported(path: &Path) -> bool {
     let ext = extension(path);
-    ext == LAYERED_EXTENSION || FLAT_EXTENSIONS.contains(&ext.as_str())
+    readable().any(|e| e == ext)
 }
 
 fn file_stem(path: &Path) -> String {
@@ -187,6 +199,14 @@ pub fn load(path: &Path, id: DocId) -> Result<Document, String> {
 /// Open a file. Along with the document comes anything worth telling
 /// about how its colours were read.
 pub fn load_noted(path: &Path, id: DocId) -> Result<(Document, Option<String>), String> {
+    if only_read(path) {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        // It has no file of its own yet, only the name of the one it is from.
+        let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Untitled");
+        let (mut doc, note) = crate::aseprite::read(&bytes, name, id)?;
+        doc.mark_saved();
+        return Ok((doc, note));
+    }
     let (mut doc, note) = if keeps_layers(path) { load_ora(path, id)? } else { load_flat(path, id)? };
     doc.path = Some(path.to_owned());
     doc.mark_saved();
