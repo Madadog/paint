@@ -17,6 +17,7 @@ mod files;
 mod fill;
 mod filters;
 mod gradient;
+mod indexed;
 mod io;
 mod keymap;
 mod layers;

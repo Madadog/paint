@@ -3,6 +3,7 @@
 mod canvas;
 pub mod colors;
 mod dialogs;
+mod indexed;
 mod panels;
 mod pixel;
 mod reference;
@@ -176,7 +177,10 @@ pub enum Cmd {
     Outline(bool),
     TakeStamp,
     PaletteFromImage,
-    ReduceDialog,
+    /// Ask for the colours to bring the image to, and perhaps to keep it to.
+    ReduceDialog {
+        keep: bool,
+    },
 }
 
 enum FileResult {
@@ -223,6 +227,9 @@ struct UiState {
     palettes: Vec<Palette>,
     palette: usize,
     palette_pick: Option<usize>,
+    /// The swatch picked in an image's own palette follows the foreground
+    /// colour, which was this when it was last looked at.
+    recolouring: Option<Rgba>,
     /// The saved gradients, and the one the gradient tool uses when it is
     /// set to use one.
     gradients: Vec<Stops>,
@@ -419,6 +426,7 @@ impl App {
                 palettes: Vec::new(),
                 palette: 0,
                 palette_pick: None,
+                recolouring: None,
                 gradients: Stops::builtin(),
                 gradient: 0,
                 palette_rename: None,
@@ -1697,7 +1705,7 @@ impl App {
             Cmd::Outline(inside) => self.outline_layer(inside),
             Cmd::TakeStamp => self.take_stamp(),
             Cmd::PaletteFromImage => self.palette_from_image(),
-            Cmd::ReduceDialog => self.dialogs.reduce = self.active_doc().map(|d| dialogs::ReduceDialog::new(d.id)),
+            Cmd::ReduceDialog { keep } => self.dialogs.reduce = self.active_doc().map(|d| dialogs::ReduceDialog::new(d, keep)),
             Cmd::CancelDrag => {
                 // With nothing in hand, Esc lets go of the picked shape.
                 if busy {
@@ -2046,7 +2054,7 @@ impl App {
             Action::OutlineInside => Cmd::Outline(true),
             Action::BrushFromSelection => Cmd::TakeStamp,
             Action::PaletteFromImage => Cmd::PaletteFromImage,
-            Action::ReduceColours => Cmd::ReduceDialog,
+            Action::ReduceColours => Cmd::ReduceDialog { keep: false },
             Action::Timeline => {
                 self.ui.timeline = !self.ui.timeline;
                 if self.ui.timeline && !self.pixel_mode() && !self.active_doc().is_some_and(|d| d.state.animated()) {

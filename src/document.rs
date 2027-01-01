@@ -11,6 +11,7 @@ use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
 use crate::filters::Effect;
+use crate::indexed::Indexed;
 use crate::layers::Picks;
 use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
@@ -166,6 +167,8 @@ pub struct DocState {
     pub tags: Vec<Tag>,
     /// The tiles that layers are made from.
     pub tilesets: Vec<Arc<Tileset>>,
+    /// The palette that all paint keeps to, if the image has one.
+    pub indexed: Option<Arc<Indexed>>,
 }
 
 impl DocState {
@@ -414,6 +417,8 @@ pub struct Document {
     /// The canvas repeats across and down, for patterns that join up with
     /// themselves: pixel tools that leave on one side come in on the other.
     pub wrap: [bool; 2],
+    /// The colours of the palette that the image's file came with.
+    pub file_palette: Option<Vec<Rgba>>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
     /// What could be redone before the latest step was taken, kept in
@@ -482,12 +487,14 @@ impl Document {
                 frame: 0,
                 tags: Vec::new(),
                 tilesets: Vec::new(),
+                indexed: None,
             },
             overlay: None,
             symmetry: Symmetry::default(),
             edit_mask: false,
             tile_editing: TileEditing::default(),
             wrap: [false; 2],
+            file_palette: None,
             undo: Vec::new(),
             redo: Vec::new(),
             withdrawn: Vec::new(),
@@ -1166,6 +1173,7 @@ impl Document {
         self.checkpoint("Rasterise layer");
         let frame = self.state.frame;
         self.active_layer_mut().each_cel(frame, |cel| (cel.vector, cel.map) = (None, None));
+        self.keep_all_to_palette();
         true
     }
 
@@ -1374,6 +1382,7 @@ impl Document {
             self.state.layers.drain(start..top);
             self.state.active = start;
             self.damage_all();
+            self.keep_all_to_palette();
             return;
         }
         self.checkpoint("Merge down");
@@ -1390,6 +1399,7 @@ impl Document {
         (lower.pixels, lower.cels) = (pixels, cels);
         self.state.active = top - 1;
         self.damage_all();
+        self.keep_all_to_palette();
     }
 
     // ----- masks --------------------------------------------------------
@@ -1452,6 +1462,7 @@ impl Document {
         }
         self.edit_mask = false;
         self.damage_all();
+        self.keep_all_to_palette();
         true
     }
 
@@ -1596,6 +1607,7 @@ impl Document {
         self.state.active = 0;
         self.edit_mask = false;
         self.damage_all();
+        self.keep_all_to_palette();
     }
 
     // ----- selection ---------------------------------------------------
@@ -1726,6 +1738,7 @@ impl Document {
         // The new layer is what gets moved next, all of it.
         self.state.selection = None;
         self.damage(IRect::new(x, y, x + cw, y + ch));
+        self.absorb_target();
     }
 
     // ----- whole-canvas operations -------------------------------------
@@ -1837,6 +1850,7 @@ impl Document {
             |p| resample::scale_layer(p, w, h, filter),
             |s| resample::scale_selection(s, w, h, filter),
         );
+        self.keep_all_to_palette();
         true
     }
 
@@ -1890,8 +1904,14 @@ impl Document {
                 }
             });
         }
+        if let Some(indexed) = &mut self.state.indexed {
+            for c in Arc::make_mut(indexed).variants.iter_mut().flat_map(|v| &mut v.colors) {
+                *c = space.color_to_srgb(old.color_from_srgb(*c));
+            }
+        }
         self.state.space = space;
         self.damage_all();
+        self.keep_all_to_palette();
         true
     }
 
@@ -1917,6 +1937,7 @@ impl Document {
         }
         self.state.space = space;
         self.damage_all();
+        self.keep_all_to_palette();
         true
     }
 
@@ -1934,7 +1955,7 @@ impl Document {
     /// can be: because that was asked for, or because the colour space is
     /// one that 8 bits are too coarse for.
     pub fn saves_deep(&self) -> bool {
-        self.state.deep || !self.state.space.is_srgb()
+        self.state.deep || !self.state.space.is_srgb() || self.state.has_twin_colours()
     }
 
     /// Approximate pixel memory held by the current state, in bytes.

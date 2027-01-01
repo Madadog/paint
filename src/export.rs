@@ -207,7 +207,7 @@ fn sheet(state: &DocState, what: &FrameExport, path: &Path) -> Result<usize, Str
         });
     }
     let description = beside(path, path.with_extension("json"))?;
-    io::write_png(&out, path)?;
+    io::write_png(&out, state.indexed.as_deref(), path)?;
     if what.data {
         let data = describe(state, &order, &places, (w, h), what.scale, path);
         let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
@@ -284,7 +284,7 @@ fn sequence(state: &DocState, what: &FrameExport, path: &Path) -> Result<usize, 
         return Err(there_already(there));
     }
     for ((_, picture), file) in frames.iter().zip(&files) {
-        io::write_png(picture, file)?;
+        io::write_png(picture, state.indexed.as_deref(), file)?;
     }
     Ok(frames.len())
 }
@@ -304,7 +304,7 @@ pub fn tileset(doc: &Document, id: u64, path: &Path) -> Result<String, String> {
         return Err("the tileset is empty".to_owned());
     }
     let path = with_ending(path, "png")?;
-    io::write_png(&sheet_in_srgb(doc, set), &path)?;
+    io::write_png(&sheet_in_srgb(doc, set), doc.state.indexed.as_deref(), &path)?;
     Ok(format!("Wrote {} tiles to {}", set.tiles.len(), path.display()))
 }
 
@@ -333,7 +333,7 @@ pub fn tiled(doc: &Document, path: &Path) -> Result<String, String> {
         let sheet = sheet_in_srgb(doc, set);
         let number = if sets.is_empty() { String::new() } else { format!("-{}", sets.len() + 1) };
         let file = beside(&path, path.with_file_name(format!("{stem}-tiles{number}.png")))?;
-        io::write_png(&sheet, &file)?;
+        io::write_png(&sheet, state.indexed.as_deref(), &file)?;
         sets.push(json!({
             "firstgid": next,
             "name": set.name,

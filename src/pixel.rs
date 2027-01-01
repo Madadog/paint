@@ -860,7 +860,7 @@ pub fn colours_in<'a>(pictures: impl Iterator<Item = &'a TileLayer>) -> Vec<([u8
 }
 
 /// A colour where equal distances look equal.
-fn lab(rgb: [f32; 3]) -> [f32; 3] {
+pub(crate) fn lab(rgb: [f32; 3]) -> [f32; 3] {
     let [l, c, h] = rgb_to_oklch(rgb);
     let (sin, cos) = (h * std::f32::consts::TAU).sin_cos();
     [l, c * cos, c * sin]
@@ -968,21 +968,31 @@ impl Document {
             return self.replace_pixels_of(self.active_target(), "Reduce colours", out);
         }
         self.checkpoint("Reduce colours");
+        if !self.reduce_every_picture(colours, how, sel.as_deref()) {
+            self.revert_checkpoint();
+            return false;
+        }
+        self.keep_all_to_palette();
+        true
+    }
+
+    /// Bring every layer of paint and every tile, in all frames, down to a
+    /// few colours, as part of a step begun. Says whether anything changed.
+    pub(crate) fn reduce_every_picture(&mut self, colours: &[Rgba], how: Reduce, sel: Option<&Selection>) -> bool {
+        let space = self.state.space.clone();
         let mut changed = self.change_tiles(|t| reduce(t, None, &space, colours, how));
         let frame = self.state.frame;
         for layer in self.state.layers.iter_mut().filter(|l| l.has_paint() && l.vector.is_none() && l.map.is_none()) {
             layer.each_cel(frame, |cel| {
-                let out = reduce(&cel.pixels, sel.as_deref(), &space, colours, how);
+                let out = reduce(&cel.pixels, sel, &space, colours, how);
                 changed |= !out.diff_rect(&cel.pixels).is_empty();
                 cel.pixels = out;
             });
         }
-        if !changed {
-            self.revert_checkpoint();
-            return false;
+        if changed {
+            self.damage_all();
         }
-        self.damage_all();
-        true
+        changed
     }
 }
 

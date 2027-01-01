@@ -982,7 +982,7 @@ impl App {
         let mut chosen: Option<(Rgba, bool)> = None;
         // Pixel art is made with the palette first of all, so there it is
         // within reach however tall the toolbox is.
-        let palette_first = self.pixel_mode();
+        let palette_first = self.pixel_mode() || self.active_doc().is_some_and(|d| d.state.indexed.is_some());
         if palette_first {
             chosen = self.palette_panel(ui);
             ui.add_space(6.0);
@@ -1051,6 +1051,9 @@ impl App {
     /// to change one's own. Returns a colour that was clicked, and whether
     /// it was asked for as the background.
     fn palette_panel(&mut self, ui: &mut egui::Ui) -> Option<(Rgba, bool)> {
+        if let Some(di) = self.active_doc_index().filter(|di| self.docs[*di].doc.state.indexed.is_some()) {
+            return self.indexed_panel(ui, di);
+        }
         let ctx = ui.ctx().clone();
         let builtin = Palette::builtin();
         let index = if self.ui.palette <= self.ui.palettes.len() { self.ui.palette } else { 0 };

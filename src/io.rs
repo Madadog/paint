@@ -11,11 +11,13 @@
 
 use crate::anim::{Cel, DURATIONS, Frame, MAX_FRAMES, Tag};
 use crate::blend::BlendMode;
-use crate::color::Px;
+use crate::color::{Px, Rgba};
 use crate::colorspace::{self, ColorSpace, Converter};
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
 use crate::filters::Effect;
+use crate::indexed::{self, Indexed};
+use crate::palette::Palette;
 use crate::tilemap::{Cell, TILE_SIDES, Tilemap, Tileset};
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
 use crate::vector::Vector;
@@ -207,6 +209,7 @@ fn load_flat(path: &Path, id: DocId) -> Result<(Document, Option<String>), Strin
     // A file that came with 16 bits per channel goes back out with them.
     doc.state.deep = deep;
     doc.push_layer("Layer 1", pixels);
+    doc.file_palette = indexed::palette_of_png(path);
     let frames = moving_pictures(path);
     if frames.len() > 1 {
         doc.state.frames = frames.iter().map(|(_, ms)| Frame { duration: *ms }).collect();
@@ -305,6 +308,12 @@ struct Extras {
     tilesets: Vec<SavedTiles>,
     /// For each layer, from the bottom up.
     layers: Vec<SavedLayer>,
+    /// The variants of the palette the image keeps to, and the one showing.
+    palettes: Vec<SavedPalette>,
+    palette: usize,
+    /// Whether the image keeps 16 bits per channel, where its pictures have
+    /// them for another reason.
+    deep: Option<bool>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -316,6 +325,12 @@ struct SavedTiles {
     count: usize,
     /// All the tiles in one picture.
     src: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedPalette {
+    name: String,
+    colours: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -543,7 +558,9 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
             active = Some(index);
         }
     }
+    let mut keeps_deep = None;
     if let Some(extras) = extras {
+        keeps_deep = extras.deep;
         let space = doc.state.space.clone();
         load_extras(&mut doc, extras, |src, x, y, sheet| {
             let picture = OraPicture { src: src.to_owned(), x, y };
@@ -555,7 +572,7 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         })?;
     }
     doc.state.active = active.unwrap_or(doc.state.layers.len() - 1);
-    doc.state.deep = deep;
+    doc.state.deep = keeps_deep.unwrap_or(deep);
     doc.state.tidy();
     Ok((doc, note))
 }
@@ -584,6 +601,9 @@ fn load_extras(
         let set = doc.state.tileset(id).cloned().ok_or("internal error: no tileset")?;
         sets.push((saved.id, set));
     }
+    let colours = |p: &SavedPalette| p.colours.iter().map(|c| Rgba::parse_hex(c).unwrap_or(Rgba::BLACK)).collect();
+    let variants: Vec<Palette> = extras.palettes.iter().map(|p| Palette { name: p.name.clone(), colors: colours(p) }).collect();
+    doc.state.indexed = Indexed { variants, current: extras.palette }.checked().map(Arc::new);
     let count = extras.frames.len().clamp(1, MAX_FRAMES);
     if count > 1 {
         doc.state.frames =
@@ -696,6 +716,13 @@ fn write_image(doc: &Document, path: &Path, file: &Path) -> Result<Option<String
     {
         flat = convert.layer(&flat);
     }
+    if format == ImageFormat::Png
+        && colours == Colours::Plain
+        && let Some(png) = doc.state.indexed.as_ref().and_then(|i| indexed::png_with_palette(&flat, i, space))
+    {
+        std::fs::write(file, png).map_err(|e| e.to_string())?;
+        return Ok(Some("with its palette".to_owned()));
+    }
     let deep = doc.saves_deep() && holds_deep(format);
     let icc = (colours == Colours::Tagged).then(|| space.icc().to_vec());
     let create = || std::fs::File::create(file).map(std::io::BufWriter::new).map_err(|e| e.to_string());
@@ -752,8 +779,12 @@ fn write_image(doc: &Document, path: &Path, file: &Path) -> Result<Option<String
     Ok((!notes.is_empty()).then(|| notes.join(", ")))
 }
 
-/// Write a picture that is in sRGB as an 8-bit PNG.
-pub fn write_png(pixels: &TileLayer, path: &Path) -> Result<(), String> {
+/// Write a picture that is in sRGB as an 8-bit PNG, with a palette if it
+/// keeps to one.
+pub fn write_png(pixels: &TileLayer, indexed: Option<&Indexed>, path: &Path) -> Result<(), String> {
+    if let Some(png) = indexed.and_then(|i| indexed::png_with_palette(pixels, i, &ColorSpace::srgb())) {
+        return crate::files::replace_with(path, &png);
+    }
     let (w, h) = (pixels.width() as u32, pixels.height() as u32);
     let png = encode_png(&layer_rgba8(pixels, pixels.bounds()), w, h, ExtendedColorType::Rgba8, None)?;
     crate::files::replace_with(path, &png)
@@ -816,7 +847,12 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         zip.write_all(&encode_png(&pixels, sheet.width() as u32, sheet.height() as u32, colour, icc)?).map_err(io)?;
         extras.tilesets.push(SavedTiles { id: set.id, name: set.name.clone(), w: set.w, h: set.h, count: set.tiles.len(), src });
     }
-    let has_extras = st.animated() || !st.tilesets.is_empty();
+    if let Some(indexed) = &st.indexed {
+        let saved = |p: &Palette| SavedPalette { name: p.name.clone(), colours: p.colors.iter().map(|c| c.hex()).collect() };
+        extras.palettes = indexed.variants.iter().map(saved).collect();
+        (extras.palette, extras.deep) = (indexed.current, Some(st.deep));
+    }
+    let has_extras = st.animated() || !st.tilesets.is_empty() || st.indexed.is_some();
     let mut picture = |name: &str, pixels: &TileLayer, colours: bool| picture(&mut zip, name, pixels, colours);
     for (index, layer) in st.layers.iter().enumerate() {
         let mut saved = SavedLayer { map: layer.map.as_ref().map(|m| SavedMap::of(m)), cels: Vec::new() };
@@ -939,7 +975,6 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::Rgba;
     use crate::composite::flatten_rgba8;
     use crate::document::mask_cover;
     use crate::selection::{SelectOp, Selection};
@@ -966,6 +1001,25 @@ mod tests {
         doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 150, 100), Rgba::BLACK.to_px());
         doc.state.active = 1;
         doc
+    }
+
+    #[test]
+    fn openraster_keeps_a_palette_with_its_variants() {
+        let mut d = Document::new(1, "t", 8, 8, None);
+        let rgb = |hex| Rgba::parse_hex(hex).unwrap();
+        d.target_mut().put(1, 1, rgb("#ff0000").to_px());
+        d.target_mut().put(2, 1, rgb("#00ff00").to_px());
+        d.index_colours("Day", &[rgb("#ff0000"), rgb("#00ff00")], crate::pixel::Reduce::Nearest);
+        // Two colours that look the same are still two when read back.
+        d.add_variant("Night", Some(&[rgb("#202020"), rgb("#202020")]));
+        let path = scratch("indexed.ora");
+        save(&d, &path).unwrap();
+        let mut back = load(&path, 2).unwrap();
+        assert_eq!(back.state.indexed, d.state.indexed);
+        assert!(!back.state.deep);
+        assert!(back.show_variant(0));
+        assert_eq!(back.target().get(1, 1), rgb("#ff0000").to_px());
+        assert_eq!(back.target().get(2, 1), rgb("#00ff00").to_px());
     }
 
     #[test]

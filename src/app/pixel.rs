@@ -755,6 +755,16 @@ impl App {
                 self.act(action);
             }
         }
+        let indexed = self.active_doc().is_some_and(|d| d.state.indexed.is_some());
+        if !indexed && item(ui, has_doc, "Keep to a Palette…", "") {
+            self.cmds.push(Cmd::ReduceDialog { keep: true });
+        }
+        if indexed
+            && item(ui, true, "Back to Full Colour", "")
+            && let Some(di) = self.active_doc_index()
+        {
+            self.docs[di].doc.free_colours();
+        }
         ui.separator();
         for (text, action) in [("New Tilemap Layer…", Action::TilemapNew), ("Make Tilemap of Layer…", Action::TilesFromLayer)] {
             if item(ui, has_doc, text, &key(action)) {

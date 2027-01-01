@@ -714,6 +714,7 @@ impl Document {
     /// tiles, as part of the step that painted it. Does nothing to other
     /// layers. Call it after every change to a layer's paint.
     pub fn absorb_tiles(&mut self, index: usize, rect: IRect) {
+        self.keep_to_palette(index, rect);
         let Some(mut map) = self.state.layers.get(index).and_then(|l| l.map.clone()) else { return };
         let Some(set) = self.state.tileset(map.tileset).cloned() else { return };
         let bounds = self.bounds();
@@ -885,7 +886,9 @@ impl Document {
     /// Add a set of tiles read from somewhere, and give its id.
     pub fn import_tileset(&mut self, set: Tileset) -> u64 {
         self.checkpoint("Import tileset");
-        self.add_tileset(set)
+        let id = self.add_tileset(set);
+        self.keep_all_to_palette();
+        id
     }
 
     /// Remove a set that no layer uses.

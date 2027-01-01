@@ -251,6 +251,7 @@ impl Document {
         self.set_rows(layers);
         let at = self.state.layers.iter().position(|l| l.id == id).unwrap_or(0);
         self.pick(at);
+        self.keep_all_to_palette();
     }
 
     /// Change something about every picked row, as part of a step begun.

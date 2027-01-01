@@ -457,16 +457,29 @@ pub struct NamesDialog {
 pub struct ReduceDialog {
     doc: DocId,
     how: Reduce,
-    /// Use the palette that is showing, not the image's best colours.
-    palette: bool,
+    colours: TheseColours,
     count: usize,
     /// All layers, frames and tiles, or only the active layer as it is now.
     everywhere: bool,
+    /// The image keeps to the colours from then on.
+    keep: bool,
+}
+
+/// Where the few colours come from.
+#[derive(Clone, Copy, PartialEq)]
+enum TheseColours {
+    /// The palette that is showing.
+    Palette,
+    /// Those the image is best shown with.
+    Best,
+    /// The palette that the image's file has.
+    File,
 }
 
 impl ReduceDialog {
-    pub fn new(doc: DocId) -> Self {
-        Self { doc, how: Reduce::Nearest, palette: true, count: 16, everywhere: true }
+    pub fn new(doc: &Document, keep: bool) -> Self {
+        let colours = if keep && doc.file_palette.is_some() { TheseColours::File } else { TheseColours::Palette };
+        Self { doc: doc.id, how: Reduce::Nearest, colours, count: 16, everywhere: true, keep }
     }
 }
 
@@ -996,18 +1009,26 @@ impl App {
         let Some(mut r) = self.dialogs.reduce.take() else { return };
         let Some(di) = self.doc_index(r.doc) else { return };
         let palette = self.current_palette().into_owned();
+        let in_file = self.docs[di].doc.file_palette.clone().filter(|p| !p.is_empty());
         let mut result = None;
         egui::Modal::new(egui::Id::unique("specks-reduce")).show(ctx, |ui| {
             ui.set_width(300.0);
-            ui.heading("Reduce Colours");
+            ui.heading(if r.keep { "Keep to a Palette" } else { "Reduce Colours" });
             ui.label(RichText::new("Every pixel gets one of a few colours, and is there wholly or not at all.").weak());
+            if r.keep {
+                let more = "The image then has a palette of its own: whatever you paint gets the nearest of its colours, and changing a colour there changes it everywhere.";
+                ui.label(RichText::new(more).weak());
+            }
             ui.add_space(6.0);
             let name = format!("The palette “{}”, {} colours", palette.name, palette.colors.len());
-            ui.add_enabled(!palette.colors.is_empty(), egui::RadioButton::new(r.palette, name)).clicked().then(|| r.palette = true);
+            if let Some(colours) = &in_file {
+                ui.radio_value(&mut r.colours, TheseColours::File, format!("The palette of its file, {} colours", colours.len()));
+            }
+            ui.add_enabled_ui(!palette.colors.is_empty(), |ui| ui.radio_value(&mut r.colours, TheseColours::Palette, name));
             ui.horizontal(|ui| {
-                ui.radio_value(&mut r.palette, false, "The image's best");
+                ui.radio_value(&mut r.colours, TheseColours::Best, "The image's best");
                 if ui.add(egui::DragValue::new(&mut r.count).range(2..=256).suffix(" colours")).changed() {
-                    r.palette = false;
+                    r.colours = TheseColours::Best;
                 }
             });
             ui.add_space(6.0);
@@ -1017,10 +1038,14 @@ impl App {
                     ui.selectable_value(&mut r.how, how, how.name());
                 }
             });
-            ui.add_space(6.0);
-            ui.radio_value(&mut r.everywhere, true, "All layers, frames and tiles");
-            ui.radio_value(&mut r.everywhere, false, "The active layer in this frame");
-            result = confirm_row(ui, "Reduce");
+            if r.keep {
+                r.everywhere = true;
+            } else {
+                ui.add_space(6.0);
+                ui.radio_value(&mut r.everywhere, true, "All layers, frames and tiles");
+                ui.radio_value(&mut r.everywhere, false, "The active layer in this frame");
+            }
+            result = confirm_row(ui, if r.keep { "Keep to It" } else { "Reduce" });
         });
         match result {
             Some(true) => {
@@ -1029,16 +1054,28 @@ impl App {
                     self.notify("The active layer has no paint. Pick another, or reduce them all.");
                     return;
                 }
-                let colours = if r.palette && !palette.colors.is_empty() {
-                    palette.colors
-                } else {
-                    let frames = if r.everywhere { d.state.flat_frames() } else { vec![std::sync::Arc::new(d.target().clone())] };
-                    let frames: Vec<_> = match d.state.space.to_srgb() {
-                        Some(convert) => frames.iter().map(|f| std::sync::Arc::new(convert.layer(f))).collect(),
-                        None => frames,
-                    };
-                    pixel::best_colours(&pixel::colours_in(frames.iter().map(|f| &**f)), r.count)
+                let (name, colours) = match (r.colours, in_file) {
+                    (TheseColours::File, Some(colours)) => ("File".to_owned(), colours),
+                    (TheseColours::Palette, _) if !palette.colors.is_empty() => (palette.name, palette.colors),
+                    _ => {
+                        let frames = if r.everywhere { d.state.flat_frames() } else { vec![std::sync::Arc::new(d.target().clone())] };
+                        let frames: Vec<_> = match d.state.space.to_srgb() {
+                            Some(convert) => frames.iter().map(|f| std::sync::Arc::new(convert.layer(f))).collect(),
+                            None => frames,
+                        };
+                        ("Main".to_owned(), pixel::best_colours(&pixel::colours_in(frames.iter().map(|f| &**f)), r.count))
+                    }
                 };
+                if r.keep {
+                    let most = crate::indexed::MOST;
+                    let many = colours.len();
+                    if !d.index_colours(&name, &colours, r.how) {
+                        self.notify("There are no colours to keep to");
+                    } else if many > most {
+                        self.notify(format!("Only the first {most} of its {many} colours were taken: an image keeps to no more"));
+                    }
+                    return;
+                }
                 if colours.is_empty() || !d.reduce_colours(&colours, r.how, r.everywhere) {
                     self.notify("That changed nothing");
                 }
