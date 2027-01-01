@@ -10,7 +10,8 @@ use crate::base64;
 use crate::blend::BlendMode;
 use crate::color::{PX_ZERO, Pf, Rgba, f_to_px, px_to_f};
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH, mask_cover};
-use crate::text::{Align, BUILT_IN, SIZES, TextOptions, with_fonts};
+use crate::text::words as letters;
+use crate::text::{Align, BUILT_IN, SIZES, TextOptions, Words, with_fonts};
 use crate::tiles::{IRect, TileLayer};
 use crate::vector::{Affine, Kind, Node, Path, Side, Style, TextObject, Vector};
 use eframe::egui::{Vec2, vec2};
@@ -412,7 +413,16 @@ struct Look {
     size: f32,
     bold: bool,
     sloped: bool,
+    spacing: f32,
+    underline: bool,
+    strike: bool,
     align: Align,
+}
+
+/// Part of a text that says where it goes.
+struct Run {
+    at: Vec2,
+    pieces: Vec<(Look, String)>,
 }
 
 impl Default for Look {
@@ -431,6 +441,9 @@ impl Default for Look {
             size: 16.0,
             bold: false,
             sloped: false,
+            spacing: 0.0,
+            underline: false,
+            strike: false,
             align: Align::Left,
         }
     }
@@ -716,7 +729,10 @@ impl<'a, 'i> Reader<'a, 'i> {
                 "fill-rule" => out.even_odd = v == "evenodd",
                 "display" if v == "none" => out.hidden = true,
                 "visibility" => out.hidden = v != "visible",
-                "font-size" => out.size = length(v, from.size).unwrap_or(out.size),
+                "font-size" => {
+                    let em = v.strip_suffix("em").filter(|v| !v.ends_with('r')).and_then(|v| v.trim().parse::<f32>().ok());
+                    out.size = em.map(|k| k * from.size).or_else(|| length(v, from.size)).unwrap_or(out.size);
+                }
                 "font-family" => {
                     let first = v.split(',').next().unwrap_or("").trim().trim_matches(['"', '\'']);
                     out.family = match first {
@@ -727,6 +743,10 @@ impl<'a, 'i> Reader<'a, 'i> {
                 }
                 "font-weight" => out.bold = v.starts_with("bold") || v.parse::<f32>().is_ok_and(|w| w >= 600.0),
                 "font-style" => out.sloped = v != "normal",
+                "letter-spacing" => out.spacing = length(v, 0.0).unwrap_or(0.0),
+                "text-decoration" | "text-decoration-line" => {
+                    (out.underline, out.strike) = (v.contains("underline"), v.contains("line-through"));
+                }
                 "text-anchor" => {
                     out.align = match v {
                         "middle" => Align::Centre,
@@ -919,57 +939,96 @@ impl<'a, 'i> Reader<'a, 'i> {
         self.add(Kind::Joined(paths), m, look, depth);
     }
 
-    fn text(&mut self, node: Xml<'a, 'i>, m: &Affine, look: &Look, depth: u8) {
-        // Each stretch that says where it goes is a text of its own.
-        let first = |n: Xml<'a, 'i>, name: &str| n.attribute(name).and_then(|v| all_numbers(v).first().copied());
-        let mut at = vec2(first(node, "x").unwrap_or(0.0), first(node, "y").unwrap_or(0.0));
-        let mut runs: Vec<(Vec2, Look, String)> = vec![(at, look.clone(), String::new())];
-        for child in node.descendants().skip(1) {
+    /// Gather what a text says, each stretch that says where it goes as a
+    /// run of its own, in pieces of one look.
+    fn runs(&mut self, node: Xml<'a, 'i>, look: &Look, at: &mut Vec2, runs: &mut Vec<Run>) {
+        let first = |name: &str| node.attribute(name).and_then(|v| all_numbers(v).first().copied());
+        let moved = vec2(first("dx").unwrap_or(0.0), length(node.attribute("dy").unwrap_or("0"), 0.0).unwrap_or(0.0));
+        let (x, y) = (first("x"), first("y"));
+        if runs.is_empty() || x.is_some() || y.is_some() || moved != Vec2::ZERO {
+            *at = vec2(x.unwrap_or(at.x), y.unwrap_or(at.y)) + moved;
+            runs.push(Run { at: *at, pieces: Vec::new() });
+        }
+        for child in node.children() {
             if child.is_element() {
-                let (x, y) = (first(child, "x"), first(child, "y"));
-                let moved = vec2(first(child, "dx").unwrap_or(0.0), length(child.attribute("dy").unwrap_or("0"), 0.0).unwrap_or(0.0));
-                if x.is_some() || y.is_some() || moved != Vec2::ZERO {
-                    at = vec2(x.unwrap_or(at.x), y.unwrap_or(at.y)) + moved;
-                    let look = self.look(child, look);
-                    runs.push((at, look, String::new()));
-                } else if runs.last().is_some_and(|r| r.2.trim().is_empty()) {
-                    let look = self.look(child, look);
-                    if let Some(run) = runs.last_mut() {
-                        run.1 = look;
-                    }
-                }
+                let look = self.look(child, look);
+                self.runs(child, &look, at, runs);
             } else if child.is_text()
                 && let Some(run) = runs.last_mut()
             {
-                run.2.push_str(child.text().unwrap_or(""));
+                run.pieces.push((look.clone(), child.text().unwrap_or("").to_owned()));
             }
         }
-        for (at, look, text) in runs {
-            let text = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-            if text.is_empty() {
-                continue;
+    }
+
+    /// The font on this computer that a look asks for.
+    fn font(&mut self, look: &Look) -> (String, String) {
+        let face = match (look.bold, look.sloped) {
+            (true, true) => "Bold Italic",
+            (true, false) => "Bold",
+            (false, true) => "Italic",
+            (false, false) => "Regular",
+        };
+        let (family, face) = with_fonts(|fonts| {
+            let known = fonts.families().iter().find(|f| f.eq_ignore_ascii_case(&look.family)).cloned();
+            let family = known.unwrap_or_else(|| BUILT_IN[0].to_owned());
+            let face = fonts.nearest_face(&family, face);
+            (family, face)
+        });
+        if !family.eq_ignore_ascii_case(&look.family) {
+            self.lost.insert("a font is not on this computer, and another stands in for it");
+        }
+        (family, face)
+    }
+
+    fn text(&mut self, node: Xml<'a, 'i>, m: &Affine, look: &Look, depth: u8) {
+        let (mut runs, mut at) = (Vec::new(), Vec2::ZERO);
+        self.runs(node, look, &mut at, &mut runs);
+        for Run { at, mut pieces } in runs {
+            // Blanks and line breaks count as one blank, and as none at the ends.
+            let mut blank = true;
+            for (_, text) in &mut pieces {
+                let mut kept = String::with_capacity(text.len());
+                for c in text.chars() {
+                    let is_blank = c.is_ascii_whitespace();
+                    if !(is_blank && blank) {
+                        kept.push(if is_blank { ' ' } else { c });
+                    }
+                    blank = is_blank;
+                }
+                *text = kept;
             }
-            let face = match (look.bold, look.sloped) {
-                (true, true) => "Bold Italic",
-                (true, false) => "Bold",
-                (false, true) => "Italic",
-                (false, false) => "Regular",
-            };
-            let (family, face) = with_fonts(|fonts| {
-                let known = fonts.families().iter().find(|f| f.eq_ignore_ascii_case(&look.family)).cloned();
-                let family = known.unwrap_or_else(|| BUILT_IN[0].to_owned());
-                let face = fonts.nearest_face(&family, face);
-                (family, face)
-            });
-            if !family.eq_ignore_ascii_case(&look.family) {
-                self.lost.insert("a font is not on this computer, and another stands in for it");
+            pieces.retain(|(_, text)| !text.is_empty());
+            if let Some((_, text)) = pieces.last_mut()
+                && text.ends_with(' ')
+            {
+                text.pop();
             }
+            let Some((look, _)) = pieces.first().cloned() else { continue };
             // Letters have a least and a largest size: the matrix does the rest.
             let size = look.size.clamp(*SIZES.start(), *SIZES.end());
             let k = look.size / size;
-            let options = TextOptions { family, face, size, align: look.align, ..TextOptions::default() };
+            let (family, face) = self.font(&look);
+            let Look { underline, strike, align, .. } = look;
+            let spacing = look.spacing / k;
+            let options = TextOptions { family, face, size, align, spacing, underline, strike, ..TextOptions::default() };
+            let (base, fill) = (options.look(), self.style(&look).and_then(|s| s.fill));
+            let mut words = Words::default();
+            for (look, text) in pieces {
+                let (family, face) = self.font(&look);
+                let color = self.style(&look).and_then(|s| s.fill).filter(|c| Some(*c) != fill);
+                let Look { underline, strike, .. } = look;
+                let own = letters::Look { family, face, size: look.size / k, spacing: look.spacing / k, underline, strike, color };
+                let from = words.text.len();
+                words.text.push_str(&text);
+                words.looks.push(letters::Stretch { from, to: words.text.len(), look: own });
+            }
+            words.tidy(&base);
+            if words.text.is_empty() {
+                continue;
+            }
             let m = Affine::scale(k, k).then(&Affine::translate(at)).then(m);
-            self.add(Kind::Text(TextObject { text, options, along: None }), &m, &look, depth);
+            self.add(Kind::Text(TextObject::new(words, options)), &m, &look, depth);
         }
     }
 
@@ -1115,14 +1174,20 @@ fn paint_attributes(style: &Style) -> String {
 fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) {
     for object in &vector.objects {
         let (mut d, mut m, mut label) = (String::new(), object.matrix, String::new());
+        // Letters with colours of their own, each colour by itself.
+        let mut coloured = Vec::new();
         match &object.kind {
             Kind::Path(path) => d = path_data(path),
             Kind::Joined(paths) => paths.iter().for_each(|p| d += &path_data(p)),
             Kind::Text(text) => {
                 lost.insert("text went as outlines");
-                label = format!(" aria-label=\"{}\"", escaped(&text.text));
-                let (lines, matrix) = vector.outlines(object, 0.02);
-                lines.iter().for_each(|(line, closed)| d += &path_data(&Path::polygon(line, *closed)));
+                label = format!(" aria-label=\"{}\"", escaped(&text.words.text));
+                let (parts, matrix) = vector.parts(object, 0.02);
+                let drawn = |lines: &[(Vec<Vec2>, bool)]| {
+                    lines.iter().map(|(line, closed)| path_data(&Path::polygon(line, *closed))).collect::<String>()
+                };
+                coloured = parts.iter().map(|(color, lines)| (*color, drawn(lines))).filter(|p| !p.1.is_empty()).collect();
+                d = coloured.iter().map(|p| p.1.as_str()).collect();
                 m = matrix;
             }
         }
@@ -1136,7 +1201,20 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
             let [a, b, c, e, x, y] = m.0;
             format!(" transform=\"matrix({a} {b} {c} {e} {} {})\"", short(x), short(y))
         };
-        _ = writeln!(out, "<path{label}{} d=\"{d}\"{m}/>", paint_attributes(&object.style));
+        if object.style.fill.is_none() || coloured.iter().all(|p| p.0.is_none()) {
+            _ = writeln!(out, "<path{label}{} d=\"{d}\"{m}/>", paint_attributes(&object.style));
+            continue;
+        }
+        _ = writeln!(out, "<g{label}{m}>");
+        for (color, d) in &coloured {
+            let style = Style { fill: color.or(object.style.fill), stroke: None, ..object.style };
+            _ = writeln!(out, "<path{} d=\"{d}\"/>", paint_attributes(&style));
+        }
+        // The outlines go over all of them.
+        if object.style.stroke().is_some() {
+            _ = writeln!(out, "<path{} d=\"{d}\"/>", paint_attributes(&Style { fill: None, ..object.style }));
+        }
+        out.push_str("</g>\n");
     }
 }
 
@@ -1329,7 +1407,8 @@ mod tests {
             <path fill-rule="evenodd" class="a" d="M50 0H70V20H50Z M55 5H65V15H55Z"/>
             <defs><circle id="dot" r="5"/></defs>
             <use xlink:href="#dot" x="80" y="10" style="fill:red;opacity:.5"/>
-            <text x="5" y="40" font-size="12">Hello <tspan>there</tspan></text>
+            <text x="5" y="40" font-size="12">Hello
+                <tspan fill="red" font-size="1.5em" text-decoration="underline">there<tspan fill="blue">!</tspan></tspan></text>
             </svg>"##,
         );
         assert_eq!(note, None);
@@ -1338,7 +1417,12 @@ mod tests {
         assert_eq!((at(&d, 105, 20), at(&d, 120, 20)), (RED, [0; 4]));
         assert_eq!(at(&d, 160, 20), [255, 0, 0, 128]);
         let v = d.state.layers[0].vector.as_ref().unwrap();
-        assert_eq!(v.objects.last().unwrap().text().unwrap().text, "Hello there");
+        assert_eq!(v.objects.last().unwrap().text().unwrap().words.text, "Hello there!");
+        // Parts that look different keep their look.
+        let text = v.objects.last().unwrap().text().unwrap();
+        let seen = |s: &letters::Stretch| (&text.words.text[s.from..s.to], s.look.size, s.look.underline, s.look.color);
+        let looks: Vec<_> = text.words.looks.iter().map(seen).collect();
+        assert_eq!(looks, [("there", 18.0, true, Some([1.0, 0.0, 0.0, 1.0])), ("!", 18.0, true, Some([0.0, 0.0, 1.0, 1.0]))]);
     }
 
     #[test]
@@ -1360,7 +1444,7 @@ mod tests {
                 Affine::IDENTITY,
             );
             v.add(
-                Kind::Text(TextObject { text: "a & b".into(), options: TextOptions { size: 20.0, ..Default::default() }, along: None }),
+                Kind::Text(TextObject::new("a & b", TextOptions { size: 20.0, ..Default::default() })),
                 style,
                 Affine::translate(vec2(5.0, 50.0)),
             );

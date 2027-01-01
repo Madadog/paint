@@ -188,19 +188,17 @@ pub enum Drag {
     },
     /// A shape, or a part of one, in the hands of a vector tool.
     Vector(Box<VectorDrag>),
-    /// The text being written, held to move it.
+    /// The text being written, in hand.
     Text {
         view: ViewId,
         button: PointerButton,
         /// Where the pointer went down, and where the text was then.
         from: Vec2,
         start: super::text::Place,
-        /// Where the text goes if this turns out a click and not a drag.
-        click: super::text::Place,
+        /// What dragging does to it.
+        hold: super::text::Hold,
         /// The pointer has gone far enough to be dragging.
         moved: bool,
-        /// The press began the text.
-        fresh: bool,
     },
 }
 
@@ -534,7 +532,7 @@ impl App {
         }
         self.input_frame = self.frame;
 
-        let typing = ctx.text_edit_focused();
+        let typing = ctx.text_edit_focused() || self.text_typing(ctx);
         let input = ctx.input(|i| FrameInput {
             events: i.events.clone(),
             now: i.time,
@@ -1002,7 +1000,7 @@ impl App {
                     None => {}
                 }
             }
-            Tool::Text => self.text_press(view, di, &t, pos, button),
+            Tool::Text => self.text_press(view, di, &t, pos, button, modifiers),
             Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => {
                 self.vector_press(view, di, &t, pos, button, double);
             }
@@ -1070,13 +1068,7 @@ impl App {
             }
             Drag::Pick { .. } => self.pick(di, at),
             Drag::Transform { .. } => self.transform_moved(at),
-            Drag::Text { from, start, moved, .. } => {
-                // A hand that only trembles is clicking, not dragging.
-                *moved |= (at - *from).length() * t.zoom > 3.0;
-                if *moved && let Some(s) = self.text.as_mut() {
-                    s.dragged(&self.docs[di].doc, *from, at, *start);
-                }
-            }
+            held @ Drag::Text { .. } => self.text_moved(held, di, at, t.zoom),
             Drag::Gradient(g) => {
                 g.end = at;
                 g.moved_at = time;
@@ -1565,8 +1557,7 @@ impl App {
         } else if let Some(icon) = vector_icon {
             icon
         } else if tool == Tool::Text {
-            // A press begins a text, or moves the one being written.
-            if self.text_pending() { CursorIcon::Move } else { CursorIcon::Text }
+            self.text_cursor(di, t.screen_to_doc(pointer), t.zoom, ctx.input(|i| i.modifiers))
         } else {
             CursorIcon::Crosshair
         };

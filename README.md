@@ -38,10 +38,10 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   the painting tools, draws paths, boxes and ovals that can be picked up
   again at any time: moved, scaled, turned, recoloured, and reshaped node by
   node.
-- **Text that stays text** — in any font on the computer, typed in a box and
-  shown on the image as you type. Click it again later to change what it
-  says or how it is set, arrange it like any other shape, or set it along a
-  path.
+- **Text that stays text** — typed straight onto the image, in any font on the
+  computer and any script, with parts of it in other fonts, sizes and
+  colours, wrapped in a box or set along a path. Click it again later to
+  change it, or arrange it like any other shape.
 - **Pixel mode** — a **Pixel** tab of tools that paint every pixel whole or
   not at all: pencil, fill, line, box, oval, dithered gradients, shading along
   a ramp; with **animation** on a timeline, onion skins and tags, and
@@ -86,7 +86,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 356 tests
+cargo test                       # 366 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -546,21 +546,37 @@ its mask does the same.
 
 ## Text
 
-With the **Text** tool (`A`), click where the text should start. A small box
-opens to type in, and the text appears on the image as you type, in the
-foreground colour. Drag on the image to move it, or click somewhere else to
-put it there.
+With the **Text** tool (`A`), click where the text should start and type: it
+appears on the image at a caret, in the foreground colour. Or drag, to draw a
+box that the lines wrap in; it grows downwards with the text.
 
-The tool bar sets how it looks, and the text on the image follows every
-change, the colour included:
+What you are used to from writing anywhere else works here too: the arrow
+keys, Home and End, with Ctrl by whole words or to either end, with Shift to
+pick letters; a click puts the caret down, a drag picks, a double click picks a
+word and a triple click a line; Ctrl+X, C, V and A; Ctrl+Z takes back the last
+thing done to the text and Ctrl+Y does it again. Letters copied from one text
+to another keep their look. Input methods write at the caret.
+
+Take hold of the text just outside its letters to move it, or anywhere with
+Ctrl held. The grips at its sides make its box wider and narrower, and wrap
+its lines if they were not wrapped so far.
+
+The tool bar sets how it looks. **With part of it picked, a change is for that
+part; with nothing picked, for all of it** — and only what you change: making
+everything larger leaves a red word red. The colour goes the same way: choose
+another foreground colour and what is picked takes it.
 
 - the **font** — the list has a box to find one by name; the first two,
   Ubuntu Light and Hack, come with Specks, and the rest are the fonts on the
-  computer — and which of the family's faces (Bold, Italic…);
+  computer — and which of the family's faces (Bold, Italic…; Ctrl+B and
+  Ctrl+I go there and back);
 - the **size**, in pixels: the height of the font's em square, as in other
   programs;
+- **U**nderlined (Ctrl+U) and **S**truck through;
 - **Left**, **Centre** or **Right**: which way the lines run from the point
-  you clicked;
+  you clicked, or which side of the box they keep to; **Justified** makes both
+  sides straight;
+- **Wrap**: whether the lines are wrapped in a box;
 - the room between **lines**, as a multiple of what the font asks for, and
   extra room between **letters**;
 - **Smooth** edges, or — unticked — every pixel either inked or not, which
@@ -571,16 +587,16 @@ change, the colour included:
   painted where **Lock alpha** is on — and is paint from then on. (On a
   layer of shapes, text is a shape either way.)
 
-**Ctrl+Enter** (or **Apply**) keeps the text and **Esc** (or **Cancel**) gives
-it up. As with the transform tool, anything else that changes the image —
-another tool, a menu command, saving — keeps it first, and a text is one step
-to undo. A text with nothing in it leaves nothing behind.
+**Ctrl+Enter**, **Apply** or a click away from the text keeps it, and **Esc**
+(or **Cancel**) gives it up. As with the transform tool, anything else that
+changes the image — another tool, a menu command, saving — keeps it first, and
+a text is one step to undo. A text with nothing in it leaves nothing behind.
 
 **Text that stays text.** An editable text is a shape on a layer of shapes
 (see [Vector shapes](#vector-shapes)): on the active layer if it is one,
 otherwise on a new one named after what the text says. The Text tool marks
-a text when the pointer is over it; click, and it is in the box again with
-the tool bar showing its font, size and the rest. Change the words or the
+a text when the pointer is over it; click, and the caret is in it again with
+the tool bar showing its font, size and the rest there. Change the words or the
 settings and keep it as before: that is one step to undo, and none at all if
 nothing was changed. It keeps its colour unless another is chosen while it
 is in hand. Emptied, it is removed. The **Arrange** tool moves, scales and
@@ -590,9 +606,10 @@ turns it, and double-clicking it there takes it up as well.
 — anything the Pen, Shape box or Shape oval drew — and the path lights up
 with a dot on it: click, and the text starts there and runs along the path,
 each letter turned to the way the line goes. Left, Centre and Right say
-whether the dot is where the text starts, has its middle, or ends. Drag to
-slide it along; with a text in hand, a click by a path puts it on that path,
-and a click anywhere else takes it off again. A path that closes on itself
+whether the dot is where the text starts, has its middle, or ends. Take hold
+of it just outside the letters, or with Ctrl, to slide it along; with a text in
+hand, a click by a path puts it on that path. **Off the path**, in the tool bar
+when it is picked with the Arrange tool, sets it straight again. A path that closes on itself
 is gone round and round; on an open one, letters that would be past the end
 are left out. Further lines run alongside below the first, on the other side
 of the path.
@@ -605,11 +622,14 @@ pick it and untick both **Fill** and **Outline**. A path with neither is
 not painted, and appears as a dashed line while the Vector tab's tools or the
 Text tool are in use.
 
-Letters are set one after another, left to right, with the font's kerning;
-letters the font does not have are borrowed from Specks' own (which have
-plain symbols and emoji in outline). There is no shaping, so scripts whose
-letters join or reorder, and right-to-left text, come out as separate
-letters.
+**Scripts.** Letters are put together the way their font wants it: kerning and
+ligatures, Arabic letters joined, the signs of Indian scripts moved to where
+they belong. Hebrew and Arabic run from right to left, also with English or
+numbers in the middle, and lines are broken where each script allows it. In a
+line from right to left the arrow keys go the way they point. Letters a font
+does not have come from Specks' own fonts, which have plain symbols and emoji
+in outline, or else from a font of the system's that has them. Room between
+letters is not put into words whose letters join.
 
 ## Pixel mode
 
@@ -810,6 +830,7 @@ and mouse and pen gestures are fixed.
 | Ctrl+click | Set the clone brush's source |
 | `Enter`, `Esc` | Keep, or give up, what the transform tool has done |
 | Ctrl+`Enter`, `Esc` | Keep, or give up, the text being typed |
+| Ctrl+`B` `I` `U` while typing | Bold, sloped, underlined |
 | `Esc` | Abandon the stroke in progress |
 | Space+drag, middle-drag | Pan |
 | Wheel, Ctrl+Space+drag | Zoom |
@@ -1041,7 +1062,8 @@ src/
   terrain.rs       tiles that choose themselves to join up
   gradient.rs      gradient fills
   symmetry.rs      mirror lines and turns for painting in several places at once
-  text.rs          the system's fonts, setting lines of text, their outlines, painting them
+  text/            the system's fonts, what a text says and how its parts look, setting it
+                   in lines: shaping, directions, wrapping; its outlines, where the caret goes
   vector.rs        shapes that stay shapes: paths, text, matrices, outlines, the rasteriser
   filters.rs       filters and colour adjustments
   tones.rs         curves and gradient maps
@@ -1085,9 +1107,8 @@ the format.
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Warping by a mesh or by brush (the transform tool keeps flat sheets flat).
-- More for text: it is typed in a box beside the image, not on it, and is
-  all in one font, size and colour. No shaping: no ligatures, joined scripts
-  or right-to-left lines. No box that wraps its lines.
+- More for text: lines that run from top to bottom, fonts whose weight slides,
+  emoji in colour, hyphens, and text in Photoshop files as text.
 - More for shapes: picking several at once, joining and cutting paths, and
   gradients and brushes on fills and outlines.
 - Moving a layer and its mask together. Colour balance, selective colour and

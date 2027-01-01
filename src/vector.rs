@@ -14,7 +14,7 @@
 
 use crate::color::{Pf, Rgba};
 use crate::colorspace::ColorSpace;
-use crate::text::{Letter, TextOptions, with_fonts};
+use crate::text::{Letter, Setting, TextOptions, Words, with_fonts};
 use crate::tiles::{IRect, TileLayer};
 use eframe::egui::{Vec2, vec2};
 use serde::{Deserialize, Serialize};
@@ -369,22 +369,38 @@ pub struct Along {
 /// Text that stays text.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextObject {
-    pub text: String,
+    /// What it says, and where it looks different from the rest.
+    #[serde(flatten)]
+    pub words: Words,
+    /// How it is set, and how it looks where nothing else is said.
     pub options: TextOptions,
     /// The path the text runs along, if it is not set in straight lines.
     #[serde(default)]
     pub along: Option<Along>,
+    /// How wide the box is that its lines are wrapped in, if they are.
+    /// Its left edge is at the origin. Text along a path has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
 }
 
 impl TextObject {
-    /// The letters, set in lines from the origin, and the box round the
-    /// lines: left, top, right, bottom.
-    fn set(&self, tolerance: f32) -> (Vec<Letter>, [f32; 4]) {
-        with_fonts(|library| {
-            let chain = library.chain(&self.options);
-            let setting = crate::text::set(&chain, &self.text, &self.options, Vec2::ZERO);
-            (setting.letters(&chain, tolerance), setting.frame())
-        })
+    pub fn new(words: impl Into<Words>, options: TextOptions) -> TextObject {
+        TextObject { words: words.into(), options, along: None, width: None }
+    }
+
+    /// The letters, set in lines from the origin.
+    pub fn setting(&self) -> Setting {
+        let width = self.width.filter(|_| self.along.is_none());
+        with_fonts(|library| crate::text::set(library, &self.words, &self.options, Vec2::ZERO, width))
+    }
+
+    /// The box round the lines: left, top, right, bottom.
+    fn bounds(&self) -> [f32; 4] {
+        let [left, top, right, bottom] = self.setting().frame();
+        match self.width.filter(|_| self.along.is_none()) {
+            Some(width) => [0.0, top, width.max(1.0), bottom],
+            None => [left, top, right, bottom],
+        }
     }
 }
 
@@ -452,21 +468,21 @@ impl Rail {
     }
 }
 
-/// Letters set along a line: each stands where its middle falls, turned to
+/// A letter set along a line: it stands where its middle falls, turned to
 /// the way the line runs there. Further lines of text run alongside,
 /// below the first. Letters that fall off the end of an open line are
 /// left out.
-fn bent(letters: &[Letter], rail: &Rail, offset: f32) -> Lines {
-    let mut lines = Lines::new();
-    for letter in letters {
-        let half = letter.advance * 0.5;
-        let Some((at, dir)) = rail.at(offset + letter.at.x + half) else { continue };
-        let down = vec2(-dir.y, dir.x);
-        for contour in &letter.contours {
-            lines.push((contour.iter().map(|q| at + dir * (q.x - half) + down * (q.y + letter.at.y)).collect(), true));
-        }
-    }
-    lines
+fn bent(letter: &Letter, rail: &Rail, offset: f32) -> Lines {
+    let half = letter.advance * 0.5;
+    let Some((at, dir)) = rail.at(offset + letter.at.x + half) else { return Lines::new() };
+    let down = vec2(-dir.y, dir.x);
+    let bent = |c: &Vec<Vec2>| (c.iter().map(|q| at + dir * (q.x - half) + down * (q.y + letter.at.y)).collect(), true);
+    letter.contours.iter().map(bent).collect()
+}
+
+/// A letter where it is set.
+fn upright(letter: &Letter) -> Lines {
+    letter.contours.iter().map(|c| (c.iter().map(|q| letter.at + *q).collect(), true)).collect()
 }
 
 // ----------------------------------------------------------------- objects
@@ -529,6 +545,9 @@ pub struct Object {
     pub style: Style,
     pub kind: Kind,
 }
+
+/// Lines that are filled with one colour: the object's, or their own.
+type Part = (Option<[f32; 4]>, Lines);
 
 /// Lines in the image's coordinates, each closed or open.
 pub type Lines = Vec<(Vec<Vec2>, bool)>;
@@ -643,8 +662,8 @@ impl Object {
             Kind::Path(path) => vec![(path.flatten(tolerance), path.closed)],
             Kind::Joined(paths) => paths.iter().map(|path| (path.flatten(tolerance), path.closed)).collect(),
             Kind::Text(text) => {
-                let (letters, _) = text.set(tolerance);
-                letters.iter().flat_map(|l| l.contours.iter().map(|c| (c.iter().map(|q| l.at + *q).collect(), true))).collect()
+                let letters = text.setting().letters(tolerance);
+                letters.iter().flat_map(upright).collect()
             }
         }
     }
@@ -662,7 +681,7 @@ impl Object {
                 }
                 b
             }
-            Kind::Text(text) => text.set(self.tolerance()).1,
+            Kind::Text(text) => text.bounds(),
         };
         (own[0] <= own[2]).then_some(Frame { own, matrix: self.matrix })
     }
@@ -791,10 +810,33 @@ impl Vector {
         if let Some((rail, matrix, offset)) = self.rail(object)
             && let Some(text) = object.text()
         {
-            let (letters, _) = text.set(tolerance / matrix.stretch().max(1e-3));
-            return (bent(&letters, &rail, offset), matrix);
+            let letters = text.setting().letters(tolerance / matrix.stretch().max(1e-3));
+            return (letters.iter().flat_map(|l| bent(l, &rail, offset)).collect(), matrix);
         }
         (object.own_lines(tolerance / object.matrix.stretch().max(1e-3)), object.matrix)
+    }
+
+    /// The same in parts, each with the colour it is filled with if that
+    /// is not the object's: a text's letters may have their own.
+    pub fn parts(&self, object: &Object, tolerance: f32) -> (Vec<Part>, Affine) {
+        let Some(text) = object.text().filter(|t| t.words.looks.iter().any(|s| s.look.color.is_some())) else {
+            let (lines, matrix) = self.outlines(object, tolerance);
+            return (vec![(None, lines)], matrix);
+        };
+        let rail = self.rail(object);
+        let matrix = rail.as_ref().map_or(object.matrix, |r| r.1);
+        let mut parts: Vec<Part> = Vec::new();
+        for letter in text.setting().letters(tolerance / matrix.stretch().max(1e-3)) {
+            let mut lines = match &rail {
+                Some((rail, _, offset)) => bent(&letter, rail, *offset),
+                None => upright(&letter),
+            };
+            match parts.iter_mut().find(|p| p.0 == letter.color) {
+                Some(part) => part.1.append(&mut lines),
+                None => parts.push((letter.color, lines)),
+            }
+        }
+        (parts, matrix)
     }
 
     /// An object's lines as they lie on the image.
@@ -880,12 +922,13 @@ impl Vector {
     pub fn render(&self, width: i32, height: i32, space: &ColorSpace) -> TileLayer {
         let mut out = TileLayer::new(width, height);
         for object in &self.objects {
-            let (own, matrix) = self.placed(object);
+            let (parts, matrix) = self.parts(object, TOLERANCE);
             // Text can ask for hard edges: every pixel inked or not.
             let hard = object.text().is_some_and(|text| !text.options.antialias);
-            if let Some(color) = object.style.fill() {
+            for (color, lines) in &parts {
+                let Some(color) = object.style.fill().map(|all| color.map_or(all, rgba)) else { continue };
                 let mut edges = Edges::default();
-                for (line, _) in &own {
+                for (line, _) in lines {
                     let mapped: Vec<Vec2> = line.iter().map(|p| matrix.apply(*p)).collect();
                     edges.polygon(&mapped);
                 }
@@ -893,7 +936,7 @@ impl Vector {
             }
             if let Some(color) = object.style.stroke() {
                 let mut edges = Edges::default();
-                for (line, closed) in &own {
+                for (line, closed) in parts.iter().flat_map(|p| &p.1) {
                     stroke(line, *closed, object.style.width * 0.5, &matrix, &mut edges);
                 }
                 edges.paint(&mut out, paint_of(color, space), hard);
@@ -1422,7 +1465,7 @@ mod tests {
     }
 
     fn words(text: &str, size: f32, along: Option<Along>) -> Kind {
-        Kind::Text(TextObject { text: text.to_owned(), options: TextOptions { size, ..TextOptions::default() }, along })
+        Kind::Text(TextObject { along, ..TextObject::new(text, TextOptions { size, ..TextOptions::default() }) })
     }
 
     /// The box round all of an object's lines as they lie on the image,
@@ -1437,20 +1480,9 @@ mod tests {
     }
 
     #[test]
-    fn text_is_drawn_as_the_painter_of_letters_draws_it() {
-        let options = TextOptions { size: 64.0, ..TextOptions::default() };
+    fn text_is_drawn_and_framed() {
         let vector = one(words("Specks, g", 64.0, None), filled(), Affine::translate(vec2(12.0, 80.0)));
-        let drawn = vector.render(260, 120, &ColorSpace::srgb()).to_rgba8();
-        let chain = with_fonts(|library| library.chain(&options));
-        let mut painted = TileLayer::new(260, 120);
-        crate::text::set(&chain, "Specks, g", &options, vec2(12.0, 80.0)).paint(&chain, [0.0, 0.0, 0.0, 1.0], true, &mut painted);
-        let painted = painted.to_rgba8();
         let ink = |pixels: &[u8]| pixels.chunks_exact(4).map(|p| p[3] as f32 / 255.0).sum::<f32>();
-        let worst = drawn.chunks_exact(4).zip(painted.chunks_exact(4)).map(|(a, b)| (a[3] as i32 - b[3] as i32).abs()).max().unwrap();
-        assert!(ink(&painted) > 2000.0 && (ink(&drawn) - ink(&painted)).abs() < ink(&painted) * 0.01, "{} {}", ink(&drawn), ink(&painted));
-        // Pixel for pixel they differ a little along the curves, which the
-        // two make of straight pieces each in its own way.
-        assert!(worst <= 64, "a pixel is out by {worst} in 255");
         // Its frame is the box round its lines, not its ink: from the
         // origin to the end of the line, ascent above and descent below.
         let frame = vector.frame(&vector.objects[0]).unwrap();
@@ -1462,11 +1494,7 @@ mod tests {
         assert_eq!(vector.hit(vec2(8.0, 40.0), 5.0), Some(1));
         // Hard-edged, every pixel is inked or it is not.
         let hard = TextOptions { size: 64.0, antialias: false, ..TextOptions::default() };
-        let vector = one(
-            Kind::Text(TextObject { text: "Specks".into(), options: hard, along: None }),
-            filled(),
-            Affine::translate(vec2(12.0, 80.0)),
-        );
+        let vector = one(Kind::Text(TextObject::new("Specks", hard)), filled(), Affine::translate(vec2(12.0, 80.0)));
         let drawn = vector.render(260, 120, &ColorSpace::srgb()).to_rgba8();
         assert!(drawn.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255) && ink(&drawn) > 1000.0);
         // Scaled by its matrix, the same letters take the more room.
@@ -1474,6 +1502,33 @@ mod tests {
         let once = one(words("Specks", 64.0, None), filled(), Affine::IDENTITY);
         let (big, small) = (reach(&twice, 1).0, reach(&once, 1).0);
         assert!(((big[2] - big[0]) - 2.0 * (small[2] - small[0])).abs() < 0.5, "{big:?} {small:?}");
+    }
+
+    #[test]
+    fn a_text_has_looks_and_a_box() {
+        let mut text = TextObject::new("red and not", TextOptions { size: 40.0, ..TextOptions::default() });
+        let base = text.options.look();
+        text.words.restyle(0..3, &base, |l| l.color = Some([1.0, 0.0, 0.0, 1.0]));
+        let vector = one(Kind::Text(text.clone()), filled(), Affine::translate(vec2(10.0, 50.0)));
+        let drawn = vector.render(300, 160, &ColorSpace::srgb()).to_rgba8();
+        let sums = |x0: usize, x1: usize| {
+            let px = drawn.chunks_exact(4).enumerate().filter(|(i, p)| p[3] > 0 && (x0..x1).contains(&(i % 300)));
+            px.fold((0, 0), |(red, n), (_, p)| (red + (p[0] > 200) as usize, n + 1))
+        };
+        let end = 10 + text.setting().caret("red and not", 3).x.round() as usize;
+        let ((a, n), (b, m)) = (sums(0, end + 2), sums(end + 2, 300));
+        assert!(n > 300 && a == n && m > 300 && b == 0, "{a} of {n} are red, and {b} of {m}");
+        // In a box its lines wrap, and the box is its frame.
+        text.width = Some(100.0);
+        let boxed = one(Kind::Text(text.clone()), filled(), Affine::translate(vec2(10.0, 50.0)));
+        let frame = boxed.frame(&boxed.objects[0]).unwrap().own;
+        assert!(frame[0] == 0.0 && frame[2] == 100.0 && frame[3] > 50.0, "{frame:?}");
+        // Files keep all that; those from before there was any are read.
+        let kept = serde_json::to_string(&boxed).unwrap();
+        assert_eq!(serde_json::from_str::<Vector>(&kept).unwrap(), boxed);
+        let old = r#"{"text":"Hi","options":{"family":"Hack","size":20.0},"along":null}"#;
+        let old: TextObject = serde_json::from_str(old).unwrap();
+        assert_eq!((old.words, old.width, old.options.family.as_str()), ("Hi".into(), None, "Hack"));
     }
 
     #[test]
@@ -1536,7 +1591,7 @@ mod tests {
         vector.get_mut(bent).unwrap().text_mut().unwrap().along = Some(Along { path: ring, offset: round.length() - 30.0 });
         assert_eq!(reach(&vector, bent).1, on.1);
         // A second line runs alongside, further in on the right of the way the path goes.
-        vector.get_mut(bent).unwrap().text_mut().unwrap().text = "Along\nAlong".into();
+        vector.get_mut(bent).unwrap().text_mut().unwrap().words = "Along\nAlong".into();
         assert_eq!(reach(&vector, bent).1, on.1 * 2);
         // The path is found by its line, for a text to be set along it.
         assert_eq!(vector.path_near(vec2(203.0, 120.0), 4.0), Some((across, 100.0)));

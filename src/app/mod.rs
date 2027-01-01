@@ -339,6 +339,8 @@ pub struct App {
     tile_sheets: Vec<tiles::TileSheet>,
     /// A text being written with the text tool.
     text: Option<Box<text::Session>>,
+    /// Letters copied from a text, with their looks.
+    text_clip: Option<crate::text::Words>,
     /// The shape the vector tools have picked, and the path the pen is
     /// in the middle of drawing.
     picked: Option<vector::Picked>,
@@ -518,6 +520,7 @@ impl App {
             skins: Vec::new(),
             tile_sheets: Vec::new(),
             text: None,
+            text_clip: None,
             picked: None,
             pen: None,
             last_press: None,
@@ -1515,11 +1518,8 @@ impl App {
         // The same for a text that is being written.
         if self.text_pending() {
             match cmd {
-                Cmd::Undo => {
-                    self.cancel_text();
-                    self.notify("Text cancelled");
-                    return;
-                }
+                Cmd::Undo => return self.text_back(false),
+                Cmd::Redo => return self.text_back(true),
                 Cmd::CancelDrag if !busy => {
                     self.cancel_text();
                     self.notify("Text cancelled");
@@ -2026,18 +2026,14 @@ impl App {
         if !ctx.text_edit_focused() && self.drag.is_none() {
             self.vector_keys(ctx);
         }
-        // And keeps a text, when it is not the box it is typed in that
-        // has the keyboard.
-        if self.text_pending()
-            && self.drag.is_none()
-            && !ctx.text_edit_focused()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
-        {
-            self.apply_text();
+        // What is typed goes into the text that is being written.
+        let writing = self.text_typing(ctx);
+        if writing {
+            self.text_keys(ctx);
         }
         // A text box keeps the keyboard, but for a few commands on command
         // keys; an open menu keeps plain keys for finding its entries.
-        let typing = ctx.text_edit_focused();
+        let typing = ctx.text_edit_focused() || writing;
         let popup = self.popup_open;
         let mut fired = Vec::new();
         let mut out = Vec::new();
@@ -2334,6 +2330,7 @@ impl eframe::App for App {
                 self.cmds.push(Cmd::OpenPaths(paths));
             }
         }
+        self.text_tab(ctx, raw_input);
         self.tablet.pump(ctx, raw_input);
     }
 
@@ -2412,7 +2409,6 @@ impl eframe::App for App {
         }
         self.show_views(&ctx, area);
         self.reference_windows(&ctx);
-        self.text_window(&ctx);
         self.show_dialogs(&ctx);
         self.run_commands(&ctx);
 

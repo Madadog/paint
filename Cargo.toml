@@ -28,6 +28,13 @@ rayon = "1.10"
 # Text: finding the system's fonts, and turning their outlines into pixels.
 fontique = "0.13"
 ab_glyph = "0.2"
+# Which shapes stand for which letters (egui uses the same one), which way
+# text runs, where it may be broken, and what a letter and a word are.
+harfrust = "0.15"
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+unicode-script = "0.5"
+unicode-segmentation = "1"
 epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 # Colour management: ICC profiles and conversions between colour spaces.
 moxcms = "0.8"
