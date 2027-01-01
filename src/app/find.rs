@@ -83,6 +83,8 @@ fn also(what: &What) -> &'static str {
             Action::MaskAdd => "layer mask",
             Action::SelectPaint => "quick mask",
             Action::SelectColours => "colour range",
+            Action::SeeGreys => "values luminosity monochrome black white colour blind",
+            Action::Overview => "navigator minimap values mirror",
             Action::ProofColors => "soft proof",
             Action::SwapColors => "foreground background",
             Action::DefaultColors => "black white reset",

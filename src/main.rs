@@ -65,6 +65,7 @@ mod resample;
 mod routine;
 mod rulers;
 mod screentone;
+mod seen;
 mod selection;
 mod settings;
 mod sound;

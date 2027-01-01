@@ -362,6 +362,7 @@ impl App {
         for vi in 0..self.views.len() {
             self.show_view(ctx, vi, area, deadline);
         }
+        self.overview_window(ctx, deadline);
         // The Shift+click line is shown only while a canvas asks for it.
         if self.hover.is_some() && self.hover_frame != self.frame {
             self.clear_hover();
@@ -473,7 +474,7 @@ impl App {
             pixel_grid: self.ui.pixel_grid,
             wrap: entry.doc.wrap,
         };
-        entry.proj.set_screen(&self.screen, self.proof.as_ref());
+        entry.proj.set_screen(&self.screen, self.proof.as_ref(), self.ui.seen);
         let complete =
             paint_canvas(&painter, rect, &self.views[vi], &entry.doc, &mut entry.proj, &style, self.frame, deadline, &mut self.quads);
         if !complete {

@@ -12,6 +12,7 @@ use crate::gradient::{self, Fade, Mix, Ramp, Stop};
 use crate::keymap::Action;
 use crate::layers::{LABELS, Place};
 use crate::palette::Palette;
+use crate::seen::Seen;
 use crate::selection::SelectOp;
 use crate::symmetry::{MAX_COUNT, SymmetryKind};
 use crate::tools::{Tool, ToolTab};
@@ -649,6 +650,14 @@ impl App {
                     {
                         ui.close();
                     }
+                    ui.menu_button("See Images", |ui| {
+                        for seen in Seen::ALL {
+                            if ui.radio(self.ui.seen == seen, seen.name()).on_hover_text(seen.hint()).clicked() {
+                                self.ui.seen = seen;
+                                ui.close();
+                            }
+                        }
+                    });
                     let mut proofing = self.proof.is_some();
                     if ui
                         .checkbox(&mut proofing, "Proof Colours")
@@ -690,6 +699,9 @@ impl App {
                         cmds.push(Cmd::ToggleMaximize);
                     }
                     ui.separator();
+                    if item(ui, true, "Overview", key(Action::Overview)) {
+                        self.dialogs.overview.open = true;
+                    }
                     if item(ui, true, "Mixing Pad", key(Action::MixingPad)) {
                         self.dialogs.pad.open = true;
                     }
@@ -990,6 +1002,13 @@ impl App {
                         let memory = d.memory_bytes();
                         let filming = d.recording.as_ref().is_some_and(|r| r.on);
                         self.proof_note(ui);
+                        if self.ui.seen != Seen::Plain {
+                            let note = RichText::new(self.ui.seen.name()).color(ui.visuals().warn_fg_color);
+                            let tip = "Images are only shown like this. Click to see them as they are.";
+                            if ui.add(egui::Label::new(note).sense(Sense::click())).on_hover_text(tip).clicked() {
+                                self.ui.seen = Seen::Plain;
+                            }
+                        }
                         if deep {
                             ui.label("16-bit").on_hover_text("PNG, TIFF and OpenRaster files of this image keep 16 bits per channel");
                         }

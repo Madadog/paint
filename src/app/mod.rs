@@ -15,6 +15,7 @@ mod indexed;
 mod interface;
 mod keep;
 mod mend;
+mod overview;
 mod pad;
 mod panels;
 mod pixel;
@@ -48,6 +49,7 @@ use crate::io;
 use crate::keymap::{Action, Keymap, Shortcut};
 use crate::palette::Palette;
 use crate::projection::{Projection, Quad};
+use crate::seen::Seen;
 use crate::settings::{self, Settings};
 use crate::tablet::{BackendChoice, PenSample, Tablet};
 use crate::tiles::IRect;
@@ -77,6 +79,8 @@ pub struct Options {
 pub struct DocEntry {
     pub doc: Document,
     pub proj: Projection,
+    /// The same for the overview, while that shows it.
+    small: Option<Projection>,
     /// What has changed since its time-lapse last had a picture, and when
     /// that was.
     unfilmed: IRect,
@@ -86,7 +90,7 @@ pub struct DocEntry {
 impl DocEntry {
     fn new(doc: Document) -> Self {
         let proj = Projection::new(format!("doc{}", doc.id), doc.width(), doc.height());
-        Self { unfilmed: doc.bounds(), filmed_at: f64::NEG_INFINITY, doc, proj }
+        Self { unfilmed: doc.bounds(), filmed_at: f64::NEG_INFINITY, doc, proj, small: None }
     }
 
     /// Pass document changes on to the display cache. True if there were any.
@@ -94,6 +98,7 @@ impl DocEntry {
         let d = self.doc.take_damage();
         if d.resized {
             self.proj.resize(self.doc.width(), self.doc.height());
+            self.small = None;
             self.unfilmed = self.doc.bounds();
             return true;
         }
@@ -101,6 +106,9 @@ impl DocEntry {
             return false;
         }
         self.proj.invalidate(d.rect);
+        if let Some(small) = &mut self.small {
+            small.invalidate(d.rect);
+        }
         self.unfilmed.add(d.rect);
         true
     }
@@ -330,6 +338,8 @@ struct UiState {
     history_seen: (DocId, u64),
     show_panels: bool,
     pixel_grid: bool,
+    /// How images are shown: not kept, as it would puzzle next time.
+    seen: Seen,
     tile_grid: bool,
     /// Rulers are shown, and tools keep to them.
     rulers: bool,
@@ -589,6 +599,7 @@ impl App {
                 history_seen: (0, 0),
                 show_panels: true,
                 pixel_grid: true,
+                seen: Seen::Plain,
                 tile_grid: true,
                 rulers: true,
                 rulers_hold: true,
@@ -2596,6 +2607,14 @@ impl App {
             Action::RulersHold => {
                 self.ui.rulers_hold = !self.ui.rulers_hold;
                 self.notify(if self.ui.rulers_hold { "Keeping to the rulers" } else { "Not keeping to the rulers" });
+                return;
+            }
+            Action::SeeGreys => {
+                self.ui.seen = if self.ui.seen == Seen::Greys { Seen::Plain } else { Seen::Greys };
+                return;
+            }
+            Action::Overview => {
+                self.dialogs.overview.open = !self.dialogs.overview.open;
                 return;
             }
             Action::ProofColors => {

@@ -84,12 +84,7 @@ impl Proof {
     pub fn table(&self, space: &ColorSpace, screen: &ColorSpace) -> Result<Table, String> {
         let (settings, device) = &*self.0;
         let linear = space.is_linear();
-        let step = |i: usize| {
-            let v = i as f32 / (SIDE - 1) as f32;
-            if linear { v.powf(GAMMA) } else { v }
-        };
-        let grid = (0..SIDE * SIDE * SIDE).map(|i| [step(i / SIDE / SIDE), step(i / SIDE % SIDE), step(i % SIDE)]);
-        let sent: Vec<u16> = grid.flat_map(|c| to_16([c[0], c[1], c[2], 1.0])).collect();
+        let sent: Vec<u16> = grid(linear).flat_map(|c| to_16([c[0], c[1], c[2], 1.0])).collect();
         let (into, back) = (device.to(!settings.exact)?, device.from()?);
         let through = |into: &Transform16BitExecutor, colours: &[[f32; 3]]| -> Result<Vec<[f32; 3]>, String> {
             let sent: Vec<u16> = colours.iter().flat_map(|c| from_light(*c)).collect();
@@ -140,7 +135,24 @@ pub struct Table {
     linear: bool,
 }
 
+/// The colours of the grid, in an image whose numbers are amounts of light or
+/// are not.
+fn grid(linear: bool) -> impl Iterator<Item = [f32; 3]> {
+    let step = move |i: usize| {
+        let v = i as f32 / (SIDE - 1) as f32;
+        if linear { v.powf(GAMMA) } else { v }
+    };
+    (0..SIDE * SIDE * SIDE).map(move |i| [step(i / SIDE / SIDE), step(i / SIDE % SIDE), step(i % SIDE)])
+}
+
 impl Table {
+    /// What a change makes of the colours of an image.
+    pub fn of(linear: bool, change: impl FnOnce(&mut Vec<Pf>)) -> Table {
+        let mut px: Vec<Pf> = grid(linear).map(|[r, g, b]| [r, g, b, 1.0]).collect();
+        change(&mut px);
+        Table { colours: px.into_iter().map(|[r, g, b, _]| [r, g, b, 0.0]).collect(), linear }
+    }
+
     fn look_up(&self, rgb: [f32; 3]) -> [f32; 3] {
         let at = rgb.map(|v| {
             let v = v.clamp(0.0, 1.0);

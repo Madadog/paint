@@ -981,6 +981,7 @@ pub struct Dialogs {
     pub tablet: bool,
     pub shortcuts: bool,
     pub interface: bool,
+    pub overview: super::overview::Overview,
     pub keys: KeyEditor,
     pub gradients: GradientEditor,
     pub effects: super::effects::EffectsWindow,

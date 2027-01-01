@@ -50,6 +50,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   the pen.
 - **Time-lapse** — how a picture was painted, recorded as you go and saved as
   a video or a GIF.
+- **Overview** — the whole image in a small window to steer by, mirrored or in
+  greys if wanted; and images shown in greys or as the colour-blind see them.
 - **Reference images** — pictures to look at while painting, in windows that
   stay in front; a click takes a colour from them.
 - **Shapes that stay shapes** — a **Vector** tab in the toolbox, apart from
@@ -130,7 +132,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 574 tests
+cargo test                       # 576 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -314,6 +316,16 @@ holds that has no counterpart is listed after the import.
 - Each view has its own zoom, rotation and mirror (bottom bar of the window, or
   the keys below). Rotating or mirroring a view never changes the image.
 - The tools, colours, brush and layer panel follow whichever window is in front.
+
+**Window ▸ Overview** keeps the whole image in sight in a small window, with a
+frame round what its own window shows: press in it to go there, turn the wheel
+over it to come closer. It can show the image mirrored or in greys all the while,
+which is how faults in a drawing and in its lights and darks come to notice.
+
+**View ▸ See Images** shows the images themselves another way: **In greys**, or as
+people see them who are red-blind, green-blind or blue-blind. Nothing in the
+images changes, the status bar says so as long as it lasts, and a click there
+ends it.
 
 ## Layers, groups and masks
 
@@ -1589,6 +1601,7 @@ src/
   colorspace.rs    document colour spaces: ICC profiles and conversions (via moxcms)
   device.rs        printers and screens by their profiles, and the way to and from them
   proof.rs         showing images as a printer or another screen would
+  seen.rs          showing them in greys, or as the colour-blind see them
   print.rs         files in the inks of a press: PDF, TIFF, PSD
   inks.rs          opening pictures in CMYK, Lab and a profile's greys
   monitor.rs       the screen's colour profile, as the system has it
