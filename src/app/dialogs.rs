@@ -902,6 +902,7 @@ pub struct Dialogs {
     pub gradients: GradientEditor,
     pub effects: super::effects::EffectsWindow,
     pub about: bool,
+    pub finder: super::find::Finder,
 }
 
 /// Where the program's own windows go, so that clicking on an image does
@@ -1059,6 +1060,7 @@ impl App {
         self.effects_window(ctx);
         self.timelapse_window(ctx);
         self.about_window(ctx);
+        self.find_window(ctx);
         self.paint_pen_cursor(ctx);
     }
 

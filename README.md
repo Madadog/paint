@@ -75,6 +75,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
   printer would print it, **File ▸ Save for Print…** writes it in the inks of a
   press as PDF, TIFF or PSD, and CMYK files open.
+- **Everything by name** — Ctrl+K finds any command, tool, filter or brush.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
 - Layers with 26 blend modes, opacity and alpha lock, in **groups** that fade,
@@ -110,7 +111,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 525 tests
+cargo test                       # 526 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1123,6 +1124,12 @@ that was in use moves to its new job, and the window says who lost it. Menus
 and tool tips always show the keys as they are now. Only Ctrl+X / C / V stay
 put (the system turns them into cut, copy and paste before Specks sees them),
 and mouse and pen gestures are fixed.
+
+**Ctrl+K** finds anything by a part of its name: type `motion`, `resize` or
+`bristle`, pick with the arrow keys and press Enter. It knows every command,
+tool, filter, adjustment layer and brush and the files opened lately, tells the
+key that each is on, puts what you used last first, and answers to many names
+that other programs have for things, such as `marquee` or `grayscale`.
 
 | | |
 |---|---|

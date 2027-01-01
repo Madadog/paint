@@ -864,7 +864,7 @@ impl App {
             }
         }
         let indexed = self.active_doc().is_some_and(|d| d.state.indexed.is_some());
-        if !indexed && item(ui, has_doc, "Keep to a Palette…", "") {
+        if !indexed && item(ui, has_doc, "Keep to a Palette…", &key(Action::KeepToPalette)) {
             self.cmds.push(Cmd::ReduceDialog { keep: true });
         }
         if indexed
@@ -881,7 +881,7 @@ impl App {
         }
         ui.checkbox(&mut self.ui.tile_grid, "Tile Grid");
         ui.separator();
-        if item(ui, has_doc, "Export Tilemap for Tiled…", "") {
+        if item(ui, has_doc, "Export Tilemap for Tiled…", &key(Action::ExportTiled)) {
             self.cmds.push(Cmd::Export(dialogs::ExportKind::Tiled));
         }
     }

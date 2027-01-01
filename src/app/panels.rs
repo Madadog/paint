@@ -323,7 +323,7 @@ impl App {
                     if item(ui, has_doc, "Save for Print…", key(Action::SaveForPrint)) {
                         self.open_print();
                     }
-                    if item(ui, has_doc, "Time-lapse…", "") {
+                    if item(ui, has_doc, "Time-lapse…", key(Action::Timelapse)) {
                         self.dialogs.timelapse.open = true;
                     }
                     ui.menu_button("Recovery Copies", |ui| {
@@ -660,6 +660,9 @@ impl App {
                     }
                 });
                 ui.menu_button("Help", |ui| {
+                    if item(ui, true, "Find a Command…", key(Action::Find)) {
+                        self.dialogs.finder.begin();
+                    }
                     if item(ui, true, "Keyboard Shortcuts…", key(Action::Shortcuts)) {
                         self.dialogs.shortcuts = true;
                     }

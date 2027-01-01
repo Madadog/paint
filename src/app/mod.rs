@@ -7,6 +7,7 @@ mod crop;
 mod curves;
 mod dialogs;
 mod effects;
+mod find;
 mod indexed;
 mod panels;
 mod pixel;
@@ -138,6 +139,7 @@ pub enum Cmd {
     LayerAddVector,
     /// A new layer that changes the colours of what is below it.
     LayerAdjust(EffectKind),
+    ReferenceOpen,
     /// Have the active layer show only on the one below it, or not any more.
     LayerClip,
     /// Make plain paint of the active layer's shapes.
@@ -1809,6 +1811,7 @@ impl App {
                 self.edit_doc(|d| d.add_vector_layer());
                 self.notify("A layer for shapes. The Vector tab's tools draw on it.");
             }
+            Cmd::ReferenceOpen => self.ask_file(ctx, dialogs::PathPurpose::Reference),
             Cmd::LayerAdjust(kind) => {
                 let effect = self.first_of(kind);
                 self.edit_doc(|d| d.add_adjustment(effect));
@@ -2482,6 +2485,36 @@ impl App {
                     Some(dialogs::ScreenDialog::new(&self.screen_choice, &self.screen, self.system_screen.space.as_ref()));
                 return;
             }
+            Action::Find => {
+                if !self.dialogs.any_open() {
+                    self.dialogs.finder.begin();
+                }
+                return;
+            }
+            Action::Timelapse => {
+                self.dialogs.timelapse.open = true;
+                return;
+            }
+            Action::LineUp => {
+                self.ui.line_up = !self.ui.line_up;
+                self.notify(if self.ui.line_up { "What is moved lines up with the rest" } else { "What is moved goes freely" });
+                return;
+            }
+            Action::TileGrid => {
+                self.ui.tile_grid = !self.ui.tile_grid;
+                return;
+            }
+            Action::About => {
+                self.dialogs.about = true;
+                return;
+            }
+            Action::CutSheet => return self.open_sheet_dialog(),
+            Action::ExportAnimation => return self.open_export_dialog(),
+            Action::ReferenceOpen => Cmd::ReferenceOpen,
+            Action::KeepToPalette => Cmd::ReduceDialog { keep: true },
+            Action::ImportFrames => Cmd::ImportFrames,
+            Action::ImportSound => Cmd::ImportSound,
+            Action::ExportTiled => Cmd::Export(dialogs::ExportKind::Tiled),
             Action::TogglePanels => {
                 self.ui.show_panels = !self.ui.show_panels;
                 return;

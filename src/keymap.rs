@@ -135,6 +135,7 @@ pub enum Action {
     SaveAs,
     /// In the inks of a press.
     SaveForPrint,
+    Timelapse,
     Close,
     CloseAll,
     Quit,
@@ -150,6 +151,7 @@ pub enum Action {
     Shortcuts,
     TabletSettings,
     FileNames,
+    Find,
     CanvasSize,
     ScaleImage,
     ColorSpace,
@@ -196,12 +198,15 @@ pub enum Action {
     ResetRotation,
     MirrorView,
     PixelGrid,
+    TileGrid,
     /// Show the rulers, and have tools keep to them.
     Rulers,
     RulersHold,
+    LineUp,
     ScreenColors,
     ProofColors,
     ProofSetup,
+    ReferenceOpen,
     TogglePanels,
     NewView,
     Tile,
@@ -215,6 +220,7 @@ pub enum Action {
     BrushFromSelection,
     PaletteFromImage,
     ReduceColours,
+    KeepToPalette,
     Timeline,
     OnionSkin,
     Play,
@@ -225,8 +231,13 @@ pub enum Action {
     FrameNew,
     FrameNewEmpty,
     FrameDelete,
+    CutSheet,
+    ImportFrames,
+    ImportSound,
+    ExportAnimation,
     TilemapNew,
     TilesFromLayer,
+    ExportTiled,
     TileMirror,
     TileFlip,
     TileTurn,
@@ -234,6 +245,7 @@ pub enum Action {
     BrushSmaller,
     BrushLarger,
     ToggleSymmetry,
+    About,
     Cancel,
 }
 
@@ -251,6 +263,7 @@ impl Action {
             Save,
             SaveAs,
             SaveForPrint,
+            Timelapse,
             Close,
             CloseAll,
             Quit,
@@ -266,6 +279,7 @@ impl Action {
             Shortcuts,
             TabletSettings,
             FileNames,
+            Find,
             CanvasSize,
             ScaleImage,
             ColorSpace,
@@ -314,11 +328,14 @@ impl Action {
             ResetRotation,
             MirrorView,
             PixelGrid,
+            TileGrid,
             Rulers,
             RulersHold,
+            LineUp,
             ScreenColors,
             ProofColors,
             ProofSetup,
+            ReferenceOpen,
             TogglePanels,
             NewView,
             Tile,
@@ -332,6 +349,7 @@ impl Action {
             BrushFromSelection,
             PaletteFromImage,
             ReduceColours,
+            KeepToPalette,
             Timeline,
             OnionSkin,
             Play,
@@ -342,14 +360,19 @@ impl Action {
             FrameNew,
             FrameNewEmpty,
             FrameDelete,
+            CutSheet,
+            ImportFrames,
+            ImportSound,
+            ExportAnimation,
             TilemapNew,
             TilesFromLayer,
+            ExportTiled,
             TileMirror,
             TileFlip,
             TileTurn,
         ]);
         out.extend(crate::tools::Tool::ALL.map(Tool));
-        out.extend([BrushSmaller, BrushLarger, ToggleSymmetry, Cancel]);
+        out.extend([BrushSmaller, BrushLarger, ToggleSymmetry, About, Cancel]);
         out
     }
 
@@ -362,6 +385,7 @@ impl Action {
             Save => "file.save",
             SaveAs => "file.save_as",
             SaveForPrint => "file.save_for_print",
+            Timelapse => "file.timelapse",
             Close => "file.close",
             CloseAll => "file.close_all",
             Quit => "file.quit",
@@ -377,6 +401,7 @@ impl Action {
             Shortcuts => "edit.shortcuts",
             TabletSettings => "edit.tablet",
             FileNames => "edit.file_names",
+            Find => "edit.find",
             CanvasSize => "image.canvas_size",
             ScaleImage => "image.scale",
             ColorSpace => "image.color_space",
@@ -450,11 +475,14 @@ impl Action {
             ResetRotation => "view.reset_rotation",
             MirrorView => "view.mirror",
             PixelGrid => "view.pixel_grid",
+            TileGrid => "view.tile_grid",
             Rulers => "view.rulers",
             RulersHold => "view.keep_to_rulers",
+            LineUp => "view.line_up",
             ScreenColors => "view.screen_colours",
             ProofColors => "view.proof_colours",
             ProofSetup => "view.proof_setup",
+            ReferenceOpen => "view.reference_open",
             TogglePanels => "view.panels",
             PixelMode => "pixel.mode",
             WrapAcross => "pixel.wrap_across",
@@ -464,6 +492,7 @@ impl Action {
             BrushFromSelection => "pixel.brush_from_selection",
             PaletteFromImage => "pixel.palette_from_image",
             ReduceColours => "pixel.reduce",
+            KeepToPalette => "pixel.keep_to_palette",
             Timeline => "animation.timeline",
             OnionSkin => "animation.onion_skin",
             Play => "animation.play",
@@ -474,8 +503,13 @@ impl Action {
             FrameNew => "animation.new_frame",
             FrameNewEmpty => "animation.new_empty_frame",
             FrameDelete => "animation.delete_frame",
+            CutSheet => "animation.cut_sheet",
+            ImportFrames => "animation.import_frames",
+            ImportSound => "animation.import_sound",
+            ExportAnimation => "animation.export",
             TilemapNew => "tiles.new_tilemap",
             TilesFromLayer => "tiles.from_layer",
+            ExportTiled => "tiles.export_tiled",
             TileMirror => "tiles.mirror",
             TileFlip => "tiles.flip",
             TileTurn => "tiles.turn",
@@ -521,6 +555,7 @@ impl Action {
             BrushSmaller => "brush.smaller",
             BrushLarger => "brush.larger",
             ToggleSymmetry => "brush.symmetry",
+            About => "help.about",
             Cancel => "other.cancel",
         }
     }
@@ -533,6 +568,7 @@ impl Action {
             Save => "Save",
             SaveAs => "Save as",
             SaveForPrint => "Save for print",
+            Timelapse => "Time-lapse of the painting",
             Close => "Close",
             CloseAll => "Close all",
             Quit => "Quit",
@@ -548,6 +584,7 @@ impl Action {
             Shortcuts => "Keyboard shortcuts",
             TabletSettings => "Tablet settings",
             FileNames => "Names of new images",
+            Find => "Find a command",
             CanvasSize => "Canvas size",
             ScaleImage => "Scale image",
             ColorSpace => "Colour space",
@@ -594,11 +631,14 @@ impl Action {
             ResetRotation => "Reset the view's rotation",
             MirrorView => "Mirror the view",
             PixelGrid => "Pixel grid when zoomed in",
+            TileGrid => "Tile grid on tilemap layers",
             Rulers => "Rulers",
             RulersHold => "Keep to the rulers",
+            LineUp => "Line up what is moved",
             ScreenColors => "Screen colours",
             ProofColors => "Proof colours on or off",
             ProofSetup => "Proof setup",
+            ReferenceOpen => "Open a reference image",
             TogglePanels => "Hide or show the panels",
             PixelMode => "Pixel mode on or off",
             WrapAcross => "Repeat the canvas across",
@@ -608,6 +648,7 @@ impl Action {
             BrushFromSelection => "Pencil tip from the selection",
             PaletteFromImage => "Palette from the image's colours",
             ReduceColours => "Reduce to the palette",
+            KeepToPalette => "Keep the image to a palette",
             Timeline => "Hide or show the timeline",
             OnionSkin => "Onion skin on or off",
             Play => "Play or stop",
@@ -618,8 +659,13 @@ impl Action {
             FrameNew => "New frame",
             FrameNewEmpty => "New empty frame",
             FrameDelete => "Delete frame",
+            CutSheet => "Cut a sheet into frames",
+            ImportFrames => "Add images as frames",
+            ImportSound => "Add sound",
+            ExportAnimation => "Export animation",
             TilemapNew => "New tilemap layer",
             TilesFromLayer => "Make a tilemap of the layer",
+            ExportTiled => "Export tilemap for Tiled",
             TileMirror => "Mirror the tiles in hand",
             TileFlip => "Turn the tiles in hand upside down",
             TileTurn => "Turn the tiles in hand clockwise",
@@ -631,6 +677,7 @@ impl Action {
             BrushSmaller => "Smaller brush",
             BrushLarger => "Larger brush",
             ToggleSymmetry => "Symmetry on or off",
+            About => "About Specks",
             Cancel => "Abandon the stroke in progress",
         }
     }
@@ -719,6 +766,7 @@ impl Action {
             BrushSmaller => vec![plain(Key::OpenBracket)],
             BrushLarger => vec![plain(Key::CloseBracket)],
             Cancel => vec![plain(Key::Escape)],
+            Find => vec![cmd(Key::K)],
             _ => Vec::new(),
         }
     }
@@ -747,7 +795,14 @@ impl Action {
     /// Works even while a text box has the keyboard (with a command key).
     pub fn while_typing(self) -> bool {
         use Action::*;
-        matches!(self, New | Open | Save | SaveAs | Close | Quit)
+        matches!(self, New | Open | Save | SaveAs | Close | Quit | Find)
+    }
+
+    /// Can be done with no image open.
+    pub fn without_image(self) -> bool {
+        use Action::*;
+        matches!(self, New | Open | Quit | Paste | SwapColors | DefaultColors | Shortcuts | TabletSettings | FileNames | ScreenColors)
+            || matches!(self, ProofSetup | ReferenceOpen | TogglePanels | PixelMode | About | Tool(_))
     }
 }
 

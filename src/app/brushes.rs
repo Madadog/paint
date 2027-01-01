@@ -156,7 +156,7 @@ fn second_ui(ui: &mut egui::Ui, second: &mut Option<Box<Second>>, library: &Libr
 }
 
 /// What the list was asked to do.
-enum Ask {
+pub(super) enum Ask {
     Use(usize, usize),
     Copy(usize, usize),
     Drop(usize, usize),
@@ -270,7 +270,7 @@ impl App {
         }
     }
 
-    fn brush_ask(&mut self, ask: Ask) {
+    pub(super) fn brush_ask(&mut self, ask: Ask) {
         let library = &mut self.ui.library;
         let kept = match ask {
             Ask::Use(si, bi) => {

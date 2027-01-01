@@ -797,30 +797,30 @@ impl App {
         }
         ui.checkbox(&mut self.ui.onion.on, "Onion Skin");
         ui.separator();
-        if item(ui, !many, "Cut Sheet Into Frames…", "") {
+        if item(ui, !many, "Cut Sheet Into Frames…", &key(Action::CutSheet)) {
             self.open_sheet_dialog();
         }
-        if item(ui, true, "Add Images as Frames…", "") {
+        if item(ui, true, "Add Images as Frames…", &key(Action::ImportFrames)) {
             self.cmds.push(Cmd::ImportFrames);
         }
-        if item(ui, true, "Add Sound…", "") {
+        if item(ui, true, "Add Sound…", &key(Action::ImportSound)) {
             self.cmds.push(Cmd::ImportSound);
         }
-        if item(ui, true, "Export Animation…", "") {
+        if item(ui, true, "Export Animation…", &key(Action::ExportAnimation)) {
             self.open_export_dialog();
         }
     }
 
     // ------------------------------------------------------------ dialogs
 
-    fn open_sheet_dialog(&mut self) {
+    pub(super) fn open_sheet_dialog(&mut self) {
         let Some(d) = self.active_doc() else { return };
         // A strip of squares is the likeliest.
         let side = d.width().min(d.height());
         self.dialogs.sheet = Some(SheetDialog { doc: d.id, w: side, h: side, count: usize::MAX });
     }
 
-    fn open_export_dialog(&mut self) {
+    pub(super) fn open_export_dialog(&mut self) {
         let Some(d) = self.active_doc() else { return };
         self.dialogs.export = Some(ExportDialog { doc: d.id, what: FrameExport::default() });
     }
