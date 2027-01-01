@@ -287,7 +287,7 @@ impl GridEngine {
 
 /// The colour a part of a picture has on the whole.
 fn mean(layer: &crate::tiles::TileLayer, rect: IRect) -> Pf {
-    let rect = rect.intersect(layer.bounds());
+    let rect = if layer.goes_round() { rect } else { rect.intersect(layer.bounds()) };
     let mut sum = PF_ZERO;
     layer.for_each_tile(rect, |tile, r| {
         for y in r.y0..r.y1 {

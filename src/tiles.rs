@@ -111,6 +111,16 @@ impl IRect {
     }
 }
 
+/// The tiles that a rectangle reaches, by column and row.
+pub fn tiles_over(r: IRect) -> Vec<(i32, i32)> {
+    if r.is_empty() {
+        return Vec::new();
+    }
+    ((r.y0 >> TILE_SHIFT)..=((r.y1 - 1) >> TILE_SHIFT))
+        .flat_map(|ty| ((r.x0 >> TILE_SHIFT)..=((r.x1 - 1) >> TILE_SHIFT)).map(move |tx| (tx, ty)))
+        .collect()
+}
+
 fn blank_tile() -> Arc<TileData> {
     Arc::new([PX_ZERO; TILE_AREA])
 }
@@ -123,6 +133,9 @@ pub struct TileLayer {
     tw: i32,
     th: i32,
     tiles: Vec<Option<Arc<TileData>>>,
+    /// The layer goes on past its edges with what is at the far side, across
+    /// and down: a stroke that runs out on one side comes in on the other.
+    around: [bool; 2],
 }
 
 impl TileLayer {
@@ -131,7 +144,47 @@ impl TileLayer {
         let h = h.max(1);
         let tw = (w + TILE_MASK) >> TILE_SHIFT;
         let th = (h + TILE_MASK) >> TILE_SHIFT;
-        Self { w, h, tw, th, tiles: vec![None; (tw * th) as usize] }
+        Self { w, h, tw, th, tiles: vec![None; (tw * th) as usize], around: [false; 2] }
+    }
+
+    /// The same layer going round its edges, or not.
+    pub fn set_around(&mut self, around: [bool; 2]) {
+        self.around = around;
+    }
+
+    pub fn around(&self) -> [bool; 2] {
+        self.around
+    }
+
+    pub fn goes_round(&self) -> bool {
+        self.around != [false; 2]
+    }
+
+    /// A rectangle cut up where it runs over an edge that the layer goes
+    /// round: each piece where it lies, and how far that is from the same
+    /// place on the layer. What is beyond other edges is left out.
+    pub fn pieces(&self, rect: IRect) -> Vec<(IRect, [i32; 2])> {
+        if rect.is_empty() {
+            return Vec::new();
+        }
+        let times = |on: bool, from: i32, to: i32, n: i32| if on { from.div_euclid(n)..=(to - 1).div_euclid(n) } else { 0..=0 };
+        let mut out = Vec::new();
+        for j in times(self.around[1], rect.y0, rect.y1, self.h) {
+            for i in times(self.around[0], rect.x0, rect.x1, self.w) {
+                let by = [i * self.w, j * self.h];
+                let piece = rect.intersect(self.bounds().translate(by[0], by[1]));
+                if !piece.is_empty() {
+                    out.push((piece, by));
+                }
+            }
+        }
+        out
+    }
+
+    /// Where a place past an edge that the layer goes round is on it.
+    #[inline]
+    fn home(&self, x: i32, y: i32) -> (i32, i32) {
+        (if self.around[0] { x.rem_euclid(self.w) } else { x }, if self.around[1] { y.rem_euclid(self.h) } else { y })
     }
 
     pub fn width(&self) -> i32 {
@@ -185,7 +238,8 @@ impl TileLayer {
     #[inline]
     pub fn get(&self, x: i32, y: i32) -> Px {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
-            return PX_ZERO;
+            let home = self.home(x, y);
+            return if home == (x, y) { PX_ZERO } else { self.get(home.0, home.1) };
         }
         match self.tile(x >> TILE_SHIFT, y >> TILE_SHIFT) {
             Some(t) => t[tile_index(x, y)],
@@ -224,8 +278,45 @@ impl TileLayer {
     /// Visit every tile overlapping `rect` (clipped to the layer) for writing.
     /// The callback gets the tile and the part of `rect` inside it, in layer
     /// coordinates; index pixels with [`tile_index`].
+    ///
+    /// A layer that goes round its edges is visited past them too: a copy of
+    /// what is there is lent out, as a tile where `rect` has it, and put back.
     pub fn for_each_tile_mut(&mut self, rect: IRect, mut f: impl FnMut(&mut TileData, IRect)) {
         let r = rect.intersect(self.bounds());
+        if self.goes_round() && r != rect {
+            for (piece, [dx, dy]) in self.pieces(rect) {
+                if (dx, dy) == (0, 0) {
+                    self.visit_mut(piece, &mut f);
+                    continue;
+                }
+                for (tx, ty) in tiles_over(piece) {
+                    let part = tile_rect(tx, ty).intersect(piece);
+                    let mut lent = self.borrowed(part, [dx, dy]);
+                    f(&mut lent, part);
+                    for y in part.y0..part.y1 {
+                        for x in part.x0..part.x1 {
+                            self.put(x - dx, y - dy, lent[tile_index(x, y)]);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        self.visit_mut(r, &mut f);
+    }
+
+    /// What is at a part of a tile past the edge, laid out as in that tile.
+    fn borrowed(&self, part: IRect, [dx, dy]: [i32; 2]) -> Box<TileData> {
+        let mut lent = Box::new([PX_ZERO; TILE_AREA]);
+        for y in part.y0..part.y1 {
+            for x in part.x0..part.x1 {
+                lent[tile_index(x, y)] = self.get(x - dx, y - dy);
+            }
+        }
+        lent
+    }
+
+    fn visit_mut(&mut self, r: IRect, f: &mut impl FnMut(&mut TileData, IRect)) {
         if r.is_empty() {
             return;
         }
@@ -240,6 +331,23 @@ impl TileLayer {
     /// Like [`Self::for_each_tile_mut`] but read-only; unallocated tiles are skipped.
     pub fn for_each_tile(&self, rect: IRect, mut f: impl FnMut(&TileData, IRect)) {
         let r = rect.intersect(self.bounds());
+        if self.goes_round() && r != rect {
+            for (piece, by) in self.pieces(rect) {
+                if by == [0, 0] {
+                    self.visit(piece, &mut f);
+                    continue;
+                }
+                for (tx, ty) in tiles_over(piece) {
+                    let part = tile_rect(tx, ty).intersect(piece);
+                    f(&self.borrowed(part, by), part);
+                }
+            }
+            return;
+        }
+        self.visit(r, &mut f);
+    }
+
+    fn visit(&self, r: IRect, f: &mut impl FnMut(&TileData, IRect)) {
         if r.is_empty() {
             return;
         }

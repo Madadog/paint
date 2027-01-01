@@ -347,7 +347,8 @@ impl Effect {
     /// As [`Effect::apply`], for a layer that may have its transparency
     /// locked: then paint changes colour, but none appears and none goes.
     pub fn apply_for(&self, layer: &TileLayer, space: &ColorSpace, sel: Option<&Selection>, alpha_lock: bool) -> TileLayer {
-        let out = self.apply(layer, space, sel);
+        let mut out = self.apply(layer, space, sel);
+        out.set_around([false; 2]);
         // The rest keep each pixel's alpha anyway.
         if alpha_lock && self.moves_paint() { keep_alpha(layer, out) } else { out }
     }
@@ -402,7 +403,11 @@ impl Effect {
             }
             Effect::Pixelate { size } => {
                 let size = size.clamp(1, 4096) as i32;
-                filter_area(layer, sel, size, size, |block, origin| mosaic(block, origin, size, layer.bounds()))
+                // Squares are laid out from the image's corner, and do not go on
+                // over its edges.
+                let mut alone = layer.clone();
+                alone.set_around([false; 2]);
+                filter_area(&alone, sel, size, size, |block, origin| mosaic(block, origin, size, layer.bounds()))
             }
             Effect::MotionBlur { length, angle } => {
                 let reach = (length.max(0.0) / 2.0).ceil() as i32 + 1;
@@ -556,7 +561,11 @@ fn fill_tiles(layer: &TileLayer, sel: Option<&Selection>, f: impl Fn(i32, i32) -
 /// dense block of the layer to change in place, and where its corner lies.
 fn filter_area(layer: &TileLayer, sel: Option<&Selection>, spread: i32, margin: i32, f: impl FnOnce(&mut Dense, [i32; 2])) -> TileLayer {
     let bounds = layer.bounds();
-    let mut target = layer.content_bounds().expand(spread).intersect(bounds);
+    let mut target = layer.content_bounds().expand(spread);
+    if layer.goes_round() && !target.is_empty() && bounds.intersect(target) != target {
+        target = bounds;
+    }
+    target = target.intersect(bounds);
     if let Some(sel) = sel {
         target = target.intersect(sel.bounds());
     }
@@ -566,7 +575,17 @@ fn filter_area(layer: &TileLayer, sel: Option<&Selection>, spread: i32, margin: 
     // The edge of the block is where the filter's reach ends: either the
     // edge of the layer, whose pixels then stand for what lies beyond, or
     // far enough from the target not to matter.
-    let from = target.expand(margin).intersect(bounds);
+    let mut from = target.expand(margin).intersect(bounds);
+    let [across, down] = layer.around();
+    if across {
+        // Here what lies beyond the edge is what is at the far side.
+        let reach = margin.min(bounds.x1 / 2);
+        (from.x0, from.x1) = (target.x0 - reach, target.x1 + reach);
+    }
+    if down {
+        let reach = margin.min(bounds.y1 / 2);
+        (from.y0, from.y1) = (target.y0 - reach, target.y1 + reach);
+    }
     let mut block = Dense::from_layer(layer, from);
     f(&mut block, [from.x0, from.y0]);
 
@@ -986,5 +1005,20 @@ mod tests {
         assert!((0..7000).all(|i| out.get(i % 100, i / 100)[3] >= out.get(i % 100, i / 100)[0]));
         // With the transparency locked there is nothing to colour.
         assert!(clouds.apply_for(&layer, &ColorSpace::srgb(), None, true).content_bounds().is_empty());
+    }
+
+    #[test]
+    fn blurs_look_over_the_edges_of_an_image_that_repeats() {
+        let mut layer = TileLayer::new(150, 100);
+        layer.fill(Rgba::WHITE.to_px());
+        layer.fill_rect(IRect::new(0, 0, 10, 100), Rgba::BLACK.to_px());
+        let blur = Effect::Blur { radius: 4.0 };
+        let at = |l: &TileLayer, x: i32| l.get_f(x, 50)[0];
+        let plain = blur.apply_for(&layer, &ColorSpace::srgb(), None, false);
+        assert!(at(&plain, 149) > 0.99 && at(&plain, 0) < 0.1);
+        layer.set_around([true, false]);
+        let round = blur.apply_for(&layer, &ColorSpace::srgb(), None, false);
+        assert!((0.4..0.6).contains(&at(&round, 149)) && (at(&round, 149) - at(&round, 0)).abs() < 0.15);
+        assert!(!round.goes_round());
     }
 }

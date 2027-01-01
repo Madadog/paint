@@ -10,7 +10,7 @@ use super::path::Spacer;
 use super::raster::{Dab, Outline, Profile, dab_mask};
 use super::{Aim, Brush, Engine, PaintCtx, StrokePoint};
 use crate::color::{PF_ZERO, PX_ZERO, Pf, f_to_px, lerp_pf, px_to_f};
-use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
+use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect, tiles_over};
 use eframe::egui::{Vec2, vec2};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -55,46 +55,41 @@ pub struct Bent {
     tiles: HashMap<(i32, i32), Box<Shifts>>,
 }
 
-/// The tiles a rectangle touches.
-fn tiles_of(rect: IRect) -> Vec<(i32, i32)> {
-    if rect.is_empty() {
-        return Vec::new();
-    }
-    ((rect.y0 >> TILE_SHIFT)..=((rect.y1 - 1) >> TILE_SHIFT))
-        .flat_map(|ty| ((rect.x0 >> TILE_SHIFT)..=((rect.x1 - 1) >> TILE_SHIFT)).map(move |tx| (tx, ty)))
-        .collect()
-}
-
 impl Bent {
-    fn read(&self, rect: IRect, out: &mut Vec<Vec2>) {
+    /// `of` is the layer it is the map of, and may go round its edges.
+    fn read(&self, of: &TileLayer, rect: IRect, out: &mut Vec<Vec2>) {
         out.clear();
         out.resize(rect.area().max(0) as usize, Vec2::ZERO);
-        for (tx, ty) in tiles_of(rect) {
-            let Some(tile) = self.tiles.get(&(tx, ty)) else { continue };
-            let part = tile_rect(tx, ty).intersect(rect);
-            for y in part.y0..part.y1 {
-                let to = ((y - rect.y0) * rect.width() + part.x0 - rect.x0) as usize;
-                let (from, n) = (tile_index(part.x0, y), part.width() as usize);
-                out[to..to + n].copy_from_slice(&tile[from..from + n]);
+        for (piece, [dx, dy]) in of.pieces(rect) {
+            for (tx, ty) in tiles_over(piece.translate(-dx, -dy)) {
+                let Some(tile) = self.tiles.get(&(tx, ty)) else { continue };
+                let part = tile_rect(tx, ty).intersect(piece.translate(-dx, -dy));
+                for y in part.y0..part.y1 {
+                    let to = ((y + dy - rect.y0) * rect.width() + part.x0 + dx - rect.x0) as usize;
+                    let (from, n) = (tile_index(part.x0, y), part.width() as usize);
+                    out[to..to + n].copy_from_slice(&tile[from..from + n]);
+                }
             }
         }
     }
 
-    fn write(&mut self, rect: IRect, data: &[Vec2]) {
-        for (tx, ty) in tiles_of(rect) {
-            let tile = self.tiles.entry((tx, ty)).or_insert_with(|| Box::new([Vec2::ZERO; TILE_AREA]));
-            let part = tile_rect(tx, ty).intersect(rect);
-            for y in part.y0..part.y1 {
-                let from = ((y - rect.y0) * rect.width() + part.x0 - rect.x0) as usize;
-                let (to, n) = (tile_index(part.x0, y), part.width() as usize);
-                tile[to..to + n].copy_from_slice(&data[from..from + n]);
+    fn write(&mut self, of: &TileLayer, rect: IRect, data: &[Vec2]) {
+        for (piece, [dx, dy]) in of.pieces(rect) {
+            for (tx, ty) in tiles_over(piece.translate(-dx, -dy)) {
+                let tile = self.tiles.entry((tx, ty)).or_insert_with(|| Box::new([Vec2::ZERO; TILE_AREA]));
+                let part = tile_rect(tx, ty).intersect(piece.translate(-dx, -dy));
+                for y in part.y0..part.y1 {
+                    let from = ((y + dy - rect.y0) * rect.width() + part.x0 + dx - rect.x0) as usize;
+                    let (to, n) = (tile_index(part.x0, y), part.width() as usize);
+                    tile[to..to + n].copy_from_slice(&data[from..from + n]);
+                }
             }
         }
     }
 
     /// Bring `layer` up to date with the map inside `rect`.
     fn show(&self, layer: &mut TileLayer, was: &TileLayer, rect: IRect, keep_alpha: bool) {
-        let tiles: Vec<_> = tiles_of(rect)
+        let tiles: Vec<_> = tiles_over(rect)
             .into_par_iter()
             .filter_map(|(tx, ty)| {
                 let shifts = self.tiles.get(&(tx, ty))?;
@@ -108,7 +103,7 @@ impl Bent {
                         tile[i] = if by == Vec2::ZERO {
                             was.get(x, y)
                         } else {
-                            let c = gather(was, x, y, by, stretch(shifts, x, y));
+                            let c = gather(was, x, y, by, stretch(shifts, x, y, [x + 1 < was.width(), y + 1 < was.height()]));
                             f_to_px(if keep_alpha { lock_alpha(c, was.get_f(x, y)) } else { c })
                         };
                     }
@@ -124,12 +119,12 @@ impl Bent {
 
 /// How many pixels of the picture as it was go into one here, along the
 /// longer side.
-fn stretch(shifts: &Shifts, x: i32, y: i32) -> i32 {
+fn stretch(shifts: &Shifts, x: i32, y: i32, more: [bool; 2]) -> i32 {
     let i = tile_index(x, y);
     let (lx, ly) = (i as i32 % TILE, i as i32 / TILE);
     let next = |on: bool, by: usize| if on { shifts[i + by] - shifts[i] } else { shifts[i] - shifts[i - by] };
-    let across = vec2(1.0, 0.0) + next(lx + 1 < TILE, 1);
-    let down = vec2(0.0, 1.0) + next(ly + 1 < TILE, TILE as usize);
+    let across = vec2(1.0, 0.0) + next(lx == 0 || lx + 1 < TILE && more[0], 1);
+    let down = vec2(0.0, 1.0) + next(ly == 0 || ly + 1 < TILE && more[1], TILE as usize);
     (across.length().max(down.length()) - 0.25).ceil().clamp(1.0, 4.0) as i32
 }
 
@@ -161,6 +156,9 @@ fn patch<const N: usize>(was: &TileLayer, x: i32, y: i32) -> [[Pf; N]; N] {
         let Some(tile) = was.tile(tx, ty) else { return [[PF_ZERO; N]; N] };
         let first = tile_index(x, y);
         return std::array::from_fn(|j| std::array::from_fn(|i| px_to_f(tile[first + j * TILE as usize + i])));
+    }
+    if was.goes_round() {
+        return std::array::from_fn(|j| std::array::from_fn(|i| was.get_f(x + i as i32, y + j as i32)));
     }
     let at = |i: usize, j: usize| was.get_f((x + i as i32).clamp(0, edge.x1 - 1), (y + j as i32).clamp(0, edge.y1 - 1));
     std::array::from_fn(|j| std::array::from_fn(|i| at(i, j)))
@@ -267,7 +265,7 @@ impl WarpEngine {
         };
         let reach = reach.ceil() as i32 + 2;
         let wide = IRect::new(rect.x0 - reach, rect.y0 - reach, rect.x1 + reach, rect.y1 + reach);
-        cx.bent.read(wide, &mut self.before);
+        cx.bent.read(cx.snapshot, wide, &mut self.before);
         let (w, before) = (wide.width(), &self.before);
         let was = |at: Vec2| {
             let (x, y) = (at.x - 0.5 - wide.x0 as f32, at.y - 0.5 - wide.y0 as f32);
@@ -286,7 +284,7 @@ impl WarpEngine {
                 *to = d + was(at + d);
             }
         });
-        cx.bent.write(rect, &self.after);
+        cx.bent.write(cx.snapshot, rect, &self.after);
         rect
     }
 
@@ -297,7 +295,9 @@ impl WarpEngine {
         // How far the picture is drawn together is judged by the pixel
         // next door, so those round the dabs are looked at again too.
         let area = IRect::new(area.x0 - 1, area.y0 - 1, area.x1 + 1, area.y1 + 1).intersect(cx.clip);
-        cx.bent.show(cx.layer, cx.snapshot, area, cx.alpha_lock);
+        for (piece, [dx, dy]) in cx.snapshot.pieces(area) {
+            cx.bent.show(cx.layer, cx.snapshot, piece.translate(-dx, -dy), cx.alpha_lock);
+        }
         cx.dirty.add(area);
     }
 }

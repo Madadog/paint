@@ -115,6 +115,17 @@ pub fn solid(of: &TileLayer, x: i32, y: i32) -> Option<Pf> {
 /// was copied from and goes onto. With `find`, what was copied is of no
 /// account: for each place the stroke covers, a similar one is looked for.
 pub fn mend(laid: &mut TileLayer, was: &TileLayer, find: bool, rng: &mut Rng) {
+    if was.goes_round() {
+        // Turned so that the stroke is in one piece, if it can be, it is as
+        // on any other picture.
+        let (w, h) = (laid.width(), laid.height());
+        let [dx, dy] = [cut(laid, true), cut(laid, false)];
+        let turn = |of: &TileLayer, dx: i32, dy: i32| of.remapped(w, h, |x, y| ((x + dx).rem_euclid(w), (y + dy).rem_euclid(h)));
+        let mut turned = turn(laid, dx, dy);
+        mend(&mut turned, &turn(was, dx, dy), find, rng);
+        *laid = turn(&turned, -dx, -dy);
+        return;
+    }
     let area = laid.content_bounds();
     if area.is_empty() {
         return;
@@ -125,6 +136,28 @@ pub fn mend(laid: &mut TileLayer, was: &TileLayer, find: bool, rng: &mut Rng) {
         }
     }
     bend(laid, was, area);
+}
+
+/// The column, or row, to cut a picture that goes round its edges open at:
+/// in the middle of the widest stretch with nothing on it.
+fn cut(of: &TileLayer, across: bool) -> i32 {
+    let n = if across { of.width() } else { of.height() };
+    let mut taken = vec![false; n as usize];
+    of.for_each_tile(of.bounds(), |tile, r| {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                taken[if across { x } else { y } as usize] |= tile[crate::tiles::tile_index(x, y)][3] != 0;
+            }
+        }
+    });
+    let (mut best, mut run) = ((0, 0), 0);
+    for i in 0..2 * n {
+        run = if taken[(i % n) as usize] { 0 } else { run + 1 };
+        if run > best.0 {
+            best = (run, i);
+        }
+    }
+    if best.0 == 0 || best.0 >= n { 0 } else { (best.1 - best.0 / 2 + 1).rem_euclid(n) }
 }
 
 /// Change the colours laid down so that they meet those round them: by what

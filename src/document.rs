@@ -1658,7 +1658,10 @@ impl Document {
     /// picture: a mask counts as white where nothing is painted on it.
     pub fn effect_source(&self, target: Target) -> Option<TileLayer> {
         let picture = self.picture(target)?;
-        Some(if target.mask { mask_on_white(picture) } else { picture.clone() })
+        let mut source = if target.mask { mask_on_white(picture) } else { picture.clone() };
+        // In an image that repeats, they look over its edges.
+        source.set_around(self.wrap);
+        Some(source)
     }
 
     /// Every place a stroke painted on this image goes.

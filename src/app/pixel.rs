@@ -841,11 +841,7 @@ impl App {
         }
         ui.separator();
         if let Some(d) = self.active_doc_mut() {
-            for (i, text) in ["Repeat Canvas Across", "Repeat Canvas Down"].into_iter().enumerate() {
-                ui.checkbox(&mut d.wrap[i], text).on_hover_text(
-                    "Show the image next to itself, and let the pixel tools paint over its edge: for textures and tiles that repeat",
-                );
-            }
+            repeat_items(ui, d);
             ui.separator();
         }
         let selected = self.active_doc().is_some_and(|d| d.selection().is_some());
@@ -921,6 +917,15 @@ fn pattern_chip(ui: &mut egui::Ui, pattern: Pattern) {
             let at = rect.min + vec2((i % 8) as f32, (i / 8) as f32) * 2.0;
             ui.painter().rect_filled(egui::Rect::from_min_size(at, Vec2::splat(2.0)), 0.0, Color32::from_gray(220));
         }
+    }
+}
+
+/// The ticks that have an image shown next to itself.
+pub(super) fn repeat_items(ui: &mut egui::Ui, d: &mut crate::document::Document) {
+    for (i, text) in ["Repeat Canvas Across", "Repeat Canvas Down"].into_iter().enumerate() {
+        ui.checkbox(&mut d.wrap[i], text).on_hover_text(
+            "Show the image next to itself, and let what is painted over its edge come in on the other side: for textures and tiles that repeat",
+        );
     }
 }
 

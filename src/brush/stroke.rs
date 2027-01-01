@@ -133,7 +133,14 @@ impl Stroke {
         // Paint goes down in the numbers of the document's colour space.
         let color = doc.state.space.color_from_srgb(color);
         let copies = brush.engine == EngineKind::Clone || heals;
-        let snapshot = if copies && brush.from_all && !doc.editing_mask() { flatten_to_layer(doc.source()) } else { doc.target().clone() };
+        let mut snapshot =
+            if copies && brush.from_all && !doc.editing_mask() { flatten_to_layer(doc.source()) } else { doc.target().clone() };
+        // An image that repeats takes strokes that go over its edges.
+        let around = doc.wrap;
+        snapshot.set_around(around);
+        if let Some(overlay) = &mut doc.overlay {
+            overlay.buf.set_around(around);
+        }
         let heal = heals.then_some(Heal { find: brush.find, opacity: brush.opacity });
         if heals && let Some(overlay) = &mut doc.overlay {
             // How clear the layer is stays as it is, unless this is painted
@@ -146,7 +153,11 @@ impl Stroke {
         if symmetry.is_empty() {
             symmetry.push(Arm::SAME);
         }
-        let blank = || TileLayer::new(doc.state.width, doc.state.height);
+        let blank = || {
+            let mut layer = TileLayer::new(doc.state.width, doc.state.height);
+            layer.set_around(around);
+            layer
+        };
         let second = brush.second.as_ref().filter(|_| !direct).map(|s| (blank(), s.meld, s.brush.opacity));
         let wet_edge = if direct { 0.0 } else { brush.wet_edge.clamp(0.0, 1.0) };
         let apart = (second.is_some() || wet_edge > 0.0).then(|| Box::new(Apart { first: blank(), second, wet_edge }));
@@ -193,9 +204,17 @@ impl Stroke {
 
     /// Let each copy of the stroke paint in turn, with each of its brushes.
     fn with_ctx(&mut self, doc: &mut Document, mut f: impl FnMut(&mut dyn Engine, &mut PaintCtx<'_>, &Brush, Going<'_>)) {
-        let clip = doc.state.bounds();
+        let (mut clip, around) = (doc.state.bounds(), doc.wrap);
+        const FAR: i32 = 1 << 28;
+        if around[0] {
+            (clip.x0, clip.x1) = (-FAR, FAR);
+        }
+        if around[1] {
+            (clip.y0, clip.y1) = (-FAR, FAR);
+        }
         let Some(overlay) = doc.overlay.as_mut().filter(|o| o.serial() == self.id) else { return };
         let Some(layer) = doc.state.layers.get_mut(overlay.layer).and_then(|l| l.picture_mut(overlay.on_mask)) else { return };
+        let mut damaged = Vec::new();
         let (first, mut other) = match &mut self.apart {
             Some(apart) => {
                 let Apart { first, second, .. } = &mut **apart;
@@ -203,6 +222,7 @@ impl Stroke {
             }
             None => (&mut overlay.buf, None),
         };
+        layer.set_around(around);
         let mut cx = PaintCtx {
             layer: &mut *layer,
             buf: first,
@@ -232,18 +252,23 @@ impl Stroke {
             limb.scratch.clear();
         }
         let dirty = cx.dirty;
-        if let Some(apart) = &self.apart {
-            put_together(&mut overlay.buf, apart, dirty.intersect(clip));
+        layer.set_around([false; 2]);
+        for (piece, [dx, dy]) in overlay.buf.pieces(dirty) {
+            let dirty = piece.translate(-dx, -dy);
+            if let Some(apart) = &self.apart {
+                put_together(&mut overlay.buf, apart, dirty);
+            }
+            // Indirect brushes are held to the selection when their buffer is
+            // merged; direct ones have just edited the layer and are held here.
+            if self.direct
+                && let Some(mask) = &overlay.mask
+            {
+                selection::restrict(layer, &self.snapshot, mask, dirty);
+            }
+            self.dirty.add(dirty);
+            damaged.push(dirty);
         }
-        // Indirect brushes are held to the selection when their buffer is
-        // merged; direct ones have just edited the layer and are held here.
-        if self.direct
-            && let Some(mask) = &overlay.mask
-        {
-            selection::restrict(layer, &self.snapshot, mask, dirty);
-        }
-        self.dirty.add(dirty);
-        doc.damage(dirty);
+        damaged.into_iter().for_each(|r| doc.damage(r));
     }
 
     /// True while the document still holds this stroke as its stroke in
@@ -828,5 +853,50 @@ mod tests {
         let down: Vec<f32> = (20..50).map(|y| px_f(&doc, 100, y)[3]).collect();
         let rim = down.iter().copied().fold(0.0, f32::max);
         assert!(rim > 0.8 && down[29] < 0.55 && down[0] < 0.2, "{down:?}");
+    }
+
+    /// A stroke over the right edge of an image that repeats is the same as
+    /// one in the middle of it, moved.
+    #[test]
+    fn strokes_go_round_the_edges_of_an_image_that_repeats() {
+        let (w, h) = (230, 150);
+        let ground = |x: i32, y: i32| {
+            let (x, y) = (x.rem_euclid(w), y.rem_euclid(h));
+            Rgba::rgb((x * 7 % 50) as f32 / 50.0, y as f32 / h as f32, if (x + y) % 30 < 15 { 0.2 } else { 0.8 }).to_px()
+        };
+        for mut brush in presets::all() {
+            // What looks at a place's own number is not the same elsewhere.
+            brush.grain = 0.0;
+            brush.second = None;
+            if matches!(brush.engine, EngineKind::Hatch | EngineKind::Grid) || brush.erase {
+                continue;
+            }
+            let name = brush.name.clone();
+            let paint = |by: i32| {
+                let mut doc = Document::new(1, "t", w, h, None);
+                doc.wrap = [true, true];
+                for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                    doc.active_layer_mut().pixels.put(x, y, ground(x - by, y));
+                }
+                let mut p = params(Brush { size: brush.size.min(60.0), ..brush.clone() });
+                p.clone_source = Some(Vec2::new(40.0 + by as f32, 30.0));
+                let line: Vec<RawSample> = (0..40)
+                    .map(|i| RawSample::new(80.0 + by as f32 + i as f32 * 2.0, 75.0 + (i as f32 * 0.3).sin() * 20.0, 0.8, i as f64 * 0.01))
+                    .collect();
+                paint_path(&mut doc, p, &line);
+                assert_eq!(doc.active_layer().pixels.around(), [false; 2]);
+                doc
+            };
+            // By whole tiles, so that nothing but the edge is different.
+            let (middle, moved) = (paint(0), paint(128));
+            let (mut off, mut most) = (0, 0);
+            for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                let (a, b) = (middle.active_layer().pixels.get(x, y), moved.active_layer().pixels.get((x + 128) % w, y));
+                let d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap();
+                off += i32::from(d > 1300);
+                most = most.max(d);
+            }
+            assert!(off < 12, "{name}: {off} pixels differ, by up to {most}");
+        }
     }
 }

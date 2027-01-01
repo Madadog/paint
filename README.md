@@ -34,6 +34,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   corners, or bends it by a mesh, shown live; brushes push, swell, shrink and
   twirl the picture under the pen; **Image ▸ Scale Image** resamples
   everything with a choice of methods.
+- **Seamless textures** — the image shown beside itself, and brushes that go
+  over its edges and in again on the other side.
 - **Retouching** — brushes that heal blemishes by themselves, and make what is
   there lighter, darker, more or less colourful.
 - **Adjustment layers and clipping** — change the colours of everything below a
@@ -102,7 +104,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 498 tests
+cargo test                       # 500 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -428,6 +430,14 @@ that depend on chance — scatter, bristles, spray — are alike rather than
 identical. Symmetry belongs to the image's window, not to the picture: it is
 not saved with the file and undo leaves it alone. **Edit ▸ Keyboard
 Shortcuts…** can give turning it on and off a key.
+
+## Seamless textures
+
+**View ▸ Repeat Canvas Across** and **Down** show the image beside itself, and
+what is painted over an edge comes in again on the other side, with every
+brush, the eraser, lines and shapes, smudging, warping and cloning. Blurs and the
+like look over the edges too. To make a picture join up with itself, paint along
+its edges with **Spot heal**: they are gone in a stroke or two.
 
 ## Rulers
 
@@ -892,9 +902,8 @@ tip. **Symmetry** works here as it does for brushes. The ramp is made in the
 Shade tool's options: colour by colour, as shades of the one in hand, or of a
 small palette.
 
-In the **Pixel** menu, **Repeat Canvas Across** and **Down** show the image
-beside itself and let strokes run over its edges and in again on the other
-side, for textures that must tile. **Outline** draws a line round what is on
+**Repeat Canvas Across** and **Down**, in the **Pixel** menu too, work with these
+tools as they do with brushes. **Outline** draws a line round what is on
 the layer, or on its outermost pixels. **Palette From Image** collects the
 colours in use, and **Reduce Colours…** brings an image down to a palette, or
 to its own best few colours, with or without dithering.

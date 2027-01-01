@@ -558,6 +558,10 @@ impl App {
                         cmds.push(Cmd::MirrorView);
                     }
                     ui.separator();
+                    if let Some(d) = self.active_doc_mut() {
+                        super::pixel::repeat_items(ui, d);
+                        ui.separator();
+                    }
                     if ui.checkbox(&mut self.ui.pixel_grid, "Pixel Grid When Zoomed In").clicked() {
                         ui.close();
                     }
