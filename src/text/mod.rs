@@ -93,6 +93,9 @@ pub struct TextOptions {
     /// wrapped, if they are: see [`hyphens::LANGUAGES`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hyphens: Option<String>,
+    /// What goes round the text, in a comic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<Box<crate::vector::balloon::Balloon>>,
     /// The text stays text, on a layer of shapes, instead of being
     /// painted onto the active layer.
     #[serde(alias = "new_layer")]
@@ -114,6 +117,7 @@ impl Default for TextOptions {
             antialias: true,
             vertical: false,
             hyphens: None,
+            balloon: None,
             editable: true,
         }
     }

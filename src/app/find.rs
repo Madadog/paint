@@ -91,6 +91,8 @@ fn also(what: &What) -> &'static str {
             Action::Wheel => "radial palette favourite favorite quick ring popup brushes",
             Action::MixingPad => "palette blend pigment paint colours scratch",
             Action::ColourLines => "colorize colourise flat flats lazy brush fill between lines comic ink",
+            Action::ComicPanels => "manga page layout frames grid",
+            Action::PanelFolders => "comic manga frame mask group",
             Action::SelectKeep => "save selection channel alpha store",
             Action::LayerLock => "protect unlock padlock",
             Action::Mend => "content aware fill heal remove patch inpaint",

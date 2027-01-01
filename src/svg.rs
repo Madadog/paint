@@ -1538,6 +1538,12 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
                 m = matrix;
             }
         }
+        if let Some((balloon, lines)) = object.text().and_then(TextObject::balloon) {
+            let d: String = lines.iter().map(|(line, _)| path_data(&Path::polygon(line, true))).collect();
+            let [a, b, c, e, x, y] = object.matrix.0;
+            let paint = paint_attributes(&balloon.style(), out, lost);
+            _ = writeln!(out, "<path{paint} d=\"{d}\" transform=\"matrix({a} {b} {c} {e} {} {})\"/>", short(x), short(y));
+        }
         if d.is_empty() && coloured.is_empty() {
             continue;
         }
@@ -1802,6 +1808,21 @@ mod tests {
         let b = d.state.layers[0].pixels.content_bounds();
         assert!((19..23).contains(&b.y0) && b.height() > 70 && b.width() <= 24, "{b:?}");
         assert!((b.x0 + b.x1 - 100).abs() <= 8, "{b:?}");
+    }
+
+    #[test]
+    fn a_balloon_goes_out_as_a_path_under_its_text() {
+        let mut v = Vector::default();
+        let options = TextOptions { size: 20.0, balloon: Some(Box::default()), ..Default::default() };
+        let ink = Style::new(Some(Rgba::from_u8(200, 0, 0)), None, 0.0);
+        v.add(Kind::Text(TextObject::new("Oh", options)), ink, Affine::translate(vec2(40.0, 50.0)));
+        let (d, _) = open(&write_shapes(&v, 100, 80));
+        let back = &d.state.layers[0].vector.as_ref().unwrap().objects;
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].style.fill, Some(Rgba::WHITE.into()));
+        let (mine, theirs) = (v.render(100, 80, &ColorSpace::srgb()), &d.state.layers[0].pixels);
+        let far = (0..8000).map(|i| mine.get(i % 100, i / 100)[3].abs_diff(theirs.get(i % 100, i / 100)[3])).max();
+        assert!(far < Some(2500), "{far:?}");
     }
 
     #[test]

@@ -12,7 +12,9 @@
 //! of its own coordinates, or along a path of the same layer, each letter
 //! turned to the way the path runs under it.
 
+pub mod balloon;
 mod combine;
+mod divide;
 mod edges;
 mod line;
 mod paint;
@@ -857,6 +859,10 @@ impl Vector {
         {
             let Some(own) = frame.matrix.inverse().map(|back| back.apply(p)) else { return false };
             let reach = slack / frame.matrix.stretch().max(1e-3);
+            let grown = object.text().and_then(TextObject::balloon).map(|(b, lines)| (lines, b.width * 0.5 + reach));
+            if grown.is_some_and(|(lines, reach)| lines.iter().any(|(line, _)| edges::within(line, own, reach))) {
+                return true;
+            }
             return own.x >= frame.own[0] - reach
                 && own.y >= frame.own[1] - reach
                 && own.x <= frame.own[2] + reach
@@ -916,6 +922,23 @@ impl Vector {
             let (parts, matrix) = self.parts(object, TOLERANCE);
             // Text can ask for hard edges: every pixel inked or not.
             let hard = object.text().is_some_and(|text| !text.options.antialias);
+            if let Some((balloon, lines, matrix)) = object.balloon() {
+                let style = balloon.style();
+                if let Some(fill) = &style.fill {
+                    let mut edges = Edges::default();
+                    for (line, _) in &lines {
+                        edges.polygon_wound(&line.iter().map(|p| matrix.apply(*p)).collect::<Vec<_>>());
+                    }
+                    edges.paint(&mut out, &fill.ink(matrix, space), hard);
+                }
+                if let Some(ink) = style.stroke() {
+                    let mut edges = Edges::default();
+                    for (line, closed) in &lines {
+                        stroke(line, *closed, style.width * 0.5, &style.line, matrix, &mut edges);
+                    }
+                    edges.paint(&mut out, &ink.ink(matrix, space), hard);
+                }
+            }
             let style = &object.style;
             let all = style.fill.as_ref().map(|fill| fill.ink(&matrix, space));
             for (own, lines) in &parts {

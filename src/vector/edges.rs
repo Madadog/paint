@@ -8,6 +8,19 @@ use crate::color::Pf;
 use crate::tiles::{IRect, TileLayer};
 use eframe::egui::{Vec2, vec2};
 
+/// Whether a point is inside a closed line, or that near to it.
+pub(super) fn within(line: &[Vec2], p: Vec2, near: f32) -> bool {
+    let mut odd = false;
+    for (i, a) in line.iter().enumerate() {
+        let b = line[(i + 1) % line.len()];
+        if super::distance_to_segment(p, *a, b) <= near {
+            return true;
+        }
+        odd ^= (a.y <= p.y) != (b.y <= p.y) && a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) > p.x;
+    }
+    odd
+}
+
 // ------------------------------------------------------------ outlines
 
 /// How far past a corner its sides may meet, in widths of the line.
@@ -131,7 +144,7 @@ impl Edges {
 
     /// Add a closed outline wound one way whatever way it is given, so
     /// that overlapping ones add up instead of cancelling.
-    fn polygon_wound(&mut self, points: &[Vec2]) {
+    pub fn polygon_wound(&mut self, points: &[Vec2]) {
         let n = points.len();
         let area: f32 = (0..n).map(|i| cross(points[i], points[(i + 1) % n])).sum();
         if area >= 0.0 {

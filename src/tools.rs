@@ -41,6 +41,8 @@ pub enum Tool {
     Pen,
     ShapeBox,
     ShapeOval,
+    /// Part shapes along a line, as panels of a comic.
+    Divide,
     /// The pixel tools: every pixel is painted whole or not at all.
     Pencil,
     PixelEraser,
@@ -116,7 +118,7 @@ impl ToolTab {
                 Tool::Pan,
             ],
             ToolTab::Vector => {
-                &[Tool::Arrange, Tool::Nodes, Tool::Pen, Tool::ShapeBox, Tool::ShapeOval, Tool::Text, Tool::Rulers, Tool::Pan]
+                &[Tool::Arrange, Tool::Nodes, Tool::Pen, Tool::ShapeBox, Tool::ShapeOval, Tool::Divide, Tool::Text, Tool::Rulers, Tool::Pan]
             }
             ToolTab::Pixel => &[
                 Tool::Pencil,
@@ -146,7 +148,7 @@ impl ToolTab {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 33] = [
+    pub const ALL: [Tool; 34] = [
         Tool::Brush,
         Tool::Eraser,
         Tool::Eyedropper,
@@ -168,6 +170,7 @@ impl Tool {
         Tool::Pen,
         Tool::ShapeBox,
         Tool::ShapeOval,
+        Tool::Divide,
         Tool::Pencil,
         Tool::PixelEraser,
         Tool::PixelFill,
@@ -205,6 +208,7 @@ impl Tool {
             Tool::Pen => "Pen",
             Tool::ShapeBox => "Shape box",
             Tool::ShapeOval => "Shape oval",
+            Tool::Divide => "Divide",
             Tool::Pencil => "Pencil",
             Tool::PixelEraser => "Pixel eraser",
             Tool::PixelFill => "Pixel fill",
@@ -307,6 +311,9 @@ impl Tool {
             }
             Tool::ShapeBox => "Drag to draw a box that stays a shape. Shift makes it square; Alt draws from the middle.",
             Tool::ShapeOval => "Drag to draw an oval that stays a shape. Shift makes it a circle; Alt draws from the middle.",
+            Tool::Divide => {
+                "Drag a line through shapes to part them, such as a panel of a comic into two. Shift keeps it level or upright. Picked shapes are parted alone."
+            }
             Tool::Pencil => "Paint whole pixels. Alt picks a colour; Shift+click draws a straight line from the last point.",
             Tool::PixelEraser => "Clear whole pixels. Shift+click clears a straight line from the last point.",
             Tool::PixelFill => "Fill the area under the cursor with the foreground colour, every pixel of it and no other.",
@@ -337,7 +344,7 @@ impl Tool {
 
     /// Tools that make and change shapes rather than paint.
     pub fn is_vector(self) -> bool {
-        matches!(self, Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval)
+        matches!(self, Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::Divide)
     }
 
     /// Tools that draw a new shape.
@@ -417,11 +424,13 @@ pub struct VectorOptions {
     pub taper: bool,
     /// Dashes, ends and corners.
     pub line: Line,
+    /// The room left between the parts of a shape that is divided.
+    pub gap: f32,
 }
 
 impl Default for VectorOptions {
     fn default() -> Self {
-        Self { fill: true, outline: false, width: 4.0, brush: false, taper: false, line: Line::default() }
+        Self { fill: true, outline: false, width: 4.0, brush: false, taper: false, line: Line::default(), gap: 12.0 }
     }
 }
 
@@ -821,8 +830,8 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), count);
         // A tool without a key of its own stands in for one that has, all but
-        // these. (The last two are on keys with Shift.)
-        let other = [Tool::Recolour, Tool::Rulers, Tool::Crop];
+        // these. (The last three are on keys with Shift.)
+        let other = [Tool::Recolour, Tool::Rulers, Tool::Crop, Tool::Divide];
         for tool in Tool::ALL.into_iter().filter(|t| t.key().is_none() && !other.contains(t)) {
             assert_eq!(tool.in_mode(false).in_mode(true), tool);
             assert!(tool.in_mode(false).key().is_some(), "{tool:?}");

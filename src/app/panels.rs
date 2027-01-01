@@ -516,6 +516,14 @@ impl App {
                     if item(ui, has_doc, "Colour Line Art…", key(Action::ColourLines)) {
                         self.dialogs.colouring.open = true;
                     }
+                    ui.separator();
+                    if item(ui, has_doc, "Comic Panels…", key(Action::ComicPanels)) {
+                        self.open_panels();
+                    }
+                    let shapes = self.active_doc().is_some_and(|d| d.active_vector().is_some());
+                    if item(ui, shapes, "Folders for Panels", key(Action::PanelFolders)) {
+                        self.panel_folders();
+                    }
                 });
                 let painting = self.active_doc().is_some_and(|d| d.state.quick_mask().is_some());
                 ui.menu_button("Select", |ui| {
@@ -849,7 +857,9 @@ impl App {
                         Tool::Rulers => self.ruler_options(ui),
                         Tool::Crop => self.crop_options(ui),
                         Tool::Text => self.text_options(ui),
-                        Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => self.vector_options(ui),
+                        Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::Divide => {
+                            self.vector_options(ui)
+                        }
                         Tool::Gradient => {
                             let o = &mut self.tools.gradient;
                             egui::ComboBox::from_id_salt("specks-gradient-shape").selected_text(o.shape.name()).width(84.0).show_ui(

@@ -11,9 +11,10 @@ use super::vector::{ACCENT, Picked, activate, dot, guides, line, outline, path_a
 use super::{App, ViewId};
 use crate::document::{DocId, Document};
 use crate::keymap::{Action, Shortcut};
-use crate::text::{Align, Axis, SIZES, Words, hyphens, with_fonts};
+use crate::text::{Align, Axis, SIZES, TextOptions, Words, hyphens, with_fonts};
 use crate::tools::Tool;
 use crate::vector::Along;
+use crate::vector::balloon::{Balloon, Form, Tail};
 use crate::view::ViewTransform;
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Vec2};
 use session::{Edit, PAD, Zone};
@@ -35,6 +36,8 @@ pub enum Hold {
     /// Dragging pulls one side of its box, which was this wide: the right
     /// one, or the left.
     Side(bool, [f32; 4]),
+    /// Dragging pulls the tail of its balloon, which was this.
+    Tail(Option<Tail>),
     /// Dragging picks letters, or after more clicks words or lines, from
     /// these on.
     Pick(Range<usize>, u8),
@@ -65,6 +68,54 @@ fn aim(d: &Document, at: Vec2, zoom: f32, editable: bool) -> Aim {
         Some((index, along)) => Aim::Along(index, along),
         None => Aim::Free,
     }
+}
+
+/// What goes round the text: a balloon of speech, and how it looks.
+fn balloon_menu(ui: &mut egui::Ui, options: &mut TextOptions, on_path: bool) {
+    let (balloon, align) = (&mut options.balloon, &mut options.align);
+    let name = balloon.as_ref().map_or("No balloon", |b| b.form.name());
+    let button = egui::containers::menu::MenuButton::new(format!("{name} ⏷"))
+        .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside));
+    let menu = |ui: &mut egui::Ui| {
+        ui.set_width(210.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(balloon.is_none(), "None").clicked() {
+                *balloon = None;
+            }
+            for form in Form::ALL {
+                if ui.selectable_label(balloon.as_ref().is_some_and(|b| b.form == form), form.name()).clicked() {
+                    // What is told comes from nobody in the picture.
+                    let tail = (form != Form::Box).then_some(Tail::USUAL);
+                    if balloon.is_none() && form != Form::Box && *align == Align::Left {
+                        *align = Align::Centre;
+                    }
+                    let b = balloon.get_or_insert_with(|| Box::new(Balloon { tail, ..Default::default() }));
+                    b.form = form;
+                }
+            }
+        });
+        let Some(b) = balloon else { return };
+        ui.separator();
+        ui.spacing_mut().slider_width = 110.0;
+        ui.add(egui::Slider::new(&mut b.room, 0.0..=3.0).fixed_decimals(2).text("Room"))
+            .on_hover_text("Between the letters and the edge, in heights of the letters");
+        ui.add(egui::Slider::new(&mut b.width, 0.0..=30.0).logarithmic(true).smallest_positive(0.5).max_decimals(1).text("Line"));
+        for (colour, name) in [(&mut b.fill, "Paper"), (&mut b.line, "Line colour")] {
+            ui.horizontal(|ui| {
+                let [r, g, b, a] = colour.map(|v| (v * 255.0).round() as u8);
+                let mut shown = Color32::from_rgba_unmultiplied(r, g, b, a);
+                if ui.color_edit_button_srgba(&mut shown).changed() {
+                    *colour = shown.to_srgba_unmultiplied().map(|v| f32::from(v) / 255.0);
+                }
+                ui.label(name);
+            });
+        }
+        let mut tail = b.tail.is_some();
+        if ui.checkbox(&mut tail, "Tail").on_hover_text("Pull the dot at its tip to where it is to point").changed() {
+            b.tail = tail.then_some(Tail::USUAL);
+        }
+    };
+    ui.add_enabled_ui(!on_path, |ui| button.ui(ui, menu)).response.on_hover_text("A balloon round the text, for comics");
 }
 
 impl App {
@@ -277,6 +328,12 @@ impl App {
         if let Some(s) = self.text.as_mut() {
             s.now = self.now;
             let d = &self.docs[di].doc;
+            if s.tail_tip().is_some_and(|tip| (tip - at).length() <= 7.0 * point) {
+                let was = self.tools.text.balloon.as_ref().and_then(|b| b.tail);
+                let start = s.place;
+                self.drag = Drag::Text { view, button, from: at, start, hold: Hold::Tail(was), moved: false };
+                return;
+            }
             let zone = match s.zone(d, at, point) {
                 _ if modifiers.command || modifiers.ctrl => Zone::Edge,
                 // There is nothing to put a caret in yet.
@@ -320,6 +377,9 @@ impl App {
             if !empty && !matches!(aim, Aim::Edit(..)) {
                 return;
             }
+        }
+        if let Some(balloon) = &mut self.tools.text.balloon {
+            **balloon = balloon.for_another();
         }
         // A layer may have come and gone with the text that was kept.
         let aim = self::aim(&self.docs[di].doc, at, t.zoom, editable);
@@ -382,6 +442,13 @@ impl App {
             Hold::Begin if start.along.is_none() => s.drawn(*from, at, *start, 1.0 / zoom),
             Hold::Begin | Hold::Move => s.dragged(d, *from, at, *start),
             Hold::Side(right, frame) => s.widened(*right, *from, at, (*start, *frame)),
+            // The session takes it from the tool's settings.
+            Hold::Tail(_) => {
+                let tail = s.tail_to(at);
+                if let Some(balloon) = &mut self.tools.text.balloon {
+                    balloon.tail = tail;
+                }
+            }
             Hold::Pick(first, clicks) => s.pick_to(d, at, first, *clicks),
         }
     }
@@ -401,9 +468,18 @@ impl App {
         match hold {
             Hold::Begin => self.cancel_text(),
             Hold::Pick(..) => {}
+            Hold::Tail(was) => {
+                if let Some(balloon) = &mut self.tools.text.balloon {
+                    balloon.tail = was;
+                }
+            }
             Hold::Move | Hold::Side(..) => {
                 if let Some(s) = self.text.as_mut() {
+                    let tip = s.tail_tip();
                     s.put_at(start);
+                    if matches!(hold, Hold::Side(..)) {
+                        s.keep_tail(tip);
+                    }
                 }
             }
         }
@@ -415,11 +491,11 @@ impl App {
         let moving = modifiers.command || modifiers.ctrl;
         let side = if s.is_vertical() { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal };
         match &self.drag {
-            Drag::Text { hold: Hold::Move, .. } => CursorIcon::Grabbing,
+            Drag::Text { hold: Hold::Move | Hold::Tail(_), .. } => CursorIcon::Grabbing,
             Drag::Text { hold: Hold::Side(..), .. } => side,
             Drag::Text { .. } => CursorIcon::Text,
             _ => match s.zone(&self.docs[di].doc, at, 1.0 / zoom) {
-                _ if moving => CursorIcon::Grab,
+                _ if moving || s.tail_tip().is_some_and(|tip| (tip - at).length() * zoom <= 7.0) => CursorIcon::Grab,
                 Zone::Side(_) => side,
                 Zone::Edge => CursorIcon::Grab,
                 Zone::Inside => CursorIcon::Text,
@@ -536,6 +612,7 @@ impl App {
             })
             .response
             .on_hover_text("Divide words at the ends of lines that are wrapped, as this language does");
+        balloon_menu(ui, &mut options, on_path);
         ui.separator();
         ui.label("Lines");
         ui.add(egui::DragValue::new(&mut options.line_height).range(0.5..=4.0).speed(0.01).max_decimals(2).suffix("×"))
@@ -625,6 +702,9 @@ impl App {
                     path_marks(painter, t, v, o);
                 }
             }
+        }
+        if let Some(tip) = s.tail_tip() {
+            dot(painter, t.doc_to_screen(tip), 5.0, ACCENT);
         }
         // What a click off the text would take up, or set it along.
         if let Some(at) = at
@@ -735,6 +815,39 @@ mod tests {
         s.lead(&mut tool);
         change(&mut tool);
         s.follow(&mut tool, fg);
+    }
+
+    #[test]
+    fn a_tail_that_was_pulled_stays_on_who_speaks() {
+        let mut d = Document::new(1, "x", 300, 300, None);
+        let options = TextOptions {
+            size: 20.0,
+            balloon: Some(Box::new(Balloon { tail: Some(Tail::USUAL), ..Default::default() })),
+            ..Default::default()
+        };
+        let mut s = written(&mut d, &options, Place::at(vec2(100.0, 60.0)), "Hello there");
+        let mouth = vec2(40.0, 200.0);
+        let tail = s.tail_to(mouth);
+        set(&mut s, Rgba::BLACK, |t| t.balloon.as_mut().unwrap().tail = tail);
+        let near = |s: &Session, what: &str| assert!((s.tail_tip().unwrap() - mouth).length() < 0.01, "{what}: {:?}", s.tail_tip());
+        near(&s, "pulled");
+        set(&mut s, Rgba::BLACK, |t| t.align = Align::Right);
+        near(&s, "aligned");
+        s.set_box(true);
+        near(&s, "boxed");
+        let start = (s.place, s.frame());
+        s.widened(false, vec2(90.0, 60.0), vec2(70.0, 60.0), start);
+        near(&s, "widened");
+        // Another text begins with a tail that points nowhere yet.
+        assert_eq!(s.options.balloon.as_ref().unwrap().for_another(), **options.balloon.as_ref().unwrap());
+        s.show(&mut d, false);
+        let (layer, object) = s.apply(&mut d).unwrap();
+        // Taken up again, its balloon is among the tool's settings.
+        let mut s = Session::edit(&mut d, layer, object, Rgba::BLACK).unwrap();
+        let mut tool = TextOptions::default();
+        s.lead(&mut tool);
+        assert_eq!(tool.balloon, s.options.balloon);
+        near(&s, "taken up");
     }
 
     /// The text object of a layer, and how many objects the layer has.

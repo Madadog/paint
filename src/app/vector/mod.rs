@@ -24,6 +24,7 @@ use super::{App, ViewId};
 use crate::app::rulers::Moving;
 use crate::document::{DocId, Document};
 use crate::tools::{Tool, constrain_shape};
+use crate::vector::balloon::Tail;
 use crate::vector::{Affine, Along, Frame, HANDLES, Kind, Node, Object, Path, Side, Vector, Wash};
 use crate::view::ViewTransform;
 use asks::Ask;
@@ -81,11 +82,15 @@ enum Grip {
     Scale(usize),
     /// The knob that turns it.
     Turn,
+    /// The tip of the tail of a text's balloon.
+    Tail,
     Node(usize),
     /// A control point of a node.
     Handle(usize, Side),
     /// A new box or oval being dragged out.
     Shape(Tool),
+    /// A line that parts what it goes through.
+    Divide,
     /// A box drawn round the shapes to pick.
     Around {
         /// Those picked already stay so.
@@ -171,6 +176,16 @@ fn on_shown_shapes<T>(d: &Document, find: impl Fn(&Vector) -> Option<T>) -> Opti
     on(d.state.active.min(layers.len() - 1)).or_else(|| (0..layers.len()).rev().find_map(on))
 }
 
+/// Where the tail of a picked text's balloon ends on the screen.
+fn tail_tip(o: &Object, picks: &[u64], t: &ViewTransform) -> Option<Pos2> {
+    let tip = o.text().filter(|_| picks.len() == 1)?.tail_tip()?;
+    Some(t.doc_to_screen(o.matrix.apply(tip)))
+}
+
+fn tail_at(o: &Object, picks: &[u64], t: &ViewTransform, pos: Pos2) -> Option<Grip> {
+    ((tail_tip(o, picks, t)? - pos).length() <= REACH + 1.0).then_some(Grip::Tail)
+}
+
 /// Make the layer a shape is on the one that is worked on.
 pub(super) fn activate(d: &mut Document, index: usize) {
     if d.state.active != index || d.edit_mask {
@@ -180,10 +195,10 @@ pub(super) fn activate(d: &mut Document, index: usize) {
     }
 }
 
-/// The layer new shapes go on: the active one if it is a layer of shapes,
+/// The layer a new shape that begins at a place goes on: the active one if it is a layer of shapes,
 /// else a new one, made as part of the step already begun.
-fn shape_layer(d: &mut Document) -> u64 {
-    if d.active_vector().is_some() { d.active_layer().id } else { d.add_vector_layer_in_step("Shapes") }
+fn shape_layer(d: &mut Document, at: Vec2) -> u64 {
+    if d.active_vector().is_some() { d.active_layer().id } else { d.add_vector_layer_at("Shapes", at) }
 }
 
 /// Where the knob that turns a shape is on the screen, and the middle of
@@ -362,9 +377,10 @@ impl App {
             Drag::Vector(Box::new(drag))
         };
         match tool {
-            Tool::ShapeBox | Tool::ShapeOval => {
+            Tool::ShapeBox | Tool::ShapeOval | Tool::Divide => {
                 if self.can_draw_shapes(di) {
-                    let mut drag = hold(0, 0, Grip::Shape(tool), Arc::default(), false);
+                    let grip = if tool == Tool::Divide { Grip::Divide } else { Grip::Shape(tool) };
+                    let mut drag = hold(0, 0, grip, Arc::default(), false);
                     if let Drag::Vector(g) = &mut drag {
                         g.from = self.joined(di, at, t.zoom);
                     }
@@ -384,7 +400,7 @@ impl App {
                     let style = self.tools.shape_style();
                     let d = &mut self.docs[di].doc;
                     d.checkpoint("Draw path");
-                    let layer = shape_layer(d);
+                    let layer = shape_layer(d, at);
                     let mut vector = d.vector_of(layer).map(|v| (**v).clone()).unwrap_or_default();
                     let object = vector.add(Kind::Path(Path { nodes: vec![Node::corner(at)], closed: false }), style, Affine::IDENTITY);
                     let before = Arc::new(vector.clone());
@@ -431,8 +447,8 @@ impl App {
                     drag
                 };
                 // The handles of the picked shapes' frame lie over other shapes.
-                if let Some((p, v, _)) = picked_object(self.picked, d)
-                    && let Some(grip) = v.frame_of(&picks).and_then(|frame| grip_at(&frame, t, pos))
+                if let Some((p, v, o)) = picked_object(self.picked, d)
+                    && let Some(grip) = tail_at(o, &picks, t, pos).or_else(|| v.frame_of(&picks).and_then(|frame| grip_at(&frame, t, pos)))
                 {
                     let before = d.vector_of(p.layer).cloned().unwrap_or_default();
                     self.drag = together(hold(p.layer, p.object, grip, before, false), picks);
@@ -536,7 +552,7 @@ impl App {
         let join = |p: Vec2| self.joined(di, p + g.at - g.from, zoom) - (p + g.at - g.from);
         let frame = || g.before.frame_of(&g.group);
         let by = match g.grip {
-            Grip::Shape(_) => self.joined(di, at, zoom) - at,
+            Grip::Shape(_) | Grip::Divide => self.joined(di, at, zoom) - at,
             Grip::Node(i) => {
                 let object = g.before.get(g.object);
                 let node = object.and_then(|o| Some(o.matrix.apply(o.path()?.nodes.get(i)?.pos())));
@@ -562,7 +578,7 @@ impl App {
 
     /// Bring the image up to date with a drag, as the keys held now have it.
     fn vector_apply(&mut self, g: &mut VectorDrag, di: usize, modifiers: Modifiers) {
-        if !g.moved || matches!(g.grip, Grip::Around { .. }) {
+        if !g.moved || matches!(g.grip, Grip::Around { .. } | Grip::Divide) {
             return;
         }
         if matches!(g.grip, Grip::Lay { .. } | Grip::Pull { .. }) {
@@ -575,7 +591,7 @@ impl App {
             && !g.stepped
         {
             d.checkpoint(tool.name());
-            g.layer = shape_layer(d);
+            g.layer = shape_layer(d, g.from);
             g.before = d.vector_of(g.layer).cloned().unwrap_or_default();
             g.stepped = true;
         }
@@ -629,6 +645,14 @@ impl App {
                     }
                     "Turn shape"
                 }
+                Grip::Tail => {
+                    let back = object.matrix.inverse();
+                    let balloon = object.text_mut().and_then(|text| text.options.balloon.as_mut());
+                    if let (Some(back), Some(balloon)) = (back, balloon) {
+                        balloon.tail = Some(Tail::At(back.apply(g.at).into()));
+                    }
+                    "Move the tail"
+                }
                 Grip::Node(i) => {
                     if let Some(node) = object.path_mut().and_then(|path| path.nodes.get_mut(i)) {
                         node.set_pos(node.pos() + own);
@@ -654,7 +678,7 @@ impl App {
                     }
                     "Draw path"
                 }
-                Grip::Shape(_) | Grip::Around { .. } | Grip::Lay { .. } | Grip::Pull { .. } => return,
+                Grip::Shape(_) | Grip::Divide | Grip::Around { .. } | Grip::Lay { .. } | Grip::Pull { .. } => return,
             }
         };
         if !g.stepped {
@@ -677,6 +701,7 @@ impl App {
         self.vector_apply(&mut g, di, modifiers);
         match g.grip {
             Grip::Around { add } if g.moved => return self.pick_around(&g, di, add),
+            Grip::Divide => return self.divide(&g, di, modifiers.shift),
             // A click on one of several picks that one, or its group.
             Grip::Move if !g.moved && !modifiers.shift && g.group.len() > 1 => {
                 let mut ids = g.before.company(g.object);
@@ -700,6 +725,28 @@ impl App {
         self.picked = Some(Picked { doc: g.doc, layer: g.layer, object: g.object, node: None });
         let color = self.tools.fg;
         self.tools.remember_color(color);
+    }
+
+    /// Part what a line goes through: the picked shapes alone, if it goes
+    /// through any of those.
+    fn divide(&mut self, g: &VectorDrag, di: usize, kept: bool) {
+        let to = g.from + one_way(g.at - g.from, kept);
+        let gap = self.tools.vector.gap;
+        let picks = self.picks();
+        let d = &self.docs[di].doc;
+        let found = on_shown_shapes(d, |vector| {
+            let mut parted = vector.clone();
+            let some = !picks.is_empty() && !parted.divide(g.from, to, gap, &picks).is_empty();
+            (some || !parted.divide(g.from, to, gap, &[]).is_empty()).then_some(parted)
+        });
+        let Some((index, parted)) = found else {
+            return self.notify("Drag a line from one side of a shape to the other to part it.");
+        };
+        let d = &mut self.docs[di].doc;
+        let layer = d.state.layers[index].id;
+        activate(d, index);
+        d.edit_vector(layer, "Divide shapes", |v| *v = parted);
+        self.picked = None;
     }
 
     /// Pick what lies within the box that was drawn: on the active layer,

@@ -15,6 +15,7 @@ mod brush;
 mod color;
 mod colorspace;
 mod colouring;
+mod comic;
 mod composite;
 mod copy;
 mod crop;

@@ -61,6 +61,10 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   computer and any script, with parts of it in other fonts, sizes and
   colours, wrapped in a box or set along a path. Click it again later to
   change it, or arrange it like any other shape.
+- **Comics** — a page laid out in panels, each with a folder of layers that
+  shows only inside it, parted further by drawing a line; and balloons for
+  speech, thoughts and shouts that grow with what is said in them, with a
+  tail to pull to whoever says it.
 - **Pixel mode** — a **Pixel** tab of tools that paint every pixel whole or
   not at all: pencil, fill, line, box, oval, dithered gradients, shading along
   a ramp; with **animation** on a timeline, onion skins, tags and sound, and
@@ -126,7 +130,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 556 tests
+cargo test                       # 565 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1030,6 +1034,37 @@ is chosen; a letter of any other font that has colours of its own keeps those
 too. They go as transparent as the text's colour is, and have no outline.
 They are left out where a text is combined with other shapes.
 
+## Comics
+
+**Layer ▸ Comic Panels…** lays the page out in rows of panels: how many to a
+row and how tall each row is beside the others, the margin, the room between
+them and how wide their lines are, with the page shown as it will be. The
+panels are ordinary shapes on a layer of their own, so **Arrange** and
+**Nodes** reshape them. With **A folder for each panel** ticked there is a
+group of layers under them for each, masked to its panel: what is painted in
+it never spills over, and the next panel's drawing is apart from it. *Read from
+right to left* numbers them as manga is read.
+
+**Divide**, in the Vector tab, parts a panel in two: drag a line through it
+from one side to the other, slanting if you like (**Shift** keeps it level or
+upright). The tool bar has the gap it leaves. It works on any closed shape, and
+on several at once if the line goes through them; if it goes through one that
+is picked, only those that are picked are parted. **Layer ▸ Folders for
+Panels** then makes folders for the panels of the active layer that have none.
+The folder of the panel that was parted stays, with what is drawn in it.
+
+**Balloons** go round a text. Pick one in the Text tool's bar, before writing
+or after: *Speech*, *Caption*, *Thought* or *Shout*, with the room inside it, its
+line, and the colours of both. It grows with what is written. Pull the dot at
+the tip of its tail to whoever is speaking, with the Text tool or with
+**Arrange**: it stays there however much is said, and moves only when the whole
+balloon is moved. Pulled back inside the balloon, no tail is seen. A text that
+is begun where the active panel's folder does not show goes on a layer on top
+instead.
+
+Everything stays as it is in `.ora` files. Photoshop's files get the balloons as
+paint, and drawings (`.svg`) get them as paths.
+
 ## Pixel mode
 
 ![Pixel mode: a small animation over a tilemap, with the timeline and the Tiles panel](docs/pixel.png)
@@ -1252,6 +1287,7 @@ that other programs have for things, such as `marquee` or `grayscale`.
 | `V` `T` `H` | Move the selection (or the whole layer), transform it, pan |
 | `A` | Text: click to write, click a text to change it, click by a path to write along it |
 | `Q` `K` `P` `U` `Y` | The Vector tab: arrange shapes, edit nodes, pen, shape box, shape oval |
+| Shift+`U` | Divide shapes along a line |
 | `Enter`, Backspace, `Esc` | Finish the path the pen is drawing, take its last node back, give it up |
 | Arrow keys | Nudge the picked shape or node, or slide a text along its path; ten pixels with Shift |
 | Double-click a text (Arrange) | Take it up with the Text tool |
@@ -1571,7 +1607,8 @@ src/
   text/            the system's fonts, what a text says and how its parts look, setting it
                    in lines: shaping, directions, wrapping; its outlines, where the caret goes
   vector/          shapes that stay shapes: paths, text, matrices; their paint, gradients,
-                   patterns, dashes and brushes; the rasteriser; adding, cutting and joining; several at once
+                   patterns, dashes and brushes; the rasteriser; adding, cutting, dividing and joining;
+                   several at once; balloons round text
   filters.rs       filters and colour adjustments
   blurs.rs         motion, radial and lens blur, median, high pass, clouds
   tones.rs         curves and gradient maps
@@ -1581,6 +1618,7 @@ src/
   photo.rs         exposure, vibrance, black and white, photo filters
   resample.rs      scaling layers; placing pixels at another size and angle
   colouring.rs     colouring line art from a few dabs
+  comic.rs         pages of comics: panels, and a folder for each
   copy.rs          flattened copies to send, and how they look
   routine.rs       recorded steps, and doing them to images and files
   mend.rs          filling a hole from what is around it

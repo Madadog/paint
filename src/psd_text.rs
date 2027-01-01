@@ -459,7 +459,7 @@ fn letters(
 /// in such a file.
 pub fn only_text(vector: &Vector) -> Option<(&vector::Object, &TextObject, Rgba)> {
     let [object] = &vector.objects[..] else { return None };
-    let text = object.text().filter(|t| t.along.is_none() && !t.words.text.is_empty())?;
+    let text = object.text().filter(|t| t.along.is_none() && t.options.balloon.is_none() && !t.words.text.is_empty())?;
     let Some(Paint::Flat([r, g, b, a])) = object.style.fill else { return None };
     object.style.stroke().is_none().then_some((object, text, Rgba { r, g, b, a }))
 }

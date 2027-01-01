@@ -8,6 +8,7 @@ use crate::document::{DocId, Document, StrokeMode, Target};
 use crate::selection::{MaskTile, Selection};
 use crate::text::{Look, Setting, TextOptions, Words, with_fonts};
 use crate::tiles::{IRect, TILE_AREA, TILE_SHIFT, TileLayer};
+use crate::vector::balloon::{Balloon, Tail};
 use crate::vector::{Affine, Along, Kind, Object, Paint, Rail, Style, TextObject, Vector, numbers};
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
 use std::ops::Range;
@@ -188,7 +189,7 @@ impl Session {
     pub fn shape(d: &mut Document, options: &TextOptions, fg: Rgba, place: Place) -> Session {
         d.checkpoint("Text");
         let own_layer = d.active_vector().is_none();
-        let layer = if own_layer { d.add_vector_layer_in_step("Text") } else { d.active_layer().id };
+        let layer = if own_layer { d.add_vector_layer_at("Text", place.matrix.apply(Vec2::ZERO)) } else { d.active_layer().id };
         let before = d.vector_of(layer).cloned().unwrap_or_default();
         // What the object will be known by: it is put on afresh each time
         // the text changes, and gets the same number each time.
@@ -243,6 +244,25 @@ impl Session {
     fn object(&self) -> TextObject {
         let options = TextOptions { editable: true, ..self.options.clone() };
         TextObject { words: self.words.clone(), options, along: self.place.along, width: self.place.width }
+    }
+
+    /// Where the tail of its balloon ends, on the image.
+    pub fn tail_tip(&self) -> Option<Vec2> {
+        Some(self.place.matrix.apply(self.object().tail_tip()?))
+    }
+
+    /// The tail that ends at a place on the image.
+    pub fn tail_to(&self, at: Vec2) -> Option<Tail> {
+        Some(Tail::At(self.place.matrix.inverse()?.apply(at).into()))
+    }
+
+    /// Where the lines hang from has moved: a tail that was pulled to a
+    /// place on the image still ends there.
+    pub fn keep_tail(&mut self, tip: Option<Vec2>) {
+        let tail = tip.and_then(|tip| self.tail_to(tip));
+        if let Some(Balloon { tail: Some(now @ Tail::At(_)), .. }) = self.options.balloon.as_deref_mut() {
+            *now = tail.unwrap_or(*now);
+        }
     }
 
     /// Work out anew where the letters go.
@@ -657,13 +677,14 @@ impl Session {
             self.fg = fg;
             self.restyle(|l| l.color = Some(numbers(fg)));
         }
-        let whole = |o: &TextOptions| (o.align, o.line_height, o.antialias, o.vertical, o.hyphens.clone());
+        let whole = |o: &TextOptions| (o.align, o.line_height, o.antialias, o.vertical, o.hyphens.clone(), o.balloon.clone());
         if whole(tool) != whole(&self.seen) {
             self.note(Edit::Look);
             let turned = tool.vertical != self.options.vertical;
+            let tip = (tool.balloon == self.options.balloon).then(|| self.tail_tip()).flatten();
             let (wide, before) = (self.setting.frame(), self.turn());
-            (self.options.align, self.options.line_height, self.options.antialias, self.options.vertical, self.options.hyphens) =
-                whole(tool);
+            let o = &mut self.options;
+            (o.align, o.line_height, o.antialias, o.vertical, o.hyphens, o.balloon) = whole(tool);
             if turned && self.place.along.is_none() {
                 // What was the top left of the lines is their top right, or
                 // the other way round.
@@ -680,6 +701,7 @@ impl Session {
                 self.set();
                 self.slide(vec2(wide[0] - self.setting.frame()[0], 0.0));
             }
+            self.keep_tail(tip);
             self.set();
         }
         self.lead(tool);
@@ -688,7 +710,8 @@ impl Session {
     /// Show in the tool's settings how the text looks at the caret.
     pub fn lead(&mut self, tool: &mut TextOptions) {
         tool.set_look(&self.look());
-        let TextOptions { align, line_height, antialias, vertical, hyphens, .. } = self.options.clone();
+        let TextOptions { align, line_height, antialias, vertical, hyphens, balloon, .. } = self.options.clone();
+        tool.balloon = balloon;
         (tool.align, tool.line_height, tool.antialias, tool.vertical, tool.hyphens) = (align, line_height, antialias, vertical, hyphens);
         self.seen = tool.clone();
     }
@@ -897,6 +920,7 @@ impl Session {
     /// were not wrapped are from now on.
     pub fn widened(&mut self, right: bool, from: Vec2, to: Vec2, start: (Place, [f32; 4])) {
         let (place, [x0, _, x1, _]) = start;
+        let tip = self.tail_tip();
         let turn = self.turn();
         let Some(back) = turn.then(&place.matrix).inverse() else { return };
         let by = back.apply(to).x - back.apply(from).x;
@@ -904,12 +928,14 @@ impl Session {
         let (left, width) = if right { (x0, x1 - x0 + by) } else { (x0 + (by.min(x1 - x0 - least)), x1 - x0 - by) };
         let matrix = Affine::translate(turn.apply(vec2(left.round(), 0.0))).then(&place.matrix);
         self.place = Place { matrix, along: None, width: Some(width.round().max(least)) };
+        self.keep_tail(tip);
         self.set();
     }
 
     /// Wrap the lines in a box as wide as they are, or let them run on.
     pub fn set_box(&mut self, on: bool) {
         self.note(Edit::Other);
+        let tip = self.tail_tip();
         let [x0, _, x1, _] = self.frame();
         self.place.width = on.then(|| (x1 - x0).ceil().max(self.options.size));
         let shift = if on {
@@ -919,6 +945,7 @@ impl Session {
             x0 - self.setting.frame()[0]
         };
         self.slide(vec2(shift, 0.0));
+        self.keep_tail(tip);
         self.set();
     }
 

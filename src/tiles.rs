@@ -461,6 +461,16 @@ impl TileLayer {
         out.intersect(self.bounds())
     }
 
+    /// Whether it holds the same picture, pixel for pixel.
+    pub fn same_as(&self, other: &TileLayer) -> bool {
+        (self.w, self.h) == (other.w, other.h)
+            && self.tiles.iter().zip(&other.tiles).all(|two| match two {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                (Some(one), None) | (None, Some(one)) => one.iter().all(|p| *p == PX_ZERO),
+                (None, None) => true,
+            })
+    }
+
     /// Bounding rectangle of the tiles that hold anything at all.
     pub fn allocated_bounds(&self) -> IRect {
         let mut out = IRect::EMPTY;

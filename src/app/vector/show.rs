@@ -113,7 +113,7 @@ impl App {
                     let corners = [g.from, vec2(g.at.x, g.from.y), g.at, vec2(g.from.x, g.at.y)];
                     line(painter, corners.map(|c| t.doc_to_screen(c)).to_vec(), true, Color32::WHITE);
                 }
-                if let Some((_, v, _)) = picked
+                if let Some((_, v, o)) = picked
                     && let Some(frame) = v.frame_of(&picks)
                 {
                     line(painter, frame.corners().map(|c| t.doc_to_screen(c)).to_vec(), true, ACCENT);
@@ -123,12 +123,16 @@ impl App {
                     for [u, v] in HANDLES {
                         square(painter, t.doc_to_screen(frame.point(u, v)), 3.5, Color32::WHITE);
                     }
+                    if let Some(tip) = tail_tip(o, &picks, t) {
+                        dot(painter, tip, 5.0, ACCENT);
+                    }
                     let held = match &self.drag {
                         Drag::Vector(g) if g.doc == doc => Some(g.grip),
                         _ => None,
                     };
-                    icon = match held.or_else(|| pointer.and_then(|pos| grip_at(&frame, t, pos))) {
+                    icon = match held.or_else(|| pointer.and_then(|pos| tail_at(o, &picks, t, pos).or_else(|| grip_at(&frame, t, pos)))) {
                         Some(Grip::Turn) => Some(CursorIcon::Alias),
+                        Some(Grip::Tail) => Some(CursorIcon::Grab),
                         Some(Grip::Scale(i)) => {
                             let pull = t.doc_to_screen(frame.point(HANDLES[i][0], HANDLES[i][1])) - t.doc_to_screen(frame.centre());
                             Some(resize_icon(pull))
@@ -188,6 +192,20 @@ impl App {
                     }
                 }
                 Some(if tool == Tool::Pen { CursorIcon::Crosshair } else { CursorIcon::Default })
+            }
+            Tool::Divide => {
+                if let Drag::Vector(g) = &self.drag
+                    && g.doc == doc
+                    && g.moved
+                {
+                    // Both edges of the gap.
+                    let by = one_way(g.at - g.from, painter.ctx().input(|i| i.modifiers.shift));
+                    let side = vec2(-by.y, by.x).normalized() * self.tools.vector.gap * 0.5;
+                    for off in [side, -side] {
+                        line(painter, [g.from + off, g.from + by + off].map(|p| t.doc_to_screen(p)).to_vec(), false, ACCENT);
+                    }
+                }
+                Some(CursorIcon::Crosshair)
             }
             _ => Some(CursorIcon::Crosshair),
         }

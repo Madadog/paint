@@ -4,6 +4,7 @@ mod brushes;
 mod canvas;
 pub mod colors;
 mod colouring;
+mod comic;
 mod copy;
 mod crop;
 mod curves;
@@ -2378,6 +2379,8 @@ impl App {
             Action::Save => Cmd::Save,
             Action::SaveAs => Cmd::SaveAs,
             Action::SelectKeep => return self.open_keep(),
+            Action::ComicPanels => return self.open_panels(),
+            Action::PanelFolders => return self.panel_folders(),
             Action::LayerLock => return self.edit_doc(|d| d.toggle_lock()),
             Action::ExportCopy => return self.open_copy(),
             Action::Wheel => {

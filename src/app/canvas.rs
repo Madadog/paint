@@ -1080,7 +1080,7 @@ impl App {
                 }
             }
             Tool::Text => self.text_press(view, di, &t, pos, button, modifiers),
-            Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => {
+            Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::Divide => {
                 self.vector_press(view, di, &t, pos, button, double, modifiers);
             }
             Tool::Tiles => self.tiles_press(view, di, at, button, modifiers, pen_eraser),

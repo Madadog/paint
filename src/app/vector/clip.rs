@@ -112,7 +112,8 @@ impl App {
             }
         }
         d.checkpoint("Paste shapes");
-        let layer = shape_layer(d);
+        let middle = around.map_or(Vec2::ZERO, |[x0, y0, x1, y1]| vec2(x0 + x1, y0 + y1) * 0.5 + by);
+        let layer = shape_layer(d, middle);
         let mut vector = d.vector_of(layer).map(|v| (**v).clone()).unwrap_or_default();
         let ids = vector.take_in(&shapes, &Affine::translate(by));
         d.set_vector(layer, vector);

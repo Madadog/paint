@@ -25,7 +25,7 @@ use crate::tilemap::{Reframe, TileEditing, Tilemap, Tileset};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
 use crate::timelapse::Recording;
 use crate::vector::{Affine, Vector};
-use eframe::egui::vec2;
+use eframe::egui::{Vec2, vec2};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1144,6 +1144,29 @@ impl Document {
         layer.vector = Some(Arc::default());
         let id = layer.id;
         self.insert_layer(layer);
+        id
+    }
+
+    /// A layer for a shape that is begun at a place. Where that is hidden by
+    /// the mask of the group the layer would go in, such as the folder of
+    /// another panel of a comic, it goes on top of everything.
+    pub fn add_vector_layer_at(&mut self, name: &str, at: Vec2) -> u64 {
+        let layers = &self.state.layers;
+        let active = self.state.active.min(layers.len().saturating_sub(1));
+        let mut up = Some(active).filter(|i| layers[*i].group.is_some()).or_else(|| self.state.parent(active));
+        let mut hidden = false;
+        while let Some(i) = up {
+            let covered = |m: &LayerMask| m.on && mask_cover(m.pixels.get(at.x.floor() as i32, at.y.floor() as i32)) < 0.5;
+            hidden |= layers[i].mask.as_ref().is_some_and(covered);
+            up = self.state.parent(i);
+        }
+        let id = self.add_vector_layer_in_step(name);
+        if hidden {
+            let mut layer = self.state.layers.remove(self.state.active);
+            layer.depth = 0;
+            self.state.layers.push(layer);
+            self.state.active = self.state.layers.len() - 1;
+        }
         id
     }
 

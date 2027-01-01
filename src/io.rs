@@ -1612,6 +1612,7 @@ mod tests {
     #[test]
     fn openraster_keeps_a_layers_shapes() {
         use crate::text::TextOptions;
+        use crate::vector::balloon::{Balloon, Form, Tail};
         use crate::vector::{Affine, Along, Kind, Path as Outline, Style, TextObject};
         use eframe::egui::vec2;
         let mut doc = Document::new(1, "t", 120, 80, Some(Rgba::WHITE));
@@ -1625,6 +1626,9 @@ mod tests {
             let ink = Style::new(Some(Rgba::BLACK), None, 1.0);
             let text = |text: &str, along| Kind::Text(TextObject { along, ..TextObject::new(text, options.clone()) });
             v.add(text("Hi\nthere", None), ink.clone(), Affine::translate(vec2(4.0, 60.0)));
+            let mut said = TextObject::new("Oh", options.clone());
+            said.options.balloon = Some(Box::new(Balloon { form: Form::Burst, tail: Some(Tail::At([30.0, 20.0])), ..Balloon::default() }));
+            v.add(Kind::Text(said), ink.clone(), Affine::translate(vec2(70.0, 20.0)));
             v.add(text("Round", Some(Along { path: oval, offset: 30.0 })), ink, Affine::IDENTITY);
         });
         let path = scratch("shapes.ora");

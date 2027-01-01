@@ -254,6 +254,13 @@ impl App {
             return;
         }
 
+        if tool == Tool::Divide {
+            ui.label("Gap");
+            ui.add(egui::DragValue::new(&mut self.tools.vector.gap).range(0.0..=500.0).speed(0.2).max_decimals(1).suffix(" px"))
+                .on_hover_text("The room left between the parts");
+            return;
+        }
+
         // The shape that is picked, and what can be done with it.
         let picked = self.active_doc_index().and_then(|di| picked_object(self.picked, &self.docs[di].doc).map(|(p, v, o)| (di, p, v, o)));
         let Some((di, p, v, o)) = picked else {
