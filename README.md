@@ -77,6 +77,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
   printer would print it, **File ▸ Save for Print…** writes it in the inks of a
   press as PDF, TIFF or PSD, and CMYK files open.
+- **A mixing pad** — lay colours side by side and work them into each other as
+  on a palette; blue and yellow make green there, and under brushes that mix
+  like paint.
 - **Kept selections** — put by in the image under a name, and in `.psd` files
   as channels; layers can be locked and labelled with a colour.
 - **Colouring line art** — dab colours roughly between the lines, and each area
@@ -121,7 +124,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 551 tests
+cargo test                       # 554 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -212,7 +215,7 @@ the window with the mouse or the keyboard.
 | Fill outline | Fills what you draw round, as you draw | Fill outline |
 | Pixel | Aliased pixels for pixel art | Pixel |
 | Smudge | Smears the paint already on the layer | Smudge |
-| Mixer | Picks colour up from the canvas and blends it with the brush colour | Wet oil, Blender |
+| Mixer | Picks colour up from the canvas and blends it with the brush colour | Wet oil, Oil paint, Blender |
 | Blur | Softens what is under the brush | Blur |
 | Sharpen | Brings out edges and detail, up to a point however often you go over them | Sharpen |
 | Warp | Pushes the picture about without smearing it: along with the pen, outwards, inwards, or round | Push, Grow, Shrink, Twirl |
@@ -229,6 +232,12 @@ edges and thin within, as watercolour does. A stamping brush can also paint **A
 normal map** instead of the colour in hand: which way a surface faces, for the
 light in games, taken from how the pen leans, or from the way the stroke goes
 if the tip turns with that.
+
+**Mixing like paint.** On a screen blue and yellow make grey, as colours are
+mixed there as light is. Wet and smudging brushes with **Mix like paint** on,
+as **Oil paint** has it, mix them as pigments do: blue and yellow make green,
+red and white a clear pink. It is worked out from how much of each part of the
+spectrum a colour sends back.
 
 **Warping by brush.** The Warp brushes bend the picture as if it were on
 rubber. **Push** takes it along with the pen; **Grow**, **Shrink** and
@@ -1171,6 +1180,13 @@ sliders show. Each slider's strip is coloured with what dragging it would give,
 and the number beside it can be dragged or typed. Any selector works with any
 set of sliders.
 
+**The mixing pad.** **Window ▸ Mixing Pad** is a surface to try and mix colours
+on beside the picture. **Paint** lays the colour in hand on it, **Mix** works
+what lies there into each other, **Clean** wipes it off, and a click with **Take
+Up**, or with Alt or the right button at any time, makes the colour there the
+one to paint with. Colours mix on it like paint, and it is there as you left it
+the next time.
+
 OKLCH is the one to reach for when a colour should get lighter or change hue
 without drifting: equal steps look equal, which HSV and HSL only pretend to.
 Asking for more chroma than there is gives the most vivid colour there
@@ -1531,6 +1547,7 @@ src/
   filename.rs      what new images are called: the pattern and the date in it
   fill.rs          the fill tool: areas, gaps in lines, going under them
   kept.rs          selections kept by name
+  pigment.rs       mixing colours as paint does
   layers.rs        picking several rows, and moving, grouping and merging them
   indexed.rs       images that keep to a palette, and its variants
   pixel.rs         painting whole pixels: strokes, patterns, ramps, outlines, reducing colours

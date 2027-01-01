@@ -678,6 +678,10 @@ impl App {
                     if item(ui, has_doc, if maximized { "Restore" } else { "Maximise" }, key(Action::Maximize)) {
                         cmds.push(Cmd::ToggleMaximize);
                     }
+                    ui.separator();
+                    if item(ui, true, "Mixing Pad", key(Action::MixingPad)) {
+                        self.dialogs.pad.open = true;
+                    }
                     if !view_list.is_empty() {
                         ui.separator();
                     }

@@ -13,6 +13,7 @@ mod find;
 mod indexed;
 mod keep;
 mod mend;
+mod pad;
 mod panels;
 mod pixel;
 mod proofing;
@@ -2364,6 +2365,10 @@ impl App {
             Action::SelectKeep => return self.open_keep(),
             Action::LayerLock => return self.edit_doc(|d| d.toggle_lock()),
             Action::ExportCopy => return self.open_copy(),
+            Action::MixingPad => {
+                self.dialogs.pad.open = !self.dialogs.pad.open;
+                return;
+            }
             Action::ColourLines => {
                 self.dialogs.colouring.open = true;
                 return;
@@ -2771,6 +2776,7 @@ impl eframe::App for App {
         // before the window is torn down.
         self.tablet.shutdown();
         self.store_settings(None);
+        self.keep_pad();
         self.finish_writing();
     }
 }

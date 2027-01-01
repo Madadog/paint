@@ -13,6 +13,7 @@ use super::{
 };
 use crate::color::{PF_ZERO, Pf, Rgba, Rng, f_to_px, lerp_pf, px_to_f};
 use crate::colorspace::ColorSpace;
+use crate::pigment;
 use crate::tiles::{IRect, tile_index};
 use eframe::egui::{Vec2, vec2};
 use std::f32::consts::PI;
@@ -776,16 +777,17 @@ impl SmudgeEngine {
         let strength = brush.strength * (1.0 - brush.flow_pressure * (1.0 - p.pressure)) * brush.link(Aim::Strength, p);
         let strength = strength.clamp(0.0, 1.0);
         let whole = brush.link(Aim::Opacity, p) * brush.link(Aim::Flow, p);
+        let blend = if brush.pigment { pigment::mix } else { lerp_pf };
         let by = colour_shift(brush, p, cx.rng);
         let base = shifted(cx.color, by).premul(1.0);
         let tints = tint.filter(|_| own > 0.0).map(|t| dab_tints(&shape, t, rect));
         for (i, ((cur, carried), m)) in self.cur.iter_mut().zip(&self.carried).zip(&self.mask).enumerate() {
             let t = m * whole;
             if t > 0.0 {
-                let mut mixed = lerp_pf(*cur, *carried, t * strength);
+                let mut mixed = blend(*cur, *carried, t * strength);
                 if own > 0.0 {
                     let color = tints.as_ref().map_or(base, |t| tint_color(cx.color, cx.space, brush, by, t[i]).premul(1.0));
-                    mixed = lerp_pf(mixed, color, t * own);
+                    mixed = blend(mixed, color, t * own);
                 }
                 *cur = if cx.alpha_lock { lock_alpha(mixed, *cur) } else { mixed };
             }
@@ -860,18 +862,20 @@ impl MixerEngine {
             return;
         }
         let under = sum.map(|v| v / weight);
+        let blend = if brush.pigment { pigment::mix } else { lerp_pf };
         if self.loaded {
-            self.carried = lerp_pf(self.carried, under, (brush.pickup * 0.5).clamp(0.0, 1.0));
+            self.carried = blend(self.carried, under, (brush.pickup * 0.5).clamp(0.0, 1.0));
         } else {
             self.carried = under;
             self.loaded = true;
         }
-        let paint = lerp_pf(cx.color.premul(1.0), self.carried, brush.wetness.clamp(0.0, 1.0));
+        let paint = blend(cx.color.premul(1.0), self.carried, brush.wetness.clamp(0.0, 1.0));
         let flow = brush.flow_at(p);
+        let pigment = brush.pigment.then(|| pigment::Mixer::new(paint));
         for (cur, m) in self.cur.iter_mut().zip(&self.mask) {
             let t = m * flow;
             if t > 0.0 {
-                let mixed = lerp_pf(*cur, paint, t);
+                let mixed = pigment.as_ref().map_or_else(|| lerp_pf(*cur, paint, t), |p| p.over(*cur, t));
                 *cur = if cx.alpha_lock { lock_alpha(mixed, *cur) } else { mixed };
             }
         }

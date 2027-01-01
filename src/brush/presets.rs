@@ -146,6 +146,22 @@ pub fn catalog() -> Vec<Preset> {
     add(
         "Paint",
         Brush {
+            size: 40.0,
+            hardness: 0.75,
+            flow: 0.8,
+            spacing: 0.08,
+            flow_pressure: 0.6,
+            size_pressure: 0.3,
+            wetness: 0.5,
+            pickup: 0.3,
+            pigment: true,
+            smoothing: 0.2,
+            ..base("Oil paint", Mixer)
+        },
+    );
+    add(
+        "Paint",
+        Brush {
             size: 70.0,
             hardness: 0.35,
             opacity: 0.6,

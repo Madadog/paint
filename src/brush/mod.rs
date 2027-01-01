@@ -462,6 +462,8 @@ pub struct Brush {
     pub wetness: f32,
     /// Wet mix: how quickly the brush takes on the colour beneath it.
     pub pickup: f32,
+    /// Smudge and wet mix: colours mix as paint does, not as light.
+    pub pigment: bool,
 
     /// Paint gathers at the edges of the stroke and thins within.
     pub wet_edge: f32,
@@ -557,6 +559,7 @@ impl Default for Brush {
             dull: false,
             wetness: 0.6,
             pickup: 0.3,
+            pigment: false,
             wet_edge: 0.0,
             paints: Paints::Colour,
             gap: 8.0,

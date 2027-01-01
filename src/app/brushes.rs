@@ -21,6 +21,8 @@ use std::sync::Arc;
 /// Size of a brush's sample stroke in points.
 const THUMB: Vec2 = vec2(124.0, 44.0);
 const PAPER: Rgba = Rgba::rgb(0.93, 0.92, 0.9);
+const PIGMENT: &str = "Mix like paint";
+const PIGMENT_HINT: &str = "Blue and yellow make green, as they do with real paint; otherwise colours mix as light does";
 const INK: Rgba = Rgba::rgb(0.12, 0.12, 0.14);
 
 /// What came of reading files of brushes: each with its name.
@@ -589,6 +591,7 @@ impl App {
                     percent(ui, &mut brush.paint, "Own colour").on_hover_text("How much of the colour in hand the brush adds");
                     ui.checkbox(&mut brush.dull, "Drag one colour")
                         .on_hover_text("Take the colour under the middle of the brush along, not the paint as it lies");
+                    ui.checkbox(&mut brush.pigment, PIGMENT).on_hover_text(PIGMENT_HINT);
                 }
             }),
             EngineKind::Retouch => section(ui, "Retouch", true, &mut |ui| {
@@ -613,6 +616,7 @@ impl App {
             EngineKind::Mixer => section(ui, "Wet paint", true, &mut |ui| {
                 percent(ui, &mut brush.wetness, "Wetness").on_hover_text("How much the brush drags the paint already on the canvas");
                 percent(ui, &mut brush.pickup, "Pick-up").on_hover_text("How fast the brush takes on the colours it passes over");
+                ui.checkbox(&mut brush.pigment, PIGMENT).on_hover_text(PIGMENT_HINT);
                 percent(ui, &mut brush.strength, "Strength");
             }),
             _ => {}
