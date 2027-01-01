@@ -865,7 +865,7 @@ impl App {
         let id = self.fresh_id();
         let mut view = View::new(id, doc, size, ordinal);
         view.maximized = self.ui.maximize_images;
-        if self.pixel_mode() && size.max_elem() <= 512.0 {
+        if (self.pixel_mode() || self.docs[di].doc.state.is_pixel_art()) && size.max_elem() <= 512.0 {
             // Pixel art is looked at up close.
             (view.fit_cap, view.whole) = (32.0, true);
         }

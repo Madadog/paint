@@ -2,7 +2,7 @@
 
 A paint program for pens and tablets, written in Rust with [egui](https://github.com/emilk/egui).
 
-![Specks with two images open in three views, a selection, and the triangle colour picker](docs/screenshot.png)
+![Specks with a painting of a coast open, its layers, and the sliders of an adjustment layer](docs/screenshot.png)
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
@@ -83,7 +83,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 294 tests
+cargo test                       # 329 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,

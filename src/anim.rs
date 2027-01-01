@@ -188,6 +188,12 @@ impl DocState {
         self.frames.len() > 1
     }
 
+    /// Whether the image has what only pixel art has: frames, tiles, or a
+    /// palette it keeps to.
+    pub fn is_pixel_art(&self) -> bool {
+        self.animated() || self.indexed.is_some() || !self.tilesets.is_empty()
+    }
+
     /// Whether a flat picture would leave something of the image out.
     pub fn needs_layers(&self) -> bool {
         self.layers.len() > 1 || self.animated() || self.layers.iter().any(|l| l.map.is_some())
@@ -655,6 +661,18 @@ mod tests {
         d.go_to_frame(1);
         sound(&d);
         d
+    }
+
+    #[test]
+    fn frames_tiles_and_palettes_tell_pixel_art() {
+        let plain = || Document::new(1, "t", 16, 16, None);
+        assert!(!plain().state.is_pixel_art());
+        let mut frames = plain();
+        frames.add_frame(true);
+        assert!(frames.state.is_pixel_art());
+        let mut tiles = plain();
+        tiles.active_layer_mut().pixels.put(1, 1, [u16::MAX; 4]);
+        assert!(tiles.tiles_from_layer(8, 8) && tiles.state.is_pixel_art());
     }
 
     #[test]
