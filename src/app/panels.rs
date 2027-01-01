@@ -456,6 +456,9 @@ impl App {
                         cmds.push(Cmd::Rotate90(false));
                     }
                     ui.separator();
+                    if item(ui, has_doc, "Colour Line Art…", key(Action::ColourLines)) {
+                        self.dialogs.colouring.open = true;
+                    }
                     if item(ui, layers > 1, "Flatten Image", key(Action::Flatten)) {
                         cmds.push(Cmd::Flatten);
                     }

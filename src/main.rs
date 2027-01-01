@@ -14,6 +14,7 @@ mod blurs;
 mod brush;
 mod color;
 mod colorspace;
+mod colouring;
 mod composite;
 mod copy;
 mod crop;

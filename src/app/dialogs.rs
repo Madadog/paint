@@ -905,6 +905,7 @@ pub struct Dialogs {
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
     pub mend: Option<super::mend::MendDialog>,
+    pub colouring: super::colouring::ColouringWindow,
     pub mend_choice: super::mend::Choice,
     pub steps: super::steps::StepsWindow,
     pub names: Option<NamesDialog>,
@@ -1087,6 +1088,7 @@ impl App {
         self.effects_window(ctx);
         self.timelapse_window(ctx);
         self.steps_window(ctx);
+        self.colouring_window(ctx);
         self.about_window(ctx);
         self.find_window(ctx);
         self.paint_pen_cursor(ctx);

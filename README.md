@@ -77,6 +77,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
   printer would print it, **File ▸ Save for Print…** writes it in the inks of a
   press as PDF, TIFF or PSD, and CMYK files open.
+- **Colouring line art** — dab colours roughly between the lines, and each area
+  is filled from its dab, gaps and all, while you go on dabbing.
 - **Copies to send** — a flattened JPEG, PNG or WebP in any size, with how it
   looks and how many bytes it takes shown before it is written.
 - **Recorded steps** — what was done to one image, done to another or to a
@@ -117,7 +119,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 539 tests
+cargo test                       # 547 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -623,6 +625,25 @@ Colour adjustments leave transparency alone. Blurs, sharpening and the like move
 paint about, and so can carry it into the clear pixels round it — unless the
 layer has **Lock alpha** on, when the colours change and the shape stays. On
 a very large layer the slower filters wait until you let go of the slider.
+
+## Colouring line art
+
+**Layer ▸ Colour Line Art…** puts two layers under the lines: *Dabs*, to paint
+on, and *Colours*, which it fills. Dab a colour roughly on each area with a hard
+brush; the areas are filled right up to the middle of the lines around them,
+and follow while the window is open, with each stroke still one step to undo.
+
+- Areas with no dab stay clear. Several dabs on one area share it out.
+- **Close gaps** — gaps in the lines up to this wide let no colour through, and
+  neither do lines that stop a little short of the edge of the picture. A strip
+  that merely gets thinner for a bit is not a gap.
+- **Lines from** — how dark a line is at least: lower for faint pencil, higher
+  for dirty paper.
+- A dab that slips over a line counts only where most of it is.
+
+Lines may be alone on a layer or on white paper, which is then set to multiply.
+**Done** hides the dabs; opening the window again goes on from them, in a saved
+`.ora` file too, as long as the two layers keep their names.
 
 ## Copies to send
 
@@ -1519,6 +1540,7 @@ src/
   mixing.rs        colour balance, selective colour, the channel mixer
   photo.rs         exposure, vibrance, black and white, photo filters
   resample.rs      scaling layers; placing pixels at another size and angle
+  colouring.rs     colouring line art from a few dabs
   copy.rs          flattened copies to send, and how they look
   routine.rs       recorded steps, and doing them to images and files
   mend.rs          filling a hole from what is around it

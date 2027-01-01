@@ -3,6 +3,7 @@
 mod brushes;
 mod canvas;
 pub mod colors;
+mod colouring;
 mod copy;
 mod crop;
 mod curves;
@@ -2352,6 +2353,10 @@ impl App {
             Action::Save => Cmd::Save,
             Action::SaveAs => Cmd::SaveAs,
             Action::ExportCopy => return self.open_copy(),
+            Action::ColourLines => {
+                self.dialogs.colouring.open = true;
+                return;
+            }
             Action::SaveForPrint => {
                 self.open_print();
                 return;

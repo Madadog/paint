@@ -88,6 +88,7 @@ fn also(what: &What) -> &'static str {
             Action::DefaultColors => "black white reset",
             Action::Trim => "crop",
             Action::Steps | Action::StepsRecord | Action::StepsPlay => "actions macro batch",
+            Action::ColourLines => "colorize colourise flat flats lazy brush fill between lines comic ink",
             Action::Mend => "content aware fill heal remove patch inpaint",
             Action::Shortcuts => "hotkeys keys",
             Action::ToggleSymmetry => "mirror kaleidoscope",
