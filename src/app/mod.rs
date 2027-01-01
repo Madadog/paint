@@ -302,7 +302,7 @@ struct UiState {
     tileset_rename: Option<(u64, String, bool)>,
     /// The same for a terrain: its set and place there.
     terrain_rename: Option<(u64, usize, String, bool)>,
-    tile_size: [i32; 2],
+    tile_form: tiles::TileForm,
     /// How many shades to make a ramp of.
     ramp_steps: usize,
     /// New images keep 16 bits per channel in their files.
@@ -502,7 +502,7 @@ impl App {
                 tileset: None,
                 tileset_rename: None,
                 terrain_rename: None,
-                tile_size: [16, 16],
+                tile_form: tiles::TileForm::default(),
                 ramp_steps: 5,
                 deep_new: false,
                 picker_space: ColorSpace::srgb(),
@@ -2237,9 +2237,9 @@ impl App {
             Action::FrameDelete => Cmd::Frames(timeline::FrameCmd::Delete),
             Action::TilemapNew => Cmd::TilemapDialog(false),
             Action::TilesFromLayer => Cmd::TilemapDialog(true),
-            Action::TileMirror => return self.turn_block(|b| b.flipped(false), false),
-            Action::TileFlip => return self.turn_block(|b| b.flipped(true), false),
-            Action::TileTurn => return self.turn_block(|b| b.turned(), true),
+            Action::TileMirror => return self.turn_block(|b, lean| b.flipped(false, lean), false),
+            Action::TileFlip => return self.turn_block(|b, lean| b.flipped(true, lean), false),
+            Action::TileTurn => return self.turn_block(|b, _| b.turned(), true),
             Action::BrushSmaller | Action::BrushLarger if self.tools.tool.by_pixel() => {
                 let step = if action == Action::BrushLarger { 1 } else { -1 };
                 let size = &mut self.tools.pixel.size;

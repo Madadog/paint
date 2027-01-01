@@ -16,6 +16,7 @@ use crate::colorspace::{self, ColorSpace, Converter};
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
 use crate::filters::{Effect, EffectKind};
+use crate::grid::Grid;
 use crate::indexed::{self, Indexed};
 use crate::palette::Palette;
 use crate::terrain::Terrain;
@@ -31,7 +32,7 @@ use std::sync::Arc;
 pub const FLAT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga", "tif", "tiff", "gif", "qoi"];
 pub const LAYERED_EXTENSION: &str = "ora";
 /// Files of other programs that are read whole but not written.
-pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb"];
+pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb", "tmx", "tmj"];
 /// Photoshop's: holds layers, though not all that one can have here.
 pub const PHOTOSHOP_EXTENSION: &str = "psd";
 /// Drawings: layers of shapes stay shapes, and the others go as pictures.
@@ -239,6 +240,11 @@ pub fn load(path: &Path, id: DocId) -> Result<Document, String> {
 /// Open a file. Along with the document comes anything worth telling
 /// about how its colours were read.
 pub fn load_noted(path: &Path, id: DocId) -> Result<(Document, Option<String>), String> {
+    if crate::tiled::EXTENSIONS.contains(&extension(path).as_str()) {
+        let (mut doc, note) = crate::tiled::read(path, &file_stem(path), id)?;
+        doc.mark_saved();
+        return Ok((doc, note));
+    }
     if only_read(path) || is_foreign(path) {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         // It has no file of its own yet, only the name of the one it is
@@ -390,6 +396,8 @@ struct SavedTiles {
     name: String,
     w: i32,
     h: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grid: Option<Grid>,
     count: usize,
     /// All the tiles in one picture.
     src: String,
@@ -414,6 +422,10 @@ struct SavedLayer {
 struct SavedMap {
     tileset: u64,
     origin: [i32; 2],
+    /// Whether the first row is pushed along, on a grid where every other
+    /// one is.
+    #[serde(default)]
+    pushed: bool,
     cols: i32,
     rows: i32,
     /// The numbers are those of the Tiled map editor.
@@ -436,14 +448,16 @@ struct SavedCel {
 impl SavedMap {
     fn of(map: &Tilemap) -> SavedMap {
         let cells = map.cells.iter().map(|c| c.0).collect();
-        SavedMap { tileset: map.tileset, origin: map.origin, cols: map.cols, rows: map.rows, cells }
+        SavedMap { tileset: map.tileset, origin: map.origin, pushed: map.pushed, cols: map.cols, rows: map.rows, cells }
     }
 
     /// The map, if it fits a canvas and a set it can be made from.
     fn map(&self, sets: &[(u64, Arc<Tileset>)], w: i32, h: i32) -> Option<(Arc<Tilemap>, Arc<Tileset>)> {
         let (_, set) = sets.iter().find(|(id, _)| *id == self.tileset)?;
-        let mut map = Tilemap::over(set, w, h, self.origin);
-        if (map.origin, map.cols, map.rows, map.cells.len()) != (self.origin, self.cols, self.rows, self.cells.len()) {
+        let mut map = Tilemap::laid(set, w, h, self.origin, self.pushed);
+        if (map.origin, map.pushed, map.cols, map.rows, map.cells.len())
+            != (self.origin, self.pushed, self.cols, self.rows, self.cells.len())
+        {
             return None;
         }
         map.cells = self
@@ -663,6 +677,9 @@ fn load_extras(
         if !TILE_SIDES.contains(&saved.w) || !TILE_SIDES.contains(&saved.h) {
             return Err(format!("the tiles of “{}” are {} × {} pixels, which cannot be", saved.name, saved.w, saved.h));
         }
+        if saved.grid.is_some_and(|g| !g.is_sound() || g.cell.iter().any(|side| !TILE_SIDES.contains(side))) {
+            return Err(format!("the tiles of “{}” are on a grid that cannot be", saved.name));
+        }
         let sheet = read(&saved.src, 0, 0, true)?;
         let mut set = Tileset::from_sheet(saved.name.clone(), &sheet, saved.w, saved.h);
         // Blank tiles at the end are tiles all the same, up to as many as
@@ -671,6 +688,7 @@ fn load_extras(
         let blank = set.blank();
         set.tiles.resize(saved.count.min(room), blank);
         let count = set.tiles.len();
+        set.grid = saved.grid;
         set.terrains = saved.terrains.clone();
         set.terrains.iter_mut().for_each(|t| t.joins.retain(|tile, _| *tile < count));
         let id = doc.add_tileset(set);
@@ -936,6 +954,7 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
             name: set.name.clone(),
             w: set.w,
             h: set.h,
+            grid: set.grid,
             count: set.tiles.len(),
             src,
             terrains: set.terrains.clone(),
@@ -1154,8 +1173,16 @@ mod tests {
         // of the same tiles that nothing uses, and shapes.
         let tiles: Vec<Arc<[Px]>> = vec![vec![red; 64].into(), vec![blue; 64].into(), vec![[0; 4]; 64].into()];
         let joined = Terrain { name: "wall".to_owned(), joins: [(0, 7)].into() };
-        doc.add_tilemap(Err(Tileset { id: 0, name: "bricks".to_owned(), w: 8, h: 8, tiles: tiles.clone(), terrains: vec![joined] }));
-        doc.import_tileset(Tileset { id: 0, name: "spare".to_owned(), w: 8, h: 8, tiles, terrains: Vec::new() });
+        doc.add_tilemap(Err(Tileset {
+            id: 0,
+            name: "bricks".to_owned(),
+            w: 8,
+            h: 8,
+            grid: None,
+            tiles: tiles.clone(),
+            terrains: vec![joined],
+        }));
+        doc.import_tileset(Tileset { id: 0, name: "spare".to_owned(), w: 8, h: 8, grid: None, tiles, terrains: Vec::new() });
         doc.checkpoint("tiles");
         doc.set_cells(&[(0, 0, Cell::of(1)), (4, 2, Cell::of(0).flipped(true)), (1, 1, Cell::of(2))]);
         doc.go_to_frame(0);
@@ -1191,6 +1218,35 @@ mod tests {
         let set = back.state.tilesets[0].id;
         assert!(back.state.layers.iter().filter_map(|l| l.map.as_ref()).all(|m| m.tileset == set));
         assert!(!back.is_modified());
+    }
+
+    #[test]
+    fn maps_of_hexagons_come_back_with_their_rows_where_they_were() {
+        use crate::grid::Lean;
+        let grid = Grid { cell: [8, 7], lean: Lean::Rows(3) };
+        let mut doc = Document::new(1, "hex", 40, 30, None);
+        let tiles = vec![vec![[65535, 0, 0, 65535]; 8 * 9].into()];
+        doc.add_tilemap(Err(Tileset { tiles, ..Tileset::empty(8, 9, Some(grid)) }));
+        doc.checkpoint("cells");
+        doc.set_cells(&[(1, 1, Cell::of(0)), (2, 2, Cell::of(0))]);
+        // Moved by parts of a row, now these rows and now those are the ones
+        // pushed along.
+        let mut ways = Vec::new();
+        let path = scratch("hexagons.ora");
+        for _ in 0..4 {
+            let map = doc.active_map().unwrap().0.clone();
+            doc.checkpoint("move");
+            doc.shift_map(&map, 1, 3);
+            ways.push(doc.active_map().unwrap().0.pushed);
+            save(&doc, &path).unwrap();
+            let back = load(&path, 2).unwrap();
+            let ((was, _), (now, set)) = (doc.active_map().unwrap(), back.active_map().unwrap());
+            assert_eq!((now.laid, set.grid, set.h), (was.laid, Some(grid), 9));
+            assert_eq!(now.cells, was.cells);
+            assert_eq!(back.active_layer().pixels.to_rgba8(), doc.active_layer().pixels.to_rgba8());
+        }
+        assert!(ways.contains(&true) && ways.contains(&false));
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -1232,7 +1288,7 @@ mod tests {
         // A map for a set that is not there, and frames without cels.
         let mut doc = Document::new(1, "odd", 16, 16, None);
         doc.active_layer_mut().pixels.put(1, 1, [65535; 4]);
-        let map = SavedMap { tileset: 9, origin: [0, 0], cols: 1000, rows: 1000, cells: vec![1] };
+        let map = SavedMap { tileset: 9, origin: [0, 0], pushed: false, cols: 1000, rows: 1000, cells: vec![1] };
         let layers = vec![SavedLayer { map: Some(map), cels: Vec::new() }];
         let tags = vec![Tag { name: "far".to_owned(), from: 5, to: 9, direction: Default::default() }];
         load_extras(&mut doc, Extras { frames: vec![0, 100], frame: 7, tags, layers, ..Default::default() }, |_, _, _, _| {
@@ -1243,7 +1299,7 @@ mod tests {
         assert!(doc.active_layer().map.is_none() && doc.active_layer().cels.len() == 2);
         assert_eq!(doc.active_layer().pixels.get(1, 1), [65535; 4]);
         // Tiles of no size at all are an error.
-        let set = SavedTiles { id: 1, name: "t".to_owned(), w: 0, h: 8, count: 1, src: String::new(), terrains: Vec::new() };
+        let set = SavedTiles { id: 1, name: "t".to_owned(), w: 0, h: 8, grid: None, count: 1, src: String::new(), terrains: Vec::new() };
         assert!(load_extras(&mut doc, Extras { tilesets: vec![set], ..Default::default() }, |_, _, _, _| Err("no".to_owned())).is_err());
     }
 

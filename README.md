@@ -67,7 +67,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF (animated too), QOI
   and layered OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint), and
   works with other programs' own files: Photoshop (`.psd`) and SVG drawings
-  both ways, Aseprite sprites to open.
+  both ways, maps of the Tiled editor both ways, Aseprite sprites to open.
 
 ## Getting it
 
@@ -88,7 +88,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 386 tests
+cargo test                       # 397 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -780,6 +780,11 @@ often as you like. **New Tilemap Layer…** asks for their size; **Make Tilemap
 of Layer…** cuts up what is there and finds the tiles that repeat, mirrored
 and turned ones too.
 
+The grid can be of boxes, of diamonds for **isometric** ground, or of
+**hexagons**, standing on a point or lying on a side. Tiles may be taller than
+their cell, by as much as you say: walls and trees then stand on it and hide
+what is behind them. Painting and filling keep to the cells' real shapes.
+
 Paint on such a layer with any tool, in any tab, and the tiles follow. The
 **Tiles** panel says how: what you paint **makes new tiles**, reusing any that
 are alike, or **changes the tile everywhere** it is used. **Place tiles** lays
@@ -793,10 +798,13 @@ the modes of **Place tiles**) and each cell gets the tile that joins up with its
 neighbours, which change to suit. **New** beside **Terrains** makes all 47 tiles
 of one out of a single tile or out of five you have drawn, to be gone over by
 hand afterwards; for tiles made elsewhere, mark on each which sides and corners
-it joins.
+it joins. They are for grids of boxes.
 
 Tilesets come in and go out as pictures, and **Pixel ▸ Export Tilemap for
 Tiled…** writes a `.tmj` map with its tiles beside it, terrains included.
+Tiled's own maps, `.tmx` and `.tmj`, open like any image, with their tilesets,
+groups and picture layers; what has no place here, such as objects, is named
+when it is left out.
 
 ## Colours
 
@@ -1087,6 +1095,7 @@ opens, and when one is saved.
 |---|---|---|
 | **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold; nearly, and it says so, for exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects, colour balance, selective colour, photo filters and channel mixers are left out. Not CMYK, Lab or 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
 | **SVG** | Paths, boxes, ovals, lines, text, pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients included. Outlines get round corners and ends; filters, patterns, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
+| **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains of one kind, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
 
 A shape of several lines, such as a letter or a ring, comes from an SVG as one
@@ -1139,6 +1148,7 @@ src/
   psd_adjust.rs    its adjustment layers
   svg.rs           SVG drawings
   aseprite.rs      reading Aseprite's files
+  tiled.rs         maps of the Tiled editor, read and written
   base64.rs        bytes as letters, for pictures inside text files
   files.rs         replacing files whole or not at all
   recovery.rs      copies of unsaved work, for after a crash
@@ -1176,7 +1186,7 @@ the format.
 - Finding out the screen's colour profile by itself, or telling the system
   what a window's colours are: the screen's space is set by hand (see Colour
   spaces). No HDR, no soft-proofing, and no CMYK images.
-- More for pixel art: sound, isometric and hexagonal grids, reading Tiled files.
+- More for pixel art: sound, terrains on isometric and hexagonal grids.
 - More for brushes: Krita's grid, curve, hatching and particle engines, and
   Photoshop's wet edges.
 

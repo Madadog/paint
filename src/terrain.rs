@@ -231,7 +231,7 @@ impl Document {
     /// empty them, as part of a step begun. Cells with any terrain round
     /// them change to suit.
     pub fn lay_terrain(&mut self, cells: &[(i32, i32)], terrain: Option<usize>) -> bool {
-        let Some((map, set)) = self.active_map() else { return false };
+        let Some((map, set)) = self.active_map().filter(|(map, _)| map.grid.is_square()) else { return false };
         let (map, set) = (map.clone(), set.clone());
         let changes = settle(&map, &set, cells, terrain);
         self.set_cells(&changes)
@@ -312,7 +312,7 @@ mod tests {
     fn field(made: impl Fn() -> Made) -> (Document, u64) {
         let mut d = Document::new(1, "t", 20, 20, None);
         let tiles = starter(4, 4, INK("#00ff00"), INK("#004000"));
-        d.add_tilemap(Err(Tileset { id: 0, name: "ground".to_owned(), w: 4, h: 4, tiles, terrains: Vec::new() }));
+        d.add_tilemap(Err(Tileset { id: 0, name: "ground".to_owned(), w: 4, h: 4, grid: None, tiles, terrains: Vec::new() }));
         let id = d.active_map().unwrap().1.id;
         assert_eq!(d.add_terrain(id, made()), Some(0));
         (d, id)

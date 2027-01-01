@@ -44,6 +44,8 @@ pollster = "1"
 png = "0.18"
 # The same one that `zip` uses, for what is packed inside other files.
 flate2 = "1"
+# Maps of the Tiled editor may be packed with zstd.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 log = "0.4"

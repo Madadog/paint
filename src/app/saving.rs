@@ -144,7 +144,7 @@ impl App {
                 let done = match what {
                     dialogs::ExportKind::Frames(what) => crate::export::animation(&copy, &what, &to),
                     dialogs::ExportKind::Tileset(id) => crate::export::tileset(&copy, id, &to),
-                    dialogs::ExportKind::Tiled => crate::export::tiled(&copy, &to),
+                    dialogs::ExportKind::Tiled => crate::tiled::write(&copy, &to),
                 };
                 done.map(Some)
             }),

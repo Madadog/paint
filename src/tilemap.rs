@@ -8,14 +8,19 @@
 //! It works the other way too. Paint on such a layer with any tool and what
 //! was painted goes back into the tiles ([`Document::absorb_tiles`]): into the
 //! tile that was there, or into new ones made as they are needed.
+//!
+//! The cells of a map need not be boxes, nor of its tiles' size: see
+//! [`crate::grid`]. Tiles taller than their cell stand on it and hide some of
+//! what is behind them.
 
-use crate::color::{PX_ZERO, Px};
+use crate::color::{PX_ZERO, Px, f_to_px, over_pf, px_to_f};
 use crate::colorspace::Converter;
 use crate::document::{DocState, Document};
+use crate::grid::{Grid, Laid, Lean};
 use crate::resample::{self, Filter};
 use crate::terrain::Terrain;
 use crate::tiles::{IRect, TileLayer, tile_index};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// The smallest and largest side a tile can have.
@@ -99,12 +104,30 @@ pub struct Tileset {
     pub name: String,
     pub w: i32,
     pub h: i32,
+    /// The grid they are laid on, if it is not one of boxes of their size.
+    pub grid: Option<Grid>,
     pub tiles: Vec<TilePixels>,
     /// Tiles that choose themselves to join up.
     pub terrains: Vec<Terrain>,
 }
 
 impl Tileset {
+    /// An empty set of tiles for a grid.
+    pub fn empty(w: i32, h: i32, grid: Option<Grid>) -> Tileset {
+        let grid = grid.filter(|g| *g != Grid { cell: [w, h], lean: Lean::Square });
+        Tileset { id: 0, name: String::new(), w, h, grid, tiles: Vec::new(), terrains: Vec::new() }
+    }
+
+    /// The grid its tiles are laid on.
+    pub fn laid_on(&self) -> Grid {
+        self.grid.unwrap_or(Grid { cell: [self.w, self.h], lean: Lean::Square })
+    }
+
+    /// Whether its tiles can be given a quarter turn.
+    pub fn can_turn(&self) -> bool {
+        self.w == self.h && self.laid_on().is_square()
+    }
+
     pub fn blank(&self) -> TilePixels {
         vec![PX_ZERO; (self.w * self.h) as usize].into()
     }
@@ -147,7 +170,7 @@ impl Tileset {
         while tiles.last().is_some_and(|t| blank(t)) {
             tiles.pop();
         }
-        Tileset { id: 0, name: name.into(), w, h, tiles, terrains: Vec::new() }
+        Tileset { name: name.into(), tiles, ..Tileset::empty(w, h, None) }
     }
 
     /// Every tile made into something else by way of a layer of its own.
@@ -183,34 +206,92 @@ fn put_rect(layer: &mut TileLayer, rect: IRect, f: impl Fn(i32, i32) -> Px) {
 pub struct Tilemap {
     /// The set the tiles are from.
     pub tileset: u64,
-    /// The size of a cell: that of the set's tiles.
-    pub tile: [i32; 2],
-    /// Where the first cell's corner is: on the canvas's corner, or up to
-    /// one cell to the left of it and above.
-    pub origin: [i32; 2],
-    pub cols: i32,
-    pub rows: i32,
+    pub laid: Laid,
     pub cells: Vec<Cell>,
+}
+
+impl std::ops::Deref for Tilemap {
+    type Target = Laid;
+    fn deref(&self) -> &Laid {
+        &self.laid
+    }
+}
+
+/// What a part of a map looks like, and which cell each pixel belongs to:
+/// the foremost whose tile shows there, or else the one it is in.
+struct Look {
+    rect: IRect,
+    pixels: Vec<Px>,
+    owners: Vec<(i32, i32)>,
 }
 
 impl Tilemap {
     /// An empty map over a canvas, its lines running through `origin`.
     pub fn over(tileset: &Tileset, w: i32, h: i32, origin: [i32; 2]) -> Tilemap {
-        let snap = |o: i32, side: i32| -((-o).rem_euclid(side));
-        let origin = [snap(origin[0], tileset.w), snap(origin[1], tileset.h)];
-        let count = |side: i32, o: i32, tile: i32| (side - o + tile - 1) / tile;
-        let (cols, rows) = (count(w, origin[0], tileset.w), count(h, origin[1], tileset.h));
-        Tilemap { tileset: tileset.id, tile: [tileset.w, tileset.h], origin, cols, rows, cells: vec![Cell::EMPTY; (cols * rows) as usize] }
+        Tilemap::laid(tileset, w, h, origin, false)
     }
 
-    /// The cell a pixel is in, which may be outside the grid.
-    pub fn cell_of(&self, x: i32, y: i32) -> (i32, i32) {
-        ((x - self.origin[0]).div_euclid(self.tile[0]), (y - self.origin[1]).div_euclid(self.tile[1]))
+    /// The same, with the row at `origin` pushed along or not.
+    pub fn laid(tileset: &Tileset, w: i32, h: i32, origin: [i32; 2], pushed: bool) -> Tilemap {
+        let laid = Laid::over(tileset.laid_on(), w, h, origin, pushed);
+        Tilemap { tileset: tileset.id, laid, cells: vec![Cell::EMPTY; (laid.cols * laid.rows) as usize] }
     }
 
-    pub fn cell_rect(&self, c: i32, r: i32) -> IRect {
-        let (x, y) = (self.origin[0] + c * self.tile[0], self.origin[1] + r * self.tile[1]);
-        IRect::new(x, y, x + self.tile[0], y + self.tile[1])
+    /// Where a cell's tile goes: on the cell, and up from it if it is taller.
+    pub fn tile_rect(&self, set: &Tileset, c: i32, r: i32) -> IRect {
+        let b = self.cell_rect(c, r);
+        IRect::new(b.x0, b.y1 - set.h, b.x0 + set.w, b.y1)
+    }
+
+    /// The cells whose tiles can reach into a rectangle, from the back to
+    /// the front.
+    fn reaching(&self, set: &Tileset, rect: IRect) -> Vec<(i32, i32)> {
+        let [w, h] = self.grid.cell;
+        let wide = IRect::new(rect.x0 - (set.w - w).max(0), rect.y0, rect.x1, rect.y1 + (set.h - h).max(0));
+        let near = self.cells_near(wide);
+        let mut out: Vec<(i32, i32)> = (near.y0..near.y1)
+            .flat_map(|r| (near.x0..near.x1).map(move |c| (c, r)))
+            .filter(|(c, r)| !self.tile_rect(set, *c, *r).intersect(rect).is_empty())
+            .collect();
+        if matches!(self.grid.lean, Lean::Columns(_)) {
+            out.sort_by_key(|(c, r)| (self.cell_rect(*c, *r).y0, *c));
+        }
+        out
+    }
+
+    fn look(&self, set: &Tileset, rect: IRect) -> Look {
+        let (w, n) = (rect.width(), rect.area().max(0) as usize);
+        let owners = (0..n as i32).map(|i| self.cell_of(rect.x0 + i % w, rect.y0 + i / w)).collect();
+        let mut look = Look { rect, pixels: vec![PX_ZERO; n], owners };
+        for (c, r) in self.reaching(set, rect) {
+            let (cell, at) = (self.get(c, r), self.tile_rect(set, c, r));
+            if cell == Cell::EMPTY {
+                continue;
+            }
+            let part = at.intersect(rect);
+            for y in part.y0..part.y1 {
+                for x in part.x0..part.x1 {
+                    let px = set.pixel(cell, x - at.x0, y - at.y0);
+                    if px[3] == 0 {
+                        continue;
+                    }
+                    let i = ((y - rect.y0) * w + x - rect.x0) as usize;
+                    let under = look.pixels[i];
+                    look.pixels[i] = if px[3] == 65535 || under[3] == 0 { px } else { f_to_px(over_pf(px_to_f(under), px_to_f(px))) };
+                    look.owners[i] = (c, r);
+                }
+            }
+        }
+        look
+    }
+
+    /// Paint a part of the map afresh.
+    fn redraw(&self, set: &Tileset, pixels: &mut TileLayer, rect: IRect) {
+        let rect = rect.intersect(pixels.bounds());
+        if !rect.is_empty() {
+            let look = self.look(set, rect);
+            put_rect(pixels, rect, |x, y| look.pixels[(y * rect.width() + x) as usize]);
+        }
     }
 
     fn at(&self, c: i32, r: i32) -> Option<usize> {
@@ -227,17 +308,11 @@ impl Tilemap {
         }
     }
 
-    /// The cells that a rectangle of the canvas touches.
-    pub fn cells_in(&self, rect: IRect) -> IRect {
-        if rect.is_empty() {
-            return IRect::EMPTY;
-        }
-        let (a, b) = (self.cell_of(rect.x0, rect.y0), self.cell_of(rect.x1 - 1, rect.y1 - 1));
-        IRect::new(a.0, a.1, b.0 + 1, b.1 + 1).intersect(IRect::from_size(self.cols, self.rows))
-    }
-
     /// Paint one cell afresh.
     fn draw_cell(&self, set: &Tileset, pixels: &mut TileLayer, c: i32, r: i32) {
+        if set.grid.is_some() {
+            return self.redraw(set, pixels, self.tile_rect(set, c, r));
+        }
         let cell = self.get(c, r);
         put_rect(pixels, self.cell_rect(c, r), |x, y| set.pixel(cell, x, y));
     }
@@ -245,6 +320,14 @@ impl Tilemap {
     /// The whole map as paint.
     pub fn render(&self, set: &Tileset, w: i32, h: i32) -> TileLayer {
         let mut out = TileLayer::new(w, h);
+        if set.grid.is_some() {
+            if self.cells.iter().any(|c| *c != Cell::EMPTY) {
+                let all = out.bounds();
+                self.redraw(set, &mut out, all);
+                out.compact(all);
+            }
+            return out;
+        }
         for r in 0..self.rows {
             for c in 0..self.cols {
                 if self.get(c, r) != Cell::EMPTY {
@@ -253,6 +336,31 @@ impl Tilemap {
             }
         }
         out
+    }
+
+    /// The cells that `pixels` no longer shows as they are, each with what
+    /// its tile would have to be. Only for maps of tiles that may overlap.
+    fn repainted(&self, set: &Tileset, pixels: &TileLayer, rect: IRect) -> Vec<(i32, i32, Vec<Px>)> {
+        if rect.is_empty() {
+            return Vec::new();
+        }
+        let was = self.look(set, rect);
+        let mut out: BTreeMap<(i32, i32), Vec<Px>> = BTreeMap::new();
+        for (i, (old, owner)) in was.pixels.iter().zip(&was.owners).enumerate() {
+            let (x, y) = (was.rect.x0 + i as i32 % rect.width(), was.rect.y0 + i as i32 / rect.width());
+            let now = pixels.get(x, y);
+            if now == *old || (now[3] == 0 && old[3] == 0) {
+                continue;
+            }
+            let (c, r) = *owner;
+            let (cell, at) = (self.get(c, r), self.tile_rect(set, c, r));
+            let picture = out.entry((r, c)).or_insert_with(|| (0..set.w * set.h).map(|i| set.pixel(cell, i % set.w, i / set.w)).collect());
+            // A tile smaller than its cell has no place for it.
+            if at.contains(x, y) {
+                picture[((y - at.y0) * set.w + x - at.x0) as usize] = now;
+            }
+        }
+        out.into_iter().map(|((r, c), picture)| (c, r, picture)).collect()
     }
 
     /// The cells connected to one that hold the same, itself among them;
@@ -269,7 +377,7 @@ impl Tilemap {
         let (mut todo, mut out) = (vec![(c, r)], Vec::new());
         while let Some((c, r)) = todo.pop() {
             out.push((c, r));
-            for (c, r) in [(c - 1, r), (c + 1, r), (c, r - 1), (c, r + 1)] {
+            for (c, r) in self.beside(c, r) {
                 if let Some(i) = self.at(c, r).filter(|&i| !seen[i] && self.cells[i] == want) {
                     seen[i] = true;
                     todo.push((c, r));
@@ -288,17 +396,20 @@ pub struct Block {
     pub w: i32,
     pub h: i32,
     pub cells: Vec<Cell>,
+    /// Whether its first row (or column) was pushed along where it is from,
+    /// on a grid that has such.
+    pub pushed: bool,
 }
 
 impl Block {
     pub fn one(tileset: u64, cell: Cell) -> Block {
-        Block { tileset, w: 1, h: 1, cells: vec![cell] }
+        Block { tileset, w: 1, h: 1, cells: vec![cell], pushed: false }
     }
 
     /// The cells of a map in a box. Outside the grid there is nothing.
     pub fn from_map(map: &Tilemap, area: IRect) -> Block {
         let cells = (area.y0..area.y1).flat_map(|r| (area.x0..area.x1).map(move |c| (c, r))).map(|(c, r)| map.get(c, r)).collect();
-        Block { tileset: map.tileset, w: area.width(), h: area.height(), cells }
+        Block { tileset: map.tileset, w: area.width(), h: area.height(), cells, pushed: map.pushed_at(area.x0, area.y0) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -313,28 +424,43 @@ impl Block {
         self.cells[(r.rem_euclid(self.h) * self.w + c.rem_euclid(self.w)) as usize]
     }
 
-    /// What goes where when the block is put down with its first cell at a
-    /// place. Its empty cells leave alone what is there.
-    pub fn at(&self, c: i32, r: i32) -> impl Iterator<Item = (i32, i32, Cell)> + '_ {
+    /// What goes where when the block is put down on a map with its first
+    /// cell at a place. Its empty cells leave alone what is there.
+    pub fn at<'a>(&'a self, map: &'a Laid, c: i32, r: i32) -> impl Iterator<Item = (i32, i32, Cell)> + 'a {
         let w = self.w.max(1);
-        self.cells
-            .iter()
-            .enumerate()
-            .filter(|(_, cell)| **cell != Cell::EMPTY)
-            .map(move |(i, cell)| (c + i as i32 % w, r + i as i32 / w, *cell))
+        self.cells.iter().enumerate().filter(|(_, cell)| **cell != Cell::EMPTY).map(move |(i, cell)| {
+            let (c, r) = map.moved((c, r), (i as i32 % w, i as i32 / w), self.pushed);
+            (c, r, *cell)
+        })
     }
 
-    pub fn flipped(&self, upright: bool) -> Block {
+    /// The block's cell for one of a map's, when it repeats from a first one
+    /// on.
+    pub fn spread(&self, map: &Laid, first: (i32, i32), at: (i32, i32)) -> Cell {
+        let (c, r) = map.counted(first, at, self.pushed);
+        self.get(c, r)
+    }
+
+    /// Mirrored, as it was picked up from a grid of this form.
+    pub fn flipped(&self, upright: bool, lean: Lean) -> Block {
         let from = |c: i32, r: i32| if upright { self.get(c, self.h - 1 - r) } else { self.get(self.w - 1 - c, r) };
         let cells = (0..self.w * self.h).map(|i| from(i % self.w, i / self.w).flipped(upright)).collect();
-        Block { cells, ..*self }
+        // What was pushed one way is now pushed the other; or else another
+        // row comes first.
+        let pushed = match lean {
+            Lean::Square => false,
+            Lean::Rows(_) if upright => self.pushed != (self.h % 2 == 0),
+            Lean::Columns(_) if !upright => self.pushed != (self.w % 2 == 0),
+            _ => !self.pushed,
+        };
+        Block { cells, pushed, ..*self }
     }
 
     /// Given a quarter turn clockwise. Only for square tiles.
     pub fn turned(&self) -> Block {
         let (w, h) = (self.h, self.w);
         let cells = (0..w * h).map(|i| self.get(i / w, self.h - 1 - i % w).turned(true)).collect();
-        Block { tileset: self.tileset, w, h, cells }
+        Block { tileset: self.tileset, w, h, cells, pushed: false }
     }
 }
 
@@ -352,6 +478,9 @@ pub enum Reframe {
     Scale(Filter),
 }
 
+/// Which cell of an old map one of the new map's comes from.
+type Back = Box<dyn Fn(i32, i32) -> (i32, i32)>;
+
 impl Reframe {
     /// What a scale from one canvas size to another makes of a length, if
     /// that is whole pixels.
@@ -360,10 +489,71 @@ impl Reframe {
         (v % from as i64 == 0).then_some((v / from as i64) as i32)
     }
 
+    fn scaled_grid(grid: Grid, old: [i32; 2], new: [i32; 2]) -> Option<Grid> {
+        let by = |length: i32, way: usize| Self::scaled(length, old[way], new[way]);
+        let lean = match grid.lean {
+            Lean::Square => Lean::Square,
+            Lean::Rows(side) => Lean::Rows(by(side, 1)?),
+            Lean::Columns(side) => Lean::Columns(by(side, 0)?),
+        };
+        Some(Grid { cell: [by(grid.cell[0], 0)?, by(grid.cell[1], 1)?], lean }).filter(Grid::is_sound)
+    }
+
+    /// The same for a map whose cells are not boxes of its tiles' size.
+    fn leaning(self, map: &Tilemap, set: &Tileset, old: [i32; 2], new: [i32; 2]) -> Option<Tilemap> {
+        let [w, h] = new;
+        let (grid, last) = (map.grid, map.cell_rect(map.cols - 1, map.rows - 1));
+        let half = |way: usize, on: bool| if on { grid.cell[way] / 2 } else { 0 };
+        let mut cells: Box<dyn Fn(Cell) -> Cell> = Box::new(|c| c);
+        // Where the new grid goes, and where its cells' middles come from.
+        let (origin, pushed, back): (_, _, Back) = match self {
+            Reframe::Shift(dx, dy) => ([map.origin[0] + dx, map.origin[1] + dy], map.laid.pushed, Box::new(move |x, y| (x - dx, y - dy))),
+            // A mirror lying down would hang tall tiles from their cells.
+            Reframe::Flip { upright: true } if set.h != grid.cell[1] => return None,
+            Reframe::Flip { upright: false } if set.w != grid.cell[0] => return None,
+            Reframe::Flip { upright } => {
+                cells = Box::new(move |c| c.flipped(upright));
+                let pushed = map.pushed_at(map.cols - 1, map.rows - 1);
+                let mut at = if upright { [last.x0, h - last.y1] } else { [w - last.x1, last.y0] };
+                match grid.lean {
+                    Lean::Rows(_) => at[0] -= half(0, pushed),
+                    Lean::Columns(_) => at[1] -= half(1, pushed),
+                    Lean::Square => {}
+                }
+                (at, pushed, Box::new(move |x, y| if upright { (x, h - 1 - y) } else { (w - 1 - x, y) }))
+            }
+            Reframe::Turn { .. } => return None,
+            Reframe::Scale(_) => {
+                let origin = [Self::scaled(map.origin[0], old[0], w)?, Self::scaled(map.origin[1], old[1], h)?];
+                if Self::scaled_grid(grid, old, new)? != set.laid_on() {
+                    return None;
+                }
+                let mut out = Tilemap::laid(set, w, h, origin, map.laid.pushed);
+                for r in 0..out.rows {
+                    for c in 0..out.cols {
+                        out.set(c, r, map.get(c, r));
+                    }
+                }
+                return Some(out);
+            }
+        };
+        let mut out = Tilemap::laid(set, w, h, origin, pushed);
+        for r in 0..out.rows {
+            for c in 0..out.cols {
+                let b = out.cell_rect(c, r);
+                let (x, y) = back((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2);
+                let (c0, r0) = map.cell_of(x, y);
+                out.set(c, r, cells(map.get(c0, r0)));
+            }
+        }
+        Some(out)
+    }
+
     /// Do to a set of tiles what is done to a canvas they are used on.
     pub fn tileset(self, set: &mut Arc<Tileset>, old: [i32; 2], new: [i32; 2]) {
         match self {
             // Square tiles stay as they are: their cells are turned.
+            Reframe::Turn { .. } if set.grid.is_some() => {}
             Reframe::Turn { clockwise } if set.w != set.h => {
                 let (w, h) = (set.w, set.h);
                 let from = move |x: i32, y: i32| if clockwise { (y, h - 1 - x) } else { (w - 1 - y, x) };
@@ -371,7 +561,9 @@ impl Reframe {
             }
             Reframe::Scale(filter) => {
                 let sides = (Self::scaled(set.w, old[0], new[0]), Self::scaled(set.h, old[1], new[1]));
-                if let (Some(w @ 1..), Some(h @ 1..)) = sides {
+                let grid = set.grid.map(|g| Self::scaled_grid(g, old, new));
+                if let (Some(w @ 1..), Some(h @ 1..), None | Some(Some(_))) = (sides.0, sides.1, grid) {
+                    Arc::make_mut(set).grid = grid.flatten();
                     Arc::make_mut(set).map_tiles(w, h, |t| resample::scale_layer(t, w, h, filter));
                 }
             }
@@ -382,8 +574,12 @@ impl Reframe {
     /// The map as it is after the change, or `None` if tiles can no longer
     /// make it. `set` is its tileset after [`Self::tileset`].
     pub fn map(self, map: &Tilemap, set: &Tileset, old: [i32; 2], new: [i32; 2]) -> Option<Tilemap> {
+        if set.grid.is_some() {
+            return self.leaning(map, set, old, new);
+        }
         let [w, h] = new;
-        let end = [map.origin[0] + map.cols * map.tile[0], map.origin[1] + map.rows * map.tile[1]];
+        let cell = map.grid.cell;
+        let end = [map.origin[0] + map.cols * cell[0], map.origin[1] + map.rows * cell[1]];
         let grid = |origin| Tilemap::over(set, w, h, origin);
         Some(match self {
             Reframe::Shift(dx, dy) => {
@@ -408,7 +604,7 @@ impl Reframe {
                 out
             }
             Reframe::Turn { clockwise } => {
-                let square = map.tile[0] == map.tile[1];
+                let square = cell[0] == cell[1];
                 let mut out = grid(if clockwise { [old[1] - end[1], map.origin[0]] } else { [map.origin[1], old[0] - end[0]] });
                 for r in 0..out.rows {
                     for c in 0..out.cols {
@@ -431,16 +627,15 @@ impl Reframe {
             }
             Reframe::Scale(_) => {
                 let origin = [Self::scaled(map.origin[0], old[0], w)?, Self::scaled(map.origin[1], old[1], h)?];
-                let tile = [Self::scaled(map.tile[0], old[0], w)?, Self::scaled(map.tile[1], old[1], h)?];
+                let tile = [Self::scaled(cell[0], old[0], w)?, Self::scaled(cell[1], old[1], h)?];
                 if tile != [set.w, set.h] {
                     return None;
                 }
-                let out = Tilemap { tile, origin, ..map.clone() };
                 // A canvas scaled down can end short of the last cells.
                 let mut fresh = grid(origin);
                 for r in 0..fresh.rows {
                     for c in 0..fresh.cols {
-                        fresh.set(c, r, out.get(c, r));
+                        fresh.set(c, r, map.get(c, r));
                     }
                 }
                 fresh
@@ -470,7 +665,8 @@ impl Default for TileEditing {
 struct Finder {
     known: HashMap<TilePixels, usize>,
     size: [i32; 2],
-    mirrored: bool,
+    /// How many ways round a tile may be to be taken for a picture.
+    ways: usize,
 }
 
 impl Finder {
@@ -479,13 +675,17 @@ impl Finder {
         for (i, tile) in set.tiles.iter().enumerate() {
             known.entry(tile.clone()).or_insert(i);
         }
-        Finder { known, size: [set.w, set.h], mirrored }
+        let ways = match (mirrored, set.laid_on().is_square()) {
+            (false, _) => 1,
+            (true, true) => 8,
+            (true, false) => 4,
+        };
+        Finder { known, size: [set.w, set.h], ways }
     }
 
     fn find(&self, picture: &[Px]) -> Option<Cell> {
         let [w, h] = self.size;
-        let ways = if self.mirrored { usize::MAX } else { 1 };
-        Cell::ways(w, h).take(ways).find_map(|flags| {
+        Cell::ways(w, h).take(self.ways).find_map(|flags| {
             if flags == 0 {
                 return self.known.get(picture).map(|&i| Cell::of(i));
             }
@@ -513,8 +713,10 @@ fn cut_up(pixels: &TileLayer, set: &mut Tileset, mirrored: bool) -> Tilemap {
     let mut finder = Finder::new(set, mirrored);
     for r in 0..map.rows {
         for c in 0..map.cols {
-            let at = map.cell_rect(c, r);
-            let picture: Vec<Px> = (0..set.w * set.h).map(|i| pixels.get(at.x0 + i % set.w, at.y0 + i / set.w)).collect();
+            let at = map.tile_rect(set, c, r);
+            let own = |x: i32, y: i32| set.grid.is_none() || map.cell_of(x, y) == (c, r);
+            let pixel = |x: i32, y: i32| if own(x, y) { pixels.get(x, y) } else { PX_ZERO };
+            let picture: Vec<Px> = (0..set.w * set.h).map(|i| pixel(at.x0 + i % set.w, at.y0 + i / set.w)).collect();
             if blank(&picture) {
                 continue;
             }
@@ -643,19 +845,24 @@ impl Document {
 
     /// Cut the active layer up into tiles of a size, in every frame. Its
     /// looks stay as they are.
-    pub fn tiles_from_layer(&mut self, w: i32, h: i32) -> bool {
+    pub fn tiles_from_layer(&mut self, w: i32, h: i32, grid: Option<Grid>) -> bool {
         let layer = self.active_layer();
         if !layer.has_paint() || layer.map.is_some() {
             return false;
         }
         self.checkpoint("Make tilemap from layer");
-        let mut set = Tileset { id: 0, name: String::new(), w, h, tiles: Vec::new(), terrains: Vec::new() };
+        let mut set = Tileset::empty(w, h, grid);
         let id = self.add_tileset(set.clone());
         set.id = id;
         let (frame, mirrored) = (self.state.frame, self.tile_editing.mirrored);
         self.active_layer_mut().each_cel(frame, |cel| {
             cel.vector = None;
-            cel.map = Some(Arc::new(cut_up(&cel.pixels, &mut set, mirrored)));
+            let map = cut_up(&cel.pixels, &mut set, mirrored);
+            if set.grid.is_some() {
+                // Tiles smaller than their cells do not hold all of it.
+                cel.pixels = map.render(&set, cel.pixels.width(), cel.pixels.height());
+            }
+            cel.map = Some(Arc::new(map));
         });
         if let Some(slot) = self.state.tileset_mut(id) {
             slot.tiles = set.tiles;
@@ -679,10 +886,10 @@ impl Document {
             if map.at(c, r).is_none() || map.get(c, r) == cell || cell.tile().is_some_and(|t| t >= set.tiles.len()) {
                 continue;
             }
-            let rect = map.cell_rect(c, r);
+            let rect = map.tile_rect(&set, c, r);
             if let Some(sel) = &selection {
-                let b = rect.intersect(bounds);
-                if sel.get((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2) < 128 {
+                let b = map.cell_rect(c, r).intersect(bounds);
+                if b.is_empty() || sel.get((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2) < 128 {
                     continue;
                 }
             }
@@ -726,7 +933,11 @@ impl Document {
         // The cells that no longer look like their tile, with what they
         // look like now. What is off the canvas is as the tile has it.
         let mut painted: Vec<(i32, i32, Vec<Px>)> = Vec::new();
-        let over = map.cells_in(rect.intersect(bounds));
+        let leaning = set.grid.is_some();
+        if leaning {
+            painted = map.repainted(&set, pixels, rect.intersect(bounds));
+        }
+        let over = if leaning { IRect::EMPTY } else { map.cells_near(rect.intersect(bounds)) };
         for r in over.y0..over.y1 {
             for c in over.x0..over.x1 {
                 let (cell, at) = (map.get(c, r), map.cell_rect(c, r));
@@ -852,6 +1063,10 @@ impl Document {
         self.state.redraw_tiles(id, &edited);
         // A cell with no tile to change goes back to being empty.
         if let (Some(set), Some(map)) = (self.state.tileset(id).cloned(), self.state.layers[index].map.clone()) {
+            if leaning {
+                // What is behind a tile may show where it was rubbed out.
+                map.redraw(&set, &mut self.state.layers[index].pixels, rect);
+            }
             for (c, r) in refused {
                 map.draw_cell(&set, &mut self.state.layers[index].pixels, c, r);
             }
@@ -1071,6 +1286,13 @@ mod tests {
             let mut random = |n: usize| (rng.next_u64() >> 33) as usize % n.max(1);
             let mut d = Document::new(1, "any", 24, 16, Some(Rgba::WHITE));
             d.tile_editing = TileEditing { grow: seed % 3 != 0, mirrored: seed % 2 == 0 };
+            let grid = match seed % 5 {
+                0 => Some(Grid { cell: [8, 4], lean: Lean::Rows(0) }),
+                1 => Some(Grid { cell: [8, 7], lean: Lean::Rows(3) }),
+                2 => Some(Grid { cell: [6, 4], lean: Lean::Columns(2) }),
+                3 => Some(Grid { cell: [5, 5], lean: Lean::Square }),
+                _ => None,
+            };
             let start = look(&d);
             let steps = d.undo_depth();
             let mut done = String::new();
@@ -1104,10 +1326,9 @@ mod tests {
                     15 => drop(d.unlink_cels(layer, range)),
                     16 => drop(d.copy_cel(layer, a, b)),
                     17 if layers < 5 => {
-                        let blank = Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: Vec::new(), terrains: Vec::new() };
-                        d.add_tilemap(Err(blank));
+                        d.add_tilemap(Err(Tileset::empty(8, 8, grid)));
                     }
-                    18 => drop(d.tiles_from_layer(8, 4)),
+                    18 => drop(d.tiles_from_layer(8, 4, grid)),
                     19 => {
                         let count = d.active_map().map_or(0, |(_, set)| set.tiles.len());
                         if count > 0 {
@@ -1153,21 +1374,30 @@ mod tests {
     #[test]
     fn blocks_of_tiles_turn_as_one() {
         let cells: Vec<Cell> = (0..6).map(Cell::of).collect();
-        let b = Block { tileset: 1, w: 3, h: 2, cells };
+        let b = Block { tileset: 1, w: 3, h: 2, cells, pushed: false };
         let turned = b.turned();
         assert_eq!((turned.w, turned.h), (2, 3));
         assert_eq!(turned.cells.iter().map(|c| c.tile().unwrap()).collect::<Vec<_>>(), [3, 0, 4, 1, 5, 2]);
         assert_eq!(b.turned().turned().turned().turned(), b);
-        assert_eq!(b.flipped(false).flipped(false), b);
-        assert_eq!(b.turned().turned(), b.flipped(true).flipped(false));
+        assert_eq!(b.flipped(false, Lean::Square).flipped(false, Lean::Square), b);
+        assert_eq!(b.turned().turned(), b.flipped(true, Lean::Square).flipped(false, Lean::Square));
+        let over_boxes = Laid::over(Grid { cell: [4, 4], lean: Lean::Square }, 90, 90, [0, 0], false);
         assert_eq!(b.get(-1, 2), Cell::of(2));
-        assert_eq!(b.at(5, 7).last(), Some((7, 8, Cell::of(5))));
+        assert_eq!(b.at(&over_boxes, 5, 7).last(), Some((7, 8, Cell::of(5))));
     }
 
     #[test]
     fn moving_a_map_keeps_its_tiles() {
         let mut d = Document::new(1, "m", 32, 32, None);
-        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: vec![vec![px(9); 64].into()], terrains: Vec::new() }));
+        d.add_tilemap(Err(Tileset {
+            id: 0,
+            name: String::new(),
+            w: 8,
+            h: 8,
+            grid: None,
+            tiles: vec![vec![px(9); 64].into()],
+            terrains: Vec::new(),
+        }));
         d.checkpoint("cells");
         d.set_cells(&[(0, 0, Cell::of(0))]);
         let map = d.active_map().unwrap().0.clone();
@@ -1186,7 +1416,7 @@ mod tests {
     /// An image with a layer of 4×4 tiles and nothing on it.
     fn mapped(w: i32, h: i32) -> Document {
         let mut d = Document::new(1, "t", w, h, None);
-        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 4, h: 4, tiles: Vec::new(), terrains: Vec::new() }));
+        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 4, h: 4, grid: None, tiles: Vec::new(), terrains: Vec::new() }));
         d
     }
 
@@ -1306,7 +1536,7 @@ mod tests {
             for i in 0..18 * 11 {
                 d.active_layer_mut().pixels.put(i % 18, i / 18, px((i * i % 37) as u16 + 1));
             }
-            assert!(d.tiles_from_layer(w, h));
+            assert!(d.tiles_from_layer(w, h, None));
             settled(&d);
             let plain = d.active_layer().pixels.clone();
             let mut same = Document::new(1, "t", 18, 11, None);
@@ -1386,6 +1616,7 @@ mod tests {
             id: 1,
             name: "s".to_owned(),
             w: 2,
+            grid: None,
             h: 3,
             tiles: (1..=5).map(|n| vec![px(n); 6].into()).collect(),
             terrains: Vec::new(),
@@ -1410,5 +1641,131 @@ mod tests {
         assert_eq!(map.alike(0, 1, true), [(0, 1)]);
         assert_eq!(map.alike(1, 1, false), [(0, 0), (1, 1)]);
         assert_eq!(map.alike(1, 0, true).len(), 3);
+    }
+
+    /// An image with an empty layer of tiles on diamonds of 8 by 4.
+    fn diamonds(h: i32) -> Document {
+        let mut d = Document::new(1, "d", 40, 24, None);
+        d.add_tilemap(Err(Tileset::empty(8, h, Some(Grid { cell: [8, 4], lean: Lean::Rows(0) }))));
+        d
+    }
+
+    #[test]
+    fn what_is_painted_goes_to_the_cell_it_is_in() {
+        let mut d = diamonds(4);
+        let map = d.active_map().unwrap().0.clone();
+        let (a, b) = (map.cell_of(19, 8), map.cell_of(19, 12));
+        // A line down through the points of two diamonds.
+        assert_ne!(a, b);
+        let line: Vec<_> = (8..13).map(|y| (19, y, px(y as u16))).collect();
+        paint(&mut d, &line);
+        let map = d.active_map().unwrap().0.clone();
+        assert_eq!(tiles(&d), map.cells.iter().filter(|c| **c != Cell::EMPTY).count());
+        assert!(map.get(a.0, a.1) != Cell::EMPTY && map.get(b.0, b.1) != Cell::EMPTY);
+        // The same diamond filled in two places is one tile.
+        let mut d = diamonds(4);
+        let fill = |d: &Document, at| {
+            let map = d.active_map().unwrap().0.clone();
+            let all = (0..24).flat_map(|y| (0..40).map(move |x| (x, y)));
+            all.filter(|(x, y)| map.cell_of(*x, *y) == at).map(|(x, y)| (x, y, px(5))).collect::<Vec<_>>()
+        };
+        let (one, two) = (fill(&d, (2, 3)), fill(&d, (3, 4)));
+        assert_eq!((one.len(), two.len()), (16, 16));
+        paint(&mut d, &[one, two].concat());
+        assert_eq!(tiles(&d), 1);
+        // Cut up from a plain layer it comes to the same.
+        let looks = d.active_layer().pixels.clone();
+        let mut plain = Document::new(1, "p", 40, 24, None);
+        plain.active_layer_mut().pixels = looks.clone();
+        assert!(plain.tiles_from_layer(8, 4, Some(Grid { cell: [8, 4], lean: Lean::Rows(0) })));
+        assert_eq!(plain.active_map().unwrap().1.tiles.len(), 1);
+        settled(&plain);
+        assert!(plain.active_layer().pixels.to_rgba8() == looks.to_rgba8());
+    }
+
+    #[test]
+    fn tall_tiles_hide_what_is_behind_them() {
+        let mut d = diamonds(10);
+        let id = d.active_map().unwrap().1.id;
+        let post: TilePixels = (0..80).map(|i| if i % 8 == 3 { px(7) } else { PX_ZERO }).collect();
+        d.add_tiles(id, vec![vec![px(1); 80].into(), post]);
+        d.checkpoint("cells");
+        // A wall, and a post in front of it.
+        let map = d.active_map().unwrap().0.clone();
+        let (wall, front) = ((2, 3), *map.beside(2, 3).iter().max_by_key(|(_, r)| *r).unwrap());
+        d.set_cells(&[(front.0, front.1, Cell::of(1)), (wall.0, wall.1, Cell::of(0))]);
+        settled(&d);
+        let (at, set) = (map.tile_rect(d.active_map().unwrap().1, front.0, front.1), d.active_map().unwrap().1.clone());
+        let back = map.tile_rect(&set, wall.0, wall.1);
+        let spot = (at.x0 + 3, back.y1 - 3);
+        assert!(at.contains(spot.0, spot.1) && back.contains(spot.0, spot.1));
+        assert_eq!(d.active_layer().pixels.get(spot.0, spot.1), px(7));
+        // Painting on the post changes the post, and rubbing it out shows
+        // the wall behind it.
+        d.tile_editing.grow = false;
+        paint(&mut d, &[(spot.0, spot.1, px(9))]);
+        let t = |d: &Document, n: usize| d.active_map().unwrap().1.tiles[n].iter().filter(|p| **p == px(9)).count();
+        assert_eq!((t(&d, 0), t(&d, 1)), (0, 1));
+        paint(&mut d, &[(spot.0, spot.1, PX_ZERO)]);
+        assert_eq!(d.active_layer().pixels.get(spot.0, spot.1), px(1));
+        // Taken away, the wall is whole again.
+        d.checkpoint("cells");
+        d.set_cells(&[(front.0, front.1, Cell::EMPTY)]);
+        settled(&d);
+        assert!((back.y0.max(0)..back.y1).all(|y| (back.x0..back.x1).all(|x| d.active_layer().pixels.get(x, y) == px(1))));
+    }
+
+    #[test]
+    fn canvases_of_other_grids_are_turned_over_and_moved() {
+        for (grid, size) in [
+            (Grid { cell: [8, 4], lean: Lean::Rows(0) }, [8, 4]),
+            (Grid { cell: [8, 7], lean: Lean::Rows(3) }, [8, 7]),
+            (Grid { cell: [7, 8], lean: Lean::Columns(3) }, [7, 8]),
+            (Grid { cell: [8, 4], lean: Lean::Rows(0) }, [8, 9]),
+            (Grid { cell: [6, 6], lean: Lean::Square }, [6, 11]),
+        ] {
+            let mut d = Document::new(1, "d", 48, 40, None);
+            let n = size[0] * size[1];
+            // Only what is in the cell, as corners would hide each other.
+            let one = Laid::over(grid, 1, 1, [0, 0], false);
+            let (at, c) =
+                (one.cell_rect(1, 1), one.cell_of(one.cell_rect(1, 1).x0 + size[0] / 2, one.cell_rect(1, 1).y0 + grid.cell[1] / 2));
+            let inside = |i: i32| one.cell_of(at.x0 + i % size[0], at.y1 - size[1] + i / size[0]) == c;
+            let dot = |t: u16, i: i32| if inside(i) { px(t * 1000 + i as u16) } else { PX_ZERO };
+            let tiles: Vec<TilePixels> = (1..4u16).map(|t| (0..n).map(|i| dot(t, i)).collect()).collect();
+            d.add_tilemap(Err(Tileset { tiles, ..Tileset::empty(size[0], size[1], Some(grid)) }));
+            let map = d.active_map().unwrap().0.clone();
+            d.checkpoint("cells");
+            // Away from the edges, where a mirror would bring in cells that
+            // are not wholly on the canvas.
+            let inner: Vec<_> = (2..map.rows - 2).flat_map(|r| (2..map.cols - 2).map(move |c| (c, r))).collect();
+            d.set_cells(&inner.iter().map(|(c, r)| (*c, *r, Cell::of(((c * 7 + r * 3) % 3) as usize))).collect::<Vec<_>>());
+            let was = d.active_layer().pixels.clone();
+            assert!(!was.content_bounds().is_empty());
+            d.flip_horizontal();
+            assert!(d.active_map().is_some());
+            settled(&d);
+            if size == grid.cell {
+                let l = &d.active_layer().pixels;
+                assert!((0..40).all(|y| (0..48).all(|x| l.get(x, y) == was.get(47 - x, y))), "{grid:?}");
+                d.flip_vertical();
+                settled(&d);
+                let l = &d.active_layer().pixels;
+                assert!((0..40).all(|y| (0..48).all(|x| l.get(x, y) == was.get(47 - x, 39 - y))), "{grid:?}");
+                d.flip_vertical();
+            }
+            d.flip_horizontal();
+            assert!(d.active_layer().pixels.to_rgba8() == was.to_rgba8());
+            // Moved, and enlarged to twice the size.
+            let map = d.active_map().unwrap().0.clone();
+            d.checkpoint("move");
+            d.shift_map(&map, 3, -5);
+            settled(&d);
+            assert_eq!(d.active_layer().pixels.get(20, 15), was.get(17, 20));
+            d.scale_image(96, 80, Filter::Nearest);
+            assert!(d.active_map().is_some(), "{grid:?}");
+            settled(&d);
+            assert_eq!(d.active_layer().pixels.get(41, 30), was.get(17, 20));
+        }
     }
 }

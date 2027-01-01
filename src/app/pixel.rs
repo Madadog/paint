@@ -5,7 +5,7 @@ use super::{App, Cmd, dialogs};
 use crate::color::Rgba;
 use crate::document::{DocId, Document};
 use crate::pixel::{self, Body, Dither, Ink, MAX_RAMP, Nib, Pattern, PixelStroke, SIZES, ShadeBy, Stamp, Through};
-use crate::tilemap::{Block, Cell, Tilemap};
+use crate::tilemap::{Block, Cell};
 use crate::tiles::IRect;
 use crate::tools::{Tool, ToolTab, constrain_shape};
 use crate::view::{View, ViewId, ViewTransform, paint_outline};
@@ -284,6 +284,10 @@ impl App {
             _ if modifiers.alt => Laying::Pick,
             TileMode::Box => Laying::Box { erase: pen_eraser },
             TileMode::Erase => Laying::Nothing,
+            TileMode::Terrain if !map.grid.is_square() => {
+                self.notify("Terrains need a grid of boxes");
+                return;
+            }
             TileMode::Terrain if pen_eraser || modifiers.shift => Laying::Terrain(None),
             TileMode::Terrain => match self.tools.terrain.filter(|(set, _)| *set == map.tileset) {
                 Some((_, n)) => Laying::Terrain(Some(n)),
@@ -304,7 +308,7 @@ impl App {
             let cells: Vec<_> = map
                 .alike(cell.0, cell.1, self.tools.pixel.contiguous)
                 .into_iter()
-                .map(|(c, r)| (c, r, block.get(c - cell.0, r - cell.1)))
+                .map(|(c, r)| (c, r, block.spread(map, cell, (c, r))))
                 .collect();
             self.set_cells(di, "Fill with tiles", &cells);
             return;
@@ -337,7 +341,8 @@ impl App {
         let cells: Vec<_> = match drag.what {
             Laying::Tiles => {
                 let (c, r) = block_corner(&self.tools.block, drag.start, at);
-                self.tools.block.at(c, r).collect()
+                let Some((map, _)) = self.docs[di].doc.active_map() else { return };
+                self.tools.block.at(map, c, r).collect()
             }
             Laying::Nothing => vec![(at.0, at.1, Cell::EMPTY)],
             Laying::Terrain(terrain) => {
@@ -374,9 +379,10 @@ impl App {
                 }
             }
             Laying::Box { erase } => {
-                let Some(grid) = d.active_map().map(|(m, _)| IRect::from_size(m.cols, m.rows)) else { return };
-                let inside = area.intersect(grid);
-                let cell = |c, r| if erase { Cell::EMPTY } else { self.tools.block.get(c - area.x0, r - area.y0) };
+                let Some(map) = d.active_map().map(|(m, _)| m.laid) else { return };
+                let inside = area.intersect(IRect::from_size(map.cols, map.rows));
+                let first = (area.x0, area.y0);
+                let cell = |c, r| if erase { Cell::EMPTY } else { self.tools.block.spread(&map, first, (c, r)) };
                 let cells: Vec<_> = (inside.y0..inside.y1)
                     .flat_map(|r| (inside.x0..inside.x1).map(move |c| (c, r)))
                     .map(|(c, r)| (c, r, cell(c, r)))
@@ -451,23 +457,35 @@ impl App {
         let Some((map, set)) = doc.active_map() else { return };
         let (x, y) = pixel_at(pointer);
         let at = map.cell_of(x, y);
-        let around = |area: IRect| {
-            let (a, b) = (map.cell_rect(area.x0, area.y0), map.cell_rect(area.x1 - 1, area.y1 - 1));
-            box_outline(a.union(b))
+        // The lines round some cells: of one box for all, or else each its own.
+        let around = |cells: &[(i32, i32)]| {
+            let (Some(first), Some(last)) = (cells.first(), cells.last()) else { return };
+            if map.grid.is_square() {
+                paint_outline(painter, t, &box_outline(map.cell_rect(first.0, first.1).union(map.cell_rect(last.0, last.1))));
+                return;
+            }
+            let outline = map.grid.outline();
+            for (c, r) in cells.iter().take(2000) {
+                let b = map.cell_rect(*c, *r);
+                let at = vec2(b.x0 as f32, b.y0 as f32);
+                let line: Vec<Vec2> = outline.iter().chain(outline.first()).map(|p| at + *p).collect();
+                paint_outline(painter, t, &line);
+            }
         };
+        let of = |area: IRect| -> Vec<(i32, i32)> { (area.y0..area.y1).flat_map(|r| (area.x0..area.x1).map(move |c| (c, r))).collect() };
         let laying = match &self.drag {
             super::canvas::Drag::Tiles(drag) => Some((drag.what, drag.start, drag.last)),
             _ => None,
         };
         if let Some((Laying::Box { .. } | Laying::Pick, start, last)) = laying {
-            paint_outline(painter, t, &around(cells_between(start, last)));
+            around(&of(cells_between(start, last)));
             return;
         }
         let picking = painter.ctx().input(|i| i.modifiers.alt);
         let block = &self.tools.block;
         let stamps = self.tools.tile_mode == crate::tools::TileMode::Stamp && !picking;
         if !stamps || block.is_empty() || block.tileset != map.tileset {
-            paint_outline(painter, t, &around(IRect::new(at.0, at.1, at.0 + 1, at.1 + 1)));
+            around(&[at]);
             return;
         }
         let (c, r) = match laying {
@@ -478,26 +496,43 @@ impl App {
         if laying.is_none()
             && let Some(sheet) = self.tile_sheet(doc.id, set)
         {
-            for (c, r, cell) in block.at(c, r) {
-                sheet.paint(painter, cell, box_corners_on_screen(t, map, c, r), Color32::from_white_alpha(190));
+            for (c, r, cell) in block.at(map, c, r) {
+                sheet.paint(painter, cell, box_corners_on_screen(t, map.tile_rect(set, c, r)), Color32::from_white_alpha(190));
             }
         }
-        paint_outline(painter, t, &around(IRect::new(c, r, c + block.w, r + block.h)));
+        let cells: Vec<_> = of(IRect::from_size(block.w, block.h)).into_iter().map(|d| map.moved((c, r), d, block.pushed)).collect();
+        around(&cells);
     }
 
     /// The lines between the tiles of the active layer.
     pub(super) fn tile_grid(&self, painter: &egui::Painter, view: &View, t: &ViewTransform, rect: egui::Rect, di: usize) {
         let doc = &self.docs[di].doc;
         let Some((map, _)) = doc.active_map().filter(|_| self.ui.tile_grid) else { return };
-        if map.tile[0].min(map.tile[1]) as f32 * view.zoom < 6.0 {
+        let least = if map.grid.is_square() { 6.0 } else { 10.0 };
+        if map.grid.cell[0].min(map.grid.cell[1]) as f32 * view.zoom < least {
             return;
         }
         let seen = view.visible_doc_rect(rect, doc.bounds());
         if seen.is_empty() {
             return;
         }
-        let cells = map.cells_in(seen);
+        let cells = map.cells_near(seen);
         let line = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 200, 255, 90));
+        if !map.grid.is_square() {
+            // Half of each cell's lines: its neighbours draw the others.
+            let outline = map.grid.outline();
+            let half = &outline[..=outline.len() / 2];
+            for (c, r) in (cells.y0..cells.y1).flat_map(|r| (cells.x0..cells.x1).map(move |c| (c, r))) {
+                let b = map.cell_rect(c, r);
+                let at = vec2(b.x0 as f32, b.y0 as f32);
+                for ends in half.windows(2) {
+                    if let Some([a, b]) = within(seen, at + ends[0], at + ends[1]) {
+                        painter.line_segment([t.doc_to_screen(a), t.doc_to_screen(b)], line);
+                    }
+                }
+            }
+            return;
+        }
         let (y0, y1) = (seen.y0 as f32, seen.y1 as f32);
         for c in cells.x0 + 1..cells.x1 {
             let x = map.cell_rect(c, 0).x0 as f32;
@@ -799,9 +834,27 @@ impl App {
     }
 }
 
-/// The corners of a cell on the screen, going round from the top left.
-pub(super) fn box_corners_on_screen(t: &ViewTransform, map: &Tilemap, c: i32, r: i32) -> [egui::Pos2; 4] {
-    let b = box_outline(map.cell_rect(c, r));
+/// The part of a line that is in a box.
+fn within(area: IRect, a: Vec2, b: Vec2) -> Option<[Vec2; 2]> {
+    let d = b - a;
+    let (mut from, mut to) = (0.0f32, 1.0f32);
+    for (at, along, low, high) in [(a.x, d.x, area.x0, area.x1), (a.y, d.y, area.y0, area.y1)] {
+        let (low, high) = (low as f32 - at, high as f32 - at);
+        if along == 0.0 {
+            if low > 0.0 || high < 0.0 {
+                return None;
+            }
+        } else {
+            let (p, q) = (low / along, high / along);
+            (from, to) = (from.max(p.min(q)), to.min(p.max(q)));
+        }
+    }
+    (from < to).then(|| [a + d * from, a + d * to])
+}
+
+/// The corners of a box on the screen, going round from the top left.
+pub(super) fn box_corners_on_screen(t: &ViewTransform, b: IRect) -> [egui::Pos2; 4] {
+    let b = box_outline(b);
     [0, 1, 2, 3].map(|i| t.doc_to_screen(b[i]))
 }
 
@@ -832,9 +885,18 @@ mod tests {
 
     #[test]
     fn dragged_blocks_join_up() {
-        let block = Block { tileset: 1, w: 3, h: 2, cells: vec![Cell::of(0); 6] };
+        let block = Block { tileset: 1, w: 3, h: 2, cells: vec![Cell::of(0); 6], pushed: false };
         assert_eq!(block_corner(&block, (5, 5), (7, 6)), (5, 5));
         assert_eq!(block_corner(&block, (5, 5), (8, 7)), (8, 7));
         assert_eq!(block_corner(&block, (5, 5), (4, 4)), (2, 3));
+    }
+
+    #[test]
+    fn lines_are_cut_at_the_edges_of_a_box() {
+        let area = IRect::new(0, 0, 10, 10);
+        assert_eq!(within(area, vec2(-5.0, 5.0), vec2(5.0, 5.0)), Some([vec2(0.0, 5.0), vec2(5.0, 5.0)]));
+        assert_eq!(within(area, vec2(-2.0, 2.0), vec2(2.0, -2.0)), None);
+        assert_eq!(within(area, vec2(3.0, -4.0), vec2(3.0, 14.0)), Some([vec2(3.0, 0.0), vec2(3.0, 10.0)]));
+        assert_eq!(within(area, vec2(12.0, 0.0), vec2(12.0, 9.0)), None);
     }
 }

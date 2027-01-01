@@ -3,6 +3,7 @@
 
 use super::{App, Cmd, dialogs};
 use crate::document::{DocId, Document};
+use crate::grid::{Grid, Laid, Lean, fair_side};
 use crate::terrain;
 use crate::tilemap::{Block, Cell, TILE_SIDES, Tileset};
 use crate::tiles::{IRect, TileLayer};
@@ -59,9 +60,142 @@ enum TilesFor {
 /// Asking how large tiles are to be.
 pub struct TileSizeDialog {
     doc: DocId,
-    w: i32,
-    h: i32,
+    form: TileForm,
     what: TilesFor,
+}
+
+/// The kinds of grid that can be asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shape {
+    Squares,
+    Diamonds,
+    /// Hexagons that stand on a point, and those that lie on a side.
+    Standing,
+    Lying,
+}
+
+impl Shape {
+    const ALL: [(Shape, &'static str, &'static str); 4] = [
+        (Shape::Squares, "Boxes", "A plain grid"),
+        (Shape::Diamonds, "Isometric", "Diamonds, for ground seen from above at an angle"),
+        (Shape::Standing, "⬢ Hexes", "Hexagons standing on a point, in rows"),
+        (Shape::Lying, "⬣ Hexes", "Hexagons lying on a side, in columns"),
+    ];
+}
+
+/// Tiles and the grid for them, as they are asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TileForm {
+    shape: Shape,
+    cell: [i32; 2],
+    /// A hexagon's upright (or level) sides.
+    side: i32,
+    /// How far tiles stand up over their cell.
+    taller: i32,
+}
+
+impl Default for TileForm {
+    fn default() -> Self {
+        Self { shape: Shape::Squares, cell: [16, 16], side: 8, taller: 0 }
+    }
+}
+
+impl TileForm {
+    fn choose(&mut self, shape: Shape) {
+        self.shape = shape;
+        let w = self.cell[0].max(4);
+        self.cell = match shape {
+            Shape::Diamonds => [w, w / 2],
+            _ => [w, w],
+        };
+        self.side = fair_side(w);
+        self.even();
+    }
+
+    /// Make the numbers ones that come out in whole pixels.
+    fn even(&mut self) {
+        let even = |v: &mut i32| *v = (*v + 1) / 2 * 2;
+        let [w, h] = &mut self.cell;
+        let along = match self.shape {
+            Shape::Squares => return,
+            Shape::Diamonds => {
+                even(w);
+                even(h);
+                return;
+            }
+            Shape::Standing => {
+                even(w);
+                *h
+            }
+            Shape::Lying => {
+                even(h);
+                *w
+            }
+        };
+        self.side = self.side.clamp(1, (along - 2).max(1));
+        self.side -= (along - self.side) % 2;
+        if self.side < 1 {
+            self.side += 2;
+        }
+    }
+
+    /// The size of the tiles.
+    fn size(&self) -> [i32; 2] {
+        [self.cell[0], (self.cell[1] + self.taller).min(*TILE_SIDES.end())]
+    }
+
+    fn grid(&self) -> Grid {
+        let lean = match self.shape {
+            Shape::Squares => Lean::Square,
+            Shape::Diamonds => Lean::Rows(0),
+            Shape::Standing => Lean::Rows(self.side),
+            Shape::Lying => Lean::Columns(self.side),
+        };
+        Grid { cell: self.cell, lean }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        let before = *self;
+        let sides = if self.shape == Shape::Squares { TILE_SIDES } else { 4..=*TILE_SIDES.end() };
+        ui.horizontal_wrapped(|ui| {
+            for (shape, name, tip) in Shape::ALL {
+                if ui.selectable_label(self.shape == shape, name).on_hover_text(tip).clicked() && self.shape != shape {
+                    self.choose(shape);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Cells of");
+            ui.add(egui::DragValue::new(&mut self.cell[0]).range(sides.clone()).suffix(" px"));
+            ui.label("×");
+            ui.add(egui::DragValue::new(&mut self.cell[1]).range(sides).suffix(" px"));
+        });
+        ui.horizontal(|ui| {
+            for w in [8, 16, 24, 32, 48, 64, 128] {
+                let [w, h] = if self.shape == Shape::Diamonds { [w * 2, w] } else { [w, w] };
+                let name = if w == h { format!("{w}²") } else { format!("{w}×{h}") };
+                if w <= 128 && ui.small_button(name).clicked() {
+                    self.cell = [w, h];
+                    self.side = fair_side(w);
+                }
+            }
+        });
+        if matches!(self.shape, Shape::Standing | Shape::Lying) {
+            if before.cell != self.cell && before.side == fair_side(before.cell[1]) {
+                self.side = fair_side(self.cell[1]);
+            }
+            ui.horizontal(|ui| {
+                ui.label(if self.shape == Shape::Standing { "Upright sides of" } else { "Level sides of" });
+                ui.add(egui::DragValue::new(&mut self.side).range(1..=*TILE_SIDES.end()).suffix(" px"));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Tiles taller than that by");
+            ui.add(egui::DragValue::new(&mut self.taller).range(0..=256).suffix(" px"))
+                .on_hover_text("For walls, trees and the like, which stand on their cell and hide some of what is behind them");
+        });
+        self.even();
+    }
 }
 
 /// What the panel's buttons ask for.
@@ -148,18 +282,19 @@ impl App {
     }
 
     /// Mirror or turn the tiles that will be placed.
-    pub(super) fn turn_block(&mut self, how: impl Fn(&Block) -> Block, quarter: bool) {
+    pub(super) fn turn_block(&mut self, how: impl Fn(&Block, Lean) -> Block, quarter: bool) {
         let block = &self.tools.block;
         if block.is_empty() {
             self.notify("Pick a tile first");
             return;
         }
-        let square = self.active_doc().and_then(|d| d.state.tileset(block.tileset)).is_none_or(|t| t.w == t.h);
+        let square = self.active_doc().and_then(|d| d.state.tileset(block.tileset)).is_none_or(|t| t.can_turn());
         if quarter && !square {
             self.notify("Only square tiles can be given a quarter turn");
             return;
         }
-        self.tools.block = how(&self.tools.block);
+        let lean = self.active_doc().and_then(|d| d.state.tileset(block.tileset)).map_or(Lean::Square, |t| t.laid_on().lean);
+        self.tools.block = how(&self.tools.block, lean);
     }
 
     /// The options of the tile tool, along the top.
@@ -312,7 +447,7 @@ impl App {
                 for (enabled, text, what) in [
                     (picked.is_some(), "Mirrored", Change::Mirror),
                     (picked.is_some(), "Upside Down", Change::Flip),
-                    (picked.is_some() && set.w == set.h, "Turned Clockwise", Change::Turn),
+                    (picked.is_some() && set.can_turn(), "Turned Clockwise", Change::Turn),
                 ] {
                     if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
                         change = Some(what);
@@ -515,7 +650,7 @@ impl App {
                 let count = set.tiles.len();
                 doc.add_tiles(id, tiles);
                 let cells = (count..count + 5).map(Cell::of).collect();
-                self.tools.block = Block { tileset: id, w: 5, h: 1, cells };
+                self.tools.block = Block { tileset: id, w: 5, h: 1, cells, pushed: false };
                 return;
             }
             (TerrainChange::Outlined, Some(tile)) if terrain::usable(&set.tiles[tile]) => terrain::Made::Outlined { tile, line: fg },
@@ -600,7 +735,7 @@ impl App {
                     if i < set.tiles.len() { Cell::of(i) } else { Cell::EMPTY }
                 };
                 let cells = (area.y0..area.y1).flat_map(|r| (area.x0..area.x1).map(move |c| (c, r))).map(|(c, r)| tile(c, r)).collect();
-                let block = Block { tileset: set.id, w: area.width(), h: area.height(), cells };
+                let block = Block { tileset: set.id, w: area.width(), h: area.height(), cells, pushed: false };
                 out = (!block.is_empty()).then_some(block);
             }
             if let Some(p) = response.hover_pos() {
@@ -628,9 +763,9 @@ impl App {
             self.notify("Pick a layer of paint to make a tilemap of");
             return;
         }
-        let [w, h] = self.ui.tile_size;
+        let form = self.ui.tile_form;
         let what = if active_layer { TilesFor::ActiveLayer } else { TilesFor::NewLayer };
-        self.dialogs.tile_size = Some(TileSizeDialog { doc: d.id, w, h, what });
+        self.dialogs.tile_size = Some(TileSizeDialog { doc: d.id, form, what });
     }
 
     /// Take a picture from a file as a sheet of tiles.
@@ -644,9 +779,8 @@ impl App {
                     None => flat,
                 };
                 let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_owned();
-                let [w, h] = self.ui.tile_size;
-                let (w, h) = (w.min(picture.width()), h.min(picture.height()));
-                self.dialogs.tile_size = Some(TileSizeDialog { doc, w, h, what: TilesFor::Picture { name, picture } });
+                let form = self.ui.tile_form;
+                self.dialogs.tile_size = Some(TileSizeDialog { doc, form, what: TilesFor::Picture { name, picture } });
             }
             Err(e) => self.dialogs.error = Some(format!("Could not open {}:\n{e}", path.display())),
         }
@@ -668,36 +802,34 @@ impl App {
                 TilesFor::Picture { picture, .. } => (picture.width(), picture.height()),
                 _ => (self.docs[di].doc.width(), self.docs[di].doc.height()),
             };
-            ui.label(RichText::new(format!("{} × {} px gives {} × {} tiles.", size.0, size.1, size.0 / t.w, size.1 / t.h)).weak());
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Tiles of");
-                ui.add(egui::DragValue::new(&mut t.w).range(TILE_SIDES).suffix(" px"));
-                ui.label("×");
-                ui.add(egui::DragValue::new(&mut t.h).range(TILE_SIDES).suffix(" px"));
-            });
-            ui.horizontal(|ui| {
-                for side in [8, 16, 24, 32, 48, 64] {
-                    if ui.small_button(format!("{side}²")).clicked() {
-                        (t.w, t.h) = (side, side);
-                    }
+            t.form.ui(ui);
+            ui.add_space(4.0);
+            let [w, h] = t.form.size();
+            let text = match t.what {
+                TilesFor::Picture { .. } => format!("{} × {} px gives {} × {} tiles of {w} × {h}.", size.0, size.1, size.0 / w, size.1 / h),
+                _ => {
+                    let map = Laid::over(t.form.grid(), size.0, size.1, [0, 0], false);
+                    format!("{} × {} px takes {} × {} cells.", size.0, size.1, map.cols, map.rows)
                 }
-            });
+            };
+            ui.label(RichText::new(text).weak());
             result = dialogs::confirm_row(ui, ok);
         });
         match result {
             Some(true) => {
-                self.ui.tile_size = [t.w, t.h];
+                self.ui.tile_form = t.form;
+                let ([w, h], grid) = (t.form.size(), Some(t.form.grid()));
                 let d = &mut self.docs[di].doc;
                 match t.what {
                     TilesFor::NewLayer => {
-                        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: t.w, h: t.h, tiles: Vec::new(), terrains: Vec::new() }));
+                        d.add_tilemap(Err(Tileset::empty(w, h, grid)));
                     }
                     TilesFor::ActiveLayer => {
-                        d.tiles_from_layer(t.w, t.h);
+                        d.tiles_from_layer(w, h, grid);
                     }
                     TilesFor::Picture { name, picture } => {
-                        let set = Tileset::from_sheet(name, &picture, t.w, t.h);
+                        let tiles = Tileset::from_sheet(name, &picture, w, h);
+                        let set = Tileset { grid: Tileset::empty(w, h, grid).grid, ..tiles };
                         if set.tiles.is_empty() {
                             self.notify("There are no tiles of that size in the picture");
                             return;

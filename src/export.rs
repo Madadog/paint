@@ -1,6 +1,6 @@
 //! Animations and tilemaps on their way to other programs: animated GIFs,
-//! sprite sheets, numbered pictures, tile sheets, and maps for the Tiled
-//! editor.
+//! sprite sheets, numbered pictures and tile sheets. (Maps for the Tiled
+//! editor are in [`crate::tiled`].)
 //!
 //! What leaves here is in sRGB at 8 bits per channel, which is what game
 //! engines and sprite tools take a picture to be.
@@ -8,8 +8,7 @@
 use crate::anim::Direction;
 use crate::document::{DocState, Document};
 use crate::io;
-use crate::terrain::Terrain;
-use crate::tilemap::{Cell, Tileset};
+use crate::tilemap::Tileset;
 use crate::tiles::{IRect, TileLayer};
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
@@ -109,7 +108,7 @@ fn stretch(state: &DocState, tag: Option<usize>) -> Vec<usize> {
 
 /// The path with the ending its file should have. One that had to be given
 /// it may not be a file that is there: nobody was asked about that one.
-fn with_ending(path: &Path, ending: &str) -> Result<PathBuf, String> {
+pub(crate) fn with_ending(path: &Path, ending: &str) -> Result<PathBuf, String> {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ending)) {
         return Ok(path.to_owned());
     }
@@ -125,7 +124,7 @@ fn there_already(path: &Path) -> String {
 
 /// A file goes beside the main one unasked, so it may only take the place
 /// of one that went there with it before.
-fn beside(main: &Path, other: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn beside(main: &Path, other: PathBuf) -> Result<PathBuf, String> {
     if other.exists() && !main.exists() { Err(there_already(&other)) } else { Ok(other) }
 }
 
@@ -217,7 +216,7 @@ fn sheet(state: &DocState, what: &FrameExport, path: &Path) -> Result<usize, Str
     Ok(frames.len())
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
 }
 
@@ -290,7 +289,7 @@ fn sequence(state: &DocState, what: &FrameExport, path: &Path) -> Result<usize, 
     Ok(frames.len())
 }
 
-fn sheet_in_srgb(doc: &Document, set: &Tileset) -> TileLayer {
+pub(crate) fn sheet_in_srgb(doc: &Document, set: &Tileset) -> TileLayer {
     let sheet = set.sheet(set.sheet_columns());
     match doc.state.space.to_srgb() {
         Some(convert) => convert.layer(&sheet),
@@ -307,111 +306,6 @@ pub fn tileset(doc: &Document, id: u64, path: &Path) -> Result<String, String> {
     let path = with_ending(path, "png")?;
     io::write_png(&sheet_in_srgb(doc, set), doc.state.indexed.as_deref(), &path)?;
     Ok(format!("Wrote {} tiles to {}", set.tiles.len(), path.display()))
-}
-
-/// A terrain as Tiled has it, which goes round a tile the same way.
-fn wang_set(t: &Terrain) -> Value {
-    let tile = |(tile, joins): (&usize, &u8)| {
-        let way: Vec<u8> = (0..8).map(|bit| joins >> bit & 1).collect();
-        json!({ "tileid": tile, "wangid": way })
-    };
-    let tiles: Vec<Value> = t.joins.iter().map(tile).collect();
-    let first = t.joins.keys().next().map_or(-1, |t| *t as i32);
-    json!({
-        "name": t.name,
-        "type": "mixed",
-        "tile": first,
-        "colors": [{ "name": t.name, "color": "#00aa44", "tile": first, "probability": 1 }],
-        "wangtiles": tiles,
-    })
-}
-
-/// Write the tilemap layers as a map for the Tiled editor, with a picture
-/// beside it for each set of tiles.
-pub fn tiled(doc: &Document, path: &Path) -> Result<String, String> {
-    let path = with_ending(path, "tmj")?;
-    let state = &doc.state;
-    // A map has one grid: that of the active layer, or of the lowest one.
-    let lead = doc.active_layer().map.as_ref().or(state.layers.iter().find_map(|l| l.map.as_ref()));
-    let Some(lead) = lead else { return Err("the image has no tilemap layer".to_owned()) };
-    let tile = lead.tile;
-    let fits = |l: &&crate::document::Layer| l.map.as_ref().is_some_and(|m| m.tile == tile);
-    let layers: Vec<_> = state.layers.iter().filter(fits).collect();
-    let left_out = state.layers.iter().filter(|l| l.map.is_some()).count() - layers.len();
-    let columns = layers.iter().filter_map(|l| l.map.as_ref()).map(|m| m.cols).max().unwrap_or(1);
-    let rows = layers.iter().filter_map(|l| l.map.as_ref()).map(|m| m.rows).max().unwrap_or(1);
-    let stem = path.file_stem().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-
-    let mut sets = Vec::new();
-    let mut first = Vec::new();
-    let mut next = 1;
-    for set in
-        state.tilesets.iter().filter(|s| !s.tiles.is_empty() && layers.iter().any(|l| l.map.as_ref().is_some_and(|m| m.tileset == s.id)))
-    {
-        let sheet = sheet_in_srgb(doc, set);
-        let number = if sets.is_empty() { String::new() } else { format!("-{}", sets.len() + 1) };
-        let file = beside(&path, path.with_file_name(format!("{stem}-tiles{number}.png")))?;
-        io::write_png(&sheet, state.indexed.as_deref(), &file)?;
-        sets.push(json!({
-            "firstgid": next,
-            "name": set.name,
-            "image": file_name(&file),
-            "imagewidth": sheet.width(),
-            "imageheight": sheet.height(),
-            "columns": set.sheet_columns(),
-            "tilecount": set.tiles.len(),
-            "tilewidth": set.w,
-            "tileheight": set.h,
-            "margin": 0,
-            "spacing": 0,
-            "wangsets": set.terrains.iter().map(wang_set).collect::<Vec<_>>(),
-        }));
-        first.push((set.id, next));
-        next += set.tiles.len() as u32;
-    }
-    let rows_of_cells: Vec<Value> = layers
-        .iter()
-        .enumerate()
-        .filter_map(|(i, layer)| {
-            let map = layer.map.as_ref()?;
-            let from = first.iter().find(|(id, _)| *id == map.tileset).map_or(1, |(_, n)| *n);
-            let number = |c: Cell| c.tile().map_or(0, |t| (t as u32 + from) | c.flags());
-            let data: Vec<u32> = (0..rows * columns).map(|n| number(map.get(n % columns, n / columns))).collect();
-            Some(json!({
-                "id": i + 1,
-                "name": layer.name,
-                "type": "tilelayer",
-                "width": columns,
-                "height": rows,
-                "x": 0,
-                "y": 0,
-                "offsetx": map.origin[0],
-                "offsety": map.origin[1],
-                "opacity": layer.opacity,
-                "visible": layer.visible,
-                "data": data,
-            }))
-        })
-        .collect();
-    let count = rows_of_cells.len();
-    let map = json!({
-        "type": "map",
-        "version": "1.10",
-        "orientation": "orthogonal",
-        "renderorder": "right-down",
-        "infinite": false,
-        "width": columns,
-        "height": rows,
-        "tilewidth": tile[0],
-        "tileheight": tile[1],
-        "nextlayerid": count + 1,
-        "nextobjectid": 1,
-        "layers": rows_of_cells,
-        "tilesets": sets,
-    });
-    crate::files::replace_with(&path, &serde_json::to_vec(&map).map_err(|e| e.to_string())?)?;
-    let note = if left_out > 0 { format!(". Left out {left_out} with tiles of another size") } else { String::new() };
-    Ok(format!("Wrote {count} tilemap layer{} to {}{note}", if count == 1 { "" } else { "s" }, path.display()))
 }
 
 #[cfg(test)]
@@ -507,25 +401,6 @@ mod tests {
         assert!(animation(&d, &sheet, &path.with_file_name("third.png")).is_err());
         assert_eq!(std::fs::read_to_string(path.with_file_name("third.json")).unwrap(), "mine");
         assert_eq!(numbered(Path::new("/x/a.png"), 120)[0], Path::new("/x/a-001.png"));
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
-    }
-
-    #[test]
-    fn maps_go_to_tiled_with_their_tiles() {
-        let mut d = Document::new(1, "map", 32, 16, None);
-        let tiles = vec![vec![px("#ff0000"); 64].into(), vec![px("#00ff00"); 64].into()];
-        d.add_tilemap(Err(Tileset { id: 0, name: "ground".to_owned(), w: 8, h: 8, tiles, terrains: Vec::new() }));
-        d.checkpoint("cells");
-        d.set_cells(&[(0, 0, Cell::of(1)), (3, 1, Cell::of(0).flipped(false))]);
-        let path = scratch("tiled").join("map.tmj");
-        tiled(&d, &path).unwrap();
-        let map: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!((&map["width"], &map["height"], &map["tilewidth"]), (&json!(4), &json!(2), &json!(8)));
-        assert_eq!(map["layers"][0]["data"], json!([2, 0, 0, 0, 0, 0, 0, 1u32 | Cell::FLIP_X]));
-        assert_eq!(map["tilesets"][0]["image"], "map-tiles.png");
-        let sheet = io::load(&path.with_file_name("map-tiles.png"), 2).unwrap();
-        assert_eq!((sheet.width(), sheet.active_layer().pixels.get(9, 0)), (16, px("#00ff00")));
-        assert!(tiled(&walk(), &path).is_err());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

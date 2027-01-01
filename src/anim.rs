@@ -672,7 +672,7 @@ mod tests {
         assert!(frames.state.is_pixel_art());
         let mut tiles = plain();
         tiles.active_layer_mut().pixels.put(1, 1, [u16::MAX; 4]);
-        assert!(tiles.tiles_from_layer(8, 8) && tiles.state.is_pixel_art());
+        assert!(tiles.tiles_from_layer(8, 8, None) && tiles.state.is_pixel_art());
     }
 
     #[test]
