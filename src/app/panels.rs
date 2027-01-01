@@ -380,6 +380,9 @@ impl App {
                     if item(ui, has_doc, fill, key(Action::Fill)) {
                         cmds.push(Cmd::LayerFill);
                     }
+                    if item(ui, selected, "Fill From Around It…", key(Action::Mend)) {
+                        cmds.push(Cmd::Mend);
+                    }
                     ui.separator();
                     if item(ui, true, "Swap Colours", key(Action::SwapColors)) {
                         cmds.push(Cmd::SwapColors);

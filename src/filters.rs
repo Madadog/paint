@@ -57,10 +57,11 @@ pub enum EffectKind {
     HighPass,
     Median,
     Clouds,
+    Offset,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 26] = [
+    pub const ALL: [EffectKind; 27] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
@@ -87,6 +88,7 @@ impl EffectKind {
         EffectKind::Pixelate,
         EffectKind::Noise,
         EffectKind::Clouds,
+        EffectKind::Offset,
     ];
 
     pub fn name(self) -> &'static str {
@@ -115,6 +117,7 @@ impl EffectKind {
             EffectKind::RadialBlur => "Radial blur",
             EffectKind::LensBlur => "Lens blur",
             EffectKind::HighPass => "High pass",
+            EffectKind::Offset => "Offset",
             EffectKind::Median => "Median",
             EffectKind::Clouds => "Clouds",
         }
@@ -174,6 +177,7 @@ impl EffectKind {
             EffectKind::LensBlur => Effect::LensBlur { radius: 8.0, blades: 0, turn: 0.0, glow: 0.3 },
             EffectKind::HighPass => Effect::HighPass { radius: 8.0 },
             EffectKind::Median => Effect::Median { radius: 2 },
+            EffectKind::Offset => Effect::Offset { across: 0.5, down: 0.5 },
             EffectKind::Clouds => Effect::Clouds { size: 200.0, detail: 0.5, seed: 1, colours: [[0.0, 0.0, 0.0, 1.0], [1.0; 4]] },
         }
     }
@@ -288,6 +292,12 @@ pub enum Effect {
         seed: u32,
         colours: [[f32; 4]; 2],
     },
+    /// Everything moved by a part of the image's width and height, and what
+    /// goes out on one side comes in on the other.
+    Offset {
+        across: f32,
+        down: f32,
+    },
 }
 
 pub fn luma([r, g, b]: [f32; 3]) -> f32 {
@@ -321,6 +331,7 @@ impl Effect {
             Effect::RadialBlur { .. } => EffectKind::RadialBlur,
             Effect::LensBlur { .. } => EffectKind::LensBlur,
             Effect::HighPass { .. } => EffectKind::HighPass,
+            Effect::Offset { .. } => EffectKind::Offset,
             Effect::Median { .. } => EffectKind::Median,
             Effect::Clouds { .. } => EffectKind::Clouds,
         }
@@ -381,7 +392,7 @@ impl Effect {
     /// Whether it can change where there is paint and how much.
     fn moves_paint(&self) -> bool {
         use EffectKind::*;
-        matches!(self.kind(), Blur | MotionBlur | RadialBlur | LensBlur | Sharpen | Median | Pixelate | Clouds)
+        matches!(self.kind(), Blur | MotionBlur | RadialBlur | LensBlur | Sharpen | Median | Pixelate | Clouds | Offset)
     }
 
     /// As [`Effect::apply`], for a layer that may have its transparency
@@ -473,6 +484,15 @@ impl Effect {
             Effect::Median { radius } => {
                 let radius = radius.min(100) as i32;
                 filter_area(layer, sel, radius, radius, |block, _| blurs::median(block, radius))
+            }
+            Effect::Offset { across, down } => {
+                let (w, h) = (layer.width(), layer.height());
+                let (dx, dy) = ((across * w as f32).round() as i32, (down * h as f32).round() as i32);
+                fill_tiles(
+                    layer,
+                    sel,
+                    |x, y| if x < w && y < h { layer.get((x - dx).rem_euclid(w), (y - dy).rem_euclid(h)) } else { PX_ZERO },
+                )
             }
             Effect::Clouds { size, detail, seed, colours } => {
                 let [a, b] = colours.map(|[r, g, b, a]| crate::pixel::ink(space, Rgba { r, g, b, a }).map(f32::from));
@@ -1060,5 +1080,16 @@ mod tests {
         let round = blur.apply_for(&layer, &ColorSpace::srgb(), None, false);
         assert!((0.4..0.6).contains(&at(&round, 149)) && (at(&round, 149) - at(&round, 0)).abs() < 0.15);
         assert!(!round.goes_round());
+    }
+
+    #[test]
+    fn what_is_offset_comes_in_on_the_other_side() {
+        let mut layer = TileLayer::new(100, 70);
+        layer.put(90, 60, [1, 2, 3, 65535]);
+        let out = Effect::Offset { across: 0.5, down: 0.5 }.apply(&layer, &ColorSpace::srgb(), None);
+        assert_eq!(out.content_bounds(), IRect { x0: 40, y0: 25, x1: 41, y1: 26 });
+        let back = Effect::Offset { across: 0.5, down: 0.5 }.apply(&out, &ColorSpace::srgb(), None);
+        assert_eq!(back.content_bounds(), layer.content_bounds());
+        assert_eq!(back.get(90, 60), layer.get(90, 60));
     }
 }

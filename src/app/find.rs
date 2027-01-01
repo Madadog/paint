@@ -85,6 +85,7 @@ fn also(what: &What) -> &'static str {
             Action::SwapColors => "foreground background",
             Action::DefaultColors => "black white reset",
             Action::Trim => "crop",
+            Action::Mend => "content aware fill heal remove patch inpaint",
             Action::Shortcuts => "hotkeys keys",
             Action::ToggleSymmetry => "mirror kaleidoscope",
             Action::Timelapse => "record video",
@@ -110,6 +111,7 @@ fn kind_also(kind: EffectKind) -> &'static str {
         EffectKind::LensBlur => "bokeh depth of field",
         EffectKind::Pixelate => "mosaic",
         EffectKind::Noise => "grain",
+        EffectKind::Offset => "shift wrap seamless tile",
         EffectKind::Median => "despeckle denoise",
         _ => "",
     }

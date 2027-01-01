@@ -688,6 +688,15 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids
         Effect::HighPass { radius } => {
             ui.add(Slider::new(radius, 0.3..=250.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
         }
+        Effect::Offset { across, down } => {
+            for (by, name) in [(across, "Across"), (down, "Down")] {
+                let mut part = *by * 100.0;
+                if ui.add(Slider::new(&mut part, 0.0..=100.0).text(name).suffix("%").max_decimals(1)).changed() {
+                    *by = part / 100.0;
+                }
+            }
+            ui.label(RichText::new("What goes out on one side comes in on the other").weak().small());
+        }
         Effect::Median { radius } => {
             ui.add(Slider::new(radius, 1..=50).logarithmic(true).text("Radius").suffix(" px"));
         }
@@ -884,6 +893,8 @@ pub struct Dialogs {
     pub colours: Option<super::range::ColoursDialog>,
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
+    pub mend: Option<super::mend::MendDialog>,
+    pub mend_choice: super::mend::Choice,
     pub names: Option<NamesDialog>,
     pub timelapse: super::timelapse::TimelapseWindow,
     pub recover: Option<super::saving::RecoverDialog>,
@@ -928,6 +939,7 @@ impl Dialogs {
             || self.proof.is_some()
             || self.print.is_some()
             || self.reshape.is_some()
+            || self.mend.is_some()
             || self.colours.is_some()
             || self.effect.is_some()
             || self.names.is_some()
@@ -1043,6 +1055,7 @@ impl App {
         self.proof_dialog(ctx);
         self.print_dialog(ctx);
         self.reshape_dialog(ctx);
+        self.mend_dialog(ctx);
         self.colours_dialog(ctx);
         self.effect_dialog(ctx);
         self.names_dialog(ctx);

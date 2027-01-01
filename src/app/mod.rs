@@ -9,6 +9,7 @@ mod dialogs;
 mod effects;
 mod find;
 mod indexed;
+mod mend;
 mod panels;
 mod pixel;
 mod proofing;
@@ -157,6 +158,7 @@ pub enum Cmd {
     MaskEdit(bool),
     LayerClear,
     LayerFill,
+    Mend,
     Flatten,
     FlipH,
     FlipV,
@@ -1645,6 +1647,7 @@ impl App {
             | Cmd::TilemapDialog(_)
             | Cmd::ReduceDialog { .. }
             | Cmd::ReshapeDialog(_)
+            | Cmd::Mend
             | Cmd::ColoursDialog => true,
             _ => false,
         };
@@ -1952,6 +1955,7 @@ impl App {
                 None => {}
             },
             Cmd::EffectDialog(kind) => self.open_effect(kind),
+            Cmd::Mend => self.open_mend(),
             Cmd::RepeatEffect => match self.last_effect.clone() {
                 Some(effect) => self.run_effect(effect),
                 None => self.notify("No filter has been used yet"),
@@ -2329,6 +2333,7 @@ impl App {
             Action::Paste => Cmd::Paste,
             Action::Clear => Cmd::LayerClear,
             Action::Fill => Cmd::LayerFill,
+            Action::Mend => Cmd::Mend,
             Action::SwapColors => Cmd::SwapColors,
             Action::DefaultColors => Cmd::DefaultColors,
             Action::CanvasSize => Cmd::CanvasSizeDialog,

@@ -1670,6 +1670,32 @@ impl Document {
         true
     }
 
+    /// Lay paint over the picture being edited, or on a layer of its own
+    /// above it, as one undo step.
+    pub fn lay_patch(&mut self, patch: &TileLayer, fresh: bool) -> bool {
+        const LABEL: &str = "Fill from around it";
+        if fresh {
+            self.checkpoint(LABEL);
+            let mut layer = self.fresh_layer(self.free_name("Filled"));
+            layer.pixels = patch.clone();
+            self.insert_layer(layer);
+            self.damage(patch.content_bounds());
+            return true;
+        }
+        let target = self.active_target();
+        let Some(mut pixels) = self.picture(target).filter(|_| self.paintable()).cloned() else { return false };
+        let lock = self.target_lock();
+        for (tx, ty) in crate::tiles::tiles_over(patch.content_bounds()) {
+            let Some(top) = patch.tile(tx, ty) else { continue };
+            let tile = pixels.tile_mut(tx, ty);
+            for (p, s) in tile.iter_mut().zip(top.iter()).filter(|(_, s)| s[3] != 0) {
+                let (d, s) = (px_to_f(*p), px_to_f(*s));
+                *p = f_to_px(if lock { blend(d, s, BlendMode::Normal, true) } else { crate::color::over_pf(d, s) });
+            }
+        }
+        self.replace_pixels_of(target, LABEL, pixels)
+    }
+
     /// What an adjustment or filter starts from when it works on a
     /// picture: a mask counts as white where nothing is painted on it.
     pub fn effect_source(&self, target: Target) -> Option<TileLayer> {

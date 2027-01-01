@@ -39,6 +39,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   everything with a choice of methods.
 - **Seamless textures** — the image shown beside itself, and brushes that go
   over its edges and in again on the other side.
+- **Filling holes** — what is selected is filled with what could be there, pieced
+  together from what is round it.
 - **Retouching** — brushes that heal blemishes by themselves, and make what is
   there lighter, darker, more or less colourful.
 - **Adjustment layers and clipping** — change the colours of everything below a
@@ -111,7 +113,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 526 tests
+cargo test                       # 531 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -454,6 +456,16 @@ draw round some areas to fill all that are closed within the line.
 The magic wand finds its areas the same way, and the **Pixel** tab's fill closes
 gaps too.
 
+**Edit ▸ Fill From Around It…** (Ctrl+Shift+Backspace) takes something out of a
+picture: select it, with a little of what is round it, and the place is pieced
+together from parts of the rest that fit, so that grass goes on as grass and a
+row of bricks as a row of bricks. Faint steps in tone between the pieces are
+evened out. If something turns up in it that does not belong, let it copy only
+from **Close by**, or keep that thing out by filling in two goes. It can go by
+all layers, and be put on a layer of its own. It works best where what is round
+the selection is of one kind; where something half hidden has to be made up, the
+result is a guess.
+
 ## Symmetry
 
 **Symmetry**, on the tool bar of the brush, eraser and shape tools, makes the
@@ -599,6 +611,9 @@ does the last one again with the same settings.
 - **Pixelate**, **Add noise** (coloured or grey) and **Clouds**, which fills the
   layer or the selection with soft lumps from the foreground to the background
   colour: a start for skies, smoke, stone and paper.
+- **Offset** — moves everything, and what goes out on one side comes in on the
+  other. By half, it brings the seams of a texture to the middle, to be painted
+  or filled over.
 
 Colour adjustments leave transparency alone. Blurs, sharpening and the like move
 paint about, and so can carry it into the clear pixels round it — unless the
@@ -1466,6 +1481,8 @@ src/
   mixing.rs        colour balance, selective colour, the channel mixer
   photo.rs         exposure, vibrance, black and white, photo filters
   resample.rs      scaling layers; placing pixels at another size and angle
+  mend.rs          filling a hole from what is around it
+  even.rs          evening out steps in tone between its pieces
   mesh.rs          bending a block of pixels by a mesh of points
   tools.rs         tools, shape construction, selection areas
   palette.rs       palettes and the files they come in
