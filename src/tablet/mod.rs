@@ -176,16 +176,20 @@ pub struct PenState {
 pub enum PenButtonAction {
     Pan,
     RightClick,
+    /// The pop-up with brushes and colours.
+    Wheel,
     Nothing,
 }
 
 impl PenButtonAction {
-    pub const ALL: [PenButtonAction; 3] = [PenButtonAction::Pan, PenButtonAction::RightClick, PenButtonAction::Nothing];
+    pub const ALL: [PenButtonAction; 4] =
+        [PenButtonAction::Pan, PenButtonAction::RightClick, PenButtonAction::Wheel, PenButtonAction::Nothing];
 
     pub fn name(self) -> &'static str {
         match self {
             PenButtonAction::Pan => "Pan (middle button)",
             PenButtonAction::RightClick => "Pick colour (right button)",
+            PenButtonAction::Wheel => "Brushes and colours",
             PenButtonAction::Nothing => "Nothing",
         }
     }
@@ -194,7 +198,7 @@ impl PenButtonAction {
         match self {
             PenButtonAction::Pan => Some(egui::PointerButton::Middle),
             PenButtonAction::RightClick => Some(egui::PointerButton::Secondary),
-            PenButtonAction::Nothing => None,
+            PenButtonAction::Wheel | PenButtonAction::Nothing => None,
         }
     }
 }
@@ -207,6 +211,8 @@ pub struct Tablet {
     pub pen: PenState,
     pub curve: PressureCurve,
     pub buttons: [PenButtonAction; 2],
+    /// A button that opens the pop-up has been pressed.
+    pub wheel_asked: bool,
     /// Contact samples that arrived this frame, oldest first.
     pub frame_samples: Vec<PenSample>,
     /// Recent raw pressure readings, for the diagnostics graph.
@@ -239,6 +245,7 @@ impl Tablet {
             pen: PenState::default(),
             curve: PressureCurve::default(),
             buttons: [PenButtonAction::Pan, PenButtonAction::RightClick],
+            wheel_asked: false,
             frame_samples: Vec::new(),
             history: VecDeque::with_capacity(HISTORY_LEN),
             event_count: 0,
@@ -258,6 +265,7 @@ impl Tablet {
             pen: PenState::default(),
             curve: PressureCurve::default(),
             buttons: [PenButtonAction::Pan, PenButtonAction::RightClick],
+            wheel_asked: false,
             frame_samples: Vec::new(),
             history: VecDeque::new(),
             event_count: 0,
@@ -397,6 +405,7 @@ impl Tablet {
                 }
                 PenEvent::Button { index, pressed } => {
                     let action = self.buttons[(index as usize).min(1)];
+                    self.wheel_asked |= drives && pressed && action == PenButtonAction::Wheel;
                     if let (true, Some(button)) = (drives, action.pointer_button()) {
                         raw.events.push(pointer_button(self.pen.pos, button, pressed, modifiers));
                     }

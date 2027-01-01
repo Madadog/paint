@@ -28,6 +28,7 @@ mod tiles;
 mod timelapse;
 mod timeline;
 mod vector;
+mod wheel;
 pub use panels::RightTab;
 mod transform;
 
@@ -273,6 +274,12 @@ struct UiState {
     /// The set being renamed, with the text so far, and the one that may be
     /// about to be removed.
     set_rename: Option<(String, String, bool)>,
+    /// Where the pop-up at the pen is, if it is open.
+    wheel: Option<egui::Pos2>,
+    wheel_asked: bool,
+    /// Brushes that always are in it, and those used last.
+    ring_brushes: Vec<String>,
+    used_brushes: Vec<String>,
     set_remove: Option<String>,
     thumbs: HashMap<String, egui::TextureHandle>,
     /// Sample strokes that were not there when the list was last drawn.
@@ -543,6 +550,10 @@ impl App {
                 brush_filter: String::new(),
                 open_set: None,
                 set_rename: None,
+                wheel: None,
+                wheel_asked: false,
+                ring_brushes: Vec::new(),
+                used_brushes: Vec::new(),
                 set_remove: None,
                 thumbs: HashMap::new(),
                 thumbs_wanted: Vec::new(),
@@ -818,6 +829,8 @@ impl App {
                 tile_mode: self.tools.tile_mode,
                 tile_editing: self.tools.tile_editing,
             },
+            ring_brushes: self.ui.ring_brushes.clone(),
+            used_brushes: self.ui.used_brushes.clone(),
             tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
             view: settings::ViewSettings {
                 pixel_grid: self.ui.pixel_grid,
@@ -907,6 +920,8 @@ impl App {
         self.tools.scale_filter = s.tools.scale_filter;
         self.tablet.curve = s.tablet.curve;
         self.tablet.buttons = s.tablet.buttons;
+        self.ui.ring_brushes = s.ring_brushes.clone();
+        self.ui.used_brushes = s.used_brushes.clone();
         self.ui.pixel_grid = s.view.pixel_grid;
         self.ui.tile_grid = s.view.tile_grid;
         (self.ui.rulers, self.ui.rulers_hold) = (s.view.rulers, s.view.rulers_hold);
@@ -2365,6 +2380,14 @@ impl App {
             Action::SelectKeep => return self.open_keep(),
             Action::LayerLock => return self.edit_doc(|d| d.toggle_lock()),
             Action::ExportCopy => return self.open_copy(),
+            Action::Wheel => {
+                self.ui.wheel_asked = true;
+                return;
+            }
+            Action::Cancel if self.ui.wheel.is_some() => {
+                self.ui.wheel = None;
+                return;
+            }
             Action::MixingPad => {
                 self.dialogs.pad.open = !self.dialogs.pad.open;
                 return;
@@ -2742,6 +2765,10 @@ impl eframe::App for App {
         self.show_views(&ctx, area);
         self.reference_windows(&ctx);
         self.show_dialogs(&ctx);
+        if std::mem::take(&mut self.ui.wheel_asked) | std::mem::take(&mut self.tablet.wheel_asked) {
+            self.toggle_wheel(&ctx);
+        }
+        self.wheel(&ctx);
         self.run_commands(&ctx);
 
         // Anything changed outside a canvas (commands, panels) still has to

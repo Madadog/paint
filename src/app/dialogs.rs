@@ -2112,7 +2112,7 @@ impl App {
                 &[
                     ("Pressure, tilt", "Drive size, flow and tip shape per brush"),
                     ("Eraser end", "Erases with the eraser's brush"),
-                    ("Barrel buttons", "Pan and pick colour (Edit ▸ Tablet Settings)"),
+                    ("Barrel buttons", "Pan, pick colour or open the ring (Edit ▸ Tablet Settings)"),
                 ],
             ),
         ];

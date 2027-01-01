@@ -250,6 +250,15 @@ impl App {
                             if ui.button("Copy to My Brushes").clicked() {
                                 ask = Some(Ask::Copy(si, bi));
                             }
+                            let key = thumb_key(&set.name, &brush.name);
+                            let mut on = self.ui.ring_brushes.contains(&key);
+                            let hint = "It always has a place in the ring that Shift+W opens at the pen";
+                            if ui.checkbox(&mut on, "In the Pop-up Ring").on_hover_text(hint).changed() {
+                                self.ui.ring_brushes.retain(|k| *k != key);
+                                if on {
+                                    self.ui.ring_brushes.push(key);
+                                }
+                            }
                             if set.kind != Kind::BuiltIn && ui.button("Remove").clicked() {
                                 ask = Some(Ask::Drop(si, bi));
                             }
@@ -278,6 +287,7 @@ impl App {
             Ask::Use(si, bi) => {
                 self.ui.brush_set = library.sets[si].name.clone();
                 let brush = library.sets[si].brushes[bi].clone();
+                self.brush_used(&self.ui.brush_set.clone(), &brush.name);
                 self.select_brush(brush);
                 return;
             }
@@ -819,7 +829,7 @@ impl App {
     }
 }
 
-fn thumb_key(set: &str, brush: &str) -> String {
+pub(super) fn thumb_key(set: &str, brush: &str) -> String {
     format!("{set}\n{brush}")
 }
 

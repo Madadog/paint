@@ -682,6 +682,9 @@ impl App {
                     if item(ui, true, "Mixing Pad", key(Action::MixingPad)) {
                         self.dialogs.pad.open = true;
                     }
+                    if item(ui, true, "Brushes and Colours at the Pointer", key(Action::Wheel)) {
+                        self.ui.wheel_asked = true;
+                    }
                     if !view_list.is_empty() {
                         ui.separator();
                     }

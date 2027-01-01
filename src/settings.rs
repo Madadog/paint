@@ -40,6 +40,10 @@ pub struct Settings {
     pub eraser: Option<Brush>,
     /// Brushes saved to "My brushes".
     pub brushes: Vec<Brush>,
+    /// Those that always are in the pop-up at the pen, and those used last:
+    /// the set and the name, a line each.
+    pub ring_brushes: Vec<String>,
+    pub used_brushes: Vec<String>,
     pub colors: Colors,
     pub tools: Tools,
     pub tablet: TabletSettings,

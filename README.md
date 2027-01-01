@@ -77,6 +77,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
   printer would print it, **File ▸ Save for Print…** writes it in the inks of a
   press as PDF, TIFF or PSD, and CMYK files open.
+- **Brushes and colours at the pen** — a pop-up with a colour wheel, the last
+  colours and twelve brushes, opened by a key or a pen button.
 - **A mixing pad** — lay colours side by side and work them into each other as
   on a palette; blue and yellow make green there, and under brushes that mix
   like paint.
@@ -124,7 +126,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 555 tests
+cargo test                       # 556 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -232,6 +234,12 @@ edges and thin within, as watercolour does. A stamping brush can also paint **A
 normal map** instead of the colour in hand: which way a surface faces, for the
 light in games, taken from how the pen leans, or from the way the stroke goes
 if the tip turns with that.
+
+**At the pen.** Shift+`W`, or a button of the pen (**Edit ▸ Tablet Settings**),
+opens a ring where the pen is: a wheel for the colour, the colours last used,
+twelve brushes, and their size and opacity. Choosing a brush closes it, and so
+does painting on beside it. The brushes are those used last; right-click one in
+the list and tick **In the Pop-up Ring** for it always to have its place there.
 
 **Mixing like paint.** On a screen blue and yellow make grey, as colours are
 mixed there as light is. Wet and smudging brushes with **Mix like paint** on,

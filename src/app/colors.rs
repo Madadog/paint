@@ -439,7 +439,7 @@ impl Picker {
 
     /// A ring of hues round a triangle whose corners are the pure hue (to
     /// the right), white (upper left) and black (lower left).
-    fn triangle(&mut self, ui: &mut egui::Ui, state: &mut ColorState, look: &Look) -> bool {
+    pub(super) fn triangle(&mut self, ui: &mut egui::Ui, state: &mut ColorState, look: &Look) -> bool {
         const RING: f32 = 15.0;
         let mut hsv = state.get(Model::Hsv);
         let before = hsv;
