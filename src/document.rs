@@ -11,7 +11,7 @@ use crate::brush::retouch::Tone;
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
-use crate::filters::Effect;
+use crate::filters::{Effect, place_in};
 use crate::indexed::Indexed;
 use crate::kept::Kept;
 use crate::layers::Picks;
@@ -325,7 +325,7 @@ fn merged(upper: &Layer, lower: &Layer, space: &ColorSpace) -> TileLayer {
     };
     let mut out = seen(lower);
     let op = upper.opacity.min(1.0);
-    if let Some(recolour) = upper.adjust.as_ref().and_then(|e| e.recolour(space)) {
+    if let Some(change) = upper.adjust.as_ref().and_then(|e| e.change(space)) {
         for ty in 0..out.tiles_high() {
             for tx in 0..out.tiles_wide() {
                 if out.tile(tx, ty).is_none() {
@@ -335,7 +335,7 @@ fn merged(upper: &Layer, lower: &Layer, space: &ColorSpace) -> TileLayer {
                 for (i, p) in out.tile_mut(tx, ty).iter_mut().enumerate() {
                     if p[3] != 0 {
                         let through = op * cover.map_or(1.0, |m| mask_cover(m[i]));
-                        *p = f_to_px(composite::adjust(px_to_f(*p), &recolour, through, upper.blend));
+                        *p = f_to_px(composite::adjust(px_to_f(*p), place_in(tx, ty, i), &change, through, upper.blend));
                     }
                 }
             }

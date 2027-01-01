@@ -491,6 +491,7 @@ impl Action {
                 EffectKind::Desaturate => "filter.desaturate",
                 EffectKind::Posterize => "filter.posterise",
                 EffectKind::Threshold => "filter.threshold",
+                EffectKind::Screentone => "filter.screentone",
                 EffectKind::Blur => "filter.blur",
                 EffectKind::Sharpen => "filter.sharpen",
                 EffectKind::Pixelate => "filter.pixelate",

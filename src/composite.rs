@@ -4,7 +4,7 @@
 use crate::blend::{BlendMode, blend};
 use crate::color::{PF_ZERO, PX_ZERO, Pf, f_to_px, px_to_f, scale_pf};
 use crate::document::{DocState, StrokeMode, StrokeOverlay, mask_cover};
-use crate::filters::Recolour;
+use crate::filters::{Change, place_in};
 use crate::looks::{self, Memo};
 use crate::proof::Way;
 use crate::quickmask;
@@ -159,11 +159,11 @@ fn next_row(state: &DocState, at: usize, to: usize, depth: u8) -> usize {
 /// What an adjustment makes of a colour, as far as it goes `through`, in a
 /// blend mode. Clear stays clear.
 #[inline]
-pub fn adjust(p: Pf, recolour: &Recolour, through: f32, mode: BlendMode) -> Pf {
+pub fn adjust(p: Pf, at: [i32; 2], change: &Change, through: f32, mode: BlendMode) -> Pf {
     if p[3] <= 0.0 {
         return p;
     }
-    let [r, g, b] = recolour([p[0] / p[3], p[1] / p[3], p[2] / p[3]]).map(|v| v.clamp(0.0, 1.0));
+    let [r, g, b] = change.of([p[0] / p[3], p[1] / p[3], p[2] / p[3]], at).map(|v| v.clamp(0.0, 1.0));
     blend(p, scale_pf([r, g, b, 1.0], through), mode, true)
 }
 
@@ -214,10 +214,10 @@ fn composite_rows(
         let cover = src.tile(index, true, tx, ty, &mut merged_mask);
         let op = layer.opacity.min(1.0);
         if let Some(effect) = &layer.adjust {
-            if any && let Some(recolour) = effect.recolour(&src.state.space) {
+            if any && let Some(change) = effect.change(&src.state.space) {
                 for (i, a) in acc.iter_mut().enumerate() {
                     let through = cover.map_or(op, |m| op * mask_cover(m[i]));
-                    *a = adjust(*a, &recolour, through, layer.blend);
+                    *a = adjust(*a, place_in(tx, ty, i), &change, through, layer.blend);
                 }
             }
             continue;
@@ -462,8 +462,8 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
         let cover = layer.mask_on().map_or(1.0, |m| mask_cover(f_to_px(under_stroke(m.get_f(x, y), true))));
         let op = layer.opacity.min(1.0);
         if let Some(effect) = &layer.adjust {
-            if let Some(recolour) = effect.recolour(&src.state.space) {
-                acc = adjust(acc, &recolour, op * cover, layer.blend);
+            if let Some(change) = effect.change(&src.state.space) {
+                acc = adjust(acc, [x, y], &change, op * cover, layer.blend);
             }
             continue;
         }

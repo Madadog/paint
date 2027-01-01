@@ -1068,9 +1068,13 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
     let mut open = 0;
     for layer in &st.layers {
         if let Some(effect) = &layer.adjust
-            && !psd_adjust::write(effect, &st.space).is_some_and(|w| w.2)
+            && let Some(what) = match psd_adjust::write(effect, &st.space) {
+                None => Some("screentone layers, which no such file has words for, went empty"),
+                Some((.., false)) => Some("gradient maps lost what was see-through in them"),
+                _ => None,
+            }
         {
-            lost.push("gradient maps lost what was see-through in them");
+            lost.push(what);
         }
         if layer.vector.as_ref().is_some_and(|v| w.said(v).is_empty() && !v.objects.is_empty()) {
             lost.push("layers of more than one shape or text, and those that no such file has words for, went as paint");

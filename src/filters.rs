@@ -15,6 +15,7 @@ use crate::colorspace::ColorSpace;
 use crate::mixing::{Balance, Inks, Mixer};
 use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::resample::Dense;
+use crate::screentone::Screentone;
 use crate::selection::{MaskTile, Selection};
 use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
 use crate::tones::{Curves, GradientMap};
@@ -25,8 +26,26 @@ use std::sync::Arc;
 
 /// What a colour-by-colour effect makes of one straight (not premultiplied) colour.
 pub type Recolour = Box<dyn Fn([f32; 3]) -> [f32; 3] + Sync>;
+/// The same, for one that also has to do with where the colour is.
+type Placed = Box<dyn Fn([f32; 3], [i32; 2]) -> [f32; 3] + Sync>;
 /// A tile's column and row.
 type Place = (i32, i32);
+
+/// What an effect makes of a colour and, for some, of where it is.
+pub enum Change {
+    Anywhere(Recolour),
+    Placed(Placed),
+}
+
+impl Change {
+    #[inline]
+    pub fn of(&self, rgb: [f32; 3], at: [i32; 2]) -> [f32; 3] {
+        match self {
+            Change::Anywhere(f) => f(rgb),
+            Change::Placed(f) => f(rgb, at),
+        }
+    }
+}
 
 /// The kinds of change on offer, in menu order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,6 +59,7 @@ pub enum EffectKind {
     Threshold,
     Curves,
     GradientMap,
+    Screentone,
     Balance,
     Inks,
     Mixer,
@@ -61,7 +81,7 @@ pub enum EffectKind {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 27] = [
+    pub const ALL: [EffectKind; 28] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
@@ -78,6 +98,7 @@ impl EffectKind {
         EffectKind::Posterize,
         EffectKind::Threshold,
         EffectKind::GradientMap,
+        EffectKind::Screentone,
         EffectKind::Blur,
         EffectKind::MotionBlur,
         EffectKind::RadialBlur,
@@ -102,6 +123,7 @@ impl EffectKind {
             EffectKind::Threshold => "Threshold",
             EffectKind::Curves => "Curves",
             EffectKind::GradientMap => "Gradient map",
+            EffectKind::Screentone => "Screentone",
             EffectKind::Balance => "Colour balance",
             EffectKind::Inks => "Selective colour",
             EffectKind::Mixer => "Channel mixer",
@@ -125,7 +147,7 @@ impl EffectKind {
 
     /// The kinds that go colour by colour, and so can be a layer that
     /// adjusts what is below it.
-    pub const ADJUSTMENTS: [EffectKind; 16] = [
+    pub const ADJUSTMENTS: [EffectKind; 17] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
@@ -142,6 +164,7 @@ impl EffectKind {
         EffectKind::Posterize,
         EffectKind::Threshold,
         EffectKind::GradientMap,
+        EffectKind::Screentone,
     ];
 
     /// True if there is anything to set before it is applied.
@@ -161,6 +184,7 @@ impl EffectKind {
             EffectKind::Threshold => Effect::Threshold { level: 0.5 },
             EffectKind::Curves => Effect::Curves(Curves::default()),
             EffectKind::GradientMap => Effect::GradientMap(GradientMap::default()),
+            EffectKind::Screentone => Effect::Screentone(Screentone::default()),
             EffectKind::Balance => Effect::Balance(Balance::default()),
             EffectKind::Inks => Effect::Inks(Inks::default()),
             EffectKind::Mixer => Effect::Mixer(Mixer::default()),
@@ -220,6 +244,8 @@ pub enum Effect {
     Curves(Curves),
     /// A gradient's colours, by brightness.
     GradientMap(GradientMap),
+    /// Tones as dots or lines.
+    Screentone(Screentone),
     /// Red against cyan and so on, for dark and light by themselves.
     Balance(Balance),
     /// Ink for some colours and not for others.
@@ -316,6 +342,7 @@ impl Effect {
             Effect::Threshold { .. } => EffectKind::Threshold,
             Effect::Curves(_) => EffectKind::Curves,
             Effect::GradientMap(_) => EffectKind::GradientMap,
+            Effect::Screentone(_) => EffectKind::Screentone,
             Effect::Balance(_) => EffectKind::Balance,
             Effect::Inks(_) => EffectKind::Inks,
             Effect::Mixer(_) => EffectKind::Mixer,
@@ -389,6 +416,15 @@ impl Effect {
         })
     }
 
+    /// As [`Effect::recolour`], and also for those that have to do with where
+    /// a colour is.
+    pub fn change(&self, space: &ColorSpace) -> Option<Change> {
+        match self {
+            Effect::Screentone(tone) => Some(Change::Placed(Box::new(tone.recolour(space)))),
+            _ => self.recolour(space).map(Change::Anywhere),
+        }
+    }
+
     /// Whether it can change where there is paint and how much.
     fn moves_paint(&self) -> bool {
         use EffectKind::*;
@@ -406,12 +442,12 @@ impl Effect {
 
     /// The layer with the effect worked on it, where `sel` allows.
     pub fn apply(&self, layer: &TileLayer, space: &ColorSpace, sel: Option<&Selection>) -> TileLayer {
-        if let Some(f) = self.recolour(space) {
-            return map_tiles(layer, sel, true, |_, _, src, dst| {
-                for (d, s) in dst.iter_mut().zip(src.iter()) {
+        if let Some(f) = self.change(space) {
+            return map_tiles(layer, sel, matches!(f, Change::Anywhere(_)), |tx, ty, src, dst| {
+                for (i, (d, s)) in dst.iter_mut().zip(src.iter()).enumerate() {
                     if s[3] != 0 {
                         let a = s[3] as f32;
-                        let rgb = f([s[0] as f32 / a, s[1] as f32 / a, s[2] as f32 / a]);
+                        let rgb = f.of([s[0] as f32 / a, s[1] as f32 / a, s[2] as f32 / a], place_in(tx, ty, i));
                         *d = premultiplied(rgb, s[3]);
                     }
                 }
@@ -508,6 +544,12 @@ impl Effect {
             _ => layer.clone(),
         }
     }
+}
+
+/// Where the pixel at `i` in a tile is in the image.
+#[inline]
+pub fn place_in(tx: i32, ty: i32, i: usize) -> [i32; 2] {
+    [(tx << TILE_SHIFT) + (i as i32 & (TILE - 1)), (ty << TILE_SHIFT) + (i as i32 >> TILE_SHIFT)]
 }
 
 #[inline]

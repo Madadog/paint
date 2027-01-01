@@ -19,6 +19,7 @@ use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
 use crate::routine::{Size, Step};
+use crate::screentone::{Colours, Marks, Screentone};
 use crate::selection::Reshape;
 use crate::settings::ScreenSettings;
 use crate::tablet::PenButtonAction;
@@ -480,6 +481,45 @@ fn exposure_controls(ui: &mut egui::Ui, exposure: &mut Exposure) {
     ui.add(Slider::new(&mut exposure.gamma, 0.1..=10.0).logarithmic(true).text("Midtones").max_decimals(2));
 }
 
+fn screentone_controls(ui: &mut egui::Ui, tone: &mut Screentone) {
+    ui.horizontal(|ui| {
+        for marks in Marks::ALL {
+            ui.selectable_value(&mut tone.marks, marks, marks.name());
+        }
+    });
+    ui.add(Slider::new(&mut tone.spacing, 2.0..=200.0).logarithmic(true).text("Spacing").suffix(" px").max_decimals(1))
+        .on_hover_text("From one to the next");
+    ui.add(Slider::new(&mut tone.angle, -90.0..=90.0).text("Angle").suffix("°").max_decimals(0));
+    ui.horizontal(|ui| {
+        let mut few = tone.tones.is_some();
+        if ui
+            .checkbox(&mut few, "Flat tones")
+            .on_hover_text("A few sizes of mark and none between, as with tones cut from sheets")
+            .changed()
+        {
+            tone.tones = few.then_some(5);
+        }
+        if let Some(tones) = &mut tone.tones {
+            ui.add(egui::DragValue::new(tones).range(2..=32).speed(0.05));
+        }
+    });
+    ui.horizontal(|ui| {
+        let printed = tone.colours == Colours::Printed;
+        if ui.radio(!printed, "Ink").clicked() && printed {
+            tone.colours = Colours::USUAL;
+        }
+        if let Colours::Two(ink, paper) = &mut tone.colours {
+            flat_colour(ui, ink);
+            ui.label("on");
+            flat_colour(ui, paper);
+        }
+        let tip = "Cyan, magenta, yellow and black, each at its own angle";
+        if ui.radio(printed, "In print").on_hover_text(tip).clicked() {
+            tone.colours = Colours::Printed;
+        }
+    });
+}
+
 /// A colour of the image that is not see-through.
 fn flat_colour(ui: &mut egui::Ui, colour: &mut [f32; 3]) {
     let mut rgb = colour.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -635,6 +675,7 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids
         Effect::Threshold { level: at } => level(ui, at, "Level"),
         Effect::Curves(curves) => curves_controls(ui, curves, aids),
         Effect::GradientMap(map) => map_controls(ui, map, aids),
+        Effect::Screentone(tone) => screentone_controls(ui, tone),
         Effect::Balance(balance) => balance_controls(ui, balance),
         Effect::Inks(inks) => inks_controls(ui, inks),
         Effect::Mixer(mixer) => mixer_controls(ui, mixer),

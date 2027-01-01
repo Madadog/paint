@@ -119,6 +119,7 @@ fn kind_also(kind: EffectKind) -> &'static str {
         EffectKind::Exposure => "brightness light",
         EffectKind::Sharpen => "unsharp mask",
         EffectKind::LensBlur => "bokeh depth of field",
+        EffectKind::Screentone => "halftone dots hatching comic newspaper print",
         EffectKind::Pixelate => "mosaic",
         EffectKind::Noise => "grain",
         EffectKind::Offset => "shift wrap seamless tile",

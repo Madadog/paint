@@ -130,7 +130,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 568 tests
+cargo test                       # 572 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -639,6 +639,13 @@ does the last one again with the same settings.
   brightness: the gradient's start for the darks, its end for the lights. Pick
   a saved gradient or make one there, as in the gradient editor. Where the
   gradient is see-through, the colour stays as it was.
+- **Screentone** — the tones as dots, lines, waves or crossed lines, larger the
+  darker it is, as in comics and newspapers: how far apart, at what angle, in
+  any ink on any paper, or **In print**, as cyan, magenta, yellow and black at
+  an angle each. **Flat tones** keeps to a few sizes of mark. As an adjustment
+  layer clipped to a layer painted in plain greys, it is a sheet of tone that
+  can be painted and changed at any time; in **Multiply**, its paper lets what
+  is below show.
 - **Invert colours** (Ctrl+Shift+`I`), **Desaturate**, **Posterise** and
   **Threshold**.
 - **Gaussian blur**; **Motion blur**, along a line at any angle; **Radial
@@ -1556,7 +1563,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour, black and white and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, photo filters, tints, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer; outlines of a gradient or pattern are left out, and where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour, black and white and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, photo filters, tints, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer; outlines of a gradient or pattern are left out, and where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same, and screentones are left out. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains and grounds of several kinds, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
@@ -1587,6 +1594,7 @@ src/
   veil.rs          gradients and pictures laid over a layer
   relief.rs        bevels: a slope and the light on it
   document.rs      layers, undo history, damage tracking, image operations
+  screentone.rs    tones as dots and lines
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, what moves them, stroke path smoothing, the
                    engines, presets, sets and their files
