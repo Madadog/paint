@@ -13,6 +13,7 @@ use crate::color::{PX_ZERO, Px};
 use crate::colorspace::Converter;
 use crate::document::{DocState, Document};
 use crate::resample::{self, Filter};
+use crate::terrain::Terrain;
 use crate::tiles::{IRect, TileLayer, tile_index};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -99,6 +100,8 @@ pub struct Tileset {
     pub w: i32,
     pub h: i32,
     pub tiles: Vec<TilePixels>,
+    /// Tiles that choose themselves to join up.
+    pub terrains: Vec<Terrain>,
 }
 
 impl Tileset {
@@ -144,7 +147,7 @@ impl Tileset {
         while tiles.last().is_some_and(|t| blank(t)) {
             tiles.pop();
         }
-        Tileset { id: 0, name: name.into(), w, h, tiles }
+        Tileset { id: 0, name: name.into(), w, h, tiles, terrains: Vec::new() }
     }
 
     /// Every tile made into something else by way of a layer of its own.
@@ -646,7 +649,7 @@ impl Document {
             return false;
         }
         self.checkpoint("Make tilemap from layer");
-        let mut set = Tileset { id: 0, name: String::new(), w, h, tiles: Vec::new() };
+        let mut set = Tileset { id: 0, name: String::new(), w, h, tiles: Vec::new(), terrains: Vec::new() };
         let id = self.add_tileset(set.clone());
         set.id = id;
         let (frame, mirrored) = (self.state.frame, self.tile_editing.mirrored);
@@ -756,6 +759,10 @@ impl Document {
         let (mut edited, mut refused) = (BTreeSet::new(), Vec::new());
         if self.tile_editing.grow {
             let mut uses = self.state.tile_uses(id);
+            // A terrain needs its tiles as they are.
+            for tile in set.terrains.iter().flat_map(|t| t.joins.keys()) {
+                uses.get_mut(*tile).into_iter().for_each(|n| *n += 1);
+            }
             let mut finder = Finder::new(&set, self.tile_editing.mirrored);
             // Tiles that this very change left without a use.
             let mut dropped = BTreeSet::new();
@@ -856,9 +863,14 @@ impl Document {
 
     /// Change a set of tiles as one undo step. `f` says where each tile
     /// went to, or `None` for one that is gone.
-    fn edit_tileset(&mut self, id: u64, label: &str, change: impl FnOnce(&mut Tileset) -> Vec<Option<usize>>) -> bool {
+    pub(crate) fn edit_tileset(&mut self, id: u64, label: &str, change: impl FnOnce(&mut Tileset) -> Vec<Option<usize>>) -> bool {
         let Some(mut set) = self.state.tileset(id).map(|t| Tileset::clone(t)) else { return false };
+        let old = set.terrains.clone();
         let places = change(&mut set);
+        // Unless the change was to the terrains themselves.
+        if set.terrains == old {
+            set.terrains.iter_mut().for_each(|t| t.renumber(&places));
+        }
         if self.state.tileset(id).is_some_and(|old| **old == set) {
             return false;
         }
@@ -914,6 +926,15 @@ impl Document {
         Some(at)
     }
 
+    /// Add several tiles at the end.
+    pub fn add_tiles(&mut self, id: u64, tiles: Vec<TilePixels>) -> bool {
+        self.edit_tileset(id, "Add tiles", |set| {
+            let count = set.tiles.len();
+            set.tiles.extend(tiles);
+            (0..count).map(Some).collect()
+        })
+    }
+
     /// Remove a tile. Cells that had it are left empty.
     pub fn delete_tile(&mut self, id: u64, tile: usize) -> bool {
         self.edit_tileset(id, "Delete tile", |set| {
@@ -953,13 +974,17 @@ impl Document {
             if tile < set.tiles.len() {
                 set.tiles[tile] = (0..set.w * set.h).map(|i| set.pixel(cell, i % set.w, i / set.w)).collect();
             }
+            set.terrains.iter_mut().for_each(|t| t.turn(tile, cell));
             (0..set.tiles.len()).map(Some).collect()
         })
     }
 
-    /// Remove the tiles of a set that no cell uses.
+    /// Remove the tiles of a set that no cell uses and no terrain needs.
     pub fn drop_unused_tiles(&mut self, id: u64) -> bool {
-        let uses = self.state.tile_uses(id);
+        let mut uses = self.state.tile_uses(id);
+        for tile in self.state.tileset(id).iter().flat_map(|s| &s.terrains).flat_map(|t| t.joins.keys()) {
+            uses.get_mut(*tile).into_iter().for_each(|n| *n += 1);
+        }
         self.edit_tileset(id, "Remove unused tiles", |set| {
             let mut kept = 0;
             let places: Vec<Option<usize>> = uses
@@ -1079,7 +1104,7 @@ mod tests {
                     15 => drop(d.unlink_cels(layer, range)),
                     16 => drop(d.copy_cel(layer, a, b)),
                     17 if layers < 5 => {
-                        let blank = Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: Vec::new() };
+                        let blank = Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: Vec::new(), terrains: Vec::new() };
                         d.add_tilemap(Err(blank));
                     }
                     18 => drop(d.tiles_from_layer(8, 4)),
@@ -1142,7 +1167,7 @@ mod tests {
     #[test]
     fn moving_a_map_keeps_its_tiles() {
         let mut d = Document::new(1, "m", 32, 32, None);
-        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: vec![vec![px(9); 64].into()] }));
+        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: vec![vec![px(9); 64].into()], terrains: Vec::new() }));
         d.checkpoint("cells");
         d.set_cells(&[(0, 0, Cell::of(0))]);
         let map = d.active_map().unwrap().0.clone();
@@ -1161,7 +1186,7 @@ mod tests {
     /// An image with a layer of 4×4 tiles and nothing on it.
     fn mapped(w: i32, h: i32) -> Document {
         let mut d = Document::new(1, "t", w, h, None);
-        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 4, h: 4, tiles: Vec::new() }));
+        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 4, h: 4, tiles: Vec::new(), terrains: Vec::new() }));
         d
     }
 
@@ -1357,7 +1382,14 @@ mod tests {
 
     #[test]
     fn sheets_hold_every_tile() {
-        let set = Tileset { id: 1, name: "s".to_owned(), w: 2, h: 3, tiles: (1..=5).map(|n| vec![px(n); 6].into()).collect() };
+        let set = Tileset {
+            id: 1,
+            name: "s".to_owned(),
+            w: 2,
+            h: 3,
+            tiles: (1..=5).map(|n| vec![px(n); 6].into()).collect(),
+            terrains: Vec::new(),
+        };
         let sheet = set.sheet(2);
         assert_eq!((sheet.width(), sheet.height()), (4, 9));
         let back = Tileset::from_sheet("s", &sheet, 2, 3);

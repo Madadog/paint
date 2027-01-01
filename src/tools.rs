@@ -448,10 +448,12 @@ pub enum TileMode {
     Box,
     /// Cover all cells that are alike and touch.
     Fill,
+    /// Lay a terrain, whose tiles choose themselves.
+    Terrain,
 }
 
 impl TileMode {
-    pub const ALL: [TileMode; 4] = [TileMode::Stamp, TileMode::Erase, TileMode::Box, TileMode::Fill];
+    pub const ALL: [TileMode; 5] = [TileMode::Stamp, TileMode::Erase, TileMode::Box, TileMode::Fill, TileMode::Terrain];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -459,6 +461,7 @@ impl TileMode {
             TileMode::Erase => "Remove",
             TileMode::Box => "Box",
             TileMode::Fill => "Fill",
+            TileMode::Terrain => "Terrain",
         }
     }
 
@@ -468,6 +471,9 @@ impl TileMode {
             TileMode::Erase => "Empty the cells you press on or drag over",
             TileMode::Box => "Drag out a box to cover it with the picked tiles",
             TileMode::Fill => "Cover all cells that hold the same and touch the one you click",
+            TileMode::Terrain => {
+                "Paint with the terrain picked in the Tiles panel: its tiles choose themselves to join up. Shift takes it away."
+            }
         }
     }
 }
@@ -496,6 +502,8 @@ pub struct ToolState {
     /// A piece of an image the pencil paints with, instead of its own tip.
     pub stamp: Option<Stamp>,
     pub tile_mode: TileMode,
+    /// The terrain to lay: its tileset and its place there.
+    pub terrain: Option<(u64, usize)>,
     /// The tiles the tile tool puts down.
     pub block: Block,
     pub tile_editing: TileEditing,
@@ -526,6 +534,7 @@ impl Default for ToolState {
             pixel: PixelOptions::default(),
             stamp: None,
             tile_mode: TileMode::Stamp,
+            terrain: None,
             block: Block::default(),
             tile_editing: TileEditing::default(),
             scale_filter: Filter::Cubic,

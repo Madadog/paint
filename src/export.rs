@@ -8,6 +8,7 @@
 use crate::anim::Direction;
 use crate::document::{DocState, Document};
 use crate::io;
+use crate::terrain::Terrain;
 use crate::tilemap::{Cell, Tileset};
 use crate::tiles::{IRect, TileLayer};
 use image::codecs::gif::{GifEncoder, Repeat};
@@ -308,6 +309,23 @@ pub fn tileset(doc: &Document, id: u64, path: &Path) -> Result<String, String> {
     Ok(format!("Wrote {} tiles to {}", set.tiles.len(), path.display()))
 }
 
+/// A terrain as Tiled has it, which goes round a tile the same way.
+fn wang_set(t: &Terrain) -> Value {
+    let tile = |(tile, joins): (&usize, &u8)| {
+        let way: Vec<u8> = (0..8).map(|bit| joins >> bit & 1).collect();
+        json!({ "tileid": tile, "wangid": way })
+    };
+    let tiles: Vec<Value> = t.joins.iter().map(tile).collect();
+    let first = t.joins.keys().next().map_or(-1, |t| *t as i32);
+    json!({
+        "name": t.name,
+        "type": "mixed",
+        "tile": first,
+        "colors": [{ "name": t.name, "color": "#00aa44", "tile": first, "probability": 1 }],
+        "wangtiles": tiles,
+    })
+}
+
 /// Write the tilemap layers as a map for the Tiled editor, with a picture
 /// beside it for each set of tiles.
 pub fn tiled(doc: &Document, path: &Path) -> Result<String, String> {
@@ -346,6 +364,7 @@ pub fn tiled(doc: &Document, path: &Path) -> Result<String, String> {
             "tileheight": set.h,
             "margin": 0,
             "spacing": 0,
+            "wangsets": set.terrains.iter().map(wang_set).collect::<Vec<_>>(),
         }));
         first.push((set.id, next));
         next += set.tiles.len() as u32;
@@ -495,7 +514,7 @@ mod tests {
     fn maps_go_to_tiled_with_their_tiles() {
         let mut d = Document::new(1, "map", 32, 16, None);
         let tiles = vec![vec![px("#ff0000"); 64].into(), vec![px("#00ff00"); 64].into()];
-        d.add_tilemap(Err(Tileset { id: 0, name: "ground".to_owned(), w: 8, h: 8, tiles }));
+        d.add_tilemap(Err(Tileset { id: 0, name: "ground".to_owned(), w: 8, h: 8, tiles, terrains: Vec::new() }));
         d.checkpoint("cells");
         d.set_cells(&[(0, 0, Cell::of(1)), (3, 1, Cell::of(0).flipped(false))]);
         let path = scratch("tiled").join("map.tmj");

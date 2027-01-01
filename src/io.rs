@@ -18,6 +18,7 @@ use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
 use crate::filters::Effect;
 use crate::indexed::{self, Indexed};
 use crate::palette::Palette;
+use crate::terrain::Terrain;
 use crate::tilemap::{Cell, TILE_SIDES, Tilemap, Tileset};
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
 use crate::vector::Vector;
@@ -325,6 +326,8 @@ struct SavedTiles {
     count: usize,
     /// All the tiles in one picture.
     src: String,
+    #[serde(default)]
+    terrains: Vec<Terrain>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -597,6 +600,9 @@ fn load_extras(
         let room = (sheet.width() / saved.w) as usize * (sheet.height() / saved.h) as usize;
         let blank = set.blank();
         set.tiles.resize(saved.count.min(room), blank);
+        let count = set.tiles.len();
+        set.terrains = saved.terrains.clone();
+        set.terrains.iter_mut().for_each(|t| t.joins.retain(|tile, _| *tile < count));
         let id = doc.add_tileset(set);
         let set = doc.state.tileset(id).cloned().ok_or("internal error: no tileset")?;
         sets.push((saved.id, set));
@@ -845,7 +851,15 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
             (layer_rgba8(&sheet, sheet.bounds()), ExtendedColorType::Rgba8)
         };
         zip.write_all(&encode_png(&pixels, sheet.width() as u32, sheet.height() as u32, colour, icc)?).map_err(io)?;
-        extras.tilesets.push(SavedTiles { id: set.id, name: set.name.clone(), w: set.w, h: set.h, count: set.tiles.len(), src });
+        extras.tilesets.push(SavedTiles {
+            id: set.id,
+            name: set.name.clone(),
+            w: set.w,
+            h: set.h,
+            count: set.tiles.len(),
+            src,
+            terrains: set.terrains.clone(),
+        });
     }
     if let Some(indexed) = &st.indexed {
         let saved = |p: &Palette| SavedPalette { name: p.name.clone(), colours: p.colors.iter().map(|c| c.hex()).collect() };
@@ -1059,8 +1073,9 @@ mod tests {
         // A still background of tiles, the last of them blank, another set
         // of the same tiles that nothing uses, and shapes.
         let tiles: Vec<Arc<[Px]>> = vec![vec![red; 64].into(), vec![blue; 64].into(), vec![[0; 4]; 64].into()];
-        doc.add_tilemap(Err(Tileset { id: 0, name: "bricks".to_owned(), w: 8, h: 8, tiles: tiles.clone() }));
-        doc.import_tileset(Tileset { id: 0, name: "spare".to_owned(), w: 8, h: 8, tiles });
+        let joined = Terrain { name: "wall".to_owned(), joins: [(0, 7)].into() };
+        doc.add_tilemap(Err(Tileset { id: 0, name: "bricks".to_owned(), w: 8, h: 8, tiles: tiles.clone(), terrains: vec![joined] }));
+        doc.import_tileset(Tileset { id: 0, name: "spare".to_owned(), w: 8, h: 8, tiles, terrains: Vec::new() });
         doc.checkpoint("tiles");
         doc.set_cells(&[(0, 0, Cell::of(1)), (4, 2, Cell::of(0).flipped(true)), (1, 1, Cell::of(2))]);
         doc.go_to_frame(0);
@@ -1148,7 +1163,7 @@ mod tests {
         assert!(doc.active_layer().map.is_none() && doc.active_layer().cels.len() == 2);
         assert_eq!(doc.active_layer().pixels.get(1, 1), [65535; 4]);
         // Tiles of no size at all are an error.
-        let set = SavedTiles { id: 1, name: "t".to_owned(), w: 0, h: 8, count: 1, src: String::new() };
+        let set = SavedTiles { id: 1, name: "t".to_owned(), w: 0, h: 8, count: 1, src: String::new(), terrains: Vec::new() };
         assert!(load_extras(&mut doc, Extras { tilesets: vec![set], ..Default::default() }, |_, _, _, _| Err("no".to_owned())).is_err());
     }
 

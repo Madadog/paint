@@ -50,6 +50,8 @@ enum Laying {
     Box {
         erase: bool,
     },
+    /// A terrain by its place in the set, or none of any.
+    Terrain(Option<usize>),
     /// Take up tiles from the map instead.
     Pick,
 }
@@ -282,6 +284,14 @@ impl App {
             _ if modifiers.alt => Laying::Pick,
             TileMode::Box => Laying::Box { erase: pen_eraser },
             TileMode::Erase => Laying::Nothing,
+            TileMode::Terrain if pen_eraser || modifiers.shift => Laying::Terrain(None),
+            TileMode::Terrain => match self.tools.terrain.filter(|(set, _)| *set == map.tileset) {
+                Some((_, n)) => Laying::Terrain(Some(n)),
+                None => {
+                    self.notify("Pick a terrain in the Tiles panel, or make one there first.");
+                    return;
+                }
+            },
             _ if pen_eraser => Laying::Nothing,
             TileMode::Stamp | TileMode::Fill => Laying::Tiles,
         };
@@ -299,8 +309,14 @@ impl App {
             self.set_cells(di, "Fill with tiles", &cells);
             return;
         }
-        if matches!(what, Laying::Tiles | Laying::Nothing) {
-            self.docs[di].doc.checkpoint(if what == Laying::Tiles { "Place tiles" } else { "Remove tiles" });
+        let label = match what {
+            Laying::Tiles => Some("Place tiles"),
+            Laying::Nothing | Laying::Terrain(None) => Some("Remove tiles"),
+            Laying::Terrain(_) => Some("Lay terrain"),
+            _ => None,
+        };
+        if let Some(label) = label {
+            self.docs[di].doc.checkpoint(label);
         }
         let mut drag = TileDrag { view, doc: id, button, what, start: cell, last: cell, changed: false };
         self.lay_tiles(&mut drag, di, cell);
@@ -324,6 +340,10 @@ impl App {
                 self.tools.block.at(c, r).collect()
             }
             Laying::Nothing => vec![(at.0, at.1, Cell::EMPTY)],
+            Laying::Terrain(terrain) => {
+                drag.changed |= self.docs[di].doc.lay_terrain(&[at], terrain);
+                return;
+            }
             _ => return,
         };
         drag.changed |= self.docs[di].doc.set_cells(&cells);
@@ -348,7 +368,7 @@ impl App {
         let d = &mut self.docs[di].doc;
         let area = cells_between(drag.start, drag.last);
         match drag.what {
-            Laying::Tiles | Laying::Nothing => {
+            Laying::Tiles | Laying::Nothing | Laying::Terrain(_) => {
                 if !drag.changed {
                     d.discard_checkpoint();
                 }
@@ -377,7 +397,7 @@ impl App {
 
     pub(super) fn tiles_cancel(&mut self, drag: TileDrag) {
         if let Some(di) = self.doc_index(drag.doc)
-            && matches!(drag.what, Laying::Tiles | Laying::Nothing)
+            && matches!(drag.what, Laying::Tiles | Laying::Nothing | Laying::Terrain(_))
         {
             self.docs[di].doc.revert_checkpoint();
         }

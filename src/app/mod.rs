@@ -266,6 +266,8 @@ struct UiState {
     /// new name being typed for one, and the last size asked for.
     tileset: Option<u64>,
     tileset_rename: Option<(u64, String, bool)>,
+    /// The same for a terrain: its set and place there.
+    terrain_rename: Option<(u64, usize, String, bool)>,
     tile_size: [i32; 2],
     /// How many shades to make a ramp of.
     ramp_steps: usize,
@@ -448,6 +450,7 @@ impl App {
                 onion: settings::Onion::default(),
                 tileset: None,
                 tileset_rename: None,
+                terrain_rename: None,
                 tile_size: [16, 16],
                 ramp_steps: 5,
                 deep_new: false,

@@ -1112,7 +1112,7 @@ mod tests {
         let mut d = Document::new(1, "r", 16, 16, None);
         d.active_layer_mut().pixels.put(0, 0, grey);
         d.add_frame(true);
-        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: vec![vec![grey; 64].into()] }));
+        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: 8, h: 8, tiles: vec![vec![grey; 64].into()], terrains: Vec::new() }));
         d.checkpoint("cells");
         d.set_cells(&[(1, 1, Cell::of(0))]);
         d.go_to_frame(0);

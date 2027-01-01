@@ -3,6 +3,7 @@
 
 use super::{App, Cmd, dialogs};
 use crate::document::{DocId, Document};
+use crate::terrain;
 use crate::tilemap::{Block, Cell, TILE_SIDES, Tileset};
 use crate::tiles::{IRect, TileLayer};
 use crate::tools::{Tool, ToolTab};
@@ -76,6 +77,25 @@ enum Change {
     DropUnused,
     DeleteSet,
     NewLayer,
+    Terrain(TerrainChange),
+}
+
+/// What is to be done about the terrains of a set.
+#[derive(Clone, Copy)]
+enum TerrainChange {
+    Outlined,
+    Quarters,
+    Starter,
+    Empty,
+    Delete(usize),
+    Joins(usize, Option<u8>),
+}
+
+impl TerrainChange {
+    /// Whether what it makes can be painted with at once.
+    fn lays(self) -> bool {
+        matches!(self, TerrainChange::Outlined | TerrainChange::Quarters)
+    }
 }
 
 impl App {
@@ -307,6 +327,10 @@ impl App {
             self.pick_tiles(block);
         }
         ui.separator();
+        if let Some(what) = self.terrains_ui(ui, di, &set, picked, hand.as_ref()) {
+            change = Some(Change::Terrain(what));
+        }
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("Place");
             self.turn_buttons(ui);
@@ -325,6 +349,10 @@ impl App {
         // Whatever the transform or text tool holds is settled first.
         self.apply_transform();
         self.apply_text();
+        if let Change::Terrain(what) = change {
+            self.change_terrain(di, &set, what, picked, hand.as_ref());
+            return;
+        }
         let d = &mut self.docs[di].doc;
         let mut now = None;
         match (change, picked) {
@@ -365,6 +393,151 @@ impl App {
         }
         if let Some(t) = now {
             self.tools.block = Block::one(id, Cell::of(t));
+        }
+    }
+
+    /// The terrains of a set: which to lay, and what its tiles join.
+    fn terrains_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        di: usize,
+        set: &Arc<Tileset>,
+        tile: Option<usize>,
+        hand: Option<&Block>,
+    ) -> Option<TerrainChange> {
+        let mut change = None;
+        let five = hand.is_some_and(|b| b.cells.iter().filter(|c| c.tile().is_some()).count() == 5);
+        ui.horizontal(|ui| {
+            ui.label("Terrains").on_hover_text("Tiles that choose themselves to join up as you paint with the tile tool's Terrain mode");
+            ui.menu_button("New", |ui| {
+                for (enabled, text, tip, what) in [
+                    (tile.is_some(), "From the Picked Tile", "Fills with the tile and draws a line in the foreground colour round the edge of it all", TerrainChange::Outlined),
+                    (five, "From Five Picked Tiles", "In order: one on its own, one joined above and below, one joined left and right, one joined to all four sides but at no corner, and one joined all round. The other 42 are made from quarters of them.", TerrainChange::Quarters),
+                    (true, "Five Tiles to Draw Over", "Adds the five tiles that a terrain can be made from, in the foreground and background colours. Draw on them, then pick all five.", TerrainChange::Starter),
+                    (true, "Empty", "For tiles you have: pick each and mark what it joins", TerrainChange::Empty),
+                ] {
+                    if ui.add_enabled(enabled, egui::Button::new(text)).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                        change = Some(what);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        let chosen = self.tools.terrain.filter(|(id, n)| *id == set.id && *n < set.terrains.len()).map(|(_, n)| n);
+        for (n, terrain) in set.terrains.iter().enumerate() {
+            if let Some((id, at, text, focus)) = &mut self.ui.terrain_rename
+                && (*id, *at) == (set.id, n)
+            {
+                let resp = ui.add(egui::TextEdit::singleline(text).desired_width(150.0));
+                if std::mem::take(focus) {
+                    resp.request_focus();
+                }
+                if resp.lost_focus() {
+                    let (.., text, _) = self.ui.terrain_rename.take().unwrap();
+                    if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.docs[di].doc.rename_terrain(set.id, n, &text);
+                    }
+                }
+                continue;
+            }
+            let on = chosen == Some(n);
+            let row = ui.selectable_label(on, format!("{}  ({} tiles)", terrain.name, terrain.joins.len()));
+            if row.clicked() {
+                self.tools.terrain = Some((set.id, n));
+                self.tools.tool = Tool::Tiles;
+                self.ui.tool_tab = ToolTab::Pixel;
+                self.tools.tile_mode = crate::tools::TileMode::Terrain;
+            }
+            row.on_hover_text("Click to paint with it. Right-click to rename or delete it.").context_menu(|ui| {
+                if ui.button("Rename…").clicked() {
+                    self.ui.terrain_rename = Some((set.id, n, terrain.name.clone(), true));
+                    ui.close();
+                }
+                if ui.button("Delete Terrain").on_hover_text("Its tiles stay").clicked() {
+                    change = Some(TerrainChange::Delete(n));
+                    ui.close();
+                }
+            });
+        }
+        // What the picked tile joins in the terrain in hand.
+        if let (Some(n), Some(tile)) = (chosen, tile) {
+            let joins = set.terrains[n].joins.get(&tile).copied();
+            ui.horizontal(|ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(54.0, 54.0), Sense::click());
+                let place =
+                    |(x, y): (i32, i32)| Rect::from_min_size(rect.min + vec2((x + 1) as f32, (y + 1) as f32) * 18.0, vec2(17.0, 17.0));
+                let (yes, no) = (ui.visuals().selection.bg_fill, ui.visuals().widgets.inactive.bg_fill);
+                ui.painter().rect_filled(place((0, 0)), 2.0, if joins.is_some() { Color32::WHITE } else { no });
+                for (bit, side) in terrain::AROUND.into_iter().enumerate() {
+                    let on = joins.is_some_and(|j| j >> bit & 1 != 0);
+                    ui.painter().rect_filled(place(side), 2.0, if on { yes } else { no });
+                }
+                if resp.clicked()
+                    && let Some(at) = resp.interact_pointer_pos()
+                {
+                    let bit = terrain::AROUND.into_iter().position(|side| place(side).contains(at));
+                    change = Some(TerrainChange::Joins(
+                        n,
+                        match (bit, joins) {
+                            (Some(bit), j) => Some(j.unwrap_or(0) ^ 1 << bit),
+                            (None, Some(_)) => None,
+                            (None, None) => Some(0),
+                        },
+                    ));
+                }
+                let text = match joins {
+                    Some(_) => "The sides and corners where the picked tile joins on. The middle takes it out of the terrain.",
+                    None => "The picked tile is not in this terrain. Click where it joins on to put it in.",
+                };
+                ui.add(egui::Label::new(RichText::new(text).weak().small()).wrap());
+            });
+        }
+        change
+    }
+
+    fn change_terrain(&mut self, di: usize, set: &Arc<Tileset>, what: TerrainChange, tile: Option<usize>, hand: Option<&Block>) {
+        let doc = &mut self.docs[di].doc;
+        let ink = |c| crate::pixel::ink(&doc.state.space, c);
+        let (fg, bg) = (ink(self.tools.fg), ink(self.tools.bg));
+        let id = set.id;
+        let made = match (what, tile) {
+            (TerrainChange::Delete(n), _) => {
+                doc.delete_terrain(id, n);
+                self.tools.terrain = None;
+                return;
+            }
+            (TerrainChange::Joins(n, joins), Some(tile)) => {
+                doc.set_joins(id, n, tile, joins);
+                return;
+            }
+            (TerrainChange::Starter, _) => {
+                let tiles = terrain::starter(set.w, set.h, bg, fg);
+                let count = set.tiles.len();
+                doc.add_tiles(id, tiles);
+                let cells = (count..count + 5).map(Cell::of).collect();
+                self.tools.block = Block { tileset: id, w: 5, h: 1, cells };
+                return;
+            }
+            (TerrainChange::Outlined, Some(tile)) if terrain::usable(&set.tiles[tile]) => terrain::Made::Outlined { tile, line: fg },
+            (TerrainChange::Quarters, _) => {
+                let tiles: Vec<usize> = hand.iter().flat_map(|b| &b.cells).filter_map(|c| c.tile()).collect();
+                let Ok(tiles) = tiles.try_into() else { return };
+                terrain::Made::Quarters(tiles)
+            }
+            (TerrainChange::Empty, _) => terrain::Made::Empty,
+            _ => {
+                self.notify("Pick a tile with something on it first");
+                return;
+            }
+        };
+        if let Some(n) = doc.add_terrain(id, made) {
+            self.tools.terrain = Some((id, n));
+            if what.lays() {
+                self.tools.tool = Tool::Tiles;
+                self.ui.tool_tab = ToolTab::Pixel;
+                self.tools.tile_mode = crate::tools::TileMode::Terrain;
+                self.notify("Paint with it on the tilemap. Shift takes it away.");
+            }
         }
     }
 
@@ -518,7 +691,7 @@ impl App {
                 let d = &mut self.docs[di].doc;
                 match t.what {
                     TilesFor::NewLayer => {
-                        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: t.w, h: t.h, tiles: Vec::new() }));
+                        d.add_tilemap(Err(Tileset { id: 0, name: String::new(), w: t.w, h: t.h, tiles: Vec::new(), terrains: Vec::new() }));
                     }
                     TilesFor::ActiveLayer => {
                         d.tiles_from_layer(t.w, t.h);

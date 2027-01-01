@@ -30,6 +30,7 @@ mod selection;
 mod settings;
 mod symmetry;
 mod tablet;
+mod terrain;
 mod text;
 mod tilemap;
 mod tiles;
