@@ -5,6 +5,7 @@ use super::line::Line;
 use super::swatch::{Laid, Pattern};
 use super::{Affine, Lines};
 use crate::blend::BlendMode;
+use crate::brush::hand::Hand;
 use crate::brush::{Brush, RawSample, StrokeParams, lay_paths};
 use crate::color::{Pf, Rgba, over_pf, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
@@ -266,7 +267,10 @@ impl LineBrush {
         if brush.is_direct() {
             return None;
         }
-        Some(LineBrush { brush: Arc::new(Brush { erase: false, blend: BlendMode::Normal, smoothing: 0.0, ..brush.clone() }), taper })
+        Some(LineBrush {
+            brush: Arc::new(Brush { erase: false, blend: BlendMode::Normal, smoothing: 0.0, hand: Hand::default(), ..brush.clone() }),
+            taper,
+        })
     }
 }
 

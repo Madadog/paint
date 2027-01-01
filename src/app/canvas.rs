@@ -1675,7 +1675,15 @@ impl App {
             let fixed = brush.rotation == Rotation::Fixed;
             let roundness = if fixed { brush.roundness.clamp(0.03, 1.0) } else { 1.0 };
             let angle = if fixed { brush.angle.to_radians() } else { 0.0 };
-            let centre = t.screen_to_doc(pointer);
+            let hangs = match &self.drag {
+                Drag::Stroke(s) => s.stroke.hangs_at(),
+                _ => None,
+            };
+            let pen = t.screen_to_doc(pointer);
+            let centre = hangs.unwrap_or(pen);
+            if hangs.is_some() {
+                paint_outline(painter, &t, &[centre, pen]);
+            }
             let r = brush.size * 0.5;
             let (sin, cos) = angle.sin_cos();
             let n = ((radius * 0.7) as usize).clamp(16, 96);
@@ -1690,7 +1698,7 @@ impl App {
                 paint_outline(painter, &t, &ring);
             }
             // Shapes want a precise point; big brushes need no arrow at all.
-            if tool.is_shape() || radius < 6.0 { CursorIcon::Crosshair } else { CursorIcon::None }
+            if tool.is_shape() || radius < 6.0 || hangs.is_some() { CursorIcon::Crosshair } else { CursorIcon::None }
         } else if tool == Tool::Move || matches!(self.drag, Drag::Move(_)) {
             CursorIcon::Move
         } else if let Some(icon) = transform_icon {

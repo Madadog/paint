@@ -2,6 +2,7 @@
 
 pub mod engines;
 pub mod figures;
+pub mod hand;
 pub mod links;
 pub mod meld;
 pub mod own;
@@ -370,6 +371,9 @@ pub struct Brush {
     pub roundness: f32,
     /// Stabiliser strength, `0..=1`.
     pub smoothing: f32,
+    /// And what else steadies the hand.
+    #[serde(skip_serializing_if = "hand::Hand::is_none")]
+    pub hand: hand::Hand,
     pub blend: BlendMode,
     pub erase: bool,
 
@@ -510,6 +514,7 @@ impl Default for Brush {
             angle: 0.0,
             roundness: 1.0,
             smoothing: 0.15,
+            hand: hand::Hand::default(),
             blend: BlendMode::Normal,
             erase: false,
             size_pressure: 0.0,
@@ -601,7 +606,7 @@ impl Brush {
     /// Size multiplier from pressure and speed at a path point.
     pub fn size_factor(&self, p: &StrokePoint) -> f32 {
         let pressure = 1.0 - self.size_pressure * (1.0 - p.pressure);
-        (pressure * Self::speed_factor(self.size_speed, p.speed) * self.link(Aim::Size, p)).clamp(0.0, 1.0)
+        (pressure * Self::speed_factor(self.size_speed, p.speed) * self.link(Aim::Size, p)).clamp(0.0, 1.0) * (1.0 - p.less)
     }
 
     /// Dab radius in pixels at a path point.

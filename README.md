@@ -6,10 +6,12 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
-- **Nineteen brush engines** behind 49 ready-made brushes, every setting editable.
+- **Nineteen brush engines** behind 50 ready-made brushes, every setting editable.
 - **Brushes of other programs** — Krita's bundles and presets, Photoshop's
   `.abr` and GIMP's brushes come in with their settings, as sets that can be
   searched, renamed and passed on.
+- **Steady lines** — smoothing as you draw, a brush that hangs behind the pen on a
+  string, strokes evened out once drawn, and ends that run to a point.
 - **Many images, many views** — each image opens in its own window inside the
   main window, and an image can have several views at different zoom, rotation
   and mirroring that all update live as you paint.
@@ -135,7 +137,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 590 tests
+cargo test                       # 595 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -293,6 +295,22 @@ too. A tip that has colours can paint with them as they are, like a rubber
 stamp, or lend only its light and shade to the colour in hand.
 **From Image** makes one of what the selection holds, or of the whole image in
 front. The tip goes wherever the brush is saved.
+
+### Steady lines
+
+Four settings of any brush, under **Brush settings ▸ Basics**, help the hand:
+
+- **Smoothing** steadies the line as it is drawn; the more of it, the further it
+  lags behind.
+- **String** hangs the brush behind the pen, which shows as a line between them.
+  It goes only where it is pulled, so wobbles shorter than the string do nothing,
+  and you can turn the pen round it before going on for a sharp corner.
+- **Even out after** draws the stroke once more, without its wobbles, when the pen
+  lifts. Its ends and corners stay where you put them.
+- **Point at the start** and **at the end** bring it to a point over so many
+  pixels, whatever the pressure. With the line tool that makes speed lines.
+
+The **Comic pen** has the last two set.
 
 ### Brushes from other programs
 
@@ -1653,7 +1671,8 @@ src/
   noise.rs         taking out grain, and the paper of scanned pages
   likeness.rs      the colours of one picture for another
   selection.rs     selection masks: shapes, combining, feathering, outlines
-  brush/           brush model, tips, what moves them, stroke path smoothing, the
+  brush/           brush model, tips, what moves them, stroke path smoothing, help
+                   for the hand, the
                    engines, presets, sets and their files
   curve.rs         curves through points, for brushes and adjustments
   krita.rs         reading Krita's brushes

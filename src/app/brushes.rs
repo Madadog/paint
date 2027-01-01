@@ -521,6 +521,11 @@ impl App {
                 percent(ui, &mut brush.flow, "Flow").on_hover_text("Paint laid down by each dab; low values build up gradually");
             }
             percent(ui, &mut brush.smoothing, "Smoothing").on_hover_text("Steadies the line; higher values lag further behind the pen");
+            let hand = &mut brush.hand;
+            ui.add(Slider::new(&mut hand.string, 0.0..=200.0).text("String").suffix(" px").max_decimals(0))
+                .on_hover_text("The brush hangs behind the pen on a string this long on the screen: it only goes where it is pulled, so wobbles do nothing and corners can be sharp");
+            percent(ui, &mut hand.after, "Even out after")
+                .on_hover_text("Smooths the stroke once you lift the pen; its ends and corners stay");
             if !direct {
                 if !matches!(engine, EngineKind::Retouch | EngineKind::Heal) {
                     ui.horizontal(|ui| {
@@ -530,6 +535,13 @@ impl App {
                 }
                 ui.checkbox(&mut brush.erase, "Erase").on_hover_text("Remove paint instead of adding it");
                 percent(ui, &mut brush.wet_edge, "Wet edges").on_hover_text("Paint runs to the edges of the stroke and thins within");
+            }
+            if covers {
+                for (at, name) in ["Point at the start", "Point at the end"].into_iter().enumerate() {
+                    let slider = Slider::new(&mut brush.hand.taper[at], 0.0..=1000.0).logarithmic(true).smallest_positive(1.0);
+                    ui.add(slider.text(name).suffix(" px").max_decimals(0))
+                        .on_hover_text("Over how much of it the stroke goes between nothing and its full width, whatever the pressure");
+                }
             }
         });
 

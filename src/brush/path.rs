@@ -5,6 +5,7 @@
 //! strokes curve rather than showing the polygon of input events, and finally
 //! cut into short straight pieces for the engines.
 
+use super::hand::taken_off;
 use eframe::egui::{Vec2, vec2};
 
 /// One input event, in document pixels.
@@ -42,6 +43,8 @@ pub struct StrokePoint {
     pub dist: f32,
     /// A number of the stroke's own, for what is left to chance.
     pub seed: u32,
+    /// How much of its width is taken off, as at its ends.
+    pub less: f32,
 }
 
 impl StrokePoint {
@@ -56,6 +59,7 @@ impl StrokePoint {
             time: l(a.time, b.time),
             dist: l(a.dist, b.dist),
             seed: b.seed,
+            less: l(a.less, b.less),
         }
     }
 }
@@ -76,6 +80,10 @@ const MAX_PIECE: f32 = 2.0;
 
 pub struct PathBuilder {
     seed: u32,
+    /// Over how far it grows and ends, and how long it will be if that is
+    /// known.
+    taper: [f32; 2],
+    total: Option<f32>,
     smoothing: f32,
     zoom: f32,
     t0: f64,
@@ -94,6 +102,8 @@ impl PathBuilder {
     pub fn new(smoothing: f32, zoom: f32) -> Self {
         Self {
             seed: 0,
+            taper: [0.0; 2],
+            total: None,
             smoothing: smoothing.clamp(0.0, 1.0),
             zoom: zoom.max(1e-3),
             t0: 0.0,
@@ -109,6 +119,11 @@ impl PathBuilder {
         Self { seed, ..self }
     }
 
+    /// Have it come to a point at its ends.
+    pub fn tapered(self, taper: [f32; 2], total: Option<f32>) -> Self {
+        Self { taper, total, ..self }
+    }
+
     /// Start the path. Returns its first point.
     pub fn begin(&mut self, s: RawSample) -> StrokePoint {
         self.t0 = s.time;
@@ -117,7 +132,8 @@ impl PathBuilder {
         self.cur = Some(node);
         self.nodes.clear();
         self.nodes.push(node);
-        let p = StrokePoint { pos: s.pos, pressure: s.pressure, tilt: s.tilt, seed: self.seed, ..Default::default() };
+        let less = taken_off(self.taper, 0.0, self.total);
+        let p = StrokePoint { pos: s.pos, pressure: s.pressure, tilt: s.tilt, seed: self.seed, less, ..Default::default() };
         self.tail = Some(p);
         p
     }
@@ -226,6 +242,7 @@ impl PathBuilder {
                 time: l(p1.time, p2.time),
                 dist: prev.dist + len,
                 seed: self.seed,
+                less: taken_off(self.taper, prev.dist + len, self.total),
             };
             out.push(point);
             prev = point;

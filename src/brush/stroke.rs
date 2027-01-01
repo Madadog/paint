@@ -1,6 +1,7 @@
 //! Drives one brush stroke: feeds input through the path builder into an
 //! engine, and manages the document's stroke overlay and undo step.
 
+use super::hand::{self, Leash};
 use super::path::PathBuilder;
 use super::retouch::{Tone, mend};
 use super::{Brush, Engine, EngineKind, Meld, PaintCtx, RawSample, StrokePoint, make_engine};
@@ -13,6 +14,7 @@ use crate::symmetry::Arm;
 use crate::tiles::{IRect, TILE, TILE_AREA, TileLayer};
 use eframe::egui::Vec2;
 
+#[derive(Clone)]
 pub struct StrokeParams {
     pub brush: Brush,
     /// As the colour pickers give it, in sRGB.
@@ -113,11 +115,25 @@ pub struct Stroke {
     dirty: IRect,
     t0: f64,
     zoom: f32,
+    leash: Option<Leash>,
+    /// What it takes to draw it again when all of it is known: how it was
+    /// begun, and where it has been.
+    again: Option<Box<(StrokeParams, Vec<RawSample>)>>,
 }
 
 impl Stroke {
     /// Begin a stroke on the document's active layer.
     pub fn begin(doc: &mut Document, params: StrokeParams, first: RawSample) -> Stroke {
+        let hand = params.brush.hand;
+        let again = hand.waits().then(|| Box::new((params.clone(), vec![first])));
+        let mut stroke = Stroke::begin_known(doc, params, first, None);
+        stroke.leash = (hand.string > 0.0).then(|| Leash::new(hand.string / stroke.zoom.max(1e-3), first.pos));
+        stroke.again = again;
+        stroke
+    }
+
+    /// Begin one that will be so long in all, if that is known.
+    fn begin_known(doc: &mut Document, params: StrokeParams, first: RawSample, total: Option<f32>) -> Stroke {
         let StrokeParams { brush, color, zoom, seed, erase, clone_source, mut symmetry } = params;
         let direct = brush.is_direct();
         let erase = (erase || brush.erase) && !direct;
@@ -168,7 +184,7 @@ impl Stroke {
                     let d = map.direction(src - first.pos);
                     [d.x.round() as i32, d.y.round() as i32]
                 });
-                let mut path = PathBuilder::new(brush.smoothing, zoom).seeded(seed as u32);
+                let mut path = PathBuilder::new(brush.smoothing, zoom).seeded(seed as u32).tapered(brush.hand.taper, total);
                 let last = path.begin(map.sample(first));
                 let mut brush = brush.clone();
                 brush.angle = map.brush_angle(brush.angle, brush.rotation);
@@ -197,6 +213,8 @@ impl Stroke {
             dirty: IRect::EMPTY,
             t0: first.time,
             zoom,
+            leash: None,
+            again: None,
         };
         stroke.with_ctx(doc, |engine, cx, brush, limb| engine.begin(cx, brush, limb.last));
         stroke
@@ -291,8 +309,24 @@ impl Stroke {
         });
     }
 
+    /// Where the brush is, if it hangs behind the pen.
+    pub fn hangs_at(&self) -> Option<Vec2> {
+        self.leash.map(|l| l.at())
+    }
+
     /// Feed newly arrived input.
     pub fn add(&mut self, doc: &mut Document, samples: &[RawSample]) {
+        let pulled: Vec<RawSample>;
+        let samples = match &mut self.leash {
+            Some(leash) => {
+                pulled = samples.iter().map(|s| leash.pull(*s)).collect();
+                &pulled
+            }
+            None => samples,
+        };
+        if let Some(again) = &mut self.again {
+            again.1.extend_from_slice(samples);
+        }
         for limb in &mut self.limbs {
             for s in samples {
                 limb.path.push(limb.map.sample(*s), &mut limb.scratch);
@@ -328,10 +362,37 @@ impl Stroke {
         self.with_ctx(doc, |engine, cx, brush, limb| engine.tick(cx, brush, limb.last, time));
     }
 
+    /// Draw it once more from the beginning, now that all of it is known.
+    fn redrawn(doc: &mut Document, mut params: StrokeParams, samples: &[RawSample]) -> Option<Stroke> {
+        let brush = &mut params.brush;
+        let hand::Again { samples, total } = hand::again(samples, &brush.hand, brush.smoothing, params.zoom)?;
+        brush.smoothing = 0.0;
+        let flows = hand::flows(brush.engine, brush.hold);
+        let mut stroke = Stroke::begin_known(doc, params, samples[0], Some(total));
+        if !flows {
+            stroke.add(doc, &samples[1..]);
+            return Some(stroke);
+        }
+        for w in samples.windows(2) {
+            // What goes on by itself does so for as long as it did.
+            const STEP: f64 = 1.0 / 60.0;
+            let steps = ((w[1].time - w[0].time) / STEP).clamp(0.0, 600.0) as u32;
+            (1..=steps).for_each(|i| stroke.tick(doc, w[0].time + f64::from(i) * STEP));
+            stroke.add(doc, &w[1..]);
+            stroke.tick(doc, w[1].time);
+        }
+        Some(stroke)
+    }
+
     /// Finish the stroke and bake it into the layer.
     pub fn end(mut self, doc: &mut Document) {
         if !self.is_live(doc) {
             return;
+        }
+        if let Some((params, samples)) = self.again.take().map(|a| *a)
+            && let Some(again) = Stroke::redrawn(doc, params, &samples)
+        {
+            self = again;
         }
         self.finish_paths(doc);
         if let (Some(heal), Some(overlay)) = (self.heal, &mut doc.overlay) {
@@ -360,10 +421,18 @@ pub fn paint_path(doc: &mut Document, params: StrokeParams, samples: &[RawSample
 /// Lay several disconnected (or sharply joined) paths down as one stroke and
 /// leave it unfinished: it shows in the image, and the caller decides
 /// whether to end it or to cancel it. Shape previews are made this way.
-pub fn lay_paths(doc: &mut Document, params: StrokeParams, paths: &[Vec<RawSample>]) -> Option<Stroke> {
+pub fn lay_paths(doc: &mut Document, mut params: StrokeParams, paths: &[Vec<RawSample>]) -> Option<Stroke> {
+    // Nothing here is drawn by hand, but a line has ends.
+    let line = match paths {
+        [line] => line.first().zip(line.last()).filter(|(a, b)| (a.pos - b.pos).length() > 1.0).map(|_| line),
+        _ => None,
+    };
+    let long = line.map(|l| l.windows(2).map(|w| (w[1].pos - w[0].pos).length()).sum());
+    let taper = if line.is_some() { params.brush.hand.taper } else { [0.0; 2] };
+    params.brush.hand = hand::Hand { taper, ..Default::default() };
     let mut paths = paths.iter().filter(|p| !p.is_empty());
     let first = paths.next()?;
-    let mut stroke = Stroke::begin(doc, params, first[0]);
+    let mut stroke = Stroke::begin_known(doc, params, first[0], long);
     stroke.add(doc, &first[1..]);
     for path in paths {
         stroke.jump(doc, path[0]);
@@ -897,6 +966,61 @@ mod tests {
                 most = most.max(d);
             }
             assert!(off < 12, "{name}: {off} pixels differ, by up to {most}");
+        }
+    }
+
+    /// How many pixels are painted in a column of the image.
+    fn painted(doc: &Document, x: i32) -> usize {
+        (0..200).filter(|y| sample_merged(doc.source(), x, *y)[3] > 0.5).count()
+    }
+
+    #[test]
+    fn strokes_come_to_a_point_and_hang_on_strings() {
+        use crate::brush::hand::Hand;
+        let plain =
+            Brush { size: 20.0, size_pressure: 0.0, smoothing: 0.0, flow: 1.0, hardness: 1.0, ..presets::by_name("Ink pen").unwrap() };
+        let line: Vec<RawSample> = (0..=50).map(|i| RawSample::new(50.0 + i as f32 * 4.0, 100.0, 1.0, i as f64 * 0.01)).collect();
+        let draw = |hand: Hand| {
+            let mut doc = Document::new(1, "t", 300, 200, None);
+            paint_path(&mut doc, params(Brush { hand, ..plain.clone() }), &line);
+            assert_eq!(doc.undo_depth(), 1);
+            doc
+        };
+        let at = |doc: &Document| [55, 100, 150, 240, 248].map(|x| painted(doc, x));
+        let full = at(&draw(Hand::default()));
+        assert!(full.iter().all(|n| (18..=21).contains(n)), "{full:?}");
+        let pointed = at(&draw(Hand { taper: [40.0, 40.0], ..Hand::default() }));
+        assert!(pointed[0] < 8 && pointed[4] < 8 && pointed[3] > pointed[4] && pointed[2] == full[2], "{pointed:?}");
+        // On a string of 30 it stops 30 short, and there it is round.
+        let hung = at(&draw(Hand { string: 30.0, ..Hand::default() }));
+        assert!(hung[2] == full[2] && hung[3] == 0, "{hung:?}");
+        // A line tool's line, and a box, which has no ends.
+        let mut doc = Document::new(1, "t", 300, 200, None);
+        let brush = Brush { hand: Hand { taper: [40.0, 40.0], string: 50.0, after: 1.0 }, ..plain.clone() };
+        paint_paths(&mut doc, params(brush.clone()), &[vec![line[0], line[50]]]);
+        assert!(painted(&doc, 55) < 8 && painted(&doc, 248) < 8 && painted(&doc, 150) == full[2]);
+        let (a, b) = (line[0], line[50]);
+        let c = RawSample::new(250.0, 160.0, 1.0, 0.0);
+        let mut doc = Document::new(1, "t", 300, 200, None);
+        paint_paths(&mut doc, params(brush), &[vec![a, b], vec![b, c], vec![c, a]]);
+        assert!(painted(&doc, 55) >= 18);
+    }
+
+    #[test]
+    fn every_brush_can_be_helped() {
+        use crate::brush::hand::Hand;
+        for brush in presets::all() {
+            let hand = Hand { string: 6.0, after: 0.6, taper: [20.0, 30.0] };
+            let mut doc = Document::new(1, "t", 300, 200, Some(Rgba::WHITE));
+            doc.active_layer_mut().pixels.fill_rect(IRect::new(100, 60, 200, 140), Rgba::rgb(0.8, 0.1, 0.1).to_px());
+            let before = doc.active_layer().pixels.clone();
+            let mut p = params(Brush { hand, ..brush.clone() });
+            p.clone_source = Some(Vec2::new(150.0, 100.0));
+            paint_path(&mut doc, p, &wave(80));
+            assert!(!doc.active_layer().pixels.diff_rect(&before).is_empty(), "{}", brush.name);
+            assert_eq!(doc.undo_depth(), 1, "{}", brush.name);
+            doc.undo();
+            assert!(doc.active_layer().pixels.diff_rect(&before).is_empty(), "{}", brush.name);
         }
     }
 }

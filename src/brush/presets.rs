@@ -1,5 +1,6 @@
 //! The built-in brush library.
 
+use super::hand::Hand;
 use super::{Aim, Brush, Crossing, EngineKind, Link, Mark, Paints, Push, Rotation, SketchMode, Tip, Touch};
 use crate::blend::BlendMode;
 
@@ -51,6 +52,8 @@ pub fn catalog() -> Vec<Preset> {
     );
     add("Draw", Brush { size: 7.0, size_pressure: 0.9, smoothing: 0.35, ..base("Ink pen", Ink) });
     add("Draw", Brush { size: 3.0, size_pressure: 0.25, smoothing: 0.3, ..base("Fine liner", Ink) });
+    let hand = Hand { after: 0.35, taper: [18.0, 40.0], ..Hand::default() };
+    add("Draw", Brush { size: 9.0, size_pressure: 0.6, smoothing: 0.3, hand, ..base("Comic pen", Ink) });
     add("Draw", Brush { size: 22.0, size_pressure: 1.0, size_speed: 0.35, smoothing: 0.4, ..base("Brush pen", Ink) });
     add("Draw", Brush { size: 26.0, angle: -40.0, roundness: 0.1, size_pressure: 0.3, smoothing: 0.3, ..base("Calligraphy", Calligraphy) });
     add(
