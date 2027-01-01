@@ -1821,7 +1821,7 @@ impl Document {
     /// `m` is what the change does to places on the image: shapes are
     /// moved by it and painted afresh, not resampled.
     /// `how` is the same change, for maps: they are put together afresh.
-    fn replace_pixels(
+    pub(crate) fn replace_pixels(
         &mut self,
         (w, h): (i32, i32),
         how: Reframe,
@@ -1876,7 +1876,7 @@ impl Document {
         self.reframe("Canvas size", w, h, dx, dy);
     }
 
-    fn reframe(&mut self, label: &str, w: i32, h: i32, dx: i32, dy: i32) {
+    pub(crate) fn reframe(&mut self, label: &str, w: i32, h: i32, dx: i32, dy: i32) {
         let (w, h) = (w.max(1), h.max(1));
         self.checkpoint(label);
         let m = Affine::translate(vec2(dx as f32, dy as f32));

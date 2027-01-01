@@ -109,7 +109,7 @@ pub fn hit(p: &Placement, rect: IRect, t: &ViewTransform, at: Pos2) -> Handle {
 /// What a press at `at` on the screen takes hold of. The frame is `size`
 /// in the block's own pixels; with `pins`, the block's corners in its own
 /// coordinates, it is those that the handles are on and move.
-fn hit_frame(p: &Placement, size: Vec2, pins: Option<&[Vec2; 4]>, t: &ViewTransform, at: Pos2) -> Handle {
+pub(super) fn hit_frame(p: &Placement, size: Vec2, pins: Option<&[Vec2; 4]>, t: &ViewTransform, at: Pos2) -> Handle {
     let screen = |(x, y): (i8, i8)| {
         t.doc_to_screen(match pins {
             Some(quad) => pin_point(p, quad, x, y),
@@ -269,6 +269,16 @@ pub(super) fn resize_icon(dir: Vec2) -> CursorIcon {
     } else {
         CursorIcon::ResizeNeSw
     }
+}
+
+/// Mark the pointer as one that turns things: there is no turning cursor to
+/// ask the system for. Gives the one to have with it.
+pub(super) fn turn_icon(painter: &egui::Painter, pointer: Pos2) -> CursorIcon {
+    let at = pointer + vec2(14.0, 16.0);
+    let font = egui::FontId::proportional(17.0);
+    painter.text(at + vec2(1.0, 1.0), egui::Align2::CENTER_CENTER, "⟳", font.clone(), Color32::from_black_alpha(200));
+    painter.text(at, egui::Align2::CENTER_CENTER, "⟳", font, Color32::WHITE);
+    CursorIcon::Crosshair
 }
 
 /// The pixels a transform would take up from a document, and the box
@@ -948,14 +958,7 @@ impl App {
         Some(match held.unwrap_or_else(|| hit_frame(&placement, size, pins, t, pointer)) {
             Handle::Move => CursorIcon::Move,
             Handle::Pin { .. } | Handle::Knot(_) | Handle::Sheet(_) => CursorIcon::Grab,
-            Handle::Rotate => {
-                // There is no turning cursor to ask the system for.
-                let at = pointer + vec2(14.0, 16.0);
-                let font = egui::FontId::proportional(17.0);
-                painter.text(at + vec2(1.0, 1.0), egui::Align2::CENTER_CENTER, "⟳", font.clone(), Color32::from_black_alpha(200));
-                painter.text(at, egui::Align2::CENTER_CENTER, "⟳", font, Color32::WHITE);
-                CursorIcon::Crosshair
-            }
+            Handle::Rotate => turn_icon(painter, pointer),
             Handle::Scale { x, y } => resize_icon(screen((x, y)) - middle),
         })
     }

@@ -3,6 +3,7 @@
 mod brushes;
 mod canvas;
 pub mod colors;
+mod crop;
 mod curves;
 mod dialogs;
 mod effects;
@@ -424,6 +425,7 @@ pub struct App {
     recent_files: Vec<PathBuf>,
     /// The rulers tool.
     ruler: rulers::RulerTool,
+    crop: crop::CropTool,
     frame: u64,
     seed: u64,
     checker: Option<egui::TextureHandle>,
@@ -596,6 +598,7 @@ impl App {
             recent_files: Vec::new(),
             frame: 0,
             ruler: rulers::RulerTool::default(),
+            crop: crop::CropTool::default(),
             seed: 0x9E37_79B9_7F4A_7C15,
             checker: None,
             ants: None,
@@ -1577,6 +1580,10 @@ impl App {
                 _ => {}
             }
         }
+        if cmd == Cmd::CancelDrag && !busy && self.crop_pending() {
+            self.crop_reset();
+            return;
+        }
         // A path the pen is drawing: undoing takes its last node back, any
         // other edit finishes it.
         if self.pen.is_some() {
@@ -2117,6 +2124,14 @@ impl App {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
         {
             self.apply_transform();
+        }
+        // And it cuts to the crop tool's frame.
+        if self.crop_pending()
+            && self.drag.is_none()
+            && !ctx.text_edit_focused()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
+        {
+            self.apply_crop();
         }
         // Enter ends the path the pen is drawing, Backspace takes its last
         // node back; the arrow keys nudge a picked shape.

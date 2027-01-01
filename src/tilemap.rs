@@ -484,6 +484,8 @@ pub enum Reframe {
         clockwise: bool,
     },
     Scale(Filter),
+    /// Turned by some other angle: no grid can follow.
+    Lean,
 }
 
 /// Which cell of an old map one of the new map's comes from.
@@ -530,7 +532,7 @@ impl Reframe {
                 }
                 (at, pushed, Box::new(move |x, y| if upright { (x, h - 1 - y) } else { (w - 1 - x, y) }))
             }
-            Reframe::Turn { .. } => return None,
+            Reframe::Turn { .. } | Reframe::Lean => return None,
             Reframe::Scale(_) => {
                 let origin = [Self::scaled(map.origin[0], old[0], w)?, Self::scaled(map.origin[1], old[1], h)?];
                 if Self::scaled_grid(grid, old, new)? != set.laid_on() {
@@ -590,6 +592,7 @@ impl Reframe {
         let end = [map.origin[0] + map.cols * cell[0], map.origin[1] + map.rows * cell[1]];
         let grid = |origin| Tilemap::over(set, w, h, origin);
         Some(match self {
+            Reframe::Lean => return None,
             Reframe::Shift(dx, dy) => {
                 let mut out = grid([map.origin[0] + dx, map.origin[1] + dy]);
                 for r in 0..out.rows {

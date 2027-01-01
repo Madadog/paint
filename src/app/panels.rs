@@ -755,6 +755,7 @@ impl App {
                         }
                         Tool::Transform => self.transform_options(ui),
                         Tool::Rulers => self.ruler_options(ui),
+                        Tool::Crop => self.crop_options(ui),
                         Tool::Text => self.text_options(ui),
                         Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval => self.vector_options(ui),
                         Tool::Gradient => {

@@ -58,6 +58,8 @@ pub enum Tool {
     Tiles,
     /// Put down the lines that other tools go by.
     Rulers,
+    /// Cut the image down to a frame.
+    Crop,
 }
 
 /// The toolbox keeps painting, drawing with shapes and drawing by the pixel
@@ -110,6 +112,7 @@ impl ToolTab {
                 Tool::Wand,
                 Tool::Text,
                 Tool::Rulers,
+                Tool::Crop,
                 Tool::Pan,
             ],
             ToolTab::Vector => {
@@ -135,6 +138,7 @@ impl ToolTab {
                 Tool::Wand,
                 Tool::Text,
                 Tool::Rulers,
+                Tool::Crop,
                 Tool::Pan,
             ],
         }
@@ -142,7 +146,7 @@ impl ToolTab {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 32] = [
+    pub const ALL: [Tool; 33] = [
         Tool::Brush,
         Tool::Eraser,
         Tool::Eyedropper,
@@ -175,6 +179,7 @@ impl Tool {
         Tool::Recolour,
         Tool::Tiles,
         Tool::Rulers,
+        Tool::Crop,
     ];
 
     pub fn name(self) -> &'static str {
@@ -211,6 +216,7 @@ impl Tool {
             Tool::Recolour => "Recolour",
             Tool::Tiles => "Place tiles",
             Tool::Rulers => "Rulers",
+            Tool::Crop => "Crop",
         }
     }
 
@@ -311,6 +317,9 @@ impl Tool {
             Tool::Shade => "Paint over colours of the ramp to move each one step along it. Shift goes the other way.",
             Tool::Recolour => "Press on a colour and paint: only pixels of that colour change, to the foreground colour.",
             Tool::Tiles => "Lay tiles on a tilemap layer. Pick them in the Tiles panel, or with Alt (drag for several) from the image.",
+            Tool::Crop => {
+                "Draw a frame round what to keep. Pull its sides and corners, drag inside to move it, outside to turn it. Ctrl+drag along what should be level. Enter crops, Esc starts again."
+            }
             Tool::Rulers => {
                 "Drag to put down a ruler for strokes to keep to, or drag one that is there, by its line or its ends. Shift snaps to 15° steps, or makes a circle. Del removes it."
             }
@@ -798,8 +807,8 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), count);
         // A tool without a key of its own stands in for one that has, all but
-        // these. (The rulers are on a key with Shift.)
-        let other = [Tool::Recolour, Tool::Rulers];
+        // these. (The last two are on keys with Shift.)
+        let other = [Tool::Recolour, Tool::Rulers, Tool::Crop];
         for tool in Tool::ALL.into_iter().filter(|t| t.key().is_none() && !other.contains(t)) {
             assert_eq!(tool.in_mode(false).in_mode(true), tool);
             assert!(tool.in_mode(false).key().is_some(), "{tool:?}");

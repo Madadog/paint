@@ -18,6 +18,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   Shift is held.
 - **Symmetry** — paint across a mirror, four ways, or as a kaleidoscope
   round a centre, with every brush and with the shape tools.
+- **Crop** — to any shape, and straight, by drawing along what leans
 - **Rulers** — guides, vanishing points, directions and ovals that strokes keep to
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
@@ -99,7 +100,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 484 tests
+cargo test                       # 487 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -562,6 +563,22 @@ step to undo. The selection ends up where its pixels went.
 and the selection — to a new size in pixels or per cent, by bicubic, Lanczos,
 linear or nearest-pixel resampling. **Image ▸ Canvas Size…** changes the size
 without scaling anything.
+
+## Cropping
+
+The **Crop** tool (Shift+C) puts a frame over the image; Enter, or a double click
+in it, cuts the image down to what it holds. Draw the frame, pull its sides and
+corners (Alt does both sides at once, Shift keeps the shape), drag inside to
+move it and outside to turn it. The tool bar has shapes for it to keep to, and its
+size and turn as numbers. What is selected is where it starts.
+
+To set something straight that leans, hold Ctrl and drag along what should be
+level or upright, such as a horizon. The frame shrinks to fit on the image as it
+turns, unless **Keep to the image** is off: then it can reach past the edges, which
+adds empty canvas there.
+
+Every layer, mask and frame is cropped, and shapes and text stay what they are. A
+tilemap becomes paint if the frame is turned. In pixel mode pixels stay whole.
 
 ## Vector shapes
 
@@ -1305,6 +1322,7 @@ src/
   monitor.rs       the screen's colour profile, as the system has it
   tiles.rs         sparse copy-on-write tile layers (64×64, 16-bit premultiplied)
   blend.rs         blend modes
+  crop.rs          the frame an image is cropped to, and setting it straight
   composite.rs     layer stack → display pixels at any level of detail
   looks.rs         layer effects: shadows, glows, outlines
   document.rs      layers, undo history, damage tracking, image operations

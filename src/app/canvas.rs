@@ -1,6 +1,7 @@
 //! Document windows: drawing the canvas, and turning pointer, pen and touch
 //! input into painting and navigation.
 
+use super::crop::CropDrag;
 use super::pixel::{PixelDrag, TileDrag};
 use super::rulers::RulerDrag;
 use super::vector::VectorDrag;
@@ -190,6 +191,8 @@ pub enum Drag {
     Pixel(Box<PixelDrag>),
     /// A ruler, or an end of one.
     Ruler(Box<RulerDrag>),
+    /// The crop tool's frame.
+    Crop(Box<CropDrag>),
     /// Tiles being laid.
     Tiles(Box<TileDrag>),
     /// A handle of the transform tool's frame; the tool's session knows which.
@@ -229,6 +232,7 @@ impl Drag {
             Drag::Vector(g) => Some(g.view),
             Drag::Pixel(p) => Some(p.view),
             Drag::Ruler(g) => Some(g.view),
+            Drag::Crop(g) => Some(g.view),
             Drag::Tiles(p) => Some(p.view),
             Drag::Pan { view, .. }
             | Drag::Rotate { view, .. }
@@ -250,6 +254,7 @@ impl Drag {
             Drag::Vector(g) => Some(g.doc),
             Drag::Pixel(p) => Some(p.doc),
             Drag::Ruler(g) => Some(g.doc),
+            Drag::Crop(g) => Some(g.doc),
             Drag::Tiles(p) => Some(p.doc),
             _ => None,
         }
@@ -266,6 +271,7 @@ impl Drag {
             Drag::Vector(g) => Some(g.button),
             Drag::Pixel(p) => Some(p.button),
             Drag::Ruler(g) => Some(g.button),
+            Drag::Crop(g) => Some(g.button),
             Drag::Tiles(p) => Some(p.button),
             Drag::Pan { button, .. }
             | Drag::Rotate { button, .. }
@@ -1058,6 +1064,7 @@ impl App {
             }
             Tool::Tiles => self.tiles_press(view, di, at, button, modifiers, pen_eraser),
             Tool::Rulers => self.ruler_press(view, di, &t, pos, button),
+            Tool::Crop => self.crop_press(view, di, &t, pos, button, double, modifiers.command || modifiers.ctrl),
             Tool::Pencil
             | Tool::PixelEraser
             | Tool::PixelFill
@@ -1127,6 +1134,7 @@ impl App {
             Drag::Vector(g) => self.vector_moved(g, di, at, t.zoom),
             Drag::Pixel(p) => self.pixel_moved(p, di, at, t.zoom),
             Drag::Ruler(g) => g.at = at,
+            Drag::Crop(g) => g.at = at,
             Drag::Tiles(p) => self.tiles_moved(p, di, at),
             Drag::Move(m) => {
                 let mut d = at - m.start;
@@ -1229,6 +1237,7 @@ impl App {
                 self.ruler_frame(&mut g, di, self.views[vi].zoom, modifiers);
                 self.ruler_released(&g, di);
             }
+            Drag::Crop(g) => self.crop_released(&g, di, modifiers),
             Drag::Tiles(p) => self.tiles_release(*p, di),
             Drag::Transform { .. } => self.transform_release(di, modifiers),
             Drag::Vector(g) => self.vector_release(*g, di, modifiers),
@@ -1284,6 +1293,12 @@ impl App {
             }
             Drag::Transform { .. } => return self.transform_drag(di, modifiers),
             Drag::Vector(_) => return self.vector_frame(di, modifiers),
+            Drag::Crop(_) => {
+                let Drag::Crop(g) = std::mem::replace(&mut self.drag, Drag::None) else { return };
+                self.crop_drag(&g, di, modifiers);
+                self.drag = Drag::Crop(g);
+                return;
+            }
             Drag::Ruler(_) => {
                 let Drag::Ruler(mut g) = std::mem::replace(&mut self.drag, Drag::None) else { return };
                 self.ruler_frame(&mut g, di, self.views[vi].zoom, modifiers);
@@ -1399,6 +1414,7 @@ impl App {
             Drag::Vector(g) => self.vector_drag_cancel(*g),
             Drag::Pixel(p) => self.pixel_cancel(*p),
             Drag::Ruler(g) => self.ruler_cancel(&g),
+            Drag::Crop(g) => self.crop_cancel(&g),
             Drag::Tiles(p) => self.tiles_cancel(*p),
             held @ Drag::Text { .. } => self.text_drag_cancel(held),
             Drag::Gradient(g) => {
@@ -1502,6 +1518,8 @@ impl App {
         // The lines to draw by.
         let aimed = pointer.filter(|_| hovered || owns);
         let ruler_icon = self.ruler_overlay(painter, v, &t, rect, di, aimed);
+        let crop_icon = self.crop_overlay(painter, &t, di, aimed);
+        let v = &self.views[vi];
 
         // The shape being dragged out, in outline until it has been painted
         // (which is at once, unless the brush is a slow one).
@@ -1620,7 +1638,7 @@ impl App {
             CursorIcon::Move
         } else if let Some(icon) = transform_icon {
             icon
-        } else if let Some(icon) = vector_icon.or(ruler_icon) {
+        } else if let Some(icon) = vector_icon.or(ruler_icon).or(crop_icon) {
             icon
         } else if tool == Tool::Text {
             self.text_cursor(di, t.screen_to_doc(pointer), t.zoom, ctx.input(|i| i.modifiers))
