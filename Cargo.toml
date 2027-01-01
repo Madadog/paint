@@ -7,6 +7,10 @@ description = "A paint application with pressure-sensitive brush engines and in-
 license = "MIT OR Apache-2.0"
 
 [features]
+default = ["sound"]
+# Hearing the sounds on the timeline. Without it they are there but silent,
+# and a build on Linux needs no ALSA.
+sound = ["dep:cpal"]
 # A pen played back from a script (see src/tablet/sim.rs), for testing the
 # pen path where no tablet can be plugged in. Not for release builds.
 sim-pen = []
@@ -46,6 +50,9 @@ png = "0.18"
 flate2 = "1"
 # Maps of the Tiled editor may be packed with zstd.
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+# Sounds on the timeline: reading their files, and playing them.
+symphonia = { version = "0.6", default-features = false, features = ["wav", "aiff", "pcm", "adpcm", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac"] }
+cpal = { version = "0.18", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 log = "0.4"

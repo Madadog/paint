@@ -39,6 +39,7 @@ mod recovery;
 mod resample;
 mod selection;
 mod settings;
+mod sound;
 mod svg;
 mod symmetry;
 mod tablet;

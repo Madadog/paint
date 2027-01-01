@@ -38,10 +38,16 @@ jobs:
             ~/.cargo/git
             target
           key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      # What playing sounds is built on.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        if: runner.os == 'Linux'
       - run: cargo fmt --check
         if: runner.os == 'Linux'
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # Without sound, as it can be built where there is no ALSA.
+      - run: cargo clippy --locked --no-default-features -- -D warnings
+        if: runner.os == 'Linux'
 
   package:
     strategy:
@@ -65,6 +71,9 @@ jobs:
             ~/.cargo/git
             target
           key: package-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+      # What playing sounds is built on.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        if: runner.os == 'Linux'
       - run: bash packaging/package.sh ${{ matrix.name }}
       - uses: actions/upload-artifact@v7
         with:

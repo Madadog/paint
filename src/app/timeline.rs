@@ -1,7 +1,7 @@
 //! Animation: the timeline, playing, the frames that show through, and
 //! the dialogs that go with them.
 
-use super::{App, Cmd, dialogs};
+use super::{App, Cmd, dialogs, sound};
 use crate::anim::{DURATIONS, Direction, Tag};
 use crate::color::Rgba;
 use crate::composite::{Source, flatten_to_layer};
@@ -9,6 +9,7 @@ use crate::document::{DocId, Document};
 use crate::export::{FrameExport, FrameFile};
 use crate::keymap::Action;
 use crate::settings::MAX_ONION;
+use crate::sound::Sound;
 use crate::view::{View, ViewTransform, textured_quad};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
 use std::ops::RangeInclusive;
@@ -46,6 +47,17 @@ pub struct Playing {
     at: usize,
     /// When the next frame is due.
     next: f64,
+    /// Its sounds are heard, and lead.
+    sound: Option<Heard>,
+}
+
+/// What the sound card was given to go with the frames.
+struct Heard {
+    times: Vec<f64>,
+    sounds: Vec<Sound>,
+    looped: bool,
+    /// When it was asked for.
+    asked: f64,
 }
 
 /// A frame that shows through, as a texture.
@@ -96,7 +108,7 @@ const NUMBERS: f32 = 18.0;
 impl App {
     /// Whether the timeline has a place on the screen.
     fn timeline_wanted(&self) -> bool {
-        self.ui.timeline && self.active_doc().is_some_and(|d| d.state.animated() || self.pixel_mode())
+        self.ui.timeline && self.active_doc().is_some_and(|d| d.state.animated() || !d.state.sounds.is_empty() || self.pixel_mode())
     }
 
     /// The frames picked in the timeline: a stretch, or the current one.
@@ -200,6 +212,9 @@ impl App {
         if let Some(text) = failed {
             self.notify(text);
         }
+        if matches!(cmd, FrameCmd::GoTo(_) | FrameCmd::Step(_)) {
+            self.sound_frame(ctx);
+        }
     }
 
     // ------------------------------------------------------------ playing
@@ -217,11 +232,79 @@ impl App {
         let order = d.state.play_order(tag);
         let at = order.iter().position(|&f| f == home).unwrap_or(0);
         let next = self.now + d.state.frames[home].duration as f64 / 1000.0;
-        self.playing = Some(Playing { doc: d.id, home, order, at, next });
+        self.playing = Some(Playing { doc: d.id, home, order, at, next, sound: None });
+        self.start_sound(ctx);
         ctx.request_repaint();
     }
 
+    /// Have the sounds heard from the frame that is showing on. They are
+    /// only when the frames go by in order: what is played backwards is
+    /// silent.
+    fn start_sound(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.playing else { return };
+        let Some(d) = self.doc_index(p.doc).map(|di| &self.docs[di].doc) else { return };
+        let (first, last, now) = (p.order[0], p.order[p.order.len() - 1], p.order[p.at]);
+        let forward = p.order.iter().copied().eq(first..=last);
+        let sounds = d.state.sounds.clone();
+        if sounds.is_empty() || !forward || !self.ui.play_sound {
+            self.playing.as_mut().unwrap().sound = None;
+            return;
+        }
+        let times = d.state.frame_times();
+        let reel = d.state.reel(first, last, now, self.ui.play_loop);
+        let next = self.now + times[now + 1] - times[now];
+        let heard = self.sound_out(ctx, reel);
+        let p = self.playing.as_mut().unwrap();
+        p.next = next;
+        p.sound = heard.then_some(Heard { times, sounds, looped: self.ui.play_loop, asked: self.now });
+    }
+
+    /// The time the frames go by: the sound card's while there is sound,
+    /// counted from when it was asked for it.
+    fn play_clock(&mut self, ctx: &egui::Context) -> f64 {
+        let Some(p) = &self.playing else { return self.now };
+        let Some(d) = self.doc_index(p.doc).map(|di| &self.docs[di].doc) else { return self.now };
+        let Some(heard) = &p.sound else { return self.now };
+        let wanted = self.ui.play_sound && !d.state.sounds.is_empty();
+        if !wanted || d.state.frame_times() != heard.times {
+            self.start_sound(ctx);
+            if let Some((player, _)) = self.player.as_ref().filter(|_| !wanted) {
+                player.stop();
+                self.playing.as_mut().unwrap().next = self.now;
+            }
+            return self.now;
+        }
+        let Some((player, _)) = self.player.as_ref().filter(|(p, _)| !p.is_broken()) else {
+            let p = self.playing.as_mut().unwrap();
+            (p.sound, p.next) = (None, self.now);
+            return self.now;
+        };
+        let (asked, looped) = (heard.asked, self.ui.play_loop);
+        let changed = heard.sounds != d.state.sounds || heard.looped != looped;
+        if changed {
+            player.change(d.state.reel(p.order[0], p.order[p.order.len() - 1], p.order[p.at], looped));
+        }
+        let elapsed = player.elapsed();
+        let sounds = changed.then(|| d.state.sounds.clone());
+        let p = self.playing.as_mut().unwrap();
+        if let (Some(sounds), Some(heard)) = (sounds, &mut p.sound) {
+            (heard.sounds, heard.looped) = (sounds, looped);
+        }
+        match elapsed {
+            Some(elapsed) => asked + elapsed,
+            // It takes a moment to start. If it never does, go on without.
+            None if self.now - asked < 1.0 => asked,
+            None => {
+                (p.sound, p.next) = (None, self.now);
+                self.now
+            }
+        }
+    }
+
     pub(super) fn stop_playing(&mut self) {
+        if let Some((player, _)) = self.player.as_ref().filter(|_| self.playing.is_some()) {
+            player.stop();
+        }
         if let Some(p) = self.playing.take()
             && let Some(di) = self.doc_index(p.doc)
         {
@@ -231,6 +314,7 @@ impl App {
 
     /// Turn to the next frame when it is time.
     pub(super) fn play(&mut self, ctx: &egui::Context) {
+        let clock = self.play_clock(ctx);
         let Some(p) = &mut self.playing else { return };
         let Some(entry) = self.docs.iter_mut().find(|e| e.doc.id == p.doc) else {
             self.playing = None;
@@ -244,10 +328,10 @@ impl App {
         }
         let mut ended = false;
         // After a long pause, do not rush through what was missed.
-        if self.now - p.next > 1.0 {
-            p.next = self.now;
+        if p.sound.is_none() && clock - p.next > 1.0 {
+            p.next = clock;
         }
-        while self.now >= p.next && !ended {
+        while clock >= p.next && !ended {
             if p.at + 1 >= p.order.len() && !self.ui.play_loop {
                 ended = true;
             } else {
@@ -256,7 +340,9 @@ impl App {
             }
         }
         d.go_to_frame(p.order[p.at]);
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64((p.next - self.now).clamp(0.001, 1.0)));
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+            (p.next - clock).clamp(0.001, if p.sound.is_some() { 0.02 } else { 1.0 }),
+        ));
         if ended {
             self.stop_playing();
         }
@@ -358,6 +444,7 @@ impl App {
         let (now, count, id) = (d.state.frame, d.state.frames.len(), d.id);
         let picked = self.picked_frames(d);
         let several = picked.start() != picked.end();
+        let sounds = !d.state.sounds.is_empty();
         let mut duration = d.state.frames[*picked.start()].duration;
         let playing = self.playing.as_ref().is_some_and(|p| p.doc == id);
         let tip = |text: &str, action: Action| match keys.get(&action).filter(|k| !k.is_empty()) {
@@ -365,7 +452,7 @@ impl App {
             None => text.to_owned(),
         };
         let mut cmd = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let many = count > 1;
             let mut button = |ui: &mut egui::Ui, enabled: bool, text: &str, tip: String, what: FrameCmd| {
@@ -405,6 +492,9 @@ impl App {
             ui.separator();
             ui.checkbox(&mut self.ui.play_loop, "Loop").on_hover_text("Start over at the end");
             ui.checkbox(&mut self.ui.play_tag, "By tag").on_hover_text("Play only the tag that the current frame is in, if it is in one");
+            if sounds {
+                ui.toggle_value(&mut self.ui.play_sound, "🔊").on_hover_text("Play the sounds too, and hear a frame's when turning to it");
+            }
             ui.separator();
             let onion = &mut self.ui.onion;
             ui.checkbox(&mut onion.on, "Onion skin").on_hover_text(tip("Let the frames before and after show through", Action::OnionSkin));
@@ -450,7 +540,11 @@ impl App {
             }
         }
         let head = TAGS + NUMBERS;
-        let size = vec2(NAMES + count as f32 * CELL.x + 8.0, head + rows.len() as f32 * CELL.y);
+        let sounds_at = head + rows.len() as f32 * CELL.y;
+        let size = vec2(NAMES + count as f32 * CELL.x + 8.0, sounds_at + d.state.sounds.len() as f32 * sound::ROW);
+        let times = if d.state.sounds.is_empty() { Vec::new() } else { d.state.frame_times() };
+        let mut held = self.ui.sound_held;
+        let mut sound_clicked = None;
         let scroll = egui::ScrollArea::both().auto_shrink(false).id_salt("specks-timeline-grid");
         // Keep the current frame in sight when it changes.
         let follow = self.ui.frame_seen != (id, now);
@@ -515,6 +609,19 @@ impl App {
                 }
             }
 
+            // What is heard.
+            for (i, s) in d.state.sounds.iter().enumerate() {
+                let y = rect.top() + sounds_at + i as f32 * sound::ROW;
+                let row = Rect::from_min_max(pos2(cell_x(0), y), pos2(cell_x(count), y + sound::ROW));
+                if y > clip.bottom() || row.bottom() < top {
+                    continue;
+                }
+                let here = Rect::from_min_size(pos2(cell_x(now), y), vec2(CELL.x, sound::ROW));
+                painter.rect_filled(here, 0.0, accent.gamma_multiply(0.5));
+                let colours = (Color32::from_rgb(120, 205, 190), Color32::from_rgb(38, 72, 68));
+                sound::paint_row(&painter, s, &times, row, (cell_x(0), CELL.x), colours);
+            }
+
             // The numbers and tags above them, which stay in sight.
             let header = Rect::from_min_max(pos2(left + NAMES, top), pos2(clip.right(), top + head));
             let painter = ui.painter().with_clip_rect(header.intersect(clip));
@@ -557,6 +664,11 @@ impl App {
                 let at = line.left_center() + vec2(4.0 + layer.depth as f32 * 10.0, 0.0);
                 painter.text(at, egui::Align2::LEFT_CENTER, &layer.name, font.clone(), if d.state.shown(i) { text } else { weak });
             }
+            for (i, s) in d.state.sounds.iter().enumerate() {
+                let y = rect.top() + sounds_at + (i as f32 + 0.5) * sound::ROW;
+                let name = format!("{} {}", if s.muted { "🔇" } else { "🔊" }, s.name);
+                painter.text(pos2(left + 4.0, y), egui::Align2::LEFT_CENTER, name, font.clone(), if s.muted { weak } else { text });
+            }
             painter.rect_filled(Rect::from_min_size(names.min, vec2(NAMES, head)), 0.0, visuals.panel_fill);
             painter.text(pos2(left + 4.0, top + TAGS + NUMBERS / 2.0), egui::Align2::LEFT_CENTER, "Layer", font.clone(), weak);
 
@@ -581,9 +693,30 @@ impl App {
                         break 'pointer;
                     }
                 }
+                let over_sound = (at.y > top + head && at.y > rect.top() + sounds_at)
+                    .then(|| ((at.y - rect.top() - sounds_at) / sound::ROW) as usize)
+                    .filter(|i| *i < d.state.sounds.len());
+                if let Some(i) = over_sound
+                    && held.is_none()
+                {
+                    response.clone().on_hover_text(format!("{}. Click to change it; drag it to another frame.", d.state.sounds[i].name));
+                }
                 let down = response.is_pointer_button_down_on() || response.clicked() || response.secondary_clicked();
                 let pressed = ui.input(|i| i.pointer.any_pressed());
                 if busy || !down {
+                    break 'pointer;
+                }
+                if ui.input(|i| i.pointer.primary_pressed()) {
+                    held = over_sound.map(|i| (i, frame.unwrap_or(0), d.state.sounds[i].from));
+                }
+                if let Some((i, grabbed, from)) = held {
+                    if response.clicked() {
+                        sound_clicked = Some(i);
+                    } else if response.dragged()
+                        && let (Some(n), Some(s)) = (frame, d.state.sounds.get(i).cloned())
+                    {
+                        d.set_sound(i, Sound { from: (from + n).saturating_sub(grabbed).min(count - 1), ..s });
+                    }
                     break 'pointer;
                 }
                 if pressed && let Some(i) = row {
@@ -608,8 +741,15 @@ impl App {
             }
             response.context_menu(|ui| frame_menu(ui, d, &picked, &mut cmds));
         });
+        if !ui.input(|i| i.pointer.primary_down()) {
+            held = None;
+        }
+        self.ui.sound_held = held;
         self.ui.frame_anchor = anchor;
         self.cmds.extend(cmds);
+        if let Some(index) = sound_clicked {
+            self.open_sound_dialog(id, index);
+        }
         if let Some(index) = tag_clicked {
             let tag = self.docs[di].doc.state.tags[index].clone();
             self.dialogs.tag = Some(TagDialog { doc: id, index, tag, new: false, focus: true });
@@ -663,6 +803,9 @@ impl App {
         if item(ui, true, "Add Images as Frames…", "") {
             self.cmds.push(Cmd::ImportFrames);
         }
+        if item(ui, true, "Add Sound…", "") {
+            self.cmds.push(Cmd::ImportSound);
+        }
         if item(ui, true, "Export Animation…", "") {
             self.open_export_dialog();
         }
@@ -684,6 +827,7 @@ impl App {
 
     pub(super) fn timeline_dialogs(&mut self, ctx: &egui::Context) {
         self.tag_dialog(ctx);
+        self.sound_dialog(ctx);
         self.sheet_dialog(ctx);
         self.export_dialog(ctx);
     }

@@ -10,6 +10,7 @@ mod panels;
 mod pixel;
 mod reference;
 mod saving;
+mod sound;
 mod text;
 mod tiles;
 mod timeline;
@@ -178,6 +179,7 @@ pub enum Cmd {
     /// Ask for a picture of tiles, or for pictures to add as frames.
     ImportTiles,
     ImportFrames,
+    ImportSound,
     /// Ask for a picture to be the brush's paper.
     BrushPaper,
     /// Ask for files of brushes to add.
@@ -215,6 +217,7 @@ enum FileResult {
     Export(DocId, dialogs::ExportKind, PathBuf),
     Tiles(DocId, PathBuf),
     Frames(DocId, Vec<PathBuf>),
+    Sounds(DocId, Vec<PathBuf>),
     References(Vec<PathBuf>),
     Cancelled,
 }
@@ -295,6 +298,11 @@ struct UiState {
     play_loop: bool,
     /// Play only the tag that the current frame is in.
     play_tag: bool,
+    /// Play the sounds too.
+    play_sound: bool,
+    /// A sound being dragged along the timeline: its place, the frame it was
+    /// taken hold of in and the one it began with.
+    sound_held: Option<(usize, usize, usize)>,
     onion: settings::Onion,
     /// The set the Tiles panel shows when the active layer has none, the
     /// new name being typed for one, and the last size asked for.
@@ -334,6 +342,10 @@ pub struct App {
     copies: saving::Copies,
     /// An animation that is playing.
     playing: Option<timeline::Playing>,
+    /// The sound card, while it is in use, and when it last was.
+    player: Option<(crate::sound::Player, f64)>,
+    /// There was none when it was last asked for.
+    no_sound: bool,
     /// Neighbouring frames that show through, and sets of tiles, as textures.
     skins: Vec<timeline::OnionSkin>,
     tile_sheets: Vec<tiles::TileSheet>,
@@ -498,6 +510,8 @@ impl App {
                 frame_seen: (0, 0),
                 play_loop: true,
                 play_tag: true,
+                play_sound: true,
+                sound_held: None,
                 onion: settings::Onion::default(),
                 tileset: None,
                 tileset_rename: None,
@@ -519,6 +533,8 @@ impl App {
             writer: saving::Writer::new(cc.egui_ctx.clone()),
             copies: saving::Copies::default(),
             playing: None,
+            player: None,
+            no_sound: false,
             skins: Vec::new(),
             tile_sheets: Vec::new(),
             text: None,
@@ -918,6 +934,14 @@ impl App {
         if !brushes.is_empty() {
             self.cmds.push(Cmd::ReadBrushes(brushes.into_iter().cloned().collect()));
         }
+        let (sounds, paths): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| sound::is_one(p));
+        if !sounds.is_empty() {
+            let sounds: Vec<PathBuf> = sounds.into_iter().cloned().collect();
+            match self.active_doc().map(|d| d.id) {
+                Some(doc) => self.import_sounds(doc, &sounds),
+                None => self.notify("Open an image first: a sound goes with an animation"),
+            }
+        }
         for path in paths {
             // A file that is already open gets its window raised instead.
             if let Some(entry) = self.docs.iter().find(|e| e.doc.path.as_deref() == Some(path.as_path())) {
@@ -1077,6 +1101,7 @@ impl App {
             FileResult::Export(doc, what, path) => self.export(doc, what, &path),
             FileResult::Tiles(doc, path) => self.import_tiles(doc, &path),
             FileResult::Frames(doc, paths) => self.import_frames(doc, paths),
+            FileResult::Sounds(doc, paths) => self.import_sounds(doc, &paths),
             FileResult::References(paths) => self.cmds.push(Cmd::References(paths)),
             FileResult::Cancelled => {}
         }
@@ -1125,7 +1150,10 @@ impl App {
     fn ask_file(&mut self, ctx: &egui::Context, purpose: dialogs::PathPurpose) {
         use dialogs::{ExportKind, PathPurpose};
         let doc = match purpose {
-            PathPurpose::Export(doc, _) | PathPurpose::ImportTiles(doc) | PathPurpose::ImportFrames(doc) => Some(doc),
+            PathPurpose::Export(doc, _)
+            | PathPurpose::ImportTiles(doc)
+            | PathPurpose::ImportFrames(doc)
+            | PathPurpose::ImportSound(doc) => Some(doc),
             _ => self.active_doc().map(|d| d.id),
         };
         let d = doc.and_then(|doc| self.doc_index(doc)).map(|di| &self.docs[di].doc);
@@ -1167,6 +1195,8 @@ impl App {
             }
             if purpose == PathPurpose::ImportBrushes {
                 dialog = dialog.add_filter("Brushes", sets::READABLE).add_filter("All files", &["*"]);
+            } else if matches!(purpose, PathPurpose::ImportSound(_)) {
+                dialog = dialog.add_filter("Sounds", crate::sound::EXTENSIONS).add_filter("All files", &["*"]);
             } else if !purpose.saves() {
                 let mut all: Vec<&str> = io::readable().collect();
                 match purpose {
@@ -1185,6 +1215,9 @@ impl App {
                 PathPurpose::ImportTiles(doc) => pollster::block_on(dialog.pick_file()).map(|f| FileResult::Tiles(doc, one(f))),
                 PathPurpose::ImportFrames(doc) => {
                     pollster::block_on(dialog.pick_files()).map(|f| FileResult::Frames(doc, f.into_iter().map(one).collect()))
+                }
+                PathPurpose::ImportSound(doc) => {
+                    pollster::block_on(dialog.pick_files()).map(|f| FileResult::Sounds(doc, f.into_iter().map(one).collect()))
                 }
                 PathPurpose::ExportBrushes(set) => {
                     let dialog = dialog.set_file_name(format!("{stem}.{extension}")).add_filter(format!("*.{extension}"), &[extension]);
@@ -1847,6 +1880,11 @@ impl App {
                     );
                 }
             }
+            Cmd::ImportSound => {
+                if let Some(doc) = self.active_doc().map(|d| d.id) {
+                    self.ask_file(ctx, dialogs::PathPurpose::ImportSound(doc));
+                }
+            }
             Cmd::TilemapDialog(of_layer) => self.ask_tile_size(of_layer),
             Cmd::Outline(inside) => self.outline_layer(inside),
             Cmd::BrushPaper => self.ask_file(ctx, dialogs::PathPurpose::BrushPaper),
@@ -2387,6 +2425,7 @@ impl eframe::App for App {
         }
 
         self.play(&ctx);
+        self.rest_player();
         self.menu_bar(ui);
         if self.ui.show_panels {
             self.tool_options(ui);

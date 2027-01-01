@@ -2,6 +2,7 @@
 //! changes, tablet settings, help.
 
 use super::App;
+use super::sound::SoundDialog;
 use super::tiles::TileSizeDialog;
 use super::timeline::{ExportDialog, SheetDialog, TagDialog};
 use crate::color::Rgba;
@@ -516,6 +517,7 @@ pub enum PathPurpose {
     /// A sheet to cut tiles from.
     ImportTiles(DocId),
     ImportFrames(DocId),
+    ImportSound(DocId),
     Reference,
     /// A picture to make a brush tip of.
     BrushTip,
@@ -542,6 +544,7 @@ impl PathPurpose {
             PathPurpose::Export(_, ExportKind::Tiled) => "Export Tilemap for Tiled",
             PathPurpose::ImportTiles(_) => "Import Tileset",
             PathPurpose::ImportFrames(_) => "Add Images as Frames",
+            PathPurpose::ImportSound(_) => "Add Sound",
             PathPurpose::Reference => "Open Reference Image",
             PathPurpose::BrushTip => "Brush Tip from a Picture",
             PathPurpose::BrushPaper => "Brush Paper from a Picture",
@@ -637,6 +640,7 @@ pub struct Dialogs {
     pub names: Option<NamesDialog>,
     pub recover: Option<super::saving::RecoverDialog>,
     pub reduce: Option<ReduceDialog>,
+    pub sound: Option<SoundDialog>,
     pub tag: Option<TagDialog>,
     pub sheet: Option<SheetDialog>,
     pub export: Option<ExportDialog>,
@@ -677,6 +681,7 @@ impl Dialogs {
             || self.recover.is_some()
             || self.reduce.is_some()
             || self.tag.is_some()
+            || self.sound.is_some()
             || self.sheet.is_some()
             || self.export.is_some()
             || self.tile_size.is_some()
@@ -1454,6 +1459,7 @@ impl App {
                 PathPurpose::Export(_, ExportKind::Tiled) => "A .tmj map, with a picture of its tiles beside it.",
                 PathPurpose::Export(..) => "",
                 PathPurpose::ImportTiles(_) => "A picture with tiles of one size side by side.",
+                PathPurpose::ImportSound(_) => "A .wav, .ogg, .mp3, .flac, .m4a or .aiff file.",
                 PathPurpose::ImportFrames(_) => "An image, or an animated GIF for all of its frames.",
                 PathPurpose::Reference => "A picture to keep in view while painting.",
                 PathPurpose::BrushTip => "Dark shapes on light paper, a picture with clear parts, or a GIMP brush (.gbr, .gih).",
@@ -1483,6 +1489,7 @@ impl App {
                     PathPurpose::Export(doc, what) => super::FileResult::Export(doc, what, path),
                     PathPurpose::ImportTiles(doc) => super::FileResult::Tiles(doc, path),
                     PathPurpose::ImportFrames(doc) => super::FileResult::Frames(doc, vec![path]),
+                    PathPurpose::ImportSound(doc) => super::FileResult::Sounds(doc, vec![path]),
                     PathPurpose::Reference => super::FileResult::References(vec![path]),
                     PathPurpose::BrushTip => super::FileResult::BrushTip(path),
                     PathPurpose::BrushPaper => super::FileResult::BrushPaper(path),

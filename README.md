@@ -46,10 +46,11 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   change it, or arrange it like any other shape.
 - **Pixel mode** — a **Pixel** tab of tools that paint every pixel whole or
   not at all: pencil, fill, line, box, oval, dithered gradients, shading along
-  a ramp; with **animation** on a timeline, onion skins and tags, and
+  a ramp; with **animation** on a timeline, onion skins, tags and sound, and
   **tilemaps** that make their tiles as you paint, or choose them to join up;
   and images that **keep to a palette** whose colours can be swapped. Out it goes as an animated
-  GIF, a sprite sheet, or a map for the Tiled editor.
+  GIF, a sprite sheet, or a map for the Tiled editor, on square, isometric or
+  hexagonal grids.
 - **A choice of colour pickers** — square, triangle or wheel, in HSV, HSL or
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
 - **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
@@ -88,10 +89,12 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 397 tests
+cargo test                       # 401 tests
 ```
 
-On Linux the build should not need any extra development packages: the X11,
+On Linux the build needs ALSA's development files, for playing sounds
+(`libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora); with
+`--no-default-features` it is built without sound and needs nothing. The X11,
 Wayland and graphics libraries are loaded at run time, so it uses whatever the
 system provides — X11 or Wayland, Vulkan or OpenGL.
 
@@ -754,6 +757,17 @@ frames: change it in one and it changes in all.
 - **Cut Sheet Into Frames…** turns a sprite sheet into an animation, **Add
   Images as Frames…** adds numbered pictures, or the frames of a GIF.
 
+**Add Sound…** (or dropping a file on the window) hangs a sound on the current
+frame: a voice, music, a footstep. WAV, Ogg Vorbis, MP3, FLAC, M4A and AIFF will
+do. Each has a row under the layers that shows its waveform over the frames it
+is heard in. Drag it to have it start with another frame; click it for its
+volume, to leave out its beginning, or to add as many frames as it goes on
+for. It is heard when the animation plays, in step with it and round and
+round if that is how it goes, and a frame's worth of it when you turn to a
+frame by hand, which is how to find the syllable a mouth has to be drawn for.
+What plays backward is silent. The sounds are kept in `.ora` files; the other
+kinds have no place for them.
+
 **Export Animation…** writes an animated GIF, a sprite sheet or a picture for
 each frame, at up to 32 times the size, of everything or of one tag. A
 sheet gets a `.json` file beside it with each frame's place and time and the
@@ -1126,6 +1140,7 @@ src/
   indexed.rs       images that keep to a palette, and its variants
   pixel.rs         painting whole pixels: strokes, patterns, ramps, outlines, reducing colours
   anim.rs          frames, what each layer has in them, tags
+  sound.rs         sounds on the timeline: reading, mixing and playing them
   tilemap.rs       tilesets and maps, and keeping them in step with the paint
   terrain.rs       tiles that choose themselves to join up
   gradient.rs      gradient fills
@@ -1186,7 +1201,7 @@ the format.
 - Finding out the screen's colour profile by itself, or telling the system
   what a window's colours are: the screen's space is set by hand (see Colour
   spaces). No HDR, no soft-proofing, and no CMYK images.
-- More for pixel art: sound, terrains on isometric and hexagonal grids.
+- More for pixel art: terrains on isometric and hexagonal grids.
 - More for brushes: Krita's grid, curve, hatching and particle engines, and
   Photoshop's wet edges.
 

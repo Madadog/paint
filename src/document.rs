@@ -15,6 +15,7 @@ use crate::indexed::Indexed;
 use crate::layers::Picks;
 use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
+use crate::sound::Sound;
 use crate::symmetry::{Arm, Symmetry};
 use crate::tilemap::{Reframe, TileEditing, Tilemap, Tileset};
 use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
@@ -165,6 +166,8 @@ pub struct DocState {
     /// The frame whose paint is in the layers.
     pub frame: usize,
     pub tags: Vec<Tag>,
+    /// What is heard while the frames play.
+    pub sounds: Vec<Sound>,
     /// The tiles that layers are made from.
     pub tilesets: Vec<Arc<Tileset>>,
     /// The palette that all paint keeps to, if the image has one.
@@ -486,6 +489,7 @@ impl Document {
                 frames: vec![Frame::default()],
                 frame: 0,
                 tags: Vec::new(),
+                sounds: Vec::new(),
                 tilesets: Vec::new(),
                 indexed: None,
             },

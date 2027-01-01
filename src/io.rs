@@ -19,6 +19,7 @@ use crate::filters::{Effect, EffectKind};
 use crate::grid::Grid;
 use crate::indexed::{self, Indexed};
 use crate::palette::Palette;
+use crate::sound::{Clip, LOUDEST, Sound};
 use crate::terrain::Terrain;
 use crate::tilemap::{Cell, TILE_SIDES, Tilemap, Tileset};
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
@@ -379,6 +380,7 @@ struct Extras {
     /// The frame that the layers' own pictures are of.
     frame: usize,
     tags: Vec<Tag>,
+    sounds: Vec<SavedSound>,
     tilesets: Vec<SavedTiles>,
     /// For each layer, from the bottom up.
     layers: Vec<SavedLayer>,
@@ -388,6 +390,19 @@ struct Extras {
     /// Whether the image keeps 16 bits per channel, where its pictures have
     /// them for another reason.
     deep: Option<bool>,
+}
+
+/// A sound, whose file is in the image's just as it was.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedSound {
+    name: String,
+    src: String,
+    from: usize,
+    #[serde(default)]
+    skip: u32,
+    volume: f32,
+    #[serde(default)]
+    muted: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -591,6 +606,27 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         serde_json::from_str::<Extras>(&text).map_err(|e| log::warn!("the frames and tiles cannot be read ({e})")).ok()
     });
     let extras = extras.filter(|e| e.layers.len() == layers.len());
+    // An image without one of its sounds is still the image.
+    let mut lost = Vec::new();
+    for saved in extras.iter().flat_map(|e| &e.sounds) {
+        let mut bytes = Vec::new();
+        let read =
+            zip.by_name(&saved.src).map_err(|e| e.to_string()).and_then(|mut f| f.read_to_end(&mut bytes).map_err(|e| e.to_string()));
+        match read.and_then(|_| Clip::read(bytes, &extension(Path::new(&saved.src)))) {
+            Ok(clip) => doc.state.sounds.push(Sound {
+                name: saved.name.clone(),
+                clip: Arc::new(clip),
+                from: saved.from,
+                skip: saved.skip,
+                volume: if saved.volume.is_finite() { saved.volume.clamp(0.0, LOUDEST) } else { 1.0 },
+                muted: saved.muted,
+            }),
+            Err(e) => {
+                log::warn!("the sound “{}” cannot be read: {e}", saved.name);
+                lost.push(format!("The sound “{}” cannot be read.", saved.name));
+            }
+        }
+    }
     let mut read_at = |picture: &OraPicture, w: i32, h: i32| -> Result<(TileLayer, Tagged), String> {
         let src = &picture.src;
         let mut bytes = Vec::new();
@@ -658,6 +694,9 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
             })
         })?;
     }
+    if !lost.is_empty() {
+        note = Some(note.into_iter().chain(lost).collect::<Vec<_>>().join(" "));
+    }
     doc.state.active = active.unwrap_or(doc.state.layers.len() - 1);
     doc.state.deep = keeps_deep.unwrap_or(deep);
     doc.state.tidy();
@@ -706,6 +745,7 @@ fn load_extras(
         doc.state.tags = extras.tags.into_iter().filter(|t| t.from <= t.to && t.to < count).collect();
     }
     let frame = doc.state.frame;
+    doc.state.sounds.iter_mut().for_each(|s| s.from = s.from.min(count - 1));
     for (layer, saved) in doc.state.layers.iter_mut().zip(extras.layers) {
         if !layer.has_paint() {
             continue;
@@ -965,7 +1005,15 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         extras.palettes = indexed.variants.iter().map(saved).collect();
         (extras.palette, extras.deep) = (indexed.current, Some(st.deep));
     }
-    let has_extras = st.animated() || !st.tilesets.is_empty() || st.indexed.is_some();
+    for (n, sound) in st.sounds.iter().enumerate() {
+        let src = format!("data/sound{n}.{}", sound.clip.ending);
+        // Most of them are packed already.
+        zip.start_file(src.as_str(), stored).map_err(err)?;
+        zip.write_all(&sound.clip.bytes).map_err(io)?;
+        let Sound { name, from, skip, volume, muted, .. } = sound.clone();
+        extras.sounds.push(SavedSound { name, src, from, skip, volume, muted });
+    }
+    let has_extras = st.animated() || !st.sounds.is_empty() || !st.tilesets.is_empty() || st.indexed.is_some();
     let mut picture = |name: &str, pixels: &TileLayer, colours: bool| picture(&mut zip, name, pixels, colours);
     for (index, layer) in st.layers.iter().enumerate() {
         let mut saved = SavedLayer { map: layer.map.as_ref().map(|m| SavedMap::of(m)), cels: Vec::new() };
@@ -1168,6 +1216,9 @@ mod tests {
         doc.add_frame(false);
         doc.active_layer_mut().pixels.put(30, 20, blue);
         doc.set_duration(2..=2, 250);
+        let clip = Clip::read(crate::sound::tests::wav(8000, 1, &[100; 800]), "wav").unwrap();
+        doc.add_sound("beep".to_owned(), Arc::new(clip), 2);
+        doc.state.sounds[0].volume = 0.25;
         doc.state.tags.push(Tag { name: "all".to_owned(), from: 0, to: 2, direction: Direction::PingPong });
         // A still background of tiles, the last of them blank, another set
         // of the same tiles that nothing uses, and shapes.
@@ -1201,6 +1252,9 @@ mod tests {
         assert_eq!((back.state.frames.len(), back.state.frame), (3, 1));
         assert_eq!(back.state.frames[2].duration, 250);
         assert!(back.state.tags == doc.state.tags);
+        let (a, b) = (&doc.state.sounds[0], &back.state.sounds[0]);
+        assert_eq!((&a.name, a.from, a.volume, &a.clip.bytes), (&b.name, b.from, b.volume, &b.clip.bytes));
+        assert_eq!(b.length(), 0.1);
         assert_eq!(back.state.tilesets.iter().map(|t| (t.name.as_str(), t.tiles.len())).collect::<Vec<_>>(), [("bricks", 3), ("spare", 3)]);
         for n in 0..3 {
             for d in [&mut doc, &mut back] {

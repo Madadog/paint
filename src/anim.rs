@@ -196,7 +196,7 @@ impl DocState {
 
     /// Whether a flat picture would leave something of the image out.
     pub fn needs_layers(&self) -> bool {
-        self.layers.len() > 1 || self.animated() || self.layers.iter().any(|l| l.map.is_some())
+        self.layers.len() > 1 || self.animated() || !self.sounds.is_empty() || self.layers.iter().any(|l| l.map.is_some())
     }
 
     /// Whether a layer has paint of its own in every frame.
@@ -333,6 +333,9 @@ impl DocState {
                 tag.to += new;
             }
         }
+        for sound in self.sounds.iter_mut().filter(|s| s.from >= at) {
+            sound.from += new;
+        }
     }
 }
 
@@ -378,6 +381,21 @@ impl Document {
             return false;
         }
         self.frame_step(if copy { "New frame" } else { "New empty frame" }, |state| state.insert_frame(state.frame, copy));
+        true
+    }
+
+    /// Put frames with nothing on them at the end, as long as the last one.
+    pub fn add_empty_frames(&mut self, count: usize) -> bool {
+        let count = count.min(MAX_FRAMES - self.state.frames.len());
+        if count == 0 {
+            return false;
+        }
+        self.frame_step("Add frames", |state| {
+            for _ in 0..count {
+                state.insert_frame(state.frames.len() - 1, false);
+            }
+            state.frame
+        });
         true
     }
 
@@ -430,6 +448,11 @@ impl Document {
             for tag in &mut state.tags {
                 let place = |n: usize| if n > to { n - (to - from + 1) } else { n.min(from) };
                 (tag.from, tag.to) = (place(tag.from), if (from..=to).contains(&tag.to) { from - 1 } else { place(tag.to) });
+            }
+            let last = state.frames.len() - 1;
+            for sound in &mut state.sounds {
+                let n = sound.from;
+                sound.from = if n > to { n - (to - from + 1) } else { n.min(from) }.min(last);
             }
             let now = state.frame;
             if now > to { now - (to - from + 1) } else { now.min(from) }
