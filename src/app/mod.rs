@@ -346,6 +346,8 @@ pub struct App {
     /// What images are shown as, if not as they are, and the choice of it.
     proof: Option<crate::proof::Proof>,
     proof_choice: crate::proof::ProofSettings,
+    /// How the last image was saved for print.
+    print_choice: crate::print::PrintSettings,
     references: Vec<reference::Reference>,
     writer: saving::Writer,
     copies: saving::Copies,
@@ -545,6 +547,7 @@ impl App {
             system_screen: proofing::SystemScreen::default(),
             proof: None,
             proof_choice: Default::default(),
+            print_choice: Default::default(),
             references: Vec::new(),
             writer: saving::Writer::new(cc.egui_ctx.clone()),
             copies: saving::Copies::default(),
@@ -757,6 +760,7 @@ impl App {
                 tile_grid: self.ui.tile_grid,
                 screen: self.screen_choice.clone(),
                 proof: self.proof_choice.clone(),
+                print: self.print_choice.clone(),
                 onion: self.ui.onion,
                 references: self.reference_files(),
             },
@@ -837,6 +841,7 @@ impl App {
         self.ui.onion = s.view.onion;
         self.set_screen(s.view.screen.clone());
         self.set_proof(s.view.proof.clone());
+        self.print_choice = s.view.print.clone();
         self.ui.deep_new = s.files.sixteen_bits;
         self.name_pattern = s.files.name_pattern.clone();
         self.copies.every = s.files.recovery_minutes;
@@ -1098,7 +1103,9 @@ impl App {
                 } else if let Some(d) = &mut self.dialogs.screen {
                     d.load(&path);
                 } else if let Some(d) = &mut self.dialogs.proof {
-                    d.load(&path);
+                    d.picker.load(&path);
+                } else if let Some(d) = &mut self.dialogs.print {
+                    d.picker.load(&path);
                 }
             }
             FileResult::ImportPalette(path) => self.import_palette(&path),
@@ -2196,6 +2203,10 @@ impl App {
             Action::Open => Cmd::Open,
             Action::Save => Cmd::Save,
             Action::SaveAs => Cmd::SaveAs,
+            Action::SaveForPrint => {
+                self.open_print();
+                return;
+            }
             Action::Close => Cmd::CloseActive,
             Action::CloseAll => Cmd::CloseAll,
             Action::Quit => Cmd::Quit,

@@ -4,9 +4,12 @@
 use super::App;
 use super::dialogs::confirm_row;
 use crate::colorspace::{ColorSpace, Standard};
+use crate::device::{Device, Press, Which};
+use crate::document::DocId;
 use crate::keymap::Action;
 use crate::monitor;
-use crate::proof::{Device, ProofSettings};
+use crate::print::{PrintFile, PrintSettings};
+use crate::proof::ProofSettings;
 use crate::settings::ScreenSettings;
 use eframe::egui::{self, Key, RichText};
 use raw_window_handle::HasWindowHandle;
@@ -68,8 +71,11 @@ impl App {
 
     /// Show images by these settings.
     pub(super) fn set_proof(&mut self, choice: ProofSettings) {
-        if choice != self.proof_choice || choice.on != self.proof.is_some() {
-            self.proof = choice.proof();
+        if choice != self.proof_choice {
+            self.proof = choice.proof().unwrap_or_else(|e| {
+                self.notify(format!("Images cannot be shown as that device would: {e}"));
+                None
+            });
             self.proof_choice = choice;
         }
     }
@@ -138,60 +144,121 @@ impl App {
     }
 }
 
-/// Choosing what to show images as.
-pub struct ProofDialog {
-    choice: ProofSettings,
-    /// The name of the device in the file, and where that is.
+/// A list of devices to choose one from.
+pub struct DevicePicker {
+    pub choice: Which,
+    /// What it is called, and where its file is.
     name: String,
     file: String,
     message: String,
     /// The printers that the system has profiles of.
     printers: Vec<(String, PathBuf)>,
+}
+
+impl DevicePicker {
+    const SCREENS: [(Standard, &'static str); 3] = [
+        (Standard::Srgb, "Most screens, and the web"),
+        (Standard::DisplayP3, "Recent laptops and phones"),
+        (Standard::AdobeRgb, "Monitors made for print work"),
+    ];
+
+    fn new(current: &Which) -> Self {
+        let mut d = Self {
+            choice: current.clone(),
+            name: String::new(),
+            file: String::new(),
+            message: String::new(),
+            printers: printers(&folders()),
+        };
+        d.choose(current.clone());
+        d
+    }
+
+    fn choose(&mut self, which: Which) {
+        if let Which::File(path) = &which {
+            self.file = path.display().to_string();
+        }
+        match which.device() {
+            Ok(device) => {
+                self.name = device.name;
+                self.message.clear();
+                self.choice = which;
+            }
+            Err(e) => {
+                self.message = format!("That file cannot be used: {e}.");
+                if self.name.is_empty() {
+                    // Something has to be.
+                    self.choice = Which::default();
+                    self.name = Press::default().name().to_owned();
+                }
+            }
+        }
+    }
+
+    /// Read an ICC profile file and make it the choice.
+    pub fn load(&mut self, path: &Path) {
+        self.choose(Which::File(path.to_owned()));
+    }
+
+    /// Returns whether a file is to be looked for.
+    fn show(&mut self, ui: &mut egui::Ui, screens: bool, native: bool) -> bool {
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("specks-device").width(ui.available_width() - 8.0).height(420.0).selected_text(&self.name).show_ui(
+            ui,
+            |ui| {
+                let mut row = |ui: &mut egui::Ui, which: Which, name: &str, hint: &str| {
+                    if ui.selectable_label(self.choice == which, name).on_hover_text(hint).clicked() {
+                        picked = Some(which);
+                    }
+                };
+                ui.weak("Printing");
+                for press in Press::ALL {
+                    row(ui, Which::Press(press), press.name(), press.standard());
+                }
+                if screens {
+                    ui.weak("Screens");
+                    for (standard, hint) in Self::SCREENS {
+                        row(ui, Which::Screen(standard), standard.name(), hint);
+                    }
+                }
+                if !self.printers.is_empty() {
+                    ui.weak("Installed printers");
+                    for (name, path) in &self.printers {
+                        row(ui, Which::File(path.clone()), name, &path.display().to_string());
+                    }
+                }
+            },
+        );
+        if let Some(which) = picked {
+            self.choose(which);
+        }
+        let mut browse = false;
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(&mut self.file).desired_width(210.0).hint_text("or a printer's ICC profile");
+            let entered = ui.add(edit).lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            if (ui.button("Read").clicked() || entered) && !self.file.trim().is_empty() {
+                self.load(&PathBuf::from(self.file.trim()));
+            }
+            browse = native && ui.button("Browse…").clicked();
+        });
+        if !self.message.is_empty() {
+            ui.label(RichText::new(&self.message).weak().small());
+        }
+        browse
+    }
+}
+
+/// Choosing what to show images as.
+pub struct ProofDialog {
+    choice: ProofSettings,
+    pub picker: DevicePicker,
     /// How things stood when the window opened, to go back to.
     before: ProofSettings,
 }
 
 impl ProofDialog {
-    const SCREENS: [(Standard, &'static str); 3] = [
-        (Standard::Srgb, "most screens, and the web"),
-        (Standard::DisplayP3, "recent laptops and phones"),
-        (Standard::AdobeRgb, "monitors made for print work"),
-    ];
-
     fn new(current: &ProofSettings) -> Self {
-        let mut d = Self {
-            choice: ProofSettings { on: true, ..current.clone() },
-            name: String::new(),
-            file: String::new(),
-            message: String::new(),
-            printers: printers(&folders()),
-            before: current.clone(),
-        };
-        if let Some(path) = &current.profile {
-            d.load(&path.clone());
-        } else if *current == ProofSettings::default()
-            && let Some((_, path)) = d.printers.first()
-        {
-            d.load(&path.clone());
-        }
-        d
-    }
-
-    /// Read an ICC profile file and make it the choice.
-    pub fn load(&mut self, path: &Path) {
-        self.file = path.display().to_string();
-        match std::fs::read(path).map_err(|e| e.to_string()).and_then(|icc| Device::read(&icc)) {
-            Ok(device) => {
-                self.name = device.name;
-                self.message.clear();
-                self.choice.profile = Some(path.to_owned());
-            }
-            Err(e) => {
-                self.name.clear();
-                self.message = format!("That file cannot be used: {e}.");
-                self.choice.profile = None;
-            }
-        }
+        Self { choice: ProofSettings { on: true, ..current.clone() }, picker: DevicePicker::new(&current.device), before: current.clone() }
     }
 
     /// True for OK, false for Cancel.
@@ -200,51 +267,8 @@ impl ProofDialog {
         ui.add_space(4.0);
         ui.checkbox(&mut self.choice.on, "Show images so");
         ui.add_space(4.0);
-        for (standard, hint) in Self::SCREENS {
-            ui.horizontal(|ui| {
-                if ui.radio(self.choice.profile.is_none() && self.choice.space == standard, standard.name()).clicked() {
-                    self.choice.profile = None;
-                    self.choice.space = standard;
-                }
-                ui.label(RichText::new(hint).weak().small());
-            });
-        }
-        ui.horizontal(|ui| {
-            let name = if self.name.is_empty() { "A printer, from its ICC profile" } else { self.name.as_str() };
-            let button = egui::RadioButton::new(self.choice.profile.is_some(), name);
-            if ui.add_enabled(!self.name.is_empty(), button).clicked() {
-                self.choice.profile = Some(PathBuf::from(self.file.trim()));
-            }
-            if !self.printers.is_empty() {
-                let mut picked = None;
-                ui.menu_button("Installed…", |ui| {
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for (name, path) in &self.printers {
-                            if ui.button(name).on_hover_text(path.display().to_string()).clicked() {
-                                picked = Some(path.clone());
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-                if let Some(path) = picked {
-                    self.load(&path);
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            let edit = egui::TextEdit::singleline(&mut self.file).desired_width(210.0).hint_text("/path/to/printer.icc");
-            let entered = ui.add(edit).lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-            if (ui.button("Read").clicked() || entered) && !self.file.trim().is_empty() {
-                self.load(&PathBuf::from(self.file.trim()));
-            }
-            if native && ui.button("Browse…").clicked() {
-                *browse = true;
-            }
-        });
-        if !self.message.is_empty() {
-            ui.label(RichText::new(&self.message).weak().small());
-        }
+        *browse = self.picker.show(ui, true, native);
+        self.choice.device = self.picker.choice.clone();
         ui.add_space(6.0);
         ui.label("Colours it has not got");
         ui.radio_value(&mut self.choice.exact, true, "become the nearest it has")
@@ -255,6 +279,91 @@ impl ProofDialog {
         ui.checkbox(&mut self.choice.paper, "Show the paper's white and the ink's black")
             .on_hover_text("Otherwise white is the screen's white, and black its black, as eyes adapt to both");
         confirm_row(ui, "OK")
+    }
+}
+
+/// Saving an image in the inks of a press.
+pub struct PrintDialog {
+    doc: DocId,
+    what: PrintSettings,
+    pub picker: DevicePicker,
+}
+
+impl App {
+    pub(super) fn open_print(&mut self) {
+        let Some(d) = self.active_doc() else { return };
+        let what = self.print_choice.clone();
+        self.dialogs.print = Some(PrintDialog { doc: d.id, picker: DevicePicker::new(&what.device), what });
+    }
+
+    pub(super) fn print_dialog(&mut self, ctx: &egui::Context) {
+        if self.native_dialog_open {
+            return;
+        }
+        let Some(mut d) = self.dialogs.print.take() else { return };
+        let Some(di) = self.doc_index(d.doc) else { return };
+        let (w, h) = (self.docs[di].doc.width(), self.docs[di].doc.height());
+        let native = !self.simple_dialogs;
+        let (mut result, mut browse) = (None, false);
+        egui::Modal::new(egui::Id::unique("specks-print")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Save for Print");
+            ui.label(RichText::new("Writes the flattened image in the inks of a press. The image itself stays as it is.").weak());
+            ui.add_space(6.0);
+            let what = &mut d.what;
+            ui.horizontal(|ui| {
+                for file in PrintFile::ALL {
+                    ui.radio_value(&mut what.file, file, file.name()).on_hover_text(file.hint());
+                }
+            });
+            ui.add_space(6.0);
+            browse = d.picker.show(ui, false, native);
+            what.device = d.picker.choice.clone();
+            ui.add_space(6.0);
+            egui::Grid::new("specks-print-fields").num_columns(2).show(ui, |ui| {
+                ui.label("Resolution");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut what.ppi).range(10..=2400).suffix(" ppi"));
+                    ui.weak(format!("{:.0} × {:.0} mm", what.length(w), what.length(h)));
+                });
+                ui.end_row();
+                if what.file == PrintFile::Pdf {
+                    ui.label("Bleed");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut what.bleed).range(0.0..=20.0).speed(0.1).max_decimals(1).suffix(" mm")).on_hover_text(
+                            "What is cut off on each side after printing, so that the picture goes right to the edge. It is part of the image.",
+                        );
+                        if what.bleed > 0.0 {
+                            let cut = |v: i32| (what.length(v) - 2.0 * what.bleed).max(0.0);
+                            ui.weak(format!("{:.0} × {:.0} mm when cut", cut(w), cut(h)));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            if what.ppi < 150 {
+                ui.label(RichText::new("Below 150 pixels to an inch, they can be seen from near.").weak().small());
+            }
+            ui.add_space(4.0);
+            ui.label("Colours the press has not got");
+            ui.radio_value(&mut what.closer, false, "become the nearest it has")
+                .on_hover_text("All others stay as they are (relative colorimetric, with black point compensation)");
+            ui.radio_value(&mut what.closer, true, "push the others closer together")
+                .on_hover_text("As photographs are mostly printed (perceptual), if the profile knows how");
+            result = confirm_row(ui, "Save…");
+        });
+        if browse {
+            self.ask_profile(ctx);
+        }
+        match result {
+            Some(true) => {
+                let file = d.what.file;
+                self.print_choice = d.what;
+                self.cmds.push(super::Cmd::Export(super::dialogs::ExportKind::Print(file)));
+            }
+            Some(false) => {}
+            None => self.dialogs.print = Some(d),
+        }
     }
 }
 
@@ -329,11 +438,14 @@ mod tests {
         let found = printers(&[dir.clone(), dir.join("missing")]);
         assert_eq!(found.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(), [dir.join("deeper").join("printer.ICC")]);
         // What is chosen is the file, and what cannot be read is not.
-        let mut d = ProofDialog::new(&ProofSettings { space: Standard::AdobeRgb, ..ProofSettings::default() });
+        let mut d = DevicePicker::new(&Which::Screen(Standard::AdobeRgb));
         d.load(&found[0].1);
-        assert_eq!(d.choice.profile.as_ref(), Some(&found[0].1));
+        assert_eq!(d.choice, Which::File(found[0].1.clone()));
         d.load(&dir.join("broken.icc"));
-        assert!(d.choice.profile.is_none() && !d.message.is_empty());
+        assert!(d.choice == Which::File(found[0].1.clone()) && !d.message.is_empty());
+        // One that is gone by the next time leaves the usual press.
+        let gone = DevicePicker::new(&Which::File(dir.join("gone.icc")));
+        assert!(gone.choice == Which::default() && !gone.message.is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 }

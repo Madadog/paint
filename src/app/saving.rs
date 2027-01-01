@@ -136,6 +136,7 @@ impl App {
     pub(super) fn export(&mut self, doc: DocId, what: dialogs::ExportKind, path: &Path) {
         let Some(di) = self.doc_index(doc) else { return };
         let (copy, path) = (self.docs[di].doc.snapshot(), path.to_owned());
+        let print = self.print_choice.clone();
         self.notify("Exporting…");
         let to = path.clone();
         self.writer.give(
@@ -145,6 +146,7 @@ impl App {
                     dialogs::ExportKind::Frames(what) => crate::export::animation(&copy, &what, &to),
                     dialogs::ExportKind::Tileset(id) => crate::export::tileset(&copy, id, &to),
                     dialogs::ExportKind::Tiled => crate::tiled::write(&copy, &to),
+                    dialogs::ExportKind::Print(_) => crate::print::write(&copy, &print, &to),
                 };
                 done.map(Some)
             }),

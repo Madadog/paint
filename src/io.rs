@@ -261,25 +261,47 @@ pub fn load_noted(path: &Path, id: DocId) -> Result<(Document, Option<String>), 
         doc.mark_saved();
         return Ok((doc, note));
     }
-    let (mut doc, note) = if keeps_layers(path) { load_ora(path, id)? } else { load_flat(path, id)? };
-    doc.path = Some(path.to_owned());
+    let (mut doc, note) = if keeps_layers(path) {
+        let (mut doc, note) = load_ora(path, id)?;
+        doc.path = Some(path.to_owned());
+        (doc, note)
+    } else {
+        load_flat(path, id)?
+    };
     doc.mark_saved();
     Ok((doc, note))
 }
 
 fn load_flat(path: &Path, id: DocId) -> Result<(Document, Option<String>), String> {
-    let (img, icc) = decode(image::ImageReader::open(path).map_err(|e| e.to_string())?)?;
+    let reader = image::ImageReader::open(path).and_then(image::ImageReader::with_guessed_format).map_err(|e| e.to_string())?;
+    let printed = reader.format().and_then(|format| crate::inks::read(path, format)).transpose()?;
+    // Saving must not put other colours in the place of inks.
+    let inks = printed.is_some();
+    let (img, tagged, deep) = match printed {
+        Some(p) => (p.image, Tagged { space: p.space, import: None, note: Some(p.note) }, p.deep),
+        None => {
+            let (img, icc) = decode(reader)?;
+            let deep = is_deep(&img);
+            match icc.as_deref().and_then(|icc| crate::inks::greys(&img, icc)) {
+                Some((img, note)) => (img, Tagged { space: ColorSpace::srgb(), import: None, note: Some(note) }, deep),
+                None => (img, read_profile(icc.as_deref()), deep),
+            }
+        }
+    };
     let (w, h) = (img.width() as i32, img.height() as i32);
     if w < 1 || h < 1 {
         return Err("the image is empty".to_owned());
     }
-    let tagged = read_profile(icc.as_deref());
-    let deep = is_deep(&img);
     let mut pixels = layer_from_image(img, w, h, 0, 0);
     if let Some(convert) = &tagged.import {
         pixels = convert.layer(&pixels);
     }
     let mut doc = Document::empty(id, file_stem(path), w, h);
+    if inks {
+        doc.name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Untitled").to_owned();
+    } else {
+        doc.path = Some(path.to_owned());
+    }
     doc.state.space = tagged.space;
     // A file that came with 16 bits per channel goes back out with them.
     doc.state.deep = deep;

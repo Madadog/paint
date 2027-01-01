@@ -8,6 +8,7 @@ use crate::adobe::{Bytes, Object, Value, made};
 use crate::color::{Rgba, hsl_to_rgb, hsv_to_rgb};
 use crate::colorspace::ColorSpace;
 use crate::curve::Curve;
+use crate::device::{self, Press, Taking, Which};
 use crate::filters::Effect;
 use crate::gradient::{Mix, Stop, Stops};
 use crate::mixing::{Balance, Inks, Mixer};
@@ -148,7 +149,7 @@ pub fn read(name: &[u8; 4], mut b: Bytes, space: &ColorSpace) -> Result<Option<F
         }
         b"blwh" => {
             let o = Object::read(b)?;
-            if let Some(tint) = o.object("tintColor").filter(|_| o.is("useTint")).and_then(colour) {
+            if let Some(tint) = o.object("tintColor").filter(|_| o.is("useTint")).and_then(|c| colour(c, space)) {
                 return near(tinted(Rgba::BLACK, tint, Rgba::WHITE, space));
             }
             let same = GREYS.iter().all(|(name, share)| o.number(name).is_some_and(|v| (v - share).abs() < 1.5));
@@ -206,7 +207,7 @@ fn tinted(dark: Rgba, middle: Rgba, light: Rgba, space: &ColorSpace) -> Effect {
 }
 
 /// A colour in a descriptor, as the image's numbers.
-pub fn colour(o: &Object) -> Option<Rgba> {
+pub fn colour(o: &Object, space: &ColorSpace) -> Option<Rgba> {
     let part = |name: &str, of: f32| o.number(name).map(|v| (v / of).clamp(0.0, 1.0));
     match o.class.as_str() {
         "RGBC" => Some(Rgba::rgb(part("Rd", 255.0)?, part("Grn", 255.0)?, part("Bl", 255.0)?)),
@@ -214,24 +215,43 @@ pub fn colour(o: &Object) -> Option<Rgba> {
             let [r, g, b] = hsv_to_rgb([part("H", 360.0)?, part("Strt", 100.0)?, part("Brgh", 100.0)?]);
             Some(Rgba::rgb(r, g, b))
         }
+        "CMYC" => inks([part("Cyn", 100.0)?, part("Mgnt", 100.0)?, part("Ylw", 100.0)?, part("Blck", 100.0)?], space),
+        "LbCl" => lab([o.number("Lmnc")?, o.number("A")?, o.number("B")?], space),
         "Grsc" => part("Gry", 100.0).map(|v| Rgba::rgb(1.0 - v, 1.0 - v, 1.0 - v)),
         _ => None,
     }
 }
 
+/// Inks, from none to all of each, as a colour of the image.
+fn inks(sent: [f32; 4], space: &ColorSpace) -> Option<Rgba> {
+    let device = Which::Press(Press::default()).device().ok()?;
+    let sent = sent.map(|v| (v.clamp(0.0, 1.0) * 65535.0) as u16);
+    let c = Taking::new(&device, space).ok()?.take(&sent).ok()?;
+    Some(Rgba::rgb(c[0] as f32 / 65535.0, c[1] as f32 / 65535.0, c[2] as f32 / 65535.0))
+}
+
+fn lab(of: [f32; 3], space: &ColorSpace) -> Option<Rgba> {
+    let c = device::take_lab([of].into_iter(), space).ok()?;
+    Some(Rgba::rgb(c[0] as f32 / 65535.0, c[1] as f32 / 65535.0, c[2] as f32 / 65535.0))
+}
+
 /// A colour written in five numbers, the first of which says what the
 /// others count.
-fn short_colour(b: &mut Bytes) -> Result<Rgba, String> {
+fn short_colour(b: &mut Bytes, space: &ColorSpace) -> Result<Rgba, String> {
     let kind = b.u16()?;
-    let v = [b.u16()?, b.u16()?, b.u16()?, b.u16()?].map(|v| v as f32 / 65535.0);
+    let whole = [b.u16()?, b.u16()?, b.u16()?, b.u16()?];
+    let v = whole.map(|v| v as f32 / 65535.0);
     Ok(match kind {
         0 => Rgba::rgb(v[0], v[1], v[2]),
         1 => {
             let [r, g, b] = hsv_to_rgb([v[0], v[1], v[2]]);
             Rgba::rgb(r, g, b)
         }
-        2 => Rgba::rgb(v[0] * v[3], v[1] * v[3], v[2] * v[3]),
-        // Of these two, only how light they are.
+        2 => inks(v.map(|v| 1.0 - v), space).unwrap_or(Rgba::rgb(v[0] * v[3], v[1] * v[3], v[2] * v[3])),
+        7 => {
+            let side = |v: u16| v as i16 as f32 / 100.0;
+            lab([whole[0] as f32 / 100.0, side(whole[1]), side(whole[2])], space).unwrap_or(Rgba::BLACK)
+        }
         _ => {
             let grey = (v[0] * 6.5535).min(1.0);
             Rgba::rgb(grey, grey, grey)
@@ -250,7 +270,7 @@ fn gradient_map(b: &mut Bytes, space: &ColorSpace) -> Result<Option<Found>, Stri
     for _ in 0..b.u16()? {
         let at = (b.u32()? as f32 / 4096.0).clamp(0.0, 1.0);
         let next_middle = b.u32()? as f32 / 100.0;
-        let c = short_colour(b)?;
+        let c = short_colour(b, space)?;
         b.u16()?;
         // Where half the way to the next colour is done need not be halfway.
         if let Some(last) = stops.last().copied().filter(|_| (middle - 0.5f32).abs() > 0.01) {

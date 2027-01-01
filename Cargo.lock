@@ -3586,6 +3586,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "tiff",
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-script",
@@ -3599,6 +3600,7 @@ dependencies = [
  "winresource",
  "x11rb 0.14.0",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]

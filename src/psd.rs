@@ -10,8 +10,9 @@
 use crate::adobe::{Bytes, Object, unpack_bits};
 use crate::blend::BlendMode;
 use crate::color::Px;
-use crate::colorspace::ColorSpace;
+use crate::colorspace::{ColorSpace, Standard};
 use crate::composite::flatten_to_layer;
+use crate::device::{self, Device, Press, Taking, Which};
 use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
 use crate::psd_adjust;
 use crate::tiles::{IRect, TileLayer};
@@ -68,6 +69,62 @@ struct Kind {
     /// Bytes to a number: 1 or 2.
     bytes: usize,
     grey: bool,
+}
+
+/// What the numbers of each pixel stand for.
+enum Meaning {
+    /// Red, green and blue, in the image's own space.
+    Rgb,
+    Grey,
+    /// Something a profile tells of: inks, or greys.
+    Device(Taking, usize),
+    Lab,
+}
+
+impl Meaning {
+    /// How many channels hold a colour.
+    fn channels(&self) -> usize {
+        match self {
+            Meaning::Grey => 1,
+            Meaning::Rgb | Meaning::Lab => 3,
+            Meaning::Device(_, n) => *n,
+        }
+    }
+
+    /// A picture, channel by channel, as red, green, blue and alpha.
+    fn plain(
+        &self,
+        mut planes: [Vec<u8>; 4],
+        alpha: Vec<u8>,
+        size: usize,
+        kind: Kind,
+        space: &ColorSpace,
+    ) -> Result<([Vec<u8>; 4], Kind), String> {
+        let straight = match self {
+            Meaning::Rgb | Meaning::Grey => {
+                planes[3] = alpha;
+                return Ok((planes, kind));
+            }
+            Meaning::Device(taking, n) => {
+                // Of inks it is said how much paper they leave.
+                let flip = if *n == 4 { 65535 } else { 0 };
+                let sent: Vec<u16> = (0..size).flat_map(|i| planes[..*n].iter().map(move |p| wide(p, i, kind.bytes) ^ flip)).collect();
+                taking.take(&sent)?
+            }
+            Meaning::Lab => {
+                let of = |i: usize| {
+                    let [l, a, b] = [0, 1, 2].map(|n| wide(&planes[n], i, kind.bytes) as f32);
+                    // The middle is 128 of 255, or half of all there is.
+                    let side = |v: f32| if kind.bytes == 1 { v / 257.0 - 128.0 } else { v / 256.0 - 128.0 };
+                    [l / 655.35, side(a), side(b)]
+                };
+                device::take_lab((0..size).map(of), space)?
+            }
+        };
+        let plane = |n: usize| straight.iter().skip(n).step_by(4).flat_map(|v| v.to_be_bytes()).collect();
+        let alpha = if kind.bytes == 1 { alpha.iter().flat_map(|v| [*v, *v]).collect() } else { alpha };
+        Ok(([plane(0), plane(1), plane(2), alpha], Kind { bytes: 2, grey: false, ..kind }))
+    }
 }
 
 struct Mask {
@@ -292,8 +349,7 @@ pub fn read(
     }
     let grey = match colours {
         1 | 8 => true,
-        2 | 3 => false,
-        4 => return Err("it is in CMYK. Save it in RGB there to open it here".to_owned()),
+        2 | 3 | 4 | 9 => false,
         other => return Err(format!("its colours are kept in a way that is not known (mode {other})")),
     };
     if depth != 8 && depth != 16 {
@@ -303,6 +359,7 @@ pub fn read(
     let table = b.part(false)?;
     let mut doc = Document::empty(id, name, w, h);
     doc.state.deep = depth == 16;
+    let mut profile = None;
     let mut resources = b.part(false)?;
     while resources.0.len() >= 12 {
         resources.take(4)?;
@@ -311,15 +368,36 @@ pub fn read(
         resources.take(n + (n + 1) % 2)?;
         let data = resources.part(false)?;
         resources.take((data.0.len() % 2).min(resources.0.len()))?;
-        if what == 1039
-            && !grey
-            && let Some(space) = space(data.0)
-        {
-            doc.state.space = space;
+        if what == 1039 {
+            profile = Some(data.0);
         }
     }
-
     let mut lost: Vec<&str> = Vec::new();
+    let mut about = None;
+    let meaning = match colours {
+        1 | 8 => {
+            let device = profile.and_then(|icc| Device::read(icc).ok()).filter(|d| d.channels() == 1);
+            device.and_then(|d| Some(Meaning::Device(Taking::new(&d, &doc.state.space).ok()?, 1))).unwrap_or(Meaning::Grey)
+        }
+        4 => {
+            // Most of what can be printed is in this one.
+            doc.state.space = ColorSpace::standard(Standard::AdobeRgb);
+            let own = profile.and_then(|icc| Device::read(icc).ok()).filter(Device::inks);
+            about = Some(device::taken(own.as_ref(), &doc.state.space));
+            let device = own.map_or_else(|| Which::Press(Press::default()).device(), Ok)?;
+            Meaning::Device(Taking::new(&device, &doc.state.space)?, 4)
+        }
+        9 => {
+            doc.state.space = ColorSpace::standard(Standard::AdobeRgb);
+            about = Some(format!("Its Lab colours became {}.", doc.state.space.name()));
+            Meaning::Lab
+        }
+        _ => {
+            doc.state.space = profile.and_then(space).unwrap_or_default();
+            Meaning::Rgb
+        }
+    };
+
     let mut all = b.part(large)?;
     let mut layers = if all.0.is_empty() { Bytes(&[]) } else { all.part(large)? };
     if layers.0.len() < 2 && all.0.len() >= 4 {
@@ -342,7 +420,7 @@ pub fn read(
     // Indexed images have no layers, though some programs write one.
     if layers.0.len() >= 2
         && colours != 2
-        && let Err(e) = take_layers(layers, &mut doc, kind, &mut lost)
+        && let Err(e) = take_layers(layers, &mut doc, kind, &meaning, &mut lost)
     {
         // The picture at the end is there still.
         log::warn!("cannot read the layers of {name}: {e}");
@@ -351,7 +429,7 @@ pub fn read(
     }
     if doc.state.layers.iter().all(|l| !l.has_paint()) {
         doc.state.layers.clear();
-        let pixels = flat(b, w, h, channels, kind, (colours == 2).then_some(table.0))?;
+        let pixels = flat(b, doc.bounds(), channels, kind, &meaning, &doc.state.space, (colours == 2).then_some(table.0))?;
         doc.push_layer("Layer 1", pixels);
         lost.retain(|l| !l.contains("adjustments"));
     }
@@ -360,11 +438,12 @@ pub fn read(
     lost.sort_unstable();
     lost.dedup();
     let note = (!lost.is_empty()).then(|| format!("Not all could be taken over: {}.", lost.join("; ")));
-    Ok((doc, note))
+    let notes: Vec<String> = about.into_iter().chain(note).collect();
+    Ok((doc, (!notes.is_empty()).then(|| notes.join(" "))))
 }
 
 /// Make layers of those in the file.
-fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec<&str>) -> Result<(), String> {
+fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, meaning: &Meaning, lost: &mut Vec<&str>) -> Result<(), String> {
     let (w, h) = (doc.width(), doc.height());
     let count = (layers.u16()? as i16).unsigned_abs();
     let mut records = Vec::new();
@@ -374,15 +453,16 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec
     let mut level = 0u8;
     for r in &records {
         let mut planes: [Vec<u8>; 4] = Default::default();
+        let mut alpha = Vec::new();
         let mut mask_plane = None;
         let rect = sane(r.rect)?;
         for &(which, length) in &r.channels {
             let data = Bytes(layers.take(length)?);
             let size = |r: IRect| (r.width().max(0) as usize, r.height().max(0) as usize);
             match which {
-                -1..=2 if !rect.is_empty() => {
-                    let (cw, ch) = size(rect);
-                    planes[if which < 0 { 3 } else { which as usize }] = channel(data, cw, ch, kind)?;
+                -1 if !rect.is_empty() => alpha = channel(data, size(rect).0, size(rect).1, kind)?,
+                0.. if !rect.is_empty() && (which as usize) < meaning.channels() => {
+                    planes[which as usize] = channel(data, size(rect).0, size(rect).1, kind)?;
                 }
                 -2 => {
                     if let Some(m) = &r.mask {
@@ -406,19 +486,25 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec
         if !r.adjusts.is_empty() && !group {
             // The last settings that are understood: an old kind of them may
             // stand beside the new.
-            let understood = |(name, data): &([u8; 4], Bytes)| psd_adjust::read(name, *data, &doc.state.space).ok().flatten();
+            let inks = !matches!(meaning, Meaning::Rgb | Meaning::Grey) && meaning.channels() > 1;
+            let understood = |(name, data): &([u8; 4], Bytes)| {
+                // What is done to one channel after the other makes no sense
+                // with others.
+                let by_channel = inks && [b"levl", b"curv", b"mixr"].contains(&name);
+                if by_channel { None } else { psd_adjust::read(name, *data, &doc.state.space).ok().flatten() }
+            };
             let Some(found) = r.adjusts.iter().rev().find_map(understood) else {
                 lost.push("adjustments of a kind there is not here were left out");
                 continue;
             };
-            if found.near {
+            if found.near || inks {
                 lost.push("some adjustments only come near what they were");
             }
             adjust = Some(found.effect);
         }
         // One colour all over: where, its mask says.
         let fill = r.colour.filter(|_| rect.is_empty() && !group && (!r.path || mask_plane.is_some()));
-        let fill = fill.and_then(|mut b| psd_adjust::colour(Object::read(&mut b).ok()?.object("Clr")?));
+        let fill = fill.and_then(|mut b| psd_adjust::colour(Object::read(&mut b).ok()?.object("Clr")?, &doc.state.space));
         let pixels = if let Some(colour) = fill {
             let mut all = TileLayer::new(w, h);
             all.fill(colour.to_px());
@@ -426,6 +512,8 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec
         } else if group || rect.is_empty() {
             TileLayer::new(w, h)
         } else {
+            let size = rect.width() as usize * rect.height() as usize;
+            let (planes, kind) = meaning.plain(planes, alpha, size, kind, &doc.state.space)?;
             paint(w, h, rect, &planes, kind)
         };
         if !rect.is_empty() && rect.intersect(doc.bounds()) != rect && !group {
@@ -435,6 +523,9 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec
             lost.push("text is paint now");
         }
         let blend = mode(&r.blend);
+        if !matches!(meaning, Meaning::Rgb | Meaning::Grey) && meaning.channels() > 1 && blend.is_some_and(|b| b != BlendMode::Normal) {
+            lost.push("layers that are blended mix light now, and look a little different");
+        }
         if blend.is_none() && r.blend != *b"pass" {
             lost.push("a layer is blended in a way there is not here, and is normal now");
         }
@@ -472,26 +563,33 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, lost: &mut Vec
 }
 
 /// The picture at the end of the file, for one without layers.
-fn flat(mut b: Bytes, w: i32, h: i32, channels: usize, kind: Kind, table: Option<&[u8]>) -> Result<TileLayer, String> {
+fn flat(
+    mut b: Bytes,
+    rect: IRect,
+    channels: usize,
+    kind: Kind,
+    meaning: &Meaning,
+    space: &ColorSpace,
+    table: Option<&[u8]>,
+) -> Result<TileLayer, String> {
+    let (w, h) = (rect.width(), rect.height());
     // The channels are packed as if they were one tall picture.
     let data = channel(b, w as usize, h as usize * channels, kind)?;
     b.take(2)?;
-    let size = (w * h) as usize * kind.bytes;
+    let pixels = w as usize * h as usize;
+    let size = pixels * kind.bytes;
     let plane = |n: usize| data.get(n * size..(n + 1) * size).map(<[u8]>::to_vec).unwrap_or_default();
-    let own = if kind.grey || table.is_some() { 1 } else { 3 };
+    let own = if table.is_some() { 1 } else { meaning.channels() };
     if channels < own {
         return Err("it has too few channels".to_owned());
     }
-    let rect = IRect::from_size(w, h);
     if let Some(table) = table.filter(|t| t.len() >= 768) {
         let places = plane(0);
         let of = |n: usize| places.iter().map(|p| table[n * 256 + *p as usize]).collect();
         return Ok(paint(w, h, rect, &[of(0), of(1), of(2), Vec::new()], kind));
     }
-    let mut planes = [plane(0), Vec::new(), Vec::new(), Vec::new()];
-    if own == 3 {
-        (planes[1], planes[2]) = (plane(1), plane(2));
-    }
+    let planes = [0, 1, 2, 3].map(|n| if n < own { plane(n) } else { Vec::new() });
+    let (planes, kind) = meaning.plain(planes, Vec::new(), pixels, kind, space)?;
     Ok(paint(w, h, rect, &planes, kind))
 }
 
@@ -742,6 +840,51 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
     Ok((out, (!lost.is_empty()).then(|| lost.join("; "))))
 }
 
+/// A file of one picture without layers, its channels (`sent`, pixel by
+/// pixel) being what `device` is to be sent.
+pub fn write_sent(w: u32, h: u32, sent: &[u16], device: &Device, deep: bool, ppi: u32) -> Result<Vec<u8>, String> {
+    if w.max(h) > LONGEST as u32 {
+        return Err(format!("a .psd file holds no more than {LONGEST} pixels each way"));
+    }
+    let n = device.channels();
+    let (mode, flip) = match n {
+        1 => (1, 0),
+        3 => (3, 0),
+        _ => (4, 65535),
+    };
+    let mut out = b"8BPS\0\x01\0\0\0\0\0\0".to_vec();
+    out.extend((n as u16).to_be_bytes());
+    out.extend(h.to_be_bytes());
+    out.extend(w.to_be_bytes());
+    out.extend([0, if deep { 16 } else { 8 }, 0, mode]);
+    out.extend(0u32.to_be_bytes());
+    let mut resources = Vec::new();
+    // So many pixels to an inch, both ways, and to be shown in inches.
+    let across = [&(ppi << 16).to_be_bytes()[..], &[0, 1, 0, 1]].concat();
+    for (number, data) in [(1005u16, [&across[..], &across].concat()), (1039, device.icc().to_vec())] {
+        resources.extend(b"8BIM");
+        resources.extend(number.to_be_bytes());
+        resources.extend([0, 0]);
+        resources.extend((data.len() as u32).to_be_bytes());
+        resources.extend(data);
+        resources.resize(resources.len().next_multiple_of(2), 0);
+    }
+    out.extend((resources.len() as u32).to_be_bytes());
+    out.extend(resources);
+    out.extend(0u32.to_be_bytes());
+    let plane = |c: usize| -> Vec<u8> {
+        let numbers = sent.iter().skip(c).step_by(n).map(|v| v ^ flip);
+        if deep {
+            numbers.flat_map(u16::to_be_bytes).collect()
+        } else {
+            numbers.map(|v| ((v as u32 * 255 + 32767) / 65535) as u8).collect()
+        }
+    };
+    let planes: Vec<Vec<u8>> = (0..n).map(plane).collect();
+    out.extend(packed(&planes, w as usize * (1 + deep as usize)));
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,5 +1008,20 @@ mod tests {
             let _ = read(&bytes[..n], "t", 1, |_| None);
         }
         assert!(read(&bytes[..bytes.len() / 2], "t", 1, |_| None).is_err());
+    }
+
+    #[test]
+    fn lab_and_greys_of_a_profile_become_colours() {
+        let (srgb, lab) = (Device::standard(Standard::Srgb), |l: f32, a: u16, b: u16| [(l * 655.35) as u16, a * 257, b * 257]);
+        let sent: Vec<u16> = [lab(54.29, 209, 198), lab(53.39, 128, 128)].concat();
+        let mut file = write_sent(2, 1, &sent, &srgb, false, 72).unwrap();
+        // Three channels they are, whatever they stand for.
+        file[25] = 9;
+        let (doc, note) = read(&file, "lab", 1, |_| None).unwrap();
+        assert!(note.unwrap().contains("Lab"));
+        let shown = doc.state.space.to_srgb().unwrap().layer(&doc.state.layers[0].pixels);
+        let [red, grey] = [0, 1].map(|x| px_to_rgba8(shown.get(x, 0)));
+        assert!(red[0] > 250 && red[1] < 12 && red[2] < 12, "{red:?}");
+        assert!(grey[..3].iter().all(|v| v.abs_diff(127) < 4), "{grey:?}");
     }
 }

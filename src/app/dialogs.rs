@@ -600,6 +600,8 @@ pub enum ExportKind {
     Tileset(u64),
     /// The tilemap layers, for the Tiled editor.
     Tiled,
+    /// The picture in inks.
+    Print(crate::print::PrintFile),
 }
 
 impl ExportKind {
@@ -608,6 +610,7 @@ impl ExportKind {
             ExportKind::Frames(what) => what.file.extension(),
             ExportKind::Tileset(_) => "png",
             ExportKind::Tiled => "tmj",
+            ExportKind::Print(file) => file.extension(),
         }
     }
 }
@@ -649,6 +652,7 @@ impl PathPurpose {
             PathPurpose::Export(_, ExportKind::Frames(_)) => "Export Animation",
             PathPurpose::Export(_, ExportKind::Tileset(_)) => "Export Tileset",
             PathPurpose::Export(_, ExportKind::Tiled) => "Export Tilemap for Tiled",
+            PathPurpose::Export(_, ExportKind::Print(_)) => "Save for Print",
             PathPurpose::ImportTiles(_) => "Import Tileset",
             PathPurpose::ImportFrames(_) => "Add Images as Frames",
             PathPurpose::ImportSound(_) => "Add Sound",
@@ -743,6 +747,7 @@ pub struct Dialogs {
     pub color_space: Option<SpaceDialog>,
     pub screen: Option<ScreenDialog>,
     pub proof: Option<super::proofing::ProofDialog>,
+    pub print: Option<super::proofing::PrintDialog>,
     pub reshape: Option<ReshapeDialog>,
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
@@ -785,6 +790,7 @@ impl Dialogs {
             || self.color_space.is_some()
             || self.screen.is_some()
             || self.proof.is_some()
+            || self.print.is_some()
             || self.reshape.is_some()
             || self.effect.is_some()
             || self.names.is_some()
@@ -898,6 +904,7 @@ impl App {
         self.color_space_dialog(ctx);
         self.screen_dialog(ctx);
         self.proof_dialog(ctx);
+        self.print_dialog(ctx);
         self.reshape_dialog(ctx);
         self.effect_dialog(ctx);
         self.names_dialog(ctx);

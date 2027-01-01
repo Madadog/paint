@@ -59,7 +59,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be converted to another, and the profile goes back out with the file.
   The pickers reach every colour the image can hold, and a wide-gamut screen
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
-  printer would print it.
+  printer would print it, **File ▸ Save for Print…** writes it in the inks of a
+  press as PDF, TIFF or PSD, and CMYK files open.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
 - Layers with 26 blend modes, opacity and alpha lock, in **groups** that fade,
@@ -95,7 +96,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 437 tests
+cargo test                       # 444 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1101,8 +1102,9 @@ What to know about it:
 - Copy and paste between images of different spaces converts the pixels;
   other programs are handed sRGB.
 - Profiles that are not RGB (grey, CMYK) and device-only profiles are not
-  painted in: a device profile's pixels are converted to sRGB on opening, and
-  otherwise the file is read as sRGB, with a notice either way.
+  painted in: the pixels are converted on opening, with a notice. Greys and a
+  device's colours go to sRGB, and inks and Lab to Adobe RGB, which has most of
+  what can be printed (see [For print](#for-print)).
 
 ### The screen
 
@@ -1128,9 +1130,11 @@ in an image or a file changes.
 
 **View ▸ Proof Colours** shows images as a printer or another screen would
 show them, before anything is printed. What to imitate is set in **View ▸
-Proof Setup…**: one of the screens there, or a printer by its ICC profile, in
-CMYK, RGB or grey, picked from those installed or read from a file. Print
-shops give out the profile of their paper and ink.
+Proof Setup…**: offset printing on coated or uncoated paper or a newspaper,
+which Specks knows by itself (FOGRA39 and 47, GRACoL, IFRA26); one of the
+screens there; or any printer by its ICC profile, in CMYK, RGB or grey, picked
+from those installed or read from a file. Print shops give out the profile of
+their paper and ink.
 
 - Colours the printer has not got either **become the nearest it has**, with
   all others left as they are, or **push the others closer together**, which
@@ -1145,6 +1149,26 @@ shops give out the profile of their paper and ink.
 Only what is seen of the images changes, not the images, the pickers or what
 is saved; the status bar says so for as long as it is on. It is off again
 after a restart, with the setup kept.
+
+### For print
+
+Images are painted in red, green and blue, and pictures in the inks of a press
+are turned into that and back:
+
+- **CMYK and Lab files open** — Photoshop's with all their layers, TIFF and
+  JPEG — by the profile in them. One without is taken to be for offset
+  printing on coated paper. They become Adobe RGB, and a notice says so.
+- **File ▸ Save for Print…** writes the flattened image on white in the inks of
+  a press, with its profile: as a **PDF** of one page, made to the rules of
+  PDF/X-1a that printers ask for, or as a **TIFF** or **Photoshop** file. It
+  asks for the press (the same choice as for a proof), how many pixels go to
+  an inch, and, for a PDF, for the bleed: how much of the image's edge is cut
+  off after printing. Colours the press has not got become the nearest it has,
+  or push the others closer together.
+
+Show the proof first to see what comes of it. What is painted is not kept in
+inks, so a page to be printed in black ink alone, such as one of small text,
+comes back with a little of the others in it.
 
 ## Files
 
@@ -1201,7 +1225,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects and photo filters are left out. Not CMYK, Lab or 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects and photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains of one kind, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
@@ -1217,7 +1241,10 @@ src/
   main.rs          command line, window set-up
   color.rs         pixel formats, colour models (HSV, HSL, OKLCH, CMYK), RNG
   colorspace.rs    document colour spaces: ICC profiles and conversions (via moxcms)
+  device.rs        printers and screens by their profiles, and the way to and from them
   proof.rs         showing images as a printer or another screen would
+  print.rs         files in the inks of a press: PDF, TIFF, PSD
+  inks.rs          opening pictures in CMYK, Lab and a profile's greys
   monitor.rs       the screen's colour profile, as the system has it
   tiles.rs         sparse copy-on-write tile layers (64×64, 16-bit premultiplied)
   blend.rs         blend modes
@@ -1286,8 +1313,8 @@ the format.
 - Moving or resizing the window with the pen on Wayland desktops where Specks
   draws its own title bar.
 - Text in Photoshop files as text.
-- CMYK images, HDR, and telling a Wayland desktop that a window's colours go
-  beyond sRGB.
+- Painting in inks as such, HDR, and telling a Wayland desktop that a window's
+  colours go beyond sRGB.
 - More for pixel art: terrains that go over into each other, such as grass into
   sand.
 
@@ -1296,4 +1323,4 @@ the format.
 MIT ([LICENSE-MIT](LICENSE-MIT)) or Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)),
 at your option. What is given to the project goes under both, unless whoever
 gives it says otherwise. The libraries in the program have licences of their
-own; each download has them in `THIRD-PARTY.txt`.
+own, and the profiles in `assets/icc` are in the public domain; each download has them in `THIRD-PARTY.txt`.

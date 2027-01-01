@@ -14,6 +14,7 @@ use crate::colorspace::{ColorSpace, Standard};
 use crate::fill::FillOptions;
 use crate::gradient::{GradientOptions, Stop, Stops};
 use crate::pixel::PixelOptions;
+use crate::print::PrintSettings;
 use crate::proof::ProofSettings;
 use crate::resample::Filter;
 use crate::tablet::{PenButtonAction, PressureCurve};
@@ -181,6 +182,7 @@ pub struct ViewSettings {
     pub tile_grid: bool,
     pub screen: ScreenSettings,
     pub proof: ProofSettings,
+    pub print: PrintSettings,
     pub onion: Onion,
     /// Pictures kept in view while painting.
     pub references: Vec<PathBuf>,
@@ -193,6 +195,7 @@ impl Default for ViewSettings {
             tile_grid: true,
             screen: ScreenSettings::default(),
             proof: ProofSettings::default(),
+            print: PrintSettings::default(),
             onion: Onion::default(),
             references: Vec::new(),
         }

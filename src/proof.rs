@@ -5,10 +5,10 @@
 //! is worked out once for a grid of colours, and looked up in between.
 
 use crate::color::Pf;
-use crate::colorspace::{ColorSpace, Converter, Standard, profile_name};
-use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, ToneReprCurve, Transform16BitExecutor, TransformOptions};
+use crate::colorspace::{ColorSpace, Converter};
+use crate::device::{Device, FROM_XYZ, GAMMA, TO_XYZ, Which, by, from_16, from_light, from_wide, to_16, to_light, to_wide};
+use moxcms::Transform16BitExecutor;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Colours along each side of the grid.
@@ -17,8 +17,6 @@ const SIDE: usize = 33;
 /// How far off a colour has to come out to be marked, as people see
 /// differences: a just visible one is about 1.
 const OFF: f32 = 5.0;
-
-const GAMMA: f32 = 2.2;
 
 /// What marked colours are shown as.
 const MARK: f32 = 0.5;
@@ -30,9 +28,7 @@ pub struct ProofSettings {
     /// Not kept: a picture that looks dull for no reason is no good start.
     #[serde(skip)]
     pub on: bool,
-    pub space: Standard,
-    /// Used instead of `space` as long as the file can be read.
-    pub profile: Option<PathBuf>,
+    pub device: Which,
     /// Keep the colours the device has as they are, and give the others the
     /// nearest it has; otherwise all of them move closer together.
     pub exact: bool,
@@ -44,95 +40,15 @@ pub struct ProofSettings {
 
 impl Default for ProofSettings {
     fn default() -> Self {
-        Self { on: false, space: Standard::Srgb, profile: None, exact: true, paper: false, mark: false }
-    }
-}
-
-/// Something that shows colours in its own way.
-pub struct Device {
-    pub name: String,
-    profile: ColorProfile,
-    layout: Layout,
-}
-
-impl Device {
-    pub fn standard(standard: Standard) -> Self {
-        let space = ColorSpace::standard(standard);
-        Self { name: space.name().to_owned(), profile: space.profile().clone(), layout: Layout::Rgba }
-    }
-
-    /// One that an ICC profile tells of: in red, green and blue, in four
-    /// inks, or in greys.
-    pub fn read(icc: &[u8]) -> Result<Self, String> {
-        let profile = ColorProfile::new_from_slice(icc).map_err(|e| format!("unreadable colour profile ({e})"))?;
-        let layout = match profile.color_space {
-            DataColorSpace::Rgb | DataColorSpace::Cmyk => Layout::Rgba,
-            DataColorSpace::Gray => Layout::Gray,
-            other => return Err(format!("it is for {other:?} data, not RGB, CMYK or grey")),
-        };
-        let name = profile_name(&profile).unwrap_or_else(|| "A device without a name".to_owned());
-        let device = Self { name, profile, layout };
-        // It has to go both ways.
-        device.to(RenderingIntent::RelativeColorimetric).and(device.from()).map_err(|e| format!("it cannot be used ({e})"))?;
-        Ok(device)
-    }
-
-    /// The way from colours as [`wide`] has them to what the device is sent,
-    /// and back to what it shows.
-    fn to(&self, intent: RenderingIntent) -> Result<Arc<Transform16BitExecutor>, String> {
-        wide().create_transform_16bit(Layout::Rgba, &self.profile, self.layout, options(intent)).map_err(|e| e.to_string())
-    }
-
-    fn from(&self) -> Result<Arc<Transform16BitExecutor>, String> {
-        let intent = RenderingIntent::RelativeColorimetric;
-        self.profile.create_transform_16bit(self.layout, &wide(), Layout::Rgba, options(intent)).map_err(|e| e.to_string())
-    }
-
-    /// The colour of its white, as parts of this screen's: XYZ.
-    fn white(&self) -> [f32; 3] {
-        // Only for what is printed on: the white of a screen is white.
-        if self.profile.color_space == DataColorSpace::Rgb {
-            return [1.0; 3];
-        }
-        let Some(w) = self.profile.media_white_point else { return [1.0; 3] };
-        [w.x / 0.9642, w.y, w.z / 0.8249].map(|v| if v.is_finite() && v > 0.05 { (v as f32).min(1.0) } else { 1.0 })
+        Self { on: false, device: Which::default(), exact: true, paper: false, mark: false }
     }
 }
 
 impl ProofSettings {
-    /// What the settings say to imitate.
-    pub fn device(&self) -> Device {
-        let read = |path: &PathBuf| std::fs::read(path).ok().and_then(|bytes| Device::read(&bytes).ok());
-        self.profile.as_ref().and_then(read).unwrap_or_else(|| Device::standard(self.space))
+    /// Ready to show images by; none if that is switched off.
+    pub fn proof(&self) -> Result<Option<Proof>, String> {
+        if self.on { Ok(Some(Proof(Arc::new((self.clone(), self.device.device()?))))) } else { Ok(None) }
     }
-
-    /// The same, ready to show images by; none if that is switched off.
-    pub fn proof(&self) -> Option<Proof> {
-        self.on.then(|| Proof(Arc::new((self.clone(), self.device()))))
-    }
-}
-
-fn options(rendering_intent: RenderingIntent) -> TransformOptions {
-    TransformOptions { rendering_intent, prefer_fixed_point: false, ..Default::default() }
-}
-
-/// Colours on their way: primaries wide enough for every printer and screen,
-/// and numbers that are not amounts of light but go by [`GAMMA`]. Tables are
-/// made of them on the way, which would be too coarse for the darks.
-fn wide() -> ColorProfile {
-    let mut wide = ColorProfile::new_pro_photo_rgb();
-    let curve = ToneReprCurve::Parametric(vec![GAMMA]);
-    (wide.red_trc, wide.green_trc, wide.blue_trc) = (Some(curve.clone()), Some(curve.clone()), Some(curve));
-    wide.cicp = None;
-    wide
-}
-
-/// From those to XYZ under the light that profiles are made for, and back.
-const TO_XYZ: [[f32; 3]; 3] = [[0.797_67, 0.135_19, 0.031_35], [0.288_04, 0.711_87, 0.000_09], [0.0, 0.0, 0.825_21]];
-const FROM_XYZ: [[f32; 3]; 3] = [[1.345_95, -0.255_61, -0.051_11], [-0.544_6, 1.508_17, 0.020_53], [0.0, 0.0, 1.211_81]];
-
-fn by(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
 }
 
 /// How far apart two colours are to the eye.
@@ -174,11 +90,10 @@ impl Proof {
         };
         let grid = (0..SIDE * SIDE * SIDE).map(|i| [step(i / SIDE / SIDE), step(i / SIDE % SIDE), step(i % SIDE)]);
         let sent: Vec<u16> = grid.flat_map(|c| to_16([c[0], c[1], c[2], 1.0])).collect();
-        let intent = if settings.exact { RenderingIntent::RelativeColorimetric } else { RenderingIntent::Perceptual };
-        let (into, back) = (device.to(intent)?, device.from()?);
+        let (into, back) = (device.to(!settings.exact)?, device.from()?);
         let through = |into: &Transform16BitExecutor, colours: &[[f32; 3]]| -> Result<Vec<[f32; 3]>, String> {
             let sent: Vec<u16> = colours.iter().flat_map(|c| from_light(*c)).collect();
-            let mut inks = vec![0; colours.len() * device.layout.channels()];
+            let mut inks = vec![0; colours.len() * device.channels()];
             into.transform(&sent, &mut inks).map_err(|e| e.to_string())?;
             let mut out = vec![0; colours.len() * 4];
             back.transform(&inks, &mut out).map_err(|e| e.to_string())?;
@@ -186,17 +101,12 @@ impl Proof {
         };
         // The colours of the image in linear light.
         let mut whole = vec![0; sent.len()];
-        let way = space.profile().create_transform_16bit(Layout::Rgba, &wide(), Layout::Rgba, options(RenderingIntent::Perceptual));
-        way.and_then(|way| way.transform(&sent, &mut whole)).map_err(|e| e.to_string())?;
+        to_wide(space.profile())?.transform(&sent, &mut whole).map_err(|e| e.to_string())?;
         let whole = to_light(&whole);
         // Black ink is not quite black. Dark colours are lifted by as much as
         // that, so that they stay apart instead of all becoming one.
-        let plain = device.to(RenderingIntent::RelativeColorimetric)?;
-        let darkest = |into: &Transform16BitExecutor| -> Result<f32, String> {
-            let black = through(into, &[[0.0; 3]])?[0];
-            Ok(by(&TO_XYZ, black)[1].clamp(0.0, 0.5))
-        };
-        let floor = darkest(&*plain)?;
+        let plain = device.to(false)?;
+        let floor = device.darkest(&*plain)?;
         let lifted: Vec<[f32; 3]> = whole.iter().map(|c| c.map(|v| floor + v * (1.0 - floor))).collect();
         let shown = through(&*into, if settings.exact { &lifted } else { &whole })?;
         let off: Vec<f32> = if settings.mark {
@@ -205,7 +115,7 @@ impl Proof {
         } else {
             vec![0.0; whole.len()]
         };
-        let (white, floor) = (device.white(), if settings.paper { 0.0 } else { darkest(&*into)? });
+        let (white, floor) = (device.white(), if settings.paper { 0.0 } else { device.darkest(&*into)? });
         let look = |c: &[f32; 3]| -> [f32; 3] {
             if settings.paper {
                 let xyz = by(&TO_XYZ, *c);
@@ -216,29 +126,10 @@ impl Proof {
         };
         let light: Vec<u16> = shown.iter().map(look).flat_map(from_light).collect();
         let mut out = vec![0; light.len()];
-        let way = wide().create_transform_16bit(Layout::Rgba, screen.profile(), Layout::Rgba, options(RenderingIntent::Perceptual));
-        way.and_then(|way| way.transform(&light, &mut out)).map_err(|e| e.to_string())?;
+        from_wide(screen.profile())?.transform(&light, &mut out).map_err(|e| e.to_string())?;
         let colours = from_16(&out).into_iter().zip(off).map(|([r, g, b], off)| [r, g, b, off]).collect();
         Ok(Table { colours, linear })
     }
-}
-
-fn to_16(c: [f32; 4]) -> [u16; 4] {
-    c.map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16)
-}
-
-/// Linear light as the numbers of [`wide`], and back.
-fn from_light(c: [f32; 3]) -> [u16; 4] {
-    let [r, g, b] = c.map(|v| v.max(0.0).powf(1.0 / GAMMA));
-    to_16([r, g, b, 1.0])
-}
-
-fn to_light(all: &[u16]) -> Vec<[f32; 3]> {
-    from_16(all).into_iter().map(|c| c.map(|v| v.powf(GAMMA))).collect()
-}
-
-fn from_16(all: &[u16]) -> Vec<[f32; 3]> {
-    all.chunks_exact(4).map(|c| [c[0], c[1], c[2]].map(|v| v as f32 / 65535.0)).collect()
 }
 
 /// What colours are to be shown as, for a grid of them.
@@ -318,6 +209,7 @@ impl Way {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::colorspace::Standard;
 
     fn table(settings: &ProofSettings, device: Device, space: Standard, screen: Standard) -> Table {
         let proof = Proof(Arc::new((settings.clone(), device)));
@@ -359,8 +251,7 @@ mod tests {
     #[test]
     fn what_is_no_profile_is_refused() {
         assert!(Device::read(b"nothing of the kind").is_err());
-        let gone = ProofSettings { on: true, profile: Some(PathBuf::from("/no/such.icc")), ..ProofSettings::default() };
-        assert_eq!(gone.device().name, "sRGB");
-        assert!(gone.proof().is_some() && ProofSettings::default().proof().is_none());
+        let gone = ProofSettings { on: true, device: Which::File("/no/such.icc".into()), ..ProofSettings::default() };
+        assert!(gone.proof().is_err() && ProofSettings::default().proof().unwrap().is_none());
     }
 }

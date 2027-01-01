@@ -307,6 +307,9 @@ impl App {
                     if item(ui, has_doc, "Save As…", key(Action::SaveAs)) {
                         cmds.push(Cmd::SaveAs);
                     }
+                    if item(ui, has_doc, "Save for Print…", key(Action::SaveForPrint)) {
+                        self.open_print();
+                    }
                     ui.menu_button("Recovery Copies", |ui| {
                         ui.weak("Unsaved work is put aside this often,\nto get it back after a crash.");
                         for (minutes, text) in

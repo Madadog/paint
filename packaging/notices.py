@@ -47,4 +47,6 @@ with open(out, "w", encoding="utf-8", newline="\n") as to:
         to.write(f"\n{line}\n" + "\n".join(dict.fromkeys(names)) + f"\n{line}\n\n{text}\n")
     if bare:
         to.write(f"\n{line}\nThese come without a text of their licence:\n{line}\n\n" + "\n".join(bare) + "\n")
+    icc = pathlib.Path(__file__).parent.parent / "assets/icc/README.md"
+    to.write(f"\n{line}\nProfiles of printing conditions\n{line}\n\n" + icc.read_text(encoding="utf-8"))
 print(f"{len(used)} libraries, {len(texts)} texts, {len(bare)} without one")
