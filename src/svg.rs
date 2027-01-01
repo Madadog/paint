@@ -566,6 +566,17 @@ struct Reader<'a, 'i> {
 /// Read a drawing. With the image comes what there is to say about what
 /// could not be taken over. `decode` makes a picture of a picture file.
 pub fn read(text: &str, name: &str, id: DocId, decode: Decode) -> Result<(Document, Option<String>), String> {
+    read_sized(text, name, id, decode, None)
+}
+
+/// The same, made to fill an image of a given size.
+pub fn read_sized(
+    text: &str,
+    name: &str,
+    id: DocId,
+    decode: Decode,
+    size: Option<(i32, i32)>,
+) -> Result<(Document, Option<String>), String> {
     let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
     let tree = roxmltree::Document::parse_with_options(text, options).map_err(|e| format!("it is not sound XML: {e}"))?;
     let root = tree.root_element();
@@ -583,6 +594,7 @@ pub fn read(text: &str, name: &str, id: DocId, decode: Decode) -> Result<(Docume
         // What a browser makes of a drawing that says nothing of its size.
         _ => (300.0, 150.0),
     };
+    let (w, h) = size.map_or((w, h), |(w, h)| (w as f32, h as f32));
     let fit = (LONGEST / w.max(h)).min(1.0);
     let (w, h) = (w * fit, h * fit);
     let size = ((w - 1e-3).ceil().max(1.0) as i32, (h - 1e-3).ceil().max(1.0) as i32);

@@ -533,6 +533,24 @@ pub fn read(
     Ok((doc, (!notes.is_empty()).then(|| notes.join(" "))))
 }
 
+/// Pictures that repeat, one after another.
+pub fn take_patterns(data: &mut Bytes, out: &mut Patterns) -> Result<(), String> {
+    while let Ok(size) = data.u32() {
+        let size = (size as usize).next_multiple_of(4).min(data.0.len());
+        let (id, _, picture) = match abr::pattern(&mut Bytes(data.take(size)?)) {
+            Ok(one) => one,
+            Err(e) => {
+                log::warn!("a pattern cannot be read: {e}");
+                continue;
+            }
+        };
+        if let Ok(swatch) = Swatch::of(&picture) {
+            out.insert(id, Arc::new(swatch));
+        }
+    }
+    Ok(())
+}
+
 /// The pictures that repeat in what comes after the layers.
 fn patterns_in(mut all: Bytes, large: bool) -> Patterns {
     let mut out = Patterns::new();
@@ -548,19 +566,7 @@ fn patterns_in(mut all: Bytes, large: bool) -> Patterns {
             if !matches!(&what, b"Patt" | b"Pat2" | b"Pat3") {
                 continue;
             }
-            while let Ok(size) = data.u32() {
-                let size = (size as usize).next_multiple_of(4).min(data.0.len());
-                let (id, _, picture) = match abr::pattern(&mut Bytes(data.take(size)?)) {
-                    Ok(one) => one,
-                    Err(e) => {
-                        log::warn!("a pattern cannot be read: {e}");
-                        continue;
-                    }
-                };
-                if let Ok(swatch) = Swatch::of(&picture) {
-                    out.insert(id, Arc::new(swatch));
-                }
-            }
+            take_patterns(&mut data, &mut out)?;
         }
         Ok(())
     };

@@ -40,7 +40,7 @@ use std::sync::Arc;
 pub const FLAT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga", "tif", "tiff", "gif", "qoi"];
 pub const LAYERED_EXTENSION: &str = "ora";
 /// Files of other programs that are read whole but not written.
-pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb", "tmx", "tmj"];
+pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb", "kra", "krz", "tmx", "tmj"];
 /// Photoshop's: holds layers, though not all that one can have here.
 pub const PHOTOSHOP_EXTENSION: &str = "psd";
 /// Drawings: layers of shapes stay shapes, and the others go as pictures.
@@ -262,6 +262,8 @@ pub fn load_noted(path: &Path, id: DocId) -> Result<(Document, Option<String>), 
             crate::svg::read(&String::from_utf8_lossy(&bytes), name, id, &decode_picture)?
         } else if crate::psd::is_one(&bytes) {
             crate::psd::read(&bytes, name, id, |icc| ColorSpace::from_icc(icc).ok())?
+        } else if ["kra", "krz"].contains(&extension(path).as_str()) {
+            crate::kra::read(&bytes, name, id)?
         } else {
             crate::aseprite::read(&bytes, name, id)?
         };

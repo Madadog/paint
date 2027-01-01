@@ -39,6 +39,7 @@ mod inks;
 mod io;
 mod kept;
 mod keymap;
+mod kra;
 mod krita;
 mod layers;
 mod likeness;
@@ -50,6 +51,7 @@ mod mesh;
 mod mixing;
 mod monitor;
 mod noise;
+mod numbers;
 mod palette;
 mod paper;
 mod photo;
@@ -112,7 +114,7 @@ Options:
   -V, --version               Show the version
 
 Files may be PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI, layered OpenRaster (.ora),
-Photoshop (.psd), SVG, Aseprite (.aseprite) or Tiled's maps (.tmx, .tmj).";
+Photoshop (.psd), Krita (.kra), SVG, Aseprite (.aseprite) or Tiled's maps (.tmx, .tmj).";
 
 struct Cli {
     renderer: Option<eframe::Renderer>,

@@ -40,7 +40,11 @@ pub fn read(mut b: Bytes, light: f32, patterns: &Patterns, space: &ColorSpace, l
         return Err("they are only there as older versions wrote them".to_owned());
     }
     b.u32()?;
-    let all = Object::read(&mut b)?;
+    Ok(read_all(&Object::read(&mut b)?, light, patterns, space, lost))
+}
+
+/// The same once they are taken apart.
+pub fn read_all(all: &Object, light: f32, patterns: &Patterns, space: &ColorSpace, lost: &mut Vec<&str>) -> Style {
     let mut style = Style { on: all.is("masterFXSwitch"), ..Style::default() };
     for (kind, one, several) in KINDS {
         let list = all.objects(several).collect::<Vec<_>>();
@@ -60,7 +64,7 @@ pub fn read(mut b: Bytes, light: f32, patterns: &Patterns, space: &ColorSpace, l
             }
         }
     }
-    Ok(style.checked())
+    style.checked()
 }
 
 /// One effect, and whether it is all there.
