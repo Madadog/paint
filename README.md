@@ -6,7 +6,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
-- **Twelve brush engines** behind 35 ready-made brushes, every setting editable.
+- **Thirteen brush engines** behind 39 ready-made brushes, every setting editable.
 - **Brushes of other programs** — Krita's bundles and presets, Photoshop's
   `.abr` and GIMP's brushes come in with their settings, as sets that can be
   searched, renamed and passed on.
@@ -79,6 +79,10 @@ and the programs are kept for a while with each run of
 `specks`. The programs are not signed, so Windows and macOS warn about them the
 first time: *More info ▸ Run anyway* on Windows; on a Mac, try to open it once
 and then allow it under *System Settings ▸ Privacy & Security*.
+
+On Linux, to have Specks among the other programs, put `specks` on your path,
+`specks.desktop` in `~/.local/share/applications` and `specks.svg` in
+`~/.local/share/icons/hicolor/scalable/apps`.
 
 A release is made by pushing a tag: `git tag v0.2.0 && git push origin v0.2.0`.
 
@@ -1207,4 +1211,7 @@ the format.
 
 ## Licence
 
-MIT or Apache-2.0, at your option.
+MIT ([LICENSE-MIT](LICENSE-MIT)) or Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)),
+at your option. What is given to the project goes under both, unless whoever
+gives it says otherwise. The libraries in the program have licences of their
+own; each download has them in `THIRD-PARTY.txt`.

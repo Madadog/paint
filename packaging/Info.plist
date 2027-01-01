@@ -5,6 +5,7 @@
   <key>CFBundleName</key><string>Specks</string>
   <key>CFBundleIdentifier</key><string>io.github.madadog.specks</string>
   <key>CFBundleExecutable</key><string>specks</string>
+  <key>CFBundleIconFile</key><string>specks</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>@VERSION@</string>
   <key>CFBundleVersion</key><string>@VERSION@</string>

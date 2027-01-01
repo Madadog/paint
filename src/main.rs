@@ -145,6 +145,7 @@ fn run(renderer: eframe::Renderer, cli: &Cli, saved: &settings::Settings) -> efr
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Specks")
         .with_app_id("specks")
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../packaging/specks.png")).unwrap_or_default())
         .with_inner_size(window.size)
         .with_min_inner_size(settings::MIN_WINDOW)
         .with_maximized(window.maximized)
