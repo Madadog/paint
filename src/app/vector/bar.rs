@@ -5,10 +5,31 @@ use super::*;
 use crate::app::panels::paint_gradient;
 use crate::gradient::{Mix, Stop};
 use crate::tools::OUTLINE_WIDTHS;
-use crate::vector::{Align, Combine, LineBrush, Paint, Style, Wash, rgba};
+use crate::vector::{Align, Combine, Corners, Dash, Ends, Line, LineBrush, Paint, Pattern, SMALL, Style, Wash, rgba};
 
 fn width_box(value: &mut f32) -> egui::DragValue<'_> {
     egui::DragValue::new(value).range(OUTLINE_WIDTHS).speed(0.1).max_decimals(1).suffix(" px")
+}
+
+/// How large a repeating picture is, how it is turned and how solid.
+fn pattern_numbers(ui: &mut egui::Ui, pattern: &mut Pattern) {
+    let [a, b, ..] = pattern.map.0;
+    let (from, at) = (pattern.map.apply(Vec2::ZERO), vec2(a, b));
+    let mut size = at.length() * 100.0;
+    let was = size;
+    if ui.add(egui::DragValue::new(&mut size).range(1.0..=10_000.0).speed(0.5).max_decimals(0).prefix("Size ").suffix("%")).changed() {
+        let k = size / was.max(1e-3);
+        pattern.map = pattern.map.then(&Affine::about(from, Affine::scale(k, k)));
+    }
+    let mut angle = at.angle().to_degrees();
+    let was = angle;
+    if ui.add(egui::DragValue::new(&mut angle).speed(0.5).max_decimals(1).prefix("Turned ").suffix("°")).changed() {
+        pattern.map = pattern.map.then(&Affine::about(from, Affine::rotate((angle - was).to_radians())));
+    }
+    let mut solid = pattern.opacity * 100.0;
+    if ui.add(egui::DragValue::new(&mut solid).range(0.0..=100.0).max_decimals(0).prefix("Opacity ").suffix("%")).changed() {
+        pattern.opacity = solid / 100.0;
+    }
 }
 
 /// A name that is not too long for the bar.
@@ -28,6 +49,13 @@ impl App {
                 painter.rect_filled(rect, 2.0, self.on_screen(rgba(*c)));
             }
             Some(Paint::Wash(wash)) => paint_gradient(painter, rect, &wash.stops(), wash.mix),
+            Some(Paint::Pattern(pattern)) => {
+                let side = rect.width() / SMALL as f32;
+                for (i, [r, g, b, a]) in pattern.picture.small.iter().enumerate() {
+                    let at = rect.min + vec2((i % SMALL) as f32, (i / SMALL) as f32) * side;
+                    painter.rect_filled(Rect::from_min_size(at, Vec2::splat(side)), 0.0, Color32::from_rgba_unmultiplied(*r, *g, *b, *a));
+                }
+            }
             None => {
                 // Nothing there: a box with a stroke through it.
                 painter.rect_filled(rect, 2.0, Color32::from_gray(60));
@@ -84,6 +112,94 @@ impl App {
         out
     }
 
+    /// The dashes, ends and corners of an outline. Gives them changed.
+    fn dash_menu(&self, ui: &mut egui::Ui, now: Line, brushed: bool) -> Line {
+        let mut line = now;
+        let name = |line: &Line| Dash::usual(line.ends).iter().find(|(_, d)| *d == line.dash).map_or("Own dashes", |d| d.0);
+        ui.menu_button(format!("{} ⏷", if now.dash.is_whole() { "Whole" } else { name(&now) }), |ui| {
+            for (name, dash) in Dash::usual(line.ends) {
+                if ui.selectable_label(line.dash == dash, name).clicked() {
+                    line.dash = dash;
+                }
+            }
+            let mut lengths = line.dash.lengths().to_vec();
+            if !lengths.is_empty() {
+                ui.horizontal(|ui| {
+                    for (i, v) in lengths.iter_mut().enumerate() {
+                        let tip = if i % 2 == 0 {
+                            "How long the line is drawn, in widths of it"
+                        } else {
+                            "How long it is left out, in widths of it"
+                        };
+                        ui.add(egui::DragValue::new(v).range(0.0..=100.0).speed(0.05).max_decimals(1)).on_hover_text(tip);
+                    }
+                });
+                if lengths != line.dash.lengths() {
+                    // One with no gaps would be whole, and the numbers gone.
+                    if lengths.iter().skip(1).step_by(2).all(|v| *v < 0.1) {
+                        lengths[1] = 0.1;
+                    }
+                    line.dash = Dash::new(&lengths);
+                }
+                ui.add(egui::DragValue::new(&mut line.shift).range(-1000.0..=1000.0).speed(0.05).max_decimals(1).prefix("Begin at "))
+                    .on_hover_text("How far into its dashes the line begins, in widths of it");
+            }
+            ui.add_enabled_ui(!brushed, |ui| {
+                ui.separator();
+                for ends in Ends::ALL {
+                    if ui.selectable_label(line.ends == ends, ends.name()).clicked() && line.ends != ends {
+                        // The usual dashes look the same with any ends.
+                        let usual = Dash::usual(line.ends).iter().position(|(_, d)| *d == line.dash);
+                        line.ends = ends;
+                        line.dash = usual.map_or(line.dash, |i| Dash::usual(ends)[i].1);
+                    }
+                }
+                ui.separator();
+                for corners in Corners::ALL {
+                    if ui.selectable_label(line.corners == corners, corners.name()).clicked() {
+                        line.corners = corners;
+                    }
+                }
+            });
+        })
+        .response
+        .on_hover_text("Dashes, and what the ends and corners of the outline look like");
+        line
+    }
+
+    /// Pictures that repeat, for the shapes that are picked. Gives what is
+    /// asked for, or changes the one that is there.
+    fn pattern_menu(&self, ui: &mut egui::Ui, style: &mut Style) -> Option<Ask> {
+        let mut ask = None;
+        ui.menu_button("Pattern ⏷", |ui| {
+            let mut pick = |ui: &mut egui::Ui, can: bool, text: &str, tip: &str, from: Ask| {
+                if ui.add_enabled(can, egui::Button::new(text)).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                    ask = Some(from);
+                    ui.close();
+                }
+            };
+            let selected = self.active_doc().is_some_and(|d| d.selection().is_some());
+            pick(
+                ui,
+                self.clipboard.is_some(),
+                "What was copied",
+                "Copy part of an image first, here or in another one",
+                Ask::PatternCopied,
+            );
+            pick(ui, selected, "What is selected", "Select the part of the image that is to repeat first", Ask::PatternSelected);
+            pick(ui, true, "A picture…", "From a file. GIMP's patterns (.pat) will do too.", Ask::PatternFile);
+            let paint = if super::wash::on_line(style) { &mut style.stroke } else { &mut style.fill };
+            if let Some(Paint::Pattern(pattern)) = paint {
+                ui.separator();
+                pattern_numbers(ui, pattern);
+                ui.label(RichText::new("The gradient tool moves it by its corner and sides.").weak().small());
+            }
+        })
+        .response
+        .on_hover_text("Fill the shape with a picture that repeats, or paint its outline with it if it is not filled");
+        ask
+    }
+
     /// The vector tools' part of the option bar.
     pub(in crate::app) fn vector_options(&mut self, ui: &mut egui::Ui) {
         let tool = self.tools.tool;
@@ -108,6 +224,9 @@ impl App {
                 }
                 o.brush = line.is_some();
                 o.taper = line.is_some_and(|b| b.taper);
+            }
+            if style.stroke.is_some() {
+                o.line = self.dash_menu(ui, o.line, o.brush);
             }
             // A shape is filled or outlined or both: taking one away leaves the other.
             if !o.fill && !o.outline {
@@ -146,6 +265,7 @@ impl App {
         let ids = self.picks();
         let several = ids.len() > 1;
         let open = v.are_open(&ids);
+        let (can_group, can_ungroup) = (v.can_group(&ids), v.can_ungroup(&ids));
         let text = o.text().map(|_| v.host(o).is_some());
         let path = o.path().map(|path| (path.closed, path.nodes.len()));
         let joined = matches!(o.kind, Kind::Joined(_));
@@ -188,14 +308,16 @@ impl App {
             ask = Some(Ask::Wash { line: true });
         }
         ui.add_enabled(style.stroke.is_some(), width_box(&mut style.width)).on_hover_text("How wide the outline is");
-        if style.stroke.is_some()
-            && let Some(line) = self.line_menu(ui, was.brush.as_ref())
-        {
-            if let (None, Some(line)) = (&was.brush, &line) {
-                style.width = line.brush.size / o.matrix.stretch().max(1e-3);
+        if style.stroke.is_some() {
+            if let Some(line) = self.line_menu(ui, was.brush.as_ref()) {
+                if let (None, Some(line)) = (&was.brush, &line) {
+                    style.width = line.brush.size / o.matrix.stretch().max(1e-3);
+                }
+                style.brush = line;
             }
-            style.brush = line;
+            style.line = self.dash_menu(ui, was.line, was.brush.is_some());
         }
+        ask = ask.or(self.pattern_menu(ui, &mut style));
         if style.fill.is_none() && style.stroke.is_none() {
             if text.is_some() {
                 // Letters are filled or outlined: taking the one away leaves
@@ -238,6 +360,17 @@ impl App {
         .on_hover_text(
             "Make one shape of several. Shift+click picks another shape as well; a box dragged from an empty place picks those inside it.",
         );
+        if can_group && ui.button("Group").on_hover_text("Pick and move them as one from now on  (Ctrl+G)").clicked() {
+            ask = Some(Ask::Group);
+        }
+        if can_ungroup
+            && ui
+                .button("Ungroup")
+                .on_hover_text("Each by itself again  (Ctrl+Shift+G). Double-click picks one shape of a group.")
+                .clicked()
+        {
+            ask = Some(Ask::Ungroup);
+        }
         ui.menu_button("Line up ⏷", |ui| {
             for how in Align::ALL {
                 if how == Align::Top || how == Align::SpreadAcross {
@@ -323,7 +456,13 @@ impl App {
 
         if style != was {
             // One step for a number dragged, another for each thing changed.
-            let what = [style.fill != was.fill, style.stroke != was.stroke, style.width != was.width, style.brush != was.brush];
+            let what = [
+                style.fill != was.fill,
+                style.stroke != was.stroke,
+                style.width != was.width,
+                style.brush != was.brush,
+                style.line != was.line,
+            ];
             let bits = what.iter().rev().fold(0, |bits, w| bits << 1 | *w as u64);
             let key = 0x7374_796c_0000_0000 ^ (p.object << 8) ^ bits;
             self.docs[di].doc.edit_vector_coalesced(p.layer, "Shape style", key, |v| {
@@ -337,6 +476,7 @@ impl App {
                         stroke: pick(what[1], &style.stroke, now.stroke),
                         width: if what[2] { style.width } else { now.width },
                         brush: if what[3] { style.brush.clone() } else { now.brush },
+                        line: if what[4] { style.line } else { now.line },
                     };
                 }
             });

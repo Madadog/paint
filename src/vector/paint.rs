@@ -1,6 +1,8 @@
-//! What shapes are painted with: a colour or a gradient inside them, and a
-//! plain line or a brush round them.
+//! What shapes are painted with: a colour, a gradient or a picture that
+//! repeats inside them, and a plain line or a brush round them.
 
+use super::line::Line;
+use super::swatch::{Laid, Pattern};
 use super::{Affine, Lines};
 use crate::blend::BlendMode;
 use crate::brush::{Brush, RawSample, StrokeParams, lay_paths};
@@ -63,28 +65,8 @@ impl Wash {
     /// along; moving the end turns and stretches it; the side widens or
     /// narrows a round one.
     pub fn pull(&mut self, end: usize, to: Vec2) {
-        let [from, tip, side] = self.ends();
-        let (along, across) = (tip - from, side - from);
-        // Never nothing: there would be no way back.
-        let least = |v: Vec2| if v.length() < 1e-3 { vec2(1e-3, 0.0) } else { v };
-        let (a, b) = match end {
-            // The far end of one that runs in a line stays where it is.
-            0 if matches!(self.shape, Shape::Linear | Shape::Reflected) => {
-                let new = least(tip - to);
-                (new, vec2(-new.y, new.x) * (across.length() / along.length().max(1e-6)))
-            }
-            0 => (along, across),
-            1 => {
-                let new = least(to - from);
-                // The side turns along, and keeps its proportion.
-                let k = 1.0 / along.length_sq().max(1e-12);
-                let (co, si) = (along.dot(new) * k, super::cross(along, new) * k);
-                (new, vec2(across.x * co - across.y * si, across.x * si + across.y * co))
-            }
-            _ => (along, least(to - from)),
-        };
-        let from = if end == 0 { to } else { from };
-        self.map = Affine([a.x, a.y, b.x, b.y, from.x, from.y]);
+        let one_way = matches!(self.shape, Shape::Linear | Shape::Reflected);
+        self.map = pulled(&self.map, one_way, end, to);
     }
 
     pub fn stops(&self) -> Vec<Stop> {
@@ -101,6 +83,34 @@ impl Wash {
     }
 }
 
+/// The map that takes the unit square to where it lies once one of its
+/// corners is moved: 0 is where it begins, 1 the end along and 2 the end
+/// across. Where it runs one way alone, its end stays when the start moves.
+fn pulled(map: &Affine, one_way: bool, end: usize, to: Vec2) -> Affine {
+    let [from, tip, side] = [vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0)].map(|p| map.apply(p));
+    let (along, across) = (tip - from, side - from);
+    // Never nothing: there would be no way back.
+    let least = |v: Vec2| if v.length() < 1e-3 { vec2(1e-3, 0.0) } else { v };
+    let (a, b) = match end {
+        // The far end of one that runs in a line stays where it is.
+        0 if one_way => {
+            let new = least(tip - to);
+            (new, vec2(-new.y, new.x) * (across.length() / along.length().max(1e-6)))
+        }
+        0 => (along, across),
+        1 => {
+            let new = least(to - from);
+            // The side turns along, and keeps its proportion.
+            let k = 1.0 / along.length_sq().max(1e-12);
+            let (co, si) = (along.dot(new) * k, super::cross(along, new) * k);
+            (new, vec2(across.x * co - across.y * si, across.x * si + across.y * co))
+        }
+        _ => (along, least(to - from)),
+    };
+    let from = if end == 0 { to } else { from };
+    Affine([a.x, a.y, b.x, b.y, from.x, from.y])
+}
+
 /// What a shape's inside or its line is painted with. Colours are held as
 /// the pickers give them: sRGB numbers that may run past 0 and 1 for
 /// colours sRGB has not got.
@@ -109,6 +119,7 @@ impl Wash {
 pub enum Paint {
     Flat([f32; 4]),
     Wash(Wash),
+    Pattern(Pattern),
 }
 
 impl From<Rgba> for Paint {
@@ -123,6 +134,7 @@ impl Paint {
         match self {
             Paint::Flat(c) => rgba(*c),
             Paint::Wash(wash) => wash.mean(),
+            Paint::Pattern(pattern) => pattern.mean(),
         }
     }
 
@@ -130,20 +142,30 @@ impl Paint {
         match self {
             Paint::Flat(c) => change(c),
             Paint::Wash(wash) => wash.stops.iter_mut().for_each(|s| change(&mut s.1)),
+            Paint::Pattern(_) => {}
         }
     }
 
-    pub fn wash(&self) -> Option<&Wash> {
+    /// The places it can be taken hold of by, in the shape's coordinates: a
+    /// gradient's start and end and the side of a round one, or a repeating
+    /// picture's corner and the ends of the sides that meet there.
+    pub fn ends(&self) -> Vec<Vec2> {
         match self {
-            Paint::Flat(_) => None,
-            Paint::Wash(wash) => Some(wash),
+            Paint::Flat(_) => Vec::new(),
+            Paint::Wash(wash) => wash.ends()[..if wash.shape == Shape::Radial { 3 } else { 2 }].to_vec(),
+            Paint::Pattern(pattern) => {
+                let map = pattern.square();
+                [vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0)].map(|p| map.apply(p)).to_vec()
+            }
         }
     }
 
-    pub fn wash_mut(&mut self) -> Option<&mut Wash> {
+    /// Move one of those places.
+    pub fn pull(&mut self, end: usize, to: Vec2) {
         match self {
-            Paint::Flat(_) => None,
-            Paint::Wash(wash) => Some(wash),
+            Paint::Flat(_) => {}
+            Paint::Wash(wash) => wash.pull(end, to),
+            Paint::Pattern(pattern) => pattern.set_square(pulled(&pattern.square(), false, end, to)),
         }
     }
 
@@ -166,6 +188,10 @@ impl Paint {
                     None => Ink::Flat(ramp.at(1.0)),
                 }
             }
+            Paint::Pattern(pattern) => match Laid::new(pattern, matrix, space) {
+                Some(laid) => Ink::Pattern(laid),
+                None => Ink::Flat([0.0; 4]),
+            },
         }
     }
 }
@@ -175,6 +201,7 @@ pub(super) enum Ink {
     Flat(Pf),
     /// A gradient, and the way from the image to its plane.
     Wash(Gradient, Affine),
+    Pattern(Laid),
 }
 
 impl Ink {
@@ -187,6 +214,7 @@ impl Ink {
                 let p = back.apply(vec2(x as f32 + 0.5, y as f32 + 0.5));
                 gradient.colour(p.x, p.y)
             }
+            Ink::Pattern(laid) => laid.at(vec2(x as f32 + 0.5, y as f32 + 0.5)),
         }
     }
 
@@ -253,17 +281,21 @@ pub struct Style {
     /// What the outline is drawn with, if not with a plain line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<LineBrush>,
+    /// Its dashes, ends and corners. A brush has ends of its own, and goes
+    /// by the dashes alone.
+    #[serde(skip_serializing_if = "Line::is_usual")]
+    pub line: Line,
 }
 
 impl Default for Style {
     fn default() -> Self {
-        Self { fill: Some(Paint::Flat([0.0, 0.0, 0.0, 1.0])), stroke: None, width: 4.0, brush: None }
+        Self { fill: Some(Paint::Flat([0.0, 0.0, 0.0, 1.0])), stroke: None, width: 4.0, brush: None, line: Line::default() }
     }
 }
 
 impl Style {
     pub fn new(fill: Option<Rgba>, stroke: Option<Rgba>, width: f32) -> Style {
-        Style { fill: fill.map(Paint::from), stroke: stroke.map(Paint::from), width, brush: None }
+        Style { fill: fill.map(Paint::from), stroke: stroke.map(Paint::from), width, brush: None, line: Line::default() }
     }
 
     /// What the outline is painted with, if it is wide enough to be seen.
@@ -352,8 +384,8 @@ pub(super) fn brushed(
             let p = px_to_f(tile[tile_index(x, y)]);
             let p = match &ink {
                 Ink::Flat(_) => scale_pf(p, alpha),
-                // A gradient takes the place of the colours the brush left.
-                Ink::Wash(..) => scale_pf(ink.at(x, y), p[3]),
+                // A gradient or a picture takes the place of the colours the brush left.
+                _ => scale_pf(ink.at(x, y), p[3]),
             };
             *under = over_pf(*under, p);
         }
@@ -419,8 +451,13 @@ mod tests {
         assert!(LineBrush::of(&presets::by_name("Smudge").unwrap(), false).is_none());
         let mut v = Vector::default();
         let line = Path::polygon(&[vec2(20.0, 20.0), vec2(80.0, 20.0), vec2(80.0, 80.0)], false);
-        let mut style =
-            Style { fill: None, stroke: Some(Rgba::rgb(0.0, 0.0, 1.0).into()), width: 10.0, brush: LineBrush::of(&brush, false) };
+        let mut style = Style {
+            fill: None,
+            stroke: Some(Rgba::rgb(0.0, 0.0, 1.0).into()),
+            width: 10.0,
+            brush: LineBrush::of(&brush, false),
+            line: Line::default(),
+        };
         let id = v.add(Kind::Path(line), style.clone(), Affine::IDENTITY);
         let space = ColorSpace::srgb();
         let out = v.render(100, 100, &space);

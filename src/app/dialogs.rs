@@ -523,6 +523,7 @@ pub enum PathPurpose {
     BrushTip,
     /// And one for the paper under a brush.
     BrushPaper,
+    Pattern,
     ImportBrushes,
     /// Which of the sets.
     ExportBrushes(usize),
@@ -548,6 +549,7 @@ impl PathPurpose {
             PathPurpose::Reference => "Open Reference Image",
             PathPurpose::BrushTip => "Brush Tip from a Picture",
             PathPurpose::BrushPaper => "Brush Paper from a Picture",
+            PathPurpose::Pattern => "Picture to Fill With",
             PathPurpose::ImportBrushes => "Import Brushes",
             PathPurpose::ExportBrushes(_) => "Export Brushes",
         }
@@ -1463,6 +1465,7 @@ impl App {
                 PathPurpose::ImportFrames(_) => "An image, or an animated GIF for all of its frames.",
                 PathPurpose::Reference => "A picture to keep in view while painting.",
                 PathPurpose::BrushTip => "Dark shapes on light paper, a picture with clear parts, or a GIMP brush (.gbr, .gih).",
+                PathPurpose::Pattern => "It repeats, side by side. A GIMP pattern (.pat) will do too.",
                 PathPurpose::BrushPaper => "Light is high and dark is low. A GIMP pattern (.pat) will do too.",
                 PathPurpose::ImportBrushes => "Krita (.bundle, .kpp), Photoshop (.abr), GIMP (.gbr, .gih), or a set saved from here.",
                 PathPurpose::ExportBrushes(_) => "",
@@ -1492,6 +1495,7 @@ impl App {
                     PathPurpose::ImportSound(doc) => super::FileResult::Sounds(doc, vec![path]),
                     PathPurpose::Reference => super::FileResult::References(vec![path]),
                     PathPurpose::BrushTip => super::FileResult::BrushTip(path),
+                    PathPurpose::Pattern => super::FileResult::Pattern(path),
                     PathPurpose::BrushPaper => super::FileResult::BrushPaper(path),
                     PathPurpose::ImportBrushes => super::FileResult::Brushes(vec![path]),
                     PathPurpose::ExportBrushes(set) => super::FileResult::ExportBrushes(set, path),

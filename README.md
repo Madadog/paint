@@ -38,8 +38,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Shapes that stay shapes** — a **Vector** tab in the toolbox, apart from
   the painting tools, draws paths, boxes and ovals that can be picked up
   again at any time: moved, scaled, turned, recoloured, and reshaped node by
-  node; added together and cut out of one another; painted with gradients, and
-  outlined with any brush.
+  node; added together and cut out of one another; painted with gradients
+  and repeating pictures, grouped, and outlined with any brush.
 - **Text that stays text** — typed straight onto the image, in any font on the
   computer and any script, with parts of it in other fonts, sizes and
   colours, wrapped in a box or set along a path. Click it again later to
@@ -93,7 +93,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 410 tests
+cargo test                       # 419 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -531,7 +531,7 @@ outline is in the background colour, so that it stands out from the fill; the
 little squares in the tool bar show what the next shape will get. For a
 shape that is picked, the same tool bar shows what it has: tick or untick the
 fill and the outline, click a square to give that part the foreground
-colour, and set the outline's width. Outlines have round joins and ends. The
+colour, and set the outline's width. The
 square next to it paints that part with the gradient tool's gradient. A
 path with neither fill nor outline is not painted at all: it is a guide,
 shown dashed while these tools are in use.
@@ -551,6 +551,18 @@ its tip, texture and scatter. The outline is drawn afresh whenever the shape
 changes, always the same way. *Lighter at the ends* has the brush press gently
 where a line begins and ends. Smudging, mixing, blurring and cloning brushes
 need paint to work on and cannot draw outlines.
+
+**Dashes, ends and corners.** The next list has the usual dashes and dots, whose
+lengths can then be changed (they are counted in widths of the line, so they
+grow with it), and says whether the ends are round, flat or square and the
+corners round, sharp or cut. Before a shape is drawn the same list is for the
+ones to come.
+
+**Patterns.** *Pattern* fills the picked shapes with a picture that repeats:
+what was last copied, what is selected in the image, or a file, GIMP's patterns
+(`.pat`) included. A shape with only an outline gets it there. The same list
+then has its size, turn and opacity, and the gradient tool shows one piece of it
+with a corner to move it by and two sides to turn and stretch it.
 
 **Arrange.** A click picks the shape under the pointer — the active layer's
 if there is one there, else the topmost — and makes its layer the active
@@ -572,9 +584,17 @@ of the shape.
 **Several at once.** **Shift**+click picks another shape as well, or lets go of
 one; a drag from an empty place picks all that lie wholly inside the box it
 draws; **Ctrl+A** picks every shape on the layer. They then have one frame, and
-are moved, scaled, turned, recoloured, raised and removed together. **Line up**
+are moved, scaled, turned, recoloured, raised and removed together. **Ctrl+G**
+groups them: from then on a click picks the whole group, and a double-click one
+shape of it alone (and after that a click another of the same group).
+**Ctrl+Shift+G** takes the group apart. Groups can lie in groups. **Line up**
 puts their edges or middles in line, or makes the gaps between them even; a
 shape that is picked alone is lined up with the image.
+
+**From one image to another.** With shapes picked, **Ctrl+C**, **Ctrl+X** and
+**Ctrl+V** copy, cut and paste them as shapes, in the same image or another.
+Other programs find them on the clipboard as the text of an SVG drawing, and
+such a text copied elsewhere is pasted as shapes here.
 
 **Combine** makes one shape of them, painted like the lowest:
 
@@ -1124,7 +1144,7 @@ opens, and when one is saved.
 | | Opened | Saved |
 |---|---|---|
 | **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold; nearly, and it says so, for exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects, colour balance, selective colour, photo filters and channel mixers are left out. Not CMYK, Lab or 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
-| **SVG** | Paths, boxes, ovals, lines, text, pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients included. Outlines get round corners and ends; filters, patterns, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
+| **SVG** | Paths, boxes, ovals, lines, text, pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains of one kind, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
 
@@ -1163,8 +1183,8 @@ src/
   symmetry.rs      mirror lines and turns for painting in several places at once
   text/            the system's fonts, what a text says and how its parts look, setting it
                    in lines: shaping, directions, wrapping; its outlines, where the caret goes
-  vector/          shapes that stay shapes: paths, text, matrices; their paint, gradients
-                   and brushes; the rasteriser; adding, cutting and joining; several at once
+  vector/          shapes that stay shapes: paths, text, matrices; their paint, gradients,
+                   patterns, dashes and brushes; the rasteriser; adding, cutting and joining; several at once
   filters.rs       filters and colour adjustments
   tones.rs         curves and gradient maps
   resample.rs      scaling layers; placing pixels at another size and angle
@@ -1210,8 +1230,6 @@ the format.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - More for text: lines that run from top to bottom, fonts whose weight slides,
   emoji in colour, hyphens, and text in Photoshop files as text.
-- More for shapes: groups that stay together, copying shapes from one image to
-  another, patterns as fills, dashed outlines, and corners that are not round.
 - Colour balance, selective colour and a mixer of channels among the
   adjustments.
 - Finding out the screen's colour profile by itself, or telling the system

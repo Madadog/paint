@@ -2,6 +2,7 @@
 //! are picked.
 
 use super::*;
+use crate::app::Cmd;
 use crate::vector::{Align, Combine};
 
 /// What the buttons of the option bar ask for.
@@ -29,6 +30,13 @@ pub(super) enum Ask {
     /// Cut a path at the picked node.
     CutHere,
     Align(Align),
+    Group,
+    Ungroup,
+    /// Fill with a picture that repeats: what was copied, what is selected
+    /// in the image, or a file.
+    PatternCopied,
+    PatternSelected,
+    PatternFile,
     /// Paint with the gradient tool's gradient: outlines, or insides.
     Wash {
         line: bool,
@@ -86,6 +94,15 @@ impl App {
             Ask::Align(how) => {
                 let size = vec2(d.state.width as f32, d.state.height as f32);
                 d.edit_vector(p.layer, "Line up shapes", |v| v.align(&picks, how, size));
+            }
+            Ask::PatternCopied => self.pattern_from_copied(),
+            Ask::PatternSelected => self.pattern_from_selection(),
+            Ask::PatternFile => self.cmds.push(Cmd::PatternFile),
+            Ask::Group => {
+                d.edit_vector(p.layer, "Group shapes", |v| v.group(&picks));
+            }
+            Ask::Ungroup => {
+                d.edit_vector(p.layer, "Ungroup shapes", |v| v.ungroup(&picks));
             }
             Ask::Wash { line } => self.wash_picked(line),
             Ask::TakeApart => {

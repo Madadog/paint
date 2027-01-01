@@ -12,7 +12,7 @@ use crate::selection::{Mask, SelectOp, Selection};
 use crate::text::TextOptions;
 use crate::tilemap::{Block, TileEditing};
 use crate::tiles::IRect;
-use crate::vector::{LineBrush, Style};
+use crate::vector::{Line, LineBrush, Style};
 use eframe::egui::{Key, Modifiers, Vec2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -395,11 +395,13 @@ pub struct VectorOptions {
     pub brush: bool,
     /// Let that brush press lightly at both ends.
     pub taper: bool,
+    /// Dashes, ends and corners.
+    pub line: Line,
 }
 
 impl Default for VectorOptions {
     fn default() -> Self {
-        Self { fill: true, outline: false, width: 4.0, brush: false, taper: false }
+        Self { fill: true, outline: false, width: 4.0, brush: false, taper: false, line: Line::default() }
     }
 }
 
@@ -414,7 +416,8 @@ impl VectorOptions {
     pub fn style(&self, fg: Rgba, bg: Rgba) -> Style {
         let outline = self.outline || !self.fill;
         let width = self.width.clamp(*OUTLINE_WIDTHS.start(), *OUTLINE_WIDTHS.end());
-        Style::new(self.fill.then_some(fg), outline.then_some(if self.fill { bg } else { fg }), width)
+        let style = Style::new(self.fill.then_some(fg), outline.then_some(if self.fill { bg } else { fg }), width);
+        Style { line: self.line, ..style }
     }
 }
 

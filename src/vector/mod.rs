@@ -14,13 +14,17 @@
 
 mod combine;
 mod edges;
+mod line;
 mod paint;
 mod several;
+mod swatch;
 
 pub use combine::Combine;
 pub use edges::Edges;
+pub use line::{Corners, Dash, Ends, Line};
 pub use paint::{LineBrush, Paint, Style, Wash, numbers, rgba};
 pub use several::Align;
+pub use swatch::{Pattern, SMALL, Swatch};
 
 use crate::colorspace::ColorSpace;
 use crate::text::{Letter, Setting, TextOptions, Words, with_fonts};
@@ -513,6 +517,10 @@ pub struct Object {
     pub matrix: Affine,
     pub style: Style,
     pub kind: Kind,
+    /// The groups it is in, outermost first. Those of one group lie next to
+    /// each other in the pile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<u64>,
 }
 
 /// Lines that are filled with one colour: the object's, or their own.
@@ -673,7 +681,7 @@ impl Vector {
     /// Put an object on top, and say what it is known by.
     pub fn add(&mut self, kind: Kind, style: Style, matrix: Affine) -> u64 {
         self.next_id += 1;
-        self.objects.push(Object { id: self.next_id, matrix, style, kind });
+        self.objects.push(Object { id: self.next_id, matrix, style, kind, groups: Vec::new() });
         self.next_id
     }
 
@@ -709,10 +717,10 @@ impl Vector {
     pub fn take_apart(&mut self, id: u64) -> Vec<u64> {
         let Some(at) = self.objects.iter().position(|o| o.id == id) else { return Vec::new() };
         let Kind::Joined(paths) = &self.objects[at].kind else { return Vec::new() };
-        let (paths, style, matrix) = (paths.clone(), self.objects[at].style.clone(), self.objects[at].matrix);
+        let (paths, old) = (paths.clone(), self.objects[at].clone());
         let first = self.next_id + 1;
         self.next_id += paths.len() as u64;
-        let parts = paths.into_iter().zip(first..).map(|(path, id)| Object { id, matrix, style: style.clone(), kind: Kind::Path(path) });
+        let parts = paths.into_iter().zip(first..).map(|(path, id)| Object { id, kind: Kind::Path(path), ..old.clone() });
         self.objects.splice(at..=at, parts);
         (first..=self.next_id).collect()
     }
@@ -897,13 +905,13 @@ impl Vector {
                 }
             }
             if let Some(ink) = style.stroke() {
-                let lines = parts.into_iter().flat_map(|p| p.1);
+                let lines = style.line.dashed(parts.into_iter().flat_map(|p| p.1).collect(), style.width);
                 if let Some(brush) = &style.brush {
-                    paint::brushed(&mut out, &lines.collect(), &matrix, style.width, brush, ink, space, object.id);
+                    paint::brushed(&mut out, &lines, &matrix, style.width, brush, ink, space, object.id);
                 } else {
                     let mut edges = Edges::default();
                     for (line, closed) in lines {
-                        stroke(&line, closed, style.width * 0.5, &matrix, &mut edges);
+                        stroke(&line, closed, style.width * 0.5, &style.line, &matrix, &mut edges);
                     }
                     edges.paint(&mut out, &ink.ink(&matrix, space), hard);
                 }
@@ -1262,6 +1270,7 @@ mod tests {
             matrix: Affine::IDENTITY,
             style: outlined(1.0),
             kind: Kind::Path(Path::polygon(&[vec2(200.0, 20.0), vec2(200.0, 320.0)], false)),
+            groups: Vec::new(),
         };
         vector.get_mut(bent).unwrap().text_mut().unwrap().along = Some(Along { path: across, offset: 20.0 });
         let down = reach(&vector, bent).0;

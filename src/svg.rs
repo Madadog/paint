@@ -2,12 +2,14 @@
 //! and written from them.
 //!
 //! What has no counterpart here comes as near as it can (a round gradient
-//! that sets off from beside its middle) or is left out (filters, patterns), and the person is told.
+//! that sets off from beside its middle; a pattern, which becomes a picture)
+//! or is left out (filters), and the person is told.
 //! Layers go as the groups that Inkscape takes for layers; those that hold
 //! paint go as pictures inside the file.
 
 use crate::base64;
 use crate::blend::BlendMode;
+use crate::brush::own::Picture;
 use crate::color::{PX_ZERO, Pf, Rgba, f_to_px, px_to_f};
 use crate::colorspace::ColorSpace;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH, mask_cover};
@@ -15,11 +17,14 @@ use crate::gradient::{self, Mix, Ramp, Repeat, Stop};
 use crate::text::words as letters;
 use crate::text::{Align, BUILT_IN, SIZES, TextOptions, Words, with_fonts};
 use crate::tiles::{IRect, TileLayer};
-use crate::vector::{Affine, Kind, Node, Object, Paint, Path, Side, Style, TextObject, Vector, Wash, numbers};
+use crate::vector::{
+    Affine, Corners, Dash, Ends, Kind, Line, Node, Object, Paint, Path, Pattern, Side, Style, Swatch, TextObject, Vector, Wash, numbers,
+};
 use eframe::egui::{Vec2, vec2};
 use roxmltree::Node as Xml;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
+use std::sync::Arc;
 
 /// Makes a picture of a picture file's bytes, and says its size.
 type Decode<'a> = &'a dyn Fn(&[u8]) -> Option<(TileLayer, i32, i32)>;
@@ -406,6 +411,8 @@ enum Ink {
     /// A gradient, and whether it is laid out by the box round the thing:
     /// the box is then one unit wide and one high.
     Wash(Wash, bool),
+    /// A pattern, by the name it has in the file.
+    Pattern(String),
 }
 
 #[derive(Clone)]
@@ -416,6 +423,10 @@ struct Look {
     stroke_opacity: f32,
     opacity: f32,
     width: f32,
+    dash: Vec<f32>,
+    shift: f32,
+    ends: Ends,
+    corners: Corners,
     even_odd: bool,
     hidden: bool,
     /// What `currentColor` is.
@@ -445,6 +456,10 @@ impl Default for Look {
             stroke_opacity: 1.0,
             opacity: 1.0,
             width: 1.0,
+            dash: Vec::new(),
+            shift: 0.0,
+            ends: Ends::Flat,
+            corners: Corners::Sharp,
             even_odd: false,
             hidden: false,
             colour: Rgba::BLACK,
@@ -534,6 +549,13 @@ struct Reader<'a, 'i> {
     plane: Vec2,
     rows: Vec<Row>,
     shapes: usize,
+    /// The groups that what is being read lies in, and how many there were.
+    groups: Vec<u64>,
+    named: u64,
+    /// Patterns made into pictures, by their names and the boxes they were
+    /// laid out by, and how deep in one another they are being made.
+    swatches: HashMap<(String, [u32; 4]), Option<Pattern>>,
+    within: u32,
     lost: BTreeSet<&'static str>,
     decode: Decode<'a>,
 }
@@ -568,6 +590,10 @@ pub fn read(text: &str, name: &str, id: DocId, decode: Decode) -> Result<(Docume
         plane: view.as_ref().map_or(vec2(w, h) / fit, |v| vec2(v[2], v[3])),
         rows: Vec::new(),
         shapes: 0,
+        groups: Vec::new(),
+        named: 0,
+        swatches: HashMap::new(),
+        within: 0,
         lost: BTreeSet::new(),
         decode,
     };
@@ -577,9 +603,29 @@ pub fn read(text: &str, name: &str, id: DocId, decode: Decode) -> Result<(Docume
     };
     let look = reader.look(root, &Look::default());
     reader.children(root, &matrix, &look, 0, 0);
+    let mut doc = made(std::mem::take(&mut reader.rows), size, name, id);
+    if doc.state.layers.iter().all(|l| !l.has_paint()) {
+        return Err("there is nothing in it that can be read".to_owned());
+    }
+    doc.state.active = doc.state.layers.iter().rposition(|l| l.has_paint()).unwrap_or(0);
+    doc.state.tidy();
+    let lost: Vec<&str> = reader.lost.into_iter().collect();
+    Ok((doc, (!lost.is_empty()).then(|| format!("Not all could be taken over: {}.", lost.join("; ")))))
+}
+
+/// An image of the layers that were read.
+fn made(rows: Vec<Row>, size: (i32, i32), name: &str, id: DocId) -> Document {
     let mut doc = Document::empty(id, name, size.0, size.1);
     let space = doc.state.space.clone();
-    for row in reader.rows {
+    for mut row in rows {
+        if let What::Shapes(v) = &mut row.what {
+            v.tidy_groups();
+            // One round all there is says nothing.
+            let all: Vec<u64> = v.objects.iter().map(|o| o.id).collect();
+            while all.len() > 1 && v.company(all[0]).len() == all.len() {
+                v.ungroup(&all);
+            }
+        }
         let blank = TileLayer::new(size.0, size.1);
         let name = if row.name.is_empty() { format!("Layer {}", doc.state.layers.len() + 1) } else { row.name };
         let (pixels, vector, group) = match row.what {
@@ -595,13 +641,7 @@ pub fn read(text: &str, name: &str, id: DocId, decode: Decode) -> Result<(Docume
         layer.visible = !row.hidden;
         layer.depth = row.depth;
     }
-    if doc.state.layers.iter().all(|l| !l.has_paint()) {
-        return Err("there is nothing in it that can be read".to_owned());
-    }
-    doc.state.active = doc.state.layers.iter().rposition(|l| l.has_paint()).unwrap_or(0);
-    doc.state.tidy();
-    let lost: Vec<&str> = reader.lost.into_iter().collect();
-    Ok((doc, (!lost.is_empty()).then(|| format!("Not all could be taken over: {}.", lost.join("; ")))))
+    doc
 }
 
 /// The map that fits a box of a drawing into a size, in the middle of it
@@ -749,7 +789,9 @@ impl<'a, 'i> Reader<'a, 'i> {
                 // One with no colours paints nothing.
                 return self.gradient(node, look);
             }
-            self.lost.insert("patterns were left out");
+            if node.is_some_and(|n| n.tag_name().name() == "pattern") {
+                return Some(Ink::Pattern(name.to_owned()));
+            }
             return if other.trim().is_empty() { None } else { self.paint(other, look) };
         }
         match s {
@@ -778,8 +820,21 @@ impl<'a, 'i> Reader<'a, 'i> {
                 "fill-opacity" => out.fill_opacity = share(v).unwrap_or(1.0),
                 "stroke-opacity" => out.stroke_opacity = share(v).unwrap_or(1.0),
                 "stroke-width" => out.width = length(v, self.plane.length() / 2f32.sqrt()).unwrap_or(out.width).max(0.0),
-                "stroke-dasharray" if v != "none" && all_numbers(v).iter().any(|n| *n > 0.0) => {
-                    self.lost.insert("dashed lines are whole now");
+                "stroke-dasharray" => out.dash = all_numbers(v),
+                "stroke-dashoffset" => out.shift = length(v, self.plane.length() / 2f32.sqrt()).unwrap_or(0.0),
+                "stroke-linecap" => {
+                    out.ends = match v {
+                        "round" => Ends::Round,
+                        "square" => Ends::Square,
+                        _ => Ends::Flat,
+                    }
+                }
+                "stroke-linejoin" => {
+                    out.corners = match v {
+                        "round" => Corners::Round,
+                        "bevel" => Corners::Cut,
+                        _ => Corners::Sharp,
+                    }
                 }
                 "opacity" => own = share(v).unwrap_or(1.0),
                 "fill-rule" => out.even_odd = v == "evenodd",
@@ -861,7 +916,11 @@ impl<'a, 'i> Reader<'a, 'i> {
                     };
                 if !layer && mode == BlendMode::Normal {
                     if !look.hidden {
+                        // What lies in it is a group of shapes.
+                        self.named += 1;
+                        self.groups.push(self.named);
                         self.children(node, m, &look, level + 1, depth);
+                        self.groups.pop();
                     }
                     return;
                 }
@@ -964,13 +1023,78 @@ impl<'a, 'i> Reader<'a, 'i> {
         }
     }
 
+    /// A pattern as a picture that repeats. What its element does not say,
+    /// the one it links to does.
+    fn pattern(&mut self, name: &str, frame: &impl Fn() -> Option<[f32; 4]>, own: &Affine) -> Option<Pattern> {
+        let mut chain = vec![self.ids.get(name).copied()?];
+        for _ in 0..8 {
+            let next = link(chain[chain.len() - 1]).and_then(|l| self.ids.get(l.trim_start_matches('#')).copied());
+            let Some(next) = next.filter(|n| n.tag_name().name() == "pattern") else { break };
+            chain.push(next);
+        }
+        let set = |name: &str| chain.iter().find_map(|n| n.attribute(name));
+        let by_box = set("patternUnits") != Some("userSpaceOnUse");
+        let inner_by_box = set("patternContentUnits") == Some("objectBoundingBox") && set("viewBox").is_none();
+        let around = if by_box || inner_by_box { frame()? } else { [0.0, 0.0, 1.0, 1.0] };
+        let back = own.inverse()?;
+        let key = (name.to_owned(), around.map(f32::to_bits));
+        if let Some(known) = self.swatches.get(&key) {
+            return known.clone().map(|p| Pattern { map: if by_box { p.map } else { p.map.then(&back) }, ..p });
+        }
+        let (corner, size) = (vec2(around[0], around[1]), vec2(around[2] - around[0], around[3] - around[1]));
+        let whole = if by_box { vec2(1.0, 1.0) } else { self.plane };
+        let far = |name: &str, whole: f32| set(name).and_then(|v| length(v, whole)).unwrap_or(0.0);
+        let (mut at, mut cell) = (vec2(far("x", whole.x), far("y", whole.y)), vec2(far("width", whole.x), far("height", whole.y)));
+        if by_box {
+            (at, cell) = (corner + at * size, cell * size);
+        }
+        let source = chain.iter().find(|n| n.children().any(|c| c.is_element())).copied()?;
+        if !(cell.x > 1e-3 && cell.y > 1e-3) || self.within > 3 {
+            return None;
+        }
+        // A picture alone goes as it is; anything else is drawn finer than
+        // it is likely to be shown.
+        let picture = source.children().filter(Xml::is_element).all(|c| c.tag_name().name() == "image") && cell.round() == cell;
+        let fine = if picture { 1.0 } else { 4.0 };
+        let fine = fine * (1024.0 / (cell.x.max(cell.y) * fine)).min(1.0);
+        let pixels = (cell * fine).round().max(vec2(1.0, 1.0));
+        let scale = Affine::scale(pixels.x / cell.x, pixels.y / cell.y);
+        let content = match set("viewBox").map(all_numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0) {
+            Some(v) => fit_box(&v, cell, set("preserveAspectRatio")),
+            None if inner_by_box => Affine::scale(size.x, size.y).then(&Affine::translate(corner - at)),
+            None => Affine::translate(-at),
+        };
+        // Read by itself, as an image of one piece of it.
+        let to = (pixels.x as i32, pixels.y as i32);
+        let (rows, old) = (std::mem::take(&mut self.rows), std::mem::replace(&mut self.size, to));
+        let groups = std::mem::take(&mut self.groups);
+        self.within += 1;
+        let look = self.look(source, &Look::default());
+        self.children(source, &content.then(&scale), &look, 1, 0);
+        self.within -= 1;
+        self.groups = groups;
+        self.size = old;
+        let piece = made(std::mem::replace(&mut self.rows, rows), to, "", 0);
+        let swatch = Swatch::of(&Picture::of(&piece)).ok();
+        let turned = set("patternTransform").map_or(Affine::IDENTITY, matrix);
+        let map = Affine::scale(cell.x / pixels.x, cell.y / pixels.y).then(&Affine::translate(at)).then(&turned);
+        let pattern = swatch.filter(|_| map.inverse().is_some()).map(|s| Pattern::new(Arc::new(s), map));
+        self.swatches.insert(key, pattern.clone());
+        pattern.map(|p| Pattern { map: if by_box { p.map } else { p.map.then(&back) }, ..p })
+    }
+
     /// How a thing is painted. `frame` is the box round it in its own
     /// coordinates, and `own` takes those to the ones its look is given in.
-    fn style(&self, look: &Look, own: &Affine, frame: impl Fn() -> Option<[f32; 4]>) -> Option<Style> {
-        let solid = |ink: &Option<Ink>, a: f32| -> Option<Paint> {
+    fn style(&mut self, look: &Look, own: &Affine, frame: impl Fn() -> Option<[f32; 4]>) -> Option<Style> {
+        let mut solid = |ink: &Option<Ink>, a: f32| -> Option<Paint> {
             let a = a * look.opacity;
             let paint = match ink.as_ref()? {
                 Ink::Flat(c) => Paint::from(Rgba { a: c.a * a, ..*c }),
+                Ink::Pattern(name) => {
+                    let mut pattern = self.pattern(name, &frame, own)?;
+                    pattern.opacity *= a;
+                    Paint::Pattern(pattern)
+                }
                 Ink::Wash(wash, by_box) => {
                     let mut wash = wash.clone();
                     wash.stops.iter_mut().for_each(|s| s.1[3] *= a);
@@ -984,19 +1108,25 @@ impl<'a, 'i> Reader<'a, 'i> {
                 }
             };
             let seen = match &paint {
+                Paint::Pattern(pattern) => pattern.opacity > 0.0,
                 Paint::Flat(c) => c[3] > 0.0,
                 Paint::Wash(wash) => wash.stops.iter().any(|s| s.1[3] > 0.0),
             };
             seen.then_some(paint)
         };
         let (fill, stroke) = (solid(&look.fill, look.fill_opacity), solid(&look.stroke, look.stroke_opacity).filter(|_| look.width > 0.0));
-        (fill.is_some() || stroke.is_some()).then(|| Style { fill, stroke, width: look.width, brush: None })
+        let width = look.width.max(1e-3);
+        let lengths: Vec<f32> = look.dash.iter().map(|v| v / width).collect();
+        // Dashes may not add up to nothing.
+        let dash = if look.dash.iter().sum::<f32>() > 0.0 { Dash::new(&lengths) } else { Dash::WHOLE };
+        let line = Line { dash, shift: if dash.is_whole() { 0.0 } else { look.shift / width }, ends: look.ends, corners: look.corners };
+        (fill.is_some() || stroke.is_some()).then(|| Style { fill, stroke, width: look.width, brush: None, line })
     }
 
     /// Put a thing on the image. `own` takes its coordinates to those its
     /// look is given in, and `m` takes those to the image's.
     fn add(&mut self, kind: Kind, own: &Affine, m: &Affine, look: &Look, depth: u8) {
-        let object = Object { id: 0, matrix: Affine::IDENTITY, style: Style::default(), kind };
+        let object = Object { id: 0, matrix: Affine::IDENTITY, style: Style::default(), kind, groups: Vec::new() };
         let Some(mut style) = self.style(look, own, || object.frame().map(|f| f.own)) else { return };
         let (kind, m) = (object.kind, &own.then(m));
         if self.shapes >= MOST {
@@ -1006,7 +1136,12 @@ impl<'a, 'i> Reader<'a, 'i> {
         self.shapes += 1;
         // Outlines thinner than a hair would not be painted at all.
         style.width = style.width.max(0.06);
-        self.vector(depth).add(kind, style, *m);
+        let groups = self.groups.clone();
+        let vector = self.vector(depth);
+        let id = vector.add(kind, style, *m);
+        if let Some(object) = vector.get_mut(id) {
+            object.groups = groups;
+        }
     }
 
     fn shape(&mut self, mut paths: Vec<Path>, m: &Affine, look: &Look, depth: u8) {
@@ -1289,6 +1424,20 @@ fn gradient_element(wash: &Wash, id: &str) -> String {
     out
 }
 
+/// A repeating picture as an element of its own.
+fn pattern_element(pattern: &Pattern, id: &str) -> String {
+    let (w, h) = (pattern.picture.w, pattern.picture.h);
+    let [a, b, c, d, e, f] = pattern.map.0;
+    let data = base64::encode(pattern.picture.png());
+    format!(
+        "<defs><pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{w}\" height=\"{h}\" \
+         patternTransform=\"matrix({a} {b} {c} {d} {} {})\"><image width=\"{w}\" height=\"{h}\" \
+         xlink:href=\"data:image/png;base64,{data}\"/></pattern></defs>\n",
+        short(e),
+        short(f)
+    )
+}
+
 fn colour_name(c: Rgba) -> String {
     let [r, g, b] = [c.r, c.g, c.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     format!("#{r:02x}{g:02x}{b:02x}")
@@ -1309,6 +1458,12 @@ fn paint_attributes(style: &Style, out: &mut String, lost: &mut BTreeSet<&'stati
             }
             lost.insert("gradients that go round a point are one colour each, for drawings have none");
         }
+        if let Some(Paint::Pattern(pattern)) = paint {
+            let id = format!("paint{}", out.len());
+            out.push_str(&pattern_element(pattern, &id));
+            let solid = if pattern.opacity < 0.9995 { format!(" {name}-opacity=\"{}\"", short(pattern.opacity)) } else { String::new() };
+            return format!(" {name}=\"url(#{id})\"{solid}");
+        }
         let Some(c) = paint.map(Paint::colour) else { return format!(" {name}=\"none\"") };
         let solid = if c.a < 0.9995 { format!(" {name}-opacity=\"{}\"", short(c.a)) } else { String::new() };
         format!(" {name}=\"{}\"{solid}", colour_name(c))
@@ -1316,7 +1471,24 @@ fn paint_attributes(style: &Style, out: &mut String, lost: &mut BTreeSet<&'stati
     let mut said = one("fill", style.fill.as_ref());
     if style.stroke().is_some() {
         said += &one("stroke", style.stroke());
-        _ = write!(said, " stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"", short(style.width));
+        let ends = match style.line.ends {
+            Ends::Round => "round",
+            Ends::Flat => "butt",
+            Ends::Square => "square",
+        };
+        let corners = match style.line.corners {
+            Corners::Round => "round",
+            Corners::Sharp => "miter",
+            Corners::Cut => "bevel",
+        };
+        _ = write!(said, " stroke-width=\"{}\" stroke-linecap=\"{ends}\" stroke-linejoin=\"{corners}\"", short(style.width));
+        if !style.line.dash.is_whole() {
+            let lengths: Vec<String> = style.line.dash.lengths().iter().map(|v| short(v * style.width)).collect();
+            _ = write!(said, " stroke-dasharray=\"{}\"", lengths.join(" "));
+            if style.line.shift != 0.0 {
+                _ = write!(said, " stroke-dashoffset=\"{}\"", short(style.line.shift * style.width));
+            }
+        }
         if style.brush.is_some() {
             lost.insert("outlines drawn with a brush went as plain ones");
         }
@@ -1325,7 +1497,15 @@ fn paint_attributes(style: &Style, out: &mut String, lost: &mut BTreeSet<&'stati
 }
 
 fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) {
+    let mut open: Vec<u64> = Vec::new();
     for object in &vector.objects {
+        let same = open.iter().zip(&object.groups).take_while(|(a, b)| a == b).count();
+        out.push_str(&"</g>\n".repeat(open.len() - same));
+        open.truncate(same);
+        for group in &object.groups[same..] {
+            out.push_str("<g>\n");
+            open.push(*group);
+        }
         let (mut d, mut m, mut label) = (String::new(), object.matrix, String::new());
         // Letters with colours of their own, each colour by itself.
         let mut coloured = Vec::new();
@@ -1372,6 +1552,15 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
         }
         out.push_str("</g>\n");
     }
+    out.push_str(&"</g>\n".repeat(open.len()));
+}
+
+/// Shapes alone as a drawing, for the clipboard.
+pub fn write_shapes(vector: &Vector, w: i32, h: i32) -> String {
+    let mut out = format!("<svg xmlns=\"{SVG}\" xmlns:xlink=\"{XLINK}\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n");
+    shapes(vector, &mut out, &mut BTreeSet::new());
+    out += "</svg>\n";
+    out
 }
 
 /// The image as a drawing, and what there is to say about what it has not.
@@ -1705,6 +1894,56 @@ mod tests {
             &nested,
         ] {
             let _ = read(text, "t", 1, &crate::io::decode_picture);
+        }
+    }
+
+    #[test]
+    fn dashes_ends_and_groups_come_and_go() {
+        let (d, note) = open(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' stroke='black' stroke-width='4'>\
+             <rect x='80' y='80' width='9' height='9'/>\
+             <g><path d='M10 10H90' stroke-dasharray='8 4' stroke-dashoffset='2' stroke-linecap='square'/>\
+             <g stroke-linejoin='bevel'><path d='M10 30H90' stroke-linecap='round'/><path d='M10 50H90V70'/></g></g></svg>",
+        );
+        assert_eq!(note, None);
+        let v = d.state.layers[0].vector.clone().unwrap();
+        let line = |i: usize| v.objects[i].style.line;
+        assert_eq!(line(1), Line { dash: Dash::new(&[2.0, 1.0]), shift: 0.5, ends: Ends::Square, corners: Corners::Sharp });
+        assert_eq!((line(2).ends, line(3).ends, line(3).corners), (Ends::Round, Ends::Flat, Corners::Cut));
+        assert_eq!(v.objects.iter().map(|o| o.groups.len()).collect::<Vec<_>>(), [0, 1, 2, 2]);
+        let (back, _) = open(&write(&d, &crate::io::encode_picture).unwrap().0);
+        let w = back.state.layers[0].vector.clone().unwrap();
+        for (a, b) in v.objects.iter().zip(&w.objects) {
+            assert_eq!((a.style.line, v.company(a.id), a.groups.len()), (b.style.line, w.company(b.id), b.groups.len()));
+        }
+        let (alone, _) = open(&write_shapes(&v, 100, 100));
+        assert_eq!(alone.state.layers[0].vector.as_ref().unwrap().objects.len(), 4);
+    }
+
+    #[test]
+    fn patterns_become_pictures_that_repeat() {
+        let (d, note) = open(
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='100' height='100'>\
+             <pattern id='a' width='20' height='20' patternUnits='userSpaceOnUse' x='5'><rect width='10' height='20' fill='red'/></pattern>\
+             <pattern id='b' xlink:href='#a' patternTransform='translate(0 50) rotate(90)'/>\
+             <pattern id='c' width='.5' height='1' patternContentUnits='objectBoundingBox'><rect width='.25' height='1' fill='lime'/></pattern>\
+             <pattern id='d' width='9' height='9' patternUnits='userSpaceOnUse'><rect width='9' height='9' fill='url(#d)'/></pattern>\
+             <rect width='45' height='45' fill='url(#a)'/><rect y='50' width='45' height='45' fill='url(#b)' opacity='.5'/>\
+             <rect x='50' width='40' height='40' fill='url(#c)'/><rect x='50' y='50' width='40' height='40' fill='url(#d) blue'/></svg>",
+        );
+        assert_eq!(note, None);
+        let clear = [0; 4];
+        // Of the first, ten wide from five on. Ten further back it is empty.
+        assert_eq!([2, 8, 18, 28].map(|x| at(&d, x, 20)), [clear, RED, clear, RED]);
+        // The second runs down instead, from five up from the edge of its turn.
+        let half = |y| at(&d, 20, y)[3];
+        assert_eq!([52, 58, 68, 78].map(half), [0, 128, 0, 128]);
+        // The third fits its box.
+        assert_eq!([52, 62, 72, 82].map(|x| at(&d, x, 20)[1]), [255, 0, 255, 0]);
+        // Out and in again it looks the same.
+        let (back, _) = open(&write(&d, &crate::io::encode_picture).unwrap().0);
+        for (x, y) in (0..100).flat_map(|y| (0..100).map(move |x| (x, y))) {
+            assert!(at(&d, x, y).iter().zip(at(&back, x, y)).all(|(a, b)| a.abs_diff(b) <= 4), "{x}, {y}");
         }
     }
 }

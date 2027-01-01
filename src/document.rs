@@ -1147,6 +1147,7 @@ impl Document {
         let Some(mut vector) = self.vector_of(layer).map(|v| (**v).clone()) else { return false };
         let before = vector.clone();
         change(&mut vector);
+        vector.tidy_groups();
         if vector == before {
             return false;
         }
@@ -1160,6 +1161,7 @@ impl Document {
         let Some(mut vector) = self.vector_of(layer).map(|v| (**v).clone()) else { return false };
         let before = vector.clone();
         change(&mut vector);
+        vector.tidy_groups();
         if vector == before {
             return false;
         }

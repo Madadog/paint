@@ -11,8 +11,11 @@
 
 mod asks;
 mod bar;
+mod clip;
 mod show;
 mod wash;
+
+pub use clip::CopiedShapes;
 
 pub(super) use show::{dot, guides, line, outline, path_marks};
 
@@ -440,21 +443,32 @@ impl App {
                 let layer = d.state.layers[index].id;
                 let before = d.state.layers[index].vector.clone().unwrap_or_default();
                 let text = before.get(object).is_some_and(|o| o.text().is_some());
+                // All of its group, unless it is clicked twice or another of
+                // the group is picked by itself already.
+                let mut unit = before.company(object);
+                let within = self.picked.is_some_and(|p| p.layer == layer && p.doc == doc) && picks.len() == 1 && unit.contains(&picks[0]);
+                if (double || within) && !modifiers.shift {
+                    unit = vec![object];
+                }
+                // What was clicked comes last, which makes it foremost.
+                unit.retain(|id| *id != object);
+                unit.push(object);
                 activate(&mut self.docs[di].doc, index);
                 let mut ids = picks;
                 let here = self.picked.is_some_and(|p| (p.doc, p.layer) == (doc, layer));
                 if modifiers.shift && here {
                     // One more, or one fewer.
-                    if let Some(i) = ids.iter().position(|id| *id == object) {
-                        ids.remove(i);
+                    if ids.contains(&object) {
+                        ids.retain(|id| !unit.contains(id));
                         return self.pick_all(doc, layer, ids);
                     }
-                    ids.push(object);
+                    ids.retain(|id| !unit.contains(id));
+                    ids.append(&mut unit);
                     self.pick_all(doc, layer, ids.clone());
                 } else if here && ids.len() > 1 && ids.contains(&object) && !double {
                     // All of them move. If they do not, it was a click on one.
                 } else {
-                    ids = vec![object];
+                    ids = unit;
                     self.pick_all(doc, layer, ids.clone());
                 }
                 if double && text {
@@ -622,8 +636,13 @@ impl App {
         self.vector_apply(&mut g, di, modifiers);
         match g.grip {
             Grip::Around { add } if g.moved => return self.pick_around(&g, di, add),
-            // A click on one of several picks that one.
-            Grip::Move if !g.moved && !modifiers.shift => self.pick_all(g.doc, g.layer, vec![g.object]),
+            // A click on one of several picks that one, or its group.
+            Grip::Move if !g.moved && !modifiers.shift && g.group.len() > 1 => {
+                let mut ids = g.before.company(g.object);
+                ids.retain(|id| *id != g.object);
+                ids.push(g.object);
+                self.pick_all(g.doc, g.layer, ids);
+            }
             Grip::Lay { .. } if !g.moved => self.notify("Drag over the shape to say where the gradient starts and ends."),
             _ => {}
         }
@@ -875,6 +894,7 @@ mod tests {
             matrix: Affine::IDENTITY,
             style: Style::default(),
             kind: Kind::Path(Path::rect(vec2(20.0, 20.0), vec2(80.0, 60.0))),
+            groups: Vec::new(),
         };
         let frame = object.frame().unwrap();
         // The image's (20, 20) is at (140, 90) on the screen.
@@ -893,7 +913,13 @@ mod tests {
         let t = view();
         let mut path = Path::rect(vec2(20.0, 20.0), vec2(80.0, 60.0));
         path.toggle_smooth(1);
-        let object = Object { id: 1, matrix: Affine::translate(vec2(10.0, 0.0)), style: Style::default(), kind: Kind::Path(path) };
+        let object = Object {
+            id: 1,
+            matrix: Affine::translate(vec2(10.0, 0.0)),
+            style: Style::default(),
+            kind: Kind::Path(path),
+            groups: Vec::new(),
+        };
         let screen = |own: Vec2| t.doc_to_screen(object.matrix.apply(own));
         let node = object.path().unwrap().nodes[1];
         assert!(matches!(node_at(&object, None, &t, screen(node.pos()) + vec2(3.0, -3.0)), Some(NodeHit::Node(1))));

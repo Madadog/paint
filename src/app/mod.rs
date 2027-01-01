@@ -182,6 +182,8 @@ pub enum Cmd {
     ImportSound,
     /// Ask for a picture to be the brush's paper.
     BrushPaper,
+    /// Ask for a picture to fill the picked shapes with.
+    PatternFile,
     /// Ask for files of brushes to add.
     ImportBrushes,
     ReadBrushes(Vec<PathBuf>),
@@ -211,6 +213,7 @@ enum FileResult {
     ImportPalette(PathBuf),
     BrushTip(PathBuf),
     BrushPaper(PathBuf),
+    Pattern(PathBuf),
     Brushes(Vec<PathBuf>),
     ExportBrushes(usize, PathBuf),
     ExportPalette(PathBuf),
@@ -382,11 +385,15 @@ pub struct App {
     gradient_cost: f64,
     /// Pixels cut or copied, for pasting into any open image.
     clipboard: Option<Clip>,
+    /// Shapes copied here, if they were copied last.
+    copied_shapes: Option<vector::CopiedShapes>,
     /// A sample of those pixels as they were offered to other programs, to
     /// recognise them when the system hands them back.
     clipboard_print: Vec<egui::Color32>,
     /// An image the system clipboard delivered, waiting to be pasted.
     pasted: Option<std::sync::Arc<egui::ColorImage>>,
+    /// The same of text, which may be a drawing.
+    pasted_text: Option<String>,
     /// Ignore the pointer until every button is up (after a touch gesture).
     suppress_pointer: bool,
     /// Frame on which canvas input was last handled.
@@ -552,8 +559,10 @@ impl App {
             preview_cost: 0.0,
             gradient_cost: 0.0,
             clipboard: None,
+            copied_shapes: None,
             clipboard_print: Vec::new(),
             pasted: None,
+            pasted_text: None,
             suppress_pointer: false,
             input_frame: 0,
             popup_open: false,
@@ -1087,6 +1096,7 @@ impl App {
             FileResult::ImportPalette(path) => self.import_palette(&path),
             FileResult::BrushTip(path) => self.tip_from_file(&path),
             FileResult::BrushPaper(path) => self.paper_from_file(&path),
+            FileResult::Pattern(path) => self.pattern_from_file(&path),
             FileResult::Brushes(paths) => self.cmds.push(Cmd::ReadBrushes(paths)),
             FileResult::ExportBrushes(set, mut path) => {
                 if path.extension().is_none() {
@@ -1201,7 +1211,7 @@ impl App {
                 let mut all: Vec<&str> = io::readable().collect();
                 match purpose {
                     PathPurpose::BrushTip => all.extend(["gbr", "gih"]),
-                    PathPurpose::BrushPaper => all.push("pat"),
+                    PathPurpose::BrushPaper | PathPurpose::Pattern => all.push("pat"),
                     _ => {}
                 }
                 dialog = dialog.add_filter("Images", &all).add_filter("All files", &["*"]);
@@ -1226,6 +1236,7 @@ impl App {
                 PathPurpose::ImportBrushes => {
                     pollster::block_on(dialog.pick_files()).map(|f| FileResult::Brushes(f.into_iter().map(one).collect()))
                 }
+                PathPurpose::Pattern => pollster::block_on(dialog.pick_file()).map(|f| FileResult::Pattern(one(f))),
                 PathPurpose::BrushPaper => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushPaper(one(f))),
                 PathPurpose::BrushTip => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushTip(one(f))),
                 _ => pollster::block_on(dialog.pick_files()).map(|f| FileResult::References(f.into_iter().map(one).collect())),
@@ -1887,6 +1898,7 @@ impl App {
             }
             Cmd::TilemapDialog(of_layer) => self.ask_tile_size(of_layer),
             Cmd::Outline(inside) => self.outline_layer(inside),
+            Cmd::PatternFile => self.ask_file(ctx, dialogs::PathPurpose::Pattern),
             Cmd::BrushPaper => self.ask_file(ctx, dialogs::PathPurpose::BrushPaper),
             Cmd::ImportBrushes => self.ask_file(ctx, dialogs::PathPurpose::ImportBrushes),
             Cmd::ExportBrushes(set) => self.ask_file(ctx, dialogs::PathPurpose::ExportBrushes(set)),
@@ -1970,7 +1982,7 @@ impl App {
     /// Copy (or cut) the selected pixels of the active layer, for pasting
     /// here and, as an ordinary picture, in other programs.
     fn copy(&mut self, ctx: &egui::Context, cut: bool) {
-        if !self.can_edit() {
+        if self.copy_shapes(ctx, cut) || !self.can_edit() {
             return;
         }
         let Some(doc) = self.active_doc_mut() else { return };
@@ -1990,6 +2002,7 @@ impl App {
         ctx.copy_image(image);
         self.notify(format!("{} {w} × {h} px", if cut { "Cut" } else { "Copied" }));
         self.clipboard = Some(clip);
+        self.copied_shapes = None;
     }
 
     /// Paste as a new layer: Specks' own copy at full quality if that is what
@@ -1997,11 +2010,20 @@ impl App {
     /// picture another program put there.
     fn paste(&mut self, ctx: &egui::Context, may_ask: bool) {
         let delivered = self.pasted.take();
+        let text = self.pasted_text.take();
+        let mut drawn = None;
+        if delivered.is_none() && (text.is_some() || self.copied_shapes.is_some()) {
+            match self.paste_shapes(text) {
+                Ok(()) => return,
+                Err(clip) => drawn = clip,
+            }
+        }
         let ours = |image: &egui::ColorImage, own: &Clip| {
             image.resolution() == [own.pixels.width() as usize, own.pixels.height() as usize]
                 && prints_match(&fingerprint(image), &self.clipboard_print)
         };
         let clip = match (&delivered, &self.clipboard) {
+            _ if drawn.is_some() => drawn.take().expect("there is one"),
             (Some(image), Some(own)) if ours(image, own) => own.clone(),
             (Some(image), _) => {
                 let [w, h] = image.resolution();
@@ -2103,7 +2125,10 @@ impl App {
                     match event {
                         egui::Event::Copy => out.push(Cmd::Copy),
                         egui::Event::Cut => out.push(Cmd::Cut),
-                        egui::Event::Paste(_) => out.push(Cmd::Pasted),
+                        egui::Event::Paste(text) => {
+                            self.pasted_text = Some(text.clone());
+                            out.push(Cmd::Pasted);
+                        }
                         egui::Event::PasteImage(image) => {
                             self.pasted = Some(image.clone());
                             out.push(Cmd::Pasted);
@@ -2154,6 +2179,10 @@ impl App {
 
     /// Do what a key (or a menu entry) asks for.
     fn act(&mut self, action: Action) {
+        // With shapes in hand, grouping is for them.
+        if matches!(action, Action::LayerGroup | Action::LayerUngroup) && self.group_shapes(action == Action::LayerGroup) {
+            return;
+        }
         let cmd = match action {
             Action::New => Cmd::NewDialog,
             Action::Open => Cmd::Open,

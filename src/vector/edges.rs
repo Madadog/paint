@@ -1,6 +1,7 @@
 //! From outlines to pixels: lines given their width, and the insides of
 //! shapes found a row at a time.
 
+use super::line::{Corners, Ends, Line};
 use super::paint::Ink;
 use super::{Affine, TOLERANCE, cross};
 use crate::color::Pf;
@@ -9,11 +10,14 @@ use eframe::egui::{Vec2, vec2};
 
 // ------------------------------------------------------------ outlines
 
-/// The outline of a line drawn `2 × half` wide with round joins and ends,
-/// as polygons that all wind the same way so that filling them fills
+/// How far past a corner its sides may meet, in widths of the line.
+const REACH: f32 = 4.0;
+
+/// The outline of a line drawn `2 × half` wide, its corners and ends as
+/// asked, as polygons that all wind the same way so that filling them fills
 /// their union. Worked out in the object's own coordinates and then put
 /// through its matrix, so a squashed object has a squashed outline.
-pub(super) fn stroke(line: &[Vec2], closed: bool, half: f32, matrix: &Affine, out: &mut Edges) {
+pub(super) fn stroke(line: &[Vec2], closed: bool, half: f32, how: &Line, matrix: &Affine, out: &mut Edges) {
     // Runs of one point twice over have no direction.
     let mut points: Vec<Vec2> = Vec::with_capacity(line.len());
     for p in line {
@@ -46,7 +50,12 @@ pub(super) fn stroke(line: &[Vec2], closed: bool, half: f32, matrix: &Affine, ou
         return;
     }
     if n == 1 {
-        return fan(points[0], vec2(half, 0.0), std::f32::consts::TAU, &mut emit);
+        let p = points[0];
+        return match how.ends {
+            Ends::Round => fan(p, vec2(half, 0.0), std::f32::consts::TAU, &mut emit),
+            Ends::Square => emit(&[vec2(-half, -half), vec2(half, -half), vec2(half, half), vec2(-half, half)].map(|d| p + d)),
+            Ends::Flat => {}
+        };
     }
     let pieces = if closed { n } else { n - 1 };
     let side = |i: usize| {
@@ -67,12 +76,31 @@ pub(super) fn stroke(line: &[Vec2], closed: bool, half: f32, matrix: &Affine, ou
         }
         // Turning one way leaves the gap on the other side.
         let from = if turn > 0.0 { -s0 } else { s0 };
-        fan(points[i], from, turn, &mut emit);
+        let (p, a) = (points[i], from);
+        let b = if turn > 0.0 { -s1 } else { s1 };
+        match how.corners {
+            Corners::Round => fan(p, from, turn, &mut emit),
+            // The corner lies as many half widths off as one over the
+            // cosine of half the turn.
+            Corners::Sharp if (turn * 0.5).cos() > 1.0 / REACH => {
+                let tip = (a + b) * (half * half / (half * half + a.dot(b)));
+                emit(&[p, p + a, p + tip, p + b]);
+            }
+            _ => emit(&[p, p + a, p + b]),
+        }
     }
     if !closed {
         let half_turn = std::f32::consts::PI;
-        fan(points[0], side(0), half_turn, &mut emit);
-        fan(points[n - 1], -side(n - 2), half_turn, &mut emit);
+        for (p, s) in [(points[0], side(0)), (points[n - 1], -side(n - 2))] {
+            match how.ends {
+                Ends::Round => fan(p, s, half_turn, &mut emit),
+                Ends::Square => {
+                    let on = vec2(-s.y, s.x);
+                    emit(&[p + s, p + s + on, p - s + on, p - s]);
+                }
+                Ends::Flat => {}
+            }
+        }
     }
 }
 

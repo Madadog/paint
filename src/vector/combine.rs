@@ -680,9 +680,9 @@ impl Vector {
         let mut rest = path.nodes.split_off(node);
         path.nodes.push(last);
         rest[0] = first;
-        let (matrix, style) = (self.objects[place].matrix, self.objects[place].style.clone());
+        let old = self.objects[place].clone();
         self.next_id += 1;
-        let new = Object { id: self.next_id, matrix, style, kind: Kind::Path(Path { nodes: rest, closed: false }) };
+        let new = Object { id: self.next_id, kind: Kind::Path(Path { nodes: rest, closed: false }), ..old };
         self.objects.insert(place + 1, new);
         Some(vec![id, self.next_id])
     }
