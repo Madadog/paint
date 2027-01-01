@@ -1,6 +1,6 @@
 //! The built-in brush library.
 
-use super::{Brush, EngineKind, Rotation, SketchMode, Tip};
+use super::{Brush, EngineKind, Push, Rotation, SketchMode, Tip};
 use crate::blend::BlendMode;
 
 pub struct Preset {
@@ -327,6 +327,14 @@ pub fn catalog() -> Vec<Preset> {
     );
     add("Effect", Brush { size: 60.0, hardness: 0.3, strength: 0.6, flow_pressure: 0.5, ..base("Blur", Blur) });
     add("Effect", Brush { size: 44.0, hardness: 0.5, spacing: 0.08, ..base("Clone stamp", Clone) });
+    for (name, push, strength) in
+        [("Push", Push::Along, 0.9), ("Grow", Push::Grow, 0.4), ("Shrink", Push::Shrink, 0.4), ("Twirl", Push::TwirlRight, 0.5)]
+    {
+        add(
+            "Effect",
+            Brush { size: 120.0, hardness: 0.0, spacing: 0.04, flow_pressure: 0.5, strength, push, smoothing: 0.1, ..base(name, Warp) },
+        );
+    }
 
     // ---- Erasers ----
     add("Erase", Brush { size: 30.0, hardness: 0.95, spacing: 0.08, size_pressure: 0.4, erase: true, ..base("Hard eraser", Stamp) });

@@ -11,6 +11,7 @@ pub mod raster;
 pub mod sets;
 pub mod stroke;
 pub mod tips;
+pub mod warp;
 
 use crate::blend::BlendMode;
 use crate::color::{Rgba, Rng};
@@ -24,6 +25,7 @@ pub use path::{RawSample, StrokePoint};
 use serde::{Deserialize, Serialize};
 pub use stroke::{Stroke, StrokeParams, lay_paths};
 pub use tips::Tip;
+pub use warp::Push;
 
 /// The algorithm a brush paints with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,12 +52,14 @@ pub enum EngineKind {
     Mixer,
     /// Softens what is under the brush.
     Blur,
+    /// Pushes the picture about: along, in, out or round.
+    Warp,
     /// Copies from another part of the layer.
     Clone,
 }
 
 impl EngineKind {
-    pub const ALL: [EngineKind; 12] = [
+    pub const ALL: [EngineKind; 13] = [
         EngineKind::Stamp,
         EngineKind::Airbrush,
         EngineKind::Ink,
@@ -67,6 +71,7 @@ impl EngineKind {
         EngineKind::Smudge,
         EngineKind::Mixer,
         EngineKind::Blur,
+        EngineKind::Warp,
         EngineKind::Clone,
     ];
 
@@ -83,6 +88,7 @@ impl EngineKind {
             EngineKind::Smudge => "Smudge",
             EngineKind::Mixer => "Wet mix",
             EngineKind::Blur => "Blur",
+            EngineKind::Warp => "Warp",
             EngineKind::Clone => "Clone",
         }
     }
@@ -100,6 +106,7 @@ impl EngineKind {
             EngineKind::Smudge => "Smears the paint already on the layer.",
             EngineKind::Mixer => "Loads colour from the canvas and blends it with the brush colour.",
             EngineKind::Blur => "Blurs the layer under the brush.",
+            EngineKind::Warp => "Pushes the picture about under the brush without smearing it.",
             EngineKind::Clone => "Paints with pixels from elsewhere. Ctrl-click sets the source.",
         }
     }
@@ -107,7 +114,7 @@ impl EngineKind {
     /// Direct engines edit the layer's pixels in place instead of depositing
     /// into the stroke buffer, so stroke opacity and erasing do not apply.
     pub fn is_direct(self) -> bool {
-        matches!(self, EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur)
+        matches!(self, EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur | EngineKind::Warp)
     }
 }
 
@@ -367,8 +374,10 @@ pub struct Brush {
     /// Spray: particle size as a fraction of the brush size.
     pub particle_size: f32,
     pub sketch: SketchMode,
-    /// Smudge and blur strength.
+    /// Smudge, blur and warp strength.
     pub strength: f32,
+    /// Warp: what it does to the picture.
+    pub push: Push,
     /// Smudge: how much of its own colour the brush adds.
     pub paint: f32,
     /// Smudge: drag the one colour that is under the brush, not the paint
@@ -433,6 +442,7 @@ impl Default for Brush {
             particle_size: 0.08,
             sketch: SketchMode::Sketchy,
             strength: 0.7,
+            push: Push::Along,
             paint: 0.0,
             dull: false,
             wetness: 0.6,
@@ -547,6 +557,8 @@ pub struct PaintCtx<'a> {
     pub buf: &'a mut TileLayer,
     /// The layer as it was when the stroke began.
     pub snapshot: &'a TileLayer,
+    /// Where the warp engine has pushed the picture in this stroke.
+    pub bent: &'a mut warp::Bent,
     /// The canvas rectangle; nothing may be drawn outside it.
     pub clip: IRect,
     /// Accumulates everything this call touched.
@@ -586,6 +598,7 @@ pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {
         EngineKind::Smudge => Box::new(SmudgeEngine::default()),
         EngineKind::Mixer => Box::new(MixerEngine::default()),
         EngineKind::Blur => Box::new(BlurEngine::default()),
+        EngineKind::Warp => Box::new(warp::WarpEngine::default()),
         EngineKind::Clone => Box::new(CloneEngine::default()),
     }
 }

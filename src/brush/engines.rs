@@ -56,7 +56,7 @@ fn lit(c: [f32; 3], grey: f32) -> [f32; 3] {
 
 /// Keep `old`'s alpha on a freshly computed pixel (for alpha-locked layers).
 #[inline]
-fn lock_alpha(new: Pf, old: Pf) -> Pf {
+pub(super) fn lock_alpha(new: Pf, old: Pf) -> Pf {
     if old[3] <= 0.0 || new[3] <= 1e-6 {
         return old;
     }
@@ -87,7 +87,7 @@ fn tint_color(hand: Rgba, space: &ColorSpace, brush: &Brush, by: Option<[f32; 3]
 }
 
 /// In how many places a drawn falloff is worked out.
-const FALLOFF: usize = 48;
+pub(super) const FALLOFF: usize = 48;
 
 #[derive(Default)]
 pub struct StampEngine {

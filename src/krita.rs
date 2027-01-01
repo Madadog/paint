@@ -5,7 +5,7 @@
 use crate::brush::own::{Cover, OwnTip, Paper, Picture};
 use crate::brush::sets::Found;
 use crate::brush::{
-    Aim, Brush, EngineKind, GrainMode, Link, Meld, Rotation, ScatterWay, Second, Sensor, SketchMode, Spread, Tip, TipColour,
+    Aim, Brush, EngineKind, GrainMode, Link, Meld, Push, Rotation, ScatterWay, Second, Sensor, SketchMode, Spread, Tip, TipColour,
 };
 use crate::curve::Curve;
 use std::collections::HashMap;
@@ -321,7 +321,7 @@ pub fn read_preset(bytes: &[u8], fallback: &str, stock: &mut Stock) -> Result<(B
         "filter" => return Err("brushes that paint with a filter".to_owned()),
         "hatchingbrush" => return Err("hatching brushes".to_owned()),
         "curvebrush" => return Err("curve brushes".to_owned()),
-        "deformbrush" => return Err("brushes that push the picture about".to_owned()),
+        "deformbrush" => deform(p, &mut notes)?,
         "gridbrush" => return Err("grid brushes".to_owned()),
         "particlebrush" => return Err("particle brushes".to_owned()),
         "dynabrush" => return Err("dynamic brushes".to_owned()),
@@ -820,6 +820,48 @@ fn smudge(p: Params<'_>, stock: &mut Stock, notes: &mut Vec<String>) -> Brush {
     b
 }
 
+fn deform(p: Params<'_>, notes: &mut Vec<String>) -> Result<Brush, String> {
+    let n = |name: &str, or: f32| p.num(name).unwrap_or(or);
+    let push = match n("Deform/deformAction", 1.0) as i32 {
+        // Its lenses do in one dab what growing and shrinking do in many.
+        1 | 6 => Push::Grow,
+        2 | 7 => Push::Shrink,
+        3 => Push::TwirlRight,
+        4 => Push::TwirlLeft,
+        5 => Push::Along,
+        _ => return Err("brushes that scatter the colours under them".to_owned()),
+    };
+    let mut b = Brush {
+        engine: EngineKind::Warp,
+        push,
+        size: n("Brush/diameter", 20.0) * n("Brush/scale", 1.0),
+        roundness: n("Brush/aspect", 1.0).clamp(0.03, 1.0),
+        angle: -n("Brush/rotation", 0.0),
+        spacing: n("Brush/spacing", 0.3).clamp(0.01, 2.0),
+        hardness: 0.0,
+        // The picture gives way most in the middle, evenly less outwards.
+        falloff: Some(Curve::new(vec![[0.0, 1.0], [1.0, 0.0]])),
+        size_pressure: 0.0,
+        flow_pressure: 0.0,
+        ..Brush::default()
+    };
+    // There the amount is that of a dab; here, of a way travelled.
+    let amount = n("Deform/deformAmount", 0.2).clamp(0.0, 1.0);
+    b.strength = if push == Push::Along { amount } else { (amount / b.spacing).min(1.0) };
+    if let Some(size) = p.opt("Size") {
+        b.size *= size.strength;
+        size.link(&mut b, Aim::Size);
+    }
+    if let Some(opacity) = p.opt("Opacity") {
+        b.strength *= opacity.strength.clamp(0.0, 1.0);
+        opacity.link(&mut b, Aim::Strength);
+    }
+    if p.yes("Brush/jitterMovementEnabled").unwrap_or(false) {
+        notes.push("its scattering is left out".to_owned());
+    }
+    Ok(b)
+}
+
 fn sketch(p: Params<'_>, stock: &mut Stock, notes: &mut Vec<String>) -> Brush {
     let b = stamp(p, stock, notes);
     Brush {
@@ -975,6 +1017,22 @@ mod tests {
         assert!((a.most_at(&half).unwrap() - 0.2).abs() < 1e-3);
         assert_eq!((&*b.name, b.engine, b.size, b.erase, b.tip), ("c stamp", EngineKind::Smudge, 40.0, true, Tip::Own));
         assert_eq!(b.own_tip.as_ref().unwrap().extent, [1.0, 0.5]);
+    }
+
+    #[test]
+    fn brushes_that_push_the_picture_about_become_warp_brushes() {
+        let preset = |action: &str, amount: &str| {
+            let params =
+                [("Deform/deformAction", action), ("Deform/deformAmount", amount), ("Brush/diameter", "80"), ("Brush/spacing", "0.15")];
+            read_preset(&kpp("x", "deformbrush", &params), "x", &mut Stock::default())
+        };
+        let (along, _) = preset("5", "0.3").unwrap();
+        assert_eq!((along.engine, along.push, along.size), (EngineKind::Warp, Push::Along, 80.0));
+        assert!((along.strength - 0.3).abs() < 1e-6);
+        let (grow, _) = preset("1", "0.05").unwrap();
+        assert_eq!(grow.push, Push::Grow);
+        assert!((grow.strength - 1.0 / 3.0).abs() < 1e-5);
+        assert!(preset("8", "0.1").is_err(), "scattering colours is something else");
     }
 
     #[test]

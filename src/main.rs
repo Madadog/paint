@@ -28,6 +28,7 @@ mod io;
 mod keymap;
 mod krita;
 mod layers;
+mod mesh;
 mod palette;
 mod pixel;
 mod projection;

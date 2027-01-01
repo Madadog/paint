@@ -73,6 +73,7 @@ pub struct Stroke {
     color: Rgba,
     rng: Rng,
     snapshot: TileLayer,
+    bent: super::warp::Bent,
     /// What the first and the second brush have laid down each, before
     /// they are put together, and how they are.
     apart: Option<(Box<[TileLayer; 2]>, Meld, f32)>,
@@ -127,6 +128,7 @@ impl Stroke {
             color,
             rng: Rng::new(seed),
             snapshot,
+            bent: Default::default(),
             apart,
             dirty: IRect::EMPTY,
             t0: first.time,
@@ -152,6 +154,7 @@ impl Stroke {
             layer: &mut *layer,
             buf: first,
             snapshot: &self.snapshot,
+            bent: &mut self.bent,
             clip,
             dirty: IRect::EMPTY,
             rng: &mut self.rng,
@@ -658,7 +661,7 @@ mod tests {
     #[test]
     fn strokes_stay_inside_the_selection() {
         use crate::selection::Selection;
-        for name in ["Hard round", "Hard eraser", "Smudge", "Blur", "Wet oil"] {
+        for name in ["Hard round", "Hard eraser", "Smudge", "Blur", "Wet oil", "Push"] {
             let mut doc = Document::new(1, "t", 300, 200, None);
             doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 300, 100), Rgba::rgb(0.0, 0.5, 1.0).to_px());
             doc.set_selection(Some(Selection::from_rect(300, 200, IRect::new(100, 40, 200, 160))), "select");

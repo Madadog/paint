@@ -1,6 +1,6 @@
 //! The transform tool: the selected pixels, or all of a layer, moved,
 //! scaled and turned by a frame with handles, or pulled out of shape by
-//! their corners.
+//! their corners, or bent by a mesh laid over them.
 //!
 //! The first press takes the pixels up out of their layer; from then
 //! until Enter or Esc a *session* holds them, and the layer shows them
@@ -10,10 +10,11 @@
 use super::App;
 use super::canvas::Drag;
 use crate::document::{DocId, Document, Target};
+use crate::mesh::{self, Mesh};
 use crate::resample::{Dense, Placement, Projection, Pyramid, Warp, proper_quad};
 use crate::selection::{self, Selection};
 use crate::tiles::{IRect, TileLayer};
-use crate::tools::Tool;
+use crate::tools::{Reshape, Tool};
 use crate::view::{ViewTransform, paint_outline, wrap_angle};
 use eframe::egui::{self, Color32, CursorIcon, Modifiers, Pos2, Rect, RichText, Vec2, vec2};
 use std::sync::Arc;
@@ -38,6 +39,10 @@ pub enum Handle {
         x: i8,
         y: i8,
     },
+    /// One of a mesh's points.
+    Knot(usize),
+    /// The sheet between them, held at a place of the block.
+    Sheet(Vec2),
 }
 
 const CORNERS: [(i8, i8); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
@@ -243,7 +248,7 @@ fn dragged_frame(
             }
         }
         // Pins change the block's shape, not where it is put.
-        Handle::Pin { .. } => {}
+        Handle::Pin { .. } | Handle::Knot(_) | Handle::Sheet(_) => {}
     }
     match snap {
         Some(rect) => p.snapped(rect),
@@ -278,6 +283,36 @@ fn lift(doc: &Document) -> Option<(TileLayer, IRect)> {
     (!rect.is_empty()).then_some((pixels, rect))
 }
 
+/// What a press takes hold of when the handles are a mesh's points. Beside
+/// the sheet, it moves as a whole.
+fn hit_mesh(mesh: &Mesh, warp: &Warp, t: &ViewTransform, at: Pos2) -> Handle {
+    let far = |p: &Vec2| warp.to_doc(*p).map_or(f32::MAX, |p| t.doc_to_screen(p).distance(at));
+    let nearest = mesh.points().iter().map(far).enumerate().min_by(|a, b| a.1.total_cmp(&b.1));
+    match nearest {
+        Some((i, d)) if d <= GRIP => Handle::Knot(i),
+        _ => warp.to_flat(t.screen_to_doc(at)).and_then(|p| mesh.back(p)).map_or(Handle::Move, Handle::Sheet),
+    }
+}
+
+/// The lines of a mesh, as they lie in the document: those round it, and
+/// those across it if asked.
+fn mesh_lines(mesh: &Mesh, rect: IRect, warp: &Warp, all: bool) -> Vec<Vec<Vec2>> {
+    const FINE: usize = 8;
+    let (from, size, [across, down]) = (vec2(rect.x0 as f32, rect.y0 as f32), size_of(rect), mesh.parts());
+    let mut lines = Vec::new();
+    for (n, other, upright) in [(across, down, true), (down, across, false)] {
+        for i in (0..=n).filter(|i| all || *i == 0 || *i == n) {
+            let (u, steps) = (i as f32 / n as f32, other * FINE);
+            let place = |k: usize| {
+                let v = k as f32 / steps as f32;
+                from + size * if upright { vec2(u, v) } else { vec2(v, u) }
+            };
+            lines.push((0..=steps).filter_map(|k| warp.to_doc(mesh.at(place(k)))).collect());
+        }
+    }
+    lines
+}
+
 /// A handle being dragged.
 struct Grab {
     handle: Handle,
@@ -285,6 +320,7 @@ struct Grab {
     /// drag works from, and goes back to if it is given up.
     start: Placement,
     start_quad: Option<[Vec2; 4]>,
+    start_mesh: Option<Arc<Mesh>>,
     from: Vec2,
     to: Vec2,
     /// The press that took the handle also began the session.
@@ -311,6 +347,8 @@ pub struct Session {
     /// The block's corners, in its own coordinates, once they have been
     /// pulled out of square; the placement then puts that shape somewhere.
     quad: Option<[Vec2; 4]>,
+    /// The mesh that bends it, before any of that, once it does.
+    mesh: Option<Arc<Mesh>>,
     /// What the layer shows now: how the block is put, whether in hard
     /// pixels, and the area it touched.
     shown: Option<(Warp, bool, IRect)>,
@@ -343,6 +381,7 @@ impl Session {
             mask,
             placement: Placement::identity(rect),
             quad: None,
+            mesh: None,
             shown: None,
             grab: None,
         })
@@ -350,7 +389,7 @@ impl Session {
 
     /// The block is exactly where and as it was.
     fn untouched(&self) -> bool {
-        self.quad.is_none() && self.placement.is_identity()
+        self.quad.is_none() && self.mesh.is_none() && self.placement.is_identity()
     }
 
     /// The block's corners in its own coordinates.
@@ -365,6 +404,14 @@ impl Session {
 
     /// How the block is put into the document.
     fn warp(&self) -> Warp {
+        match &self.mesh {
+            Some(mesh) => Warp::Bent(mesh.clone(), Box::new(self.flat())),
+            None => self.flat(),
+        }
+    }
+
+    /// The same without what bends it.
+    fn flat(&self) -> Warp {
         let rect = corners_of(self.rect());
         self.quad
             .and_then(|q| Projection::pin(rect[0], rect[2], q.map(|c| self.placement.to_doc(c))))
@@ -379,6 +426,36 @@ impl Session {
         if proper_quad(&quad) && Projection::pin(rect[0], rect[2], quad.map(|c| from.to_doc(c))).is_some() {
             self.quad = Some(quad);
             self.placement = from.about(box_round(&quad).0);
+        }
+    }
+
+    /// The mesh that bends it, or one that could.
+    fn mesh_or(&self, parts: [usize; 2]) -> Arc<Mesh> {
+        self.mesh.clone().unwrap_or_else(|| Arc::new(Mesh::flat(self.rect(), parts[0], parts[1])))
+    }
+
+    /// Bend the block by one of its mesh's points, or by the sheet between
+    /// them, from how it was bent when that was taken hold of.
+    fn bend(&mut self, by: Handle, start: Option<Arc<Mesh>>, parts: [usize; 2], from: Vec2, to: Vec2, modifiers: Modifiers) {
+        let d = to - from;
+        // With Shift, straight across or straight down.
+        let to = match modifiers.shift {
+            true if d.x.abs() > d.y.abs() => vec2(to.x, from.y),
+            true => vec2(from.x, to.y),
+            false => to,
+        };
+        let (bent, flat) = (start.is_some(), self.flat());
+        self.mesh = start;
+        let (Some(from), Some(to)) = (flat.to_flat(from), flat.to_flat(to)) else { return };
+        let mut mesh = (*self.mesh_or(parts)).clone();
+        match by {
+            Handle::Knot(i) => mesh.put(i, mesh.points().get(i).copied().unwrap_or_default() + to - from),
+            Handle::Sheet(at) => mesh.pull(at, to - from),
+            _ => {}
+        }
+        // A press that moves nothing bends nothing.
+        if bent || !mesh.is_flat() {
+            self.mesh = Some(Arc::new(mesh));
         }
     }
 
@@ -422,19 +499,19 @@ impl Session {
     /// Bring the layer up to date with the placement.
     fn show(&mut self, doc: &mut Document, hard: bool) {
         let warp = self.warp();
-        if self.shown.is_some_and(|(w, h, _)| w == warp && h == hard) {
+        if self.shown.as_ref().is_some_and(|(w, h, _)| *w == warp && *h == hard) {
             return;
         }
         let Some(picture) = doc.picture_mut(self.target) else { return };
         // Left where it was, the block is the layer as it was. (Lifting a
         // soft-edged selection and laying it back would thin its edge.)
         let (pixels, touched) =
-            if self.untouched() { (self.original.clone(), self.rect()) } else { self.pixels.place(warp, &self.rest, hard) };
+            if self.untouched() { (self.original.clone(), self.rect()) } else { self.pixels.place(&warp, &self.rest, hard) };
         *picture = pixels;
         let mut area = touched;
         area.add(self.rect());
-        if let Some((_, _, before)) = self.shown {
-            area.add(before);
+        if let Some((_, _, before)) = &self.shown {
+            area.add(*before);
         }
         self.shown = Some((warp, hard, touched));
         doc.damage(area);
@@ -442,7 +519,7 @@ impl Session {
 
     /// Give the layer back as it was.
     fn put_back(&self, doc: &mut Document) {
-        let Some((_, _, touched)) = self.shown else { return };
+        let Some((_, _, touched)) = self.shown.as_ref().map(|(w, h, t)| (w, h, *t)) else { return };
         let Some(picture) = doc.picture_mut(self.target) else { return };
         *picture = self.original.clone();
         let mut area = touched;
@@ -508,12 +585,15 @@ impl App {
             return false;
         }
         let t = self.views[vi].transform(canvas);
-        let distort = self.tools.transform.distort;
+        let options = self.tools.transform;
         let Some(s) = self.transform.as_mut() else { return false };
         let at = t.screen_to_doc(pos);
         let corners = s.corners();
-        let handle = hit_frame(&s.placement, s.frame(), distort.then_some(&corners), &t, pos);
-        s.grab = Some(Grab { handle, start: s.placement, start_quad: s.quad, from: at, to: at, fresh });
+        let handle = match options.reshape {
+            Reshape::Mesh => hit_mesh(&s.mesh_or(options.parts), &s.flat(), &t, pos),
+            kind => hit_frame(&s.placement, s.frame(), (kind == Reshape::Corners).then_some(&corners), &t, pos),
+        };
+        s.grab = Some(Grab { handle, start: s.placement, start_quad: s.quad, start_mesh: s.mesh.clone(), from: at, to: at, fresh });
         true
     }
 
@@ -528,6 +608,7 @@ impl App {
     /// keys that change what the drag means.
     pub(super) fn transform_drag(&mut self, di: usize, modifiers: Modifiers) {
         let hard = self.hard_pixels();
+        let parts = self.tools.transform.parts;
         let Some(s) = self.transform.as_mut() else { return };
         if let Some(g) = &s.grab {
             let (start, start_quad, from, to) = (g.start, g.start_quad, g.from, g.to);
@@ -539,6 +620,10 @@ impl App {
                     if quad != before || start_quad.is_some() {
                         s.reshape(&start, quad);
                     }
+                }
+                Handle::Knot(_) | Handle::Sheet(_) => {
+                    let (handle, start) = (g.handle, g.start_mesh.clone());
+                    s.bend(handle, start, parts, from, to, modifiers);
                 }
                 handle => {
                     // Out of square, landing on whole pixels means nothing.
@@ -569,6 +654,7 @@ impl App {
         let Some(grab) = s.grab.take() else { return };
         s.placement = grab.start;
         s.quad = grab.start_quad;
+        s.mesh = grab.start_mesh;
         if grab.fresh {
             self.cancel_transform();
         }
@@ -654,6 +740,7 @@ impl App {
             Some(s) if active => s.placement,
             _ => Placement::identity(rect),
         };
+        let bend = self.transform.as_ref().filter(|_| active).and_then(|s| s.mesh.clone());
         let mut p = before;
         let (w, h) = (rect.width().max(1) as f32, rect.height().max(1) as f32);
         let whole = self.pixel_mode();
@@ -708,10 +795,37 @@ impl App {
             p.scale.y = -p.scale.y;
         }
         ui.separator();
-        ui.checkbox(&mut options.distort, "Distort").on_hover_text(
-            "The handles move the block's corners one at a time, to lean it, taper it or fit it to a shape seen at an angle. \
-             With Shift a corner keeps to one side and its neighbour comes to meet it.",
-        );
+        let kinds = [
+            (Reshape::Frame, "Frame", "The handles scale and turn the block as a whole"),
+            (
+                Reshape::Corners,
+                "Distort",
+                "The handles move the block's corners one at a time, to lean it, taper it or fit it to a shape seen at an angle. \
+                 With Shift a corner keeps to one side and its neighbour comes to meet it.",
+            ),
+            (
+                Reshape::Mesh,
+                "Mesh",
+                "Bend the block by points laid over it, or by pulling the picture between them. With Shift, straight across or down.",
+            ),
+        ];
+        for (kind, name, tip) in kinds {
+            ui.selectable_value(&mut options.reshape, kind, name).on_hover_text(tip);
+        }
+        let mut divide = None;
+        let mut straighten = false;
+        if options.reshape == Reshape::Mesh {
+            let mut parts = bend.as_ref().map_or(options.parts, |m| m.parts());
+            fn part(n: &mut usize) -> egui::DragValue<'_> {
+                egui::DragValue::new(n).range(1..=mesh::MOST).speed(0.05)
+            }
+            let across = ui.add(part(&mut parts[0]).suffix(" ×")).on_hover_text("Parts across").changed();
+            if across | ui.add(part(&mut parts[1])).on_hover_text("Parts down").changed() {
+                options.parts = parts;
+                divide = Some(parts);
+            }
+            straighten = ui.add_enabled(bend.is_some(), egui::Button::new("Straighten")).on_hover_text("Take the bend out again").clicked();
+        }
         let mut always = true;
         let hard = if whole { &mut always } else { &mut options.hard };
         ui.add_enabled(!whole, egui::Checkbox::new(hard, "Hard pixels"))
@@ -728,6 +842,8 @@ impl App {
             if let Some(s) = self.transform.as_mut() {
                 s.placement = if s.quad.is_some() { p } else { p.snapped(rect) };
             }
+        } else if let (Some(s), true) = (self.transform.as_mut(), straighten || (divide.is_some() && bend.is_some())) {
+            s.mesh = bend.zip(divide).map(|(m, [across, down])| Arc::new(m.divided(across, down)));
         } else if apply {
             self.apply_transform();
         } else if cancel {
@@ -744,19 +860,51 @@ impl App {
         doc: DocId,
         pointer: Option<Pos2>,
     ) -> Option<CursorIcon> {
+        let options = &self.tools.transform;
+        let (mut mesh, mut flat) = (None, None);
         let (placement, corners, size, bent, held) = match self.transform.as_deref() {
-            Some(s) if s.doc == doc => (s.placement, s.corners(), s.frame(), s.quad.is_some(), s.grab.as_ref().map(|g| g.handle)),
+            Some(s) if s.doc == doc => {
+                let held = s.grab.as_ref().map(|g| g.handle);
+                mesh = s.mesh.clone().map(|m| (m, s.rect()));
+                if options.reshape == Reshape::Mesh {
+                    mesh = Some((s.mesh_or(options.parts), s.rect()));
+                }
+                flat = Some(s.flat());
+                (s.placement, s.corners(), s.frame(), s.quad.is_some() || s.mesh.is_some(), held)
+            }
             _ if self.tools.tool == Tool::Transform => {
                 let rect = self.transform_frames.get(&doc)?.1?;
+                if options.reshape == Reshape::Mesh {
+                    mesh = Some((Arc::new(Mesh::flat(rect, options.parts[0], options.parts[1])), rect));
+                }
                 (Placement::identity(rect), corners_of(rect), size_of(rect), false, None)
             }
             _ => return None,
         };
+        let flat = flat.unwrap_or(Warp::Placed(placement));
+        if let Some((mesh, rect)) = &mesh {
+            let meshed = options.reshape == Reshape::Mesh;
+            for line in mesh_lines(mesh, *rect, &flat, meshed) {
+                paint_outline(painter, t, &line);
+            }
+            if meshed {
+                for p in mesh.points().iter().filter_map(|p| flat.to_doc(*p)) {
+                    painter.circle(t.doc_to_screen(p), 4.0, Color32::WHITE, egui::Stroke::new(1.0, Color32::from_black_alpha(220)));
+                }
+                let pointer = pointer?;
+                return Some(match held.unwrap_or_else(|| hit_mesh(mesh, &flat, t, pointer)) {
+                    Handle::Knot(_) | Handle::Sheet(_) => CursorIcon::Grab,
+                    _ => CursorIcon::Move,
+                });
+            }
+        }
         // The handles are on the block's own corners while they are what
         // is being moved, and otherwise on the frame round it.
-        let pins = (self.tools.transform.distort || matches!(held, Some(Handle::Pin { .. }))).then_some(&corners);
+        let pins = (options.reshape == Reshape::Corners || matches!(held, Some(Handle::Pin { .. }))).then_some(&corners);
         let c = corners.map(|c| placement.to_doc(c));
-        paint_outline(painter, t, &[c[0], c[1], c[2], c[3], c[0]]);
+        if mesh.is_none() {
+            paint_outline(painter, t, &[c[0], c[1], c[2], c[3], c[0]]);
+        }
         let screen = |(x, y): (i8, i8)| {
             t.doc_to_screen(match pins {
                 Some(quad) => pin_point(&placement, quad, x, y),
@@ -799,7 +947,7 @@ impl App {
         let pointer = pointer?;
         Some(match held.unwrap_or_else(|| hit_frame(&placement, size, pins, t, pointer)) {
             Handle::Move => CursorIcon::Move,
-            Handle::Pin { .. } => CursorIcon::Grab,
+            Handle::Pin { .. } | Handle::Knot(_) | Handle::Sheet(_) => CursorIcon::Grab,
             Handle::Rotate => {
                 // There is no turning cursor to ask the system for.
                 let at = pointer + vec2(14.0, 16.0);
@@ -1129,5 +1277,41 @@ mod tests {
         assert!(s.untouched());
         s.cancel(&mut d);
         assert_eq!(d.undo_depth(), depth);
+    }
+
+    #[test]
+    fn a_mesh_bends_what_is_taken_up_and_ends_as_one_undo_step() {
+        let red = Rgba::rgb(1.0, 0.0, 0.0).to_px();
+        let mut d = Document::new(1, "x", 400, 300, None);
+        d.active_layer_mut().pixels.fill_rect(IRect::new(100, 100, 200, 160), red);
+        d.set_selection(Some(Selection::from_rect(400, 300, IRect::new(100, 100, 200, 160))), "Select");
+        let (depth, before) = (d.undo_depth(), d.active_layer().pixels.clone());
+        let solid = |d: &Document, x, y| d.active_layer().pixels.get(x, y)[3] > 32000;
+
+        let mut s = Session::begin(&mut d).unwrap();
+        let t = View::new(1, 1, vec2(400.0, 300.0), 1).transform(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)));
+        let on = |s: &Session, p: Vec2| hit_mesh(&s.mesh_or([2, 2]), &s.flat(), &t, t.doc_to_screen(p));
+        // Points in rows of three: this is the middle of the top side.
+        assert_eq!(on(&s, vec2(150.0, 100.0)), Handle::Knot(1));
+        assert!(matches!(on(&s, vec2(125.0, 115.0)), Handle::Sheet(p) if (p - vec2(125.0, 115.0)).length() < 0.1));
+        assert_eq!(on(&s, vec2(20.0, 20.0)), Handle::Move);
+
+        // Taken hold of and let go, it is as it was.
+        s.bend(Handle::Knot(1), None, [2, 2], vec2(150.0, 100.0), vec2(150.0, 100.0), NONE);
+        assert!(s.untouched());
+        // Pulled up, straight for Shift, it makes a hill of the top side.
+        s.bend(Handle::Knot(1), None, [2, 2], vec2(150.0, 100.0), vec2(160.0, 60.0), SHIFT);
+        s.show(&mut d, false);
+        assert!(solid(&d, 150, 65) && !solid(&d, 105, 90) && !solid(&d, 195, 90) && solid(&d, 105, 155));
+        // The whole is then moved by its frame, bend and all.
+        s.placement = dragged_frame(Handle::Move, &s.placement, s.frame(), None, Vec2::ZERO, vec2(100.0, 50.0), NONE);
+        assert_eq!(on(&s, vec2(250.0, 110.0)), Handle::Knot(1));
+        s.apply(&mut d, false);
+        assert!(solid(&d, 250, 115) && !solid(&d, 205, 140) && !solid(&d, 150, 130));
+        assert_eq!(d.undo_depth(), depth + 1);
+        let sel = d.selection().unwrap();
+        assert_eq!((sel.get(250, 115), sel.get(205, 140), sel.get(150, 130)), (255, 0, 0));
+        assert!(d.undo());
+        assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
     }
 }

@@ -359,13 +359,27 @@ pub struct TransformOptions {
     pub hard: bool,
     /// Width and height typed in the option bar change together.
     pub linked: bool,
-    /// The handles move the corners one by one instead of scaling.
-    pub distort: bool,
+    /// What the handles do.
+    pub reshape: Reshape,
+    /// How many parts a new mesh has across and down.
+    pub parts: [usize; 2],
+}
+
+/// What the transform tool's handles do to the block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Reshape {
+    /// Scale and turn it as a whole.
+    #[default]
+    Frame,
+    /// Move its corners one by one.
+    Corners,
+    /// Bend it by points laid over it.
+    Mesh,
 }
 
 impl Default for TransformOptions {
     fn default() -> Self {
-        Self { hard: false, linked: true, distort: false }
+        Self { hard: false, linked: true, reshape: Reshape::Frame, parts: [3, 3] }
     }
 }
 

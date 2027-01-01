@@ -26,10 +26,11 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   nothing, mixed perceptually, and shown as you drag.
 - **Filters and adjustments** — brightness, hue, levels, curves, gradient
   maps, blur, sharpen and more, shown on the image while you move the sliders.
-- **Transform and scale** — a frame with handles moves, scales, turns and
-  flips the selection or a whole layer, or pulls it into perspective by
-  its corners, shown live; **Image ▸ Scale Image**
-  resamples everything with a choice of methods.
+- **Transform, warp and scale** — a frame with handles moves, scales, turns and
+  flips the selection or a whole layer, pulls it into perspective by its
+  corners, or bends it by a mesh, shown live; brushes push, swell, shrink and
+  twirl the picture under the pen; **Image ▸ Scale Image** resamples
+  everything with a choice of methods.
 - **Adjustment layers and clipping** — change the colours of everything below a
   layer, and change your mind later; keep a layer inside the one under it.
 - **Reference images** — pictures to look at while painting, in windows that
@@ -87,7 +88,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 378 tests
+cargo test                       # 386 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -173,11 +174,21 @@ the window with the mouse or the keyboard.
 | Smudge | Smears the paint already on the layer | Smudge |
 | Mixer | Picks colour up from the canvas and blends it with the brush colour | Wet oil, Blender |
 | Blur | Softens what is under the brush | Blur |
+| Warp | Pushes the picture about without smearing it: along with the pen, outwards, inwards, or round | Push, Grow, Shrink, Twirl |
 | Clone | Paints with pixels from elsewhere in the image (Ctrl-click sets the source) | Clone stamp |
 
 `docs/brush-sheet.png` shows a stroke of every preset. Edit any brush in the
 **Brush settings** tab — the preview at the top redraws as you change it — and
 **Save** adds it to **My brushes**.
+
+**Warping by brush.** The Warp brushes bend the picture as if it were on
+rubber. **Push** takes it along with the pen; **Grow**, **Shrink** and
+**Twirl** work while the pen moves, and go on while it is held still. What is
+under the brush is read once from the layer as it was when the stroke began, so
+going over a place again and again in one stroke bends it further without
+blurring it. They keep inside the selection, follow the pressure and go with
+symmetry. **Strength** in the tool bar says how far the picture goes along, or
+how fast it changes.
 
 **What moves a brush.** Beside the plain sliders for pressure, speed and tilt,
 **Moved by the pen and chance** leads anything about the pen — pressure, speed,
@@ -203,14 +214,14 @@ renamed, removed, and exported to a file (`.speckbrushes`) for another computer.
 
 | | What comes over |
 |---|---|
-| **Krita** (`.bundle`, `.kpp`) | Pixel, colour smudge, sketch, bristle, spray, quick (marker), clone and blur brushes, with their tips, patterns, masking brush, and what pressure, speed, tilt and the rest do through their curves. Of the 117 brushes that come with Krita 4 and 5, 107 do. Presets that use Krita's own tips find them if Krita is installed |
+| **Krita** (`.bundle`, `.kpp`) | Pixel, colour smudge, sketch, bristle, spray, quick (marker), clone, blur and distort (deform) brushes, with their tips, patterns, masking brush, and what pressure, speed, tilt and the rest do through their curves. Of the 117 brushes that come with Krita 4 and 5, 110 do. Presets that use Krita's own tips find them if Krita is installed |
 | **Photoshop** (`.abr`, any version) | Tips, shape dynamics, scattering, texture, dual brush, colour dynamics, transfer, noise, build-up, and the tool's mode, opacity and flow; mixer, smudge and eraser brushes too. Groups become sets |
 | **GIMP** (`.gbr`, `.gih`) | The tip, or all tips of a pipe and how they take turns, and the spacing |
 
 They are played by Specks's own engines, so they come close rather than being
 the same to the pixel; most of Krita's are hard to tell apart. What a file
 holds that has no counterpart is listed after the import: Krita's hatching,
-grid, curve, particle, shape, deform and filter brushes, and wet edges in
+grid, curve, particle, shape and filter brushes, and wet edges in
 Photoshop's.
 
 ## Working with windows
@@ -433,15 +444,24 @@ through the far side flips. The tool bar has the same things as numbers, plus
 quarter turns and mirroring. The image shows the result as you go, in every
 window that has it open.
 
-With **Distort** ticked the handles change the block's shape instead of its
+With **Distort** chosen the handles change the block's shape instead of its
 size: each corner goes where you drag it, and the middle of a side takes
 both its corners along. The pixels follow as a flat sheet seen at an angle
 would — in perspective, with straight lines staying straight — so a picture
 can be leant, tapered, or fitted to a wall or a screen in a photograph.
 **Shift** keeps a corner to one side of the block and brings the corner at
 that side's other end to meet it, which is how things narrow as they recede.
-Untick it and the frame is back, round the new shape, to move, scale and
+Choose **Frame** and the frame is back, round the new shape, to move, scale and
 turn it as a whole. A shape that would fold the sheet over is not taken.
+
+**Mesh** lays points over the block in rows and columns. Pull a point and the
+picture round it follows, in smooth curves through all the points, or take hold
+of the picture anywhere between them. **Shift** keeps to straight across or
+straight down; a press beside the picture moves all of it. The two numbers say
+how many parts the mesh has: fewer bend the whole in one sweep, more bend small
+places by themselves, and changing them keeps the bend there is. **Straighten**
+takes the bend out. Frame, corners and mesh can be used in turn on the same
+block, and the pixels are still resampled only once.
 
 **Enter** (or **Apply**) keeps the result and **Esc** (or **Cancel**) puts
 everything back; undo while the frame is up also puts it back. Anything else
@@ -1108,6 +1128,7 @@ src/
   filters.rs       filters and colour adjustments
   tones.rs         curves and gradient maps
   resample.rs      scaling layers; placing pixels at another size and angle
+  mesh.rs          bending a block of pixels by a mesh of points
   tools.rs         tools, shape construction, selection areas
   palette.rs       palettes and the files they come in
   keymap.rs        what keys can do, the default keys, the user's changes
@@ -1146,7 +1167,6 @@ the format.
   the interface by themselves, so Specks looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
-- Warping by a mesh or by brush (the transform tool keeps flat sheets flat).
 - More for text: lines that run from top to bottom, fonts whose weight slides,
   emoji in colour, hyphens, and text in Photoshop files as text.
 - More for shapes: groups that stay together, copying shapes from one image to

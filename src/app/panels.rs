@@ -3,7 +3,7 @@
 
 use super::{App, Cmd};
 use crate::blend::BlendMode;
-use crate::brush::{MAX_BRUSH_SIZE, MIN_BRUSH_SIZE};
+use crate::brush::{EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE};
 use crate::color::Rgba;
 use crate::colorspace::ColorSpace;
 use crate::document::{Document, LayerMask, mask_cover};
@@ -668,7 +668,11 @@ impl App {
                     ui.label(RichText::new(&brush.name).italics());
                     ui.label("Size");
                     ui.add(Slider::new(&mut brush.size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).logarithmic(true).suffix(" px").max_decimals(1));
-                    bar_percent(ui, "Opacity", &mut brush.opacity);
+                    if brush.engine == EngineKind::Warp {
+                        bar_percent(ui, "Strength", &mut brush.strength);
+                    } else {
+                        bar_percent(ui, "Opacity", &mut brush.opacity);
+                    }
                     if !brush.engine.is_direct() {
                         bar_percent(ui, "Flow", &mut brush.flow);
                     }

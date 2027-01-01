@@ -7,7 +7,8 @@ use super::{App, Cmd, dialogs};
 use crate::brush::preview::render_preview;
 use crate::brush::sets::{self, Found, Kind, Library};
 use crate::brush::{
-    Aim, Brush, EngineKind, GrainMode, Link, Meld, Paper, Rotation, ScatterWay, Second, Sensor, SketchMode, Spread, Tip, TipColour, own,
+    Aim, Brush, EngineKind, GrainMode, Link, Meld, Paper, Push, Rotation, ScatterWay, Second, Sensor, SketchMode, Spread, Tip, TipColour,
+    own,
 };
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
@@ -472,7 +473,13 @@ impl App {
         // Engines that stamp a tip shape.
         let dabs = matches!(
             engine,
-            EngineKind::Stamp | EngineKind::Airbrush | EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur | EngineKind::Clone
+            EngineKind::Stamp
+                | EngineKind::Airbrush
+                | EngineKind::Smudge
+                | EngineKind::Mixer
+                | EngineKind::Blur
+                | EngineKind::Warp
+                | EngineKind::Clone
         );
         let section = |ui: &mut egui::Ui, title: &str, open: bool, body: &mut dyn FnMut(&mut egui::Ui)| {
             egui::CollapsingHeader::new(title).default_open(open).show(ui, |ui| body(ui));
@@ -480,8 +487,13 @@ impl App {
 
         section(ui, "Basics", true, &mut |ui| {
             size_slider(ui, &mut brush.size);
-            percent(ui, &mut brush.opacity, "Opacity").on_hover_text("The most a single stroke can cover, however much it overlaps itself");
-            if !matches!(engine, EngineKind::Smudge | EngineKind::Blur) {
+            // What pushes the picture about covers nothing.
+            let covers = engine != EngineKind::Warp;
+            if covers {
+                percent(ui, &mut brush.opacity, "Opacity")
+                    .on_hover_text("The most a single stroke can cover, however much it overlaps itself");
+            }
+            if !matches!(engine, EngineKind::Smudge | EngineKind::Blur | EngineKind::Warp) {
                 percent(ui, &mut brush.flow, "Flow").on_hover_text("Paint laid down by each dab; low values build up gradually");
             }
             percent(ui, &mut brush.smoothing, "Smoothing").on_hover_text("Steadies the line; higher values lag further behind the pen");
@@ -527,6 +539,11 @@ impl App {
                     ui.checkbox(&mut brush.dull, "Drag one colour")
                         .on_hover_text("Take the colour under the middle of the brush along, not the paint as it lies");
                 }
+            }),
+            EngineKind::Warp => section(ui, "Warp", true, &mut |ui| {
+                choice(ui, "warp-push", "Does", &mut brush.push, &Push::ALL, Push::name);
+                percent(ui, &mut brush.strength, "Strength")
+                    .on_hover_text("Pushing along: how much of the pen's way the picture goes. Otherwise: how fast it happens");
             }),
             EngineKind::Mixer => section(ui, "Wet paint", true, &mut |ui| {
                 percent(ui, &mut brush.wetness, "Wetness").on_hover_text("How much the brush drags the paint already on the canvas");
