@@ -1,35 +1,57 @@
 //! The brush engines.
 
+use super::links::shift;
 use super::path::Spacer;
-use super::raster::{Combine, Dab, Outline, Profile, dab_mask, deposit, draw_capsule, draw_fibre, draw_swept_nib, for_each_dab_px, raise};
+use super::raster::{
+    Combine, Dab, Outline, Profile, dab_mask, dab_tints, deposit, deposit_up_to, draw_capsule, draw_fibre, draw_swept_nib, for_each_dab_px,
+    for_each_tint_px, raise,
+};
 use super::tips::{Tip, library};
-use super::{Brush, Engine, PaintCtx, SketchMode, StrokePoint};
+use super::{Aim, Brush, Engine, GrainMode, PaintCtx, ScatterWay, SketchMode, Spread, StrokePoint, TipColour};
 use crate::color::{PF_ZERO, Pf, Rgba, Rng, f_to_px, lerp_pf, px_to_f};
+use crate::colorspace::ColorSpace;
 use crate::tiles::{IRect, tile_index};
 use eframe::egui::{Vec2, vec2};
 use std::f32::consts::PI;
 
-fn jitter_color(color: Rgba, brush: &Brush, rng: &mut Rng) -> Rgba {
-    if brush.jitter_hue <= 0.0 && brush.jitter_sat <= 0.0 && brush.jitter_val <= 0.0 {
-        return color;
+/// How far chance and the links move a dab's hue (in turns), saturation
+/// and brightness.
+fn colour_shift(brush: &Brush, p: &StrokePoint, rng: &mut Rng) -> Option<[f32; 3]> {
+    let linked = |to| shift(&brush.links, to, p);
+    let plain = brush.jitter_hue <= 0.0 && brush.jitter_sat <= 0.0 && brush.jitter_val <= 0.0;
+    if plain && !brush.links.iter().any(|l| matches!(l.to, Aim::Hue | Aim::Saturation | Aim::Brightness)) {
+        return None;
     }
-    let [h, s, v] = color.to_hsv();
-    let mut out = Rgba::from_hsv([
-        h + rng.signed() * brush.jitter_hue * 0.5,
-        (s + rng.signed() * brush.jitter_sat).clamp(0.0, 1.0),
-        (v + rng.signed() * brush.jitter_val).clamp(0.0, 1.0),
-    ]);
-    out.a = color.a;
-    out
+    Some([
+        (rng.signed() * brush.jitter_hue + linked(Aim::Hue)) * 0.5,
+        rng.signed() * brush.jitter_sat + linked(Aim::Saturation),
+        rng.signed() * brush.jitter_val + linked(Aim::Brightness),
+    ])
 }
 
-/// How much pigment the paper takes at a given tooth height: light pressure
-/// only catches the peaks, heavy pressure fills the valleys.
-#[inline]
-fn grain_gate(height: f32, depth: f32, pressure: f32) -> f32 {
-    let threshold = 0.15 + 0.75 * (1.0 - pressure);
-    let t = ((height - (threshold - 0.25)) / 0.5).clamp(0.0, 1.0);
-    1.0 - depth * (1.0 - t * t * (3.0 - 2.0 * t))
+fn shifted(color: Rgba, by: Option<[f32; 3]>) -> Rgba {
+    let Some([dh, ds, dv]) = by else { return color };
+    let [h, s, v] = color.to_hsv();
+    Rgba { a: color.a, ..Rgba::from_hsv([h + dh, (s + ds).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0)]) }
+}
+
+/// A colour made as light as a place of a tip says: as it is in the middle
+/// of the greys, black and white at their ends.
+fn lit(c: [f32; 3], grey: f32) -> [f32; 3] {
+    let middle = |c: [f32; 3]| (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    let (low, high) = middle(c);
+    let l = (low + high) * 0.5;
+    let wanted = ((2.0 - 4.0 * l) * grey + 4.0 * l - 1.0) * grey;
+    let c = c.map(|v| v + wanted - l);
+    let (low, high) = middle(c);
+    let l = (low + high) * 0.5;
+    if low < 0.0 {
+        c.map(|v| l + (v - l) * l / (l - low).max(1e-6))
+    } else if high > 1.0 {
+        c.map(|v| l + (v - l) * (1.0 - l) / (high - l).max(1e-6))
+    } else {
+        c
+    }
 }
 
 /// Keep `old`'s alpha on a freshly computed pixel (for alpha-locked layers).
@@ -50,22 +72,62 @@ fn rotate(v: Vec2, angle: f32) -> Vec2 {
 // ---------------------------------------------------------------- stamp
 
 /// Stamps the brush tip at regular intervals along the stroke.
+/// What a place of a tip with colours of its own paints with. `c` is the
+/// tip's colour there, premultiplied.
+fn tint_color(hand: Rgba, space: &ColorSpace, brush: &Brush, by: Option<[f32; 3]>, c: Pf) -> Rgba {
+    let own = [c[0], c[1], c[2]].map(|v| (v / c[3].max(1e-6)).min(1.0));
+    if brush.tip_colour == TipColour::Light {
+        let base = shifted(hand, by);
+        let [r, g, b] = lit([base.r, base.g, base.b], 0.299 * own[0] + 0.587 * own[1] + 0.114 * own[2]);
+        Rgba { r, g, b, a: base.a }
+    } else {
+        let own = shifted(Rgba { r: own[0], g: own[1], b: own[2], a: hand.a }, by);
+        if space.is_srgb() { own } else { space.color_from_srgb(own) }
+    }
+}
+
+/// In how many places a drawn falloff is worked out.
+const FALLOFF: usize = 48;
+
 #[derive(Default)]
 pub struct StampEngine {
     spacer: Spacer,
     pts: Vec<StrokePoint>,
+    /// How many dabs the stroke has had.
+    count: usize,
+    last_time: f32,
 }
 
-fn stamp_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
+/// Where a dab goes, once chance has had its say.
+fn scattered(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) -> Vec2 {
+    let far = brush.scatter * brush.link(Aim::Scatter, p) * brush.size;
+    if far <= 0.0 {
+        return p.pos;
+    }
+    p.pos
+        + far
+            * match brush.scatter_way {
+                ScatterWay::Around => Vec2::from(cx.rng.in_disc()),
+                ScatterWay::Along => Vec2::angled(p.dir) * cx.rng.signed(),
+                ScatterWay::Across => Vec2::angled(p.dir).rot90() * cx.rng.signed(),
+            }
+}
+
+/// The dabs at one place of a stroke, the `n`th.
+fn stamp(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, n: usize) {
+    stamp_dab(cx, brush, p, n);
+    for i in 1..brush.count.min(64) {
+        let p = StrokePoint { seed: p.seed.wrapping_add(i.wrapping_mul(0x9E37_79B9)), ..*p };
+        stamp_dab(cx, brush, &p, n + i as usize);
+    }
+}
+
+fn stamp_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, n: usize) {
     let mut radius = brush.radius_at(p);
     if brush.jitter_size > 0.0 {
         radius *= 1.0 - brush.jitter_size * cx.rng.f32();
     }
-    let mut pos = p.pos;
-    if brush.scatter > 0.0 {
-        let [x, y] = cx.rng.in_disc();
-        pos += vec2(x, y) * brush.scatter * brush.size;
-    }
+    let mut pos = scattered(cx, brush, p);
     let mut angle = brush.angle_at(p);
     if brush.jitter_angle > 0.0 {
         angle += cx.rng.signed() * brush.jitter_angle * PI;
@@ -74,45 +136,107 @@ fn stamp_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
     if brush.jitter_flow > 0.0 {
         flow *= 1.0 - brush.jitter_flow * cx.rng.f32();
     }
-    if flow <= 0.0 || radius < 0.05 {
+    let most = brush.most_at(p);
+    if flow <= 0.0 || radius < 0.05 || most.is_some_and(|m| m <= 0.0) {
         return;
     }
-    let color = jitter_color(cx.color, brush, cx.rng).premul(1.0);
+    let cut = if brush.cut > 0.0 { 1.0 - (1.0 - brush.cut) * brush.link(Aim::Edge, p) } else { 0.0 };
+    if cut > 0.0 {
+        // A whole number of pixels, and right on them.
+        let width = (radius * 2.0).round().max(1.0);
+        let middle = if width % 2.0 == 1.0 { 0.5 } else { 0.0 };
+        pos = vec2((pos.x - middle).round() + middle, (pos.y - middle).round() + middle);
+        radius = width * 0.5;
+    }
+    let by = colour_shift(brush, p, cx.rng);
+    let color = shifted(cx.color, by).premul(1.0);
+    let (tip, tint) = brush.tip_at(p, n);
+    let falloff = brush.falloff.as_ref().map(|c| c.table(FALLOFF));
     let dab = Dab {
         cx: pos.x,
         cy: pos.y,
         radius,
-        hardness: brush.hardness,
+        hardness: brush.hardness_at(p),
         roundness: brush.roundness_at(p),
         angle,
         outline: if brush.tip == Tip::Square { Outline::Square } else { Outline::Round },
-        profile: Profile::Smooth,
-        tip: brush.tip_mask(),
+        profile: falloff.as_deref().map_or(Profile::Smooth, Profile::Drawn),
+        tip,
+        flip: brush.flip.map(|f| f && cx.rng.f32() < 0.5),
     };
-    let (depth, scale, pressure) = (brush.grain, brush.grain_scale.max(0.1), p.pressure);
-    let dirty = if depth > 0.0 {
-        let grain = &library().grain;
-        for_each_dab_px(cx.buf, cx.clip, &dab, |px, m, x, y| {
-            let gate = grain_gate(grain.sample(x as f32, y as f32, scale), depth, pressure);
-            deposit(px, color, m * flow * gate);
-        })
-    } else {
-        for_each_dab_px(cx.buf, cx.clip, &dab, |px, m, _, _| deposit(px, color, m * flow))
+    // How much of what the tip has for a pixel gets on to it.
+    let (depth, touch, scale) = (brush.grain, brush.link(Aim::Grain, p), brush.grain_scale.max(0.02));
+    let (built_in, seed) = (&library().grain, cx.rng.next_u64() as u32);
+    let taken = |m: f32, x: i32, y: i32| {
+        let mut m = m;
+        if brush.speckle > 0.0 || brush.roughness > 0.0 {
+            let lot = |n: u32| super::links::lot(seed ^ x as u32, n.wrapping_add(y as u32));
+            if lot(0) < brush.speckle {
+                return 0.0;
+            }
+            m *= 1.0 - brush.roughness * lot(0x5000_0000);
+        }
+        // Paper shows in the faint and the firm alike, unless it is its
+        // teeth that catch the paint or not.
+        let soft = brush.grain_mode != GrainMode::Tooth;
+        if cut > 0.0 && soft {
+            m = f32::from(m >= cut);
+        }
+        if depth > 0.0 {
+            let (x, y) = (x as f32, y as f32);
+            let high = brush.paper.as_ref().map_or_else(|| built_in.sample(x, y, scale), |paper| paper.sample(x, y, scale));
+            m = brush.grain_mode.apply(m, high, depth, touch, p.pressure);
+        }
+        if cut > 0.0 && !soft {
+            m = f32::from(m >= cut);
+        }
+        m * flow
+    };
+    let put = |px: &mut _, color: Pf, a: f32| match most {
+        Some(most) => deposit_up_to(px, color, a, most),
+        None => deposit(px, color, a),
+    };
+    let dirty = match tint {
+        None => for_each_dab_px(cx.buf, cx.clip, &dab, |px, m, x, y| put(px, color, taken(m, x, y))),
+        Some(tint) => {
+            let (color, space) = (cx.color, cx.space);
+            for_each_tint_px(cx.buf, cx.clip, &dab, tint, |px, c, x, y| {
+                put(px, tint_color(color, space, brush, by, c).premul(1.0), taken(c[3], x, y));
+            })
+        }
     };
     cx.dirty.add(dirty);
 }
 
 impl Engine for StampEngine {
     fn begin(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
-        stamp_dab(cx, brush, p);
-        self.spacer = Spacer::new(brush.step_for(brush.radius_at(p)));
+        stamp(cx, brush, p, 0);
+        (self.count, self.last_time) = (1, p.time);
+        self.spacer = Spacer::new(brush.step_at(p));
     }
 
     fn segment(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, a: &StrokePoint, b: &StrokePoint) {
         self.pts.clear();
-        self.spacer.walk(a, b, |p| brush.step_for(brush.radius_at(p)), &mut self.pts);
+        self.spacer.walk(a, b, |p| brush.step_at(p), &mut self.pts);
         for p in &self.pts {
-            stamp_dab(cx, brush, p);
+            stamp(cx, brush, p, self.count);
+            self.count += 1;
+            self.last_time = self.last_time.max(p.time);
+        }
+    }
+
+    fn tick(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, time: f32) {
+        if !brush.hold || brush.rate <= 0.0 {
+            return;
+        }
+        // No more than a tenth of a second is ever caught up on.
+        self.last_time = self.last_time.max(time - 0.1);
+        while time - self.last_time >= 1.0 / brush.rate {
+            self.last_time += 1.0 / brush.rate;
+            // Each is another throw of the dice.
+            let p = StrokePoint { time, seed: p.seed.wrapping_add(self.count as u32), ..*p };
+            stamp(cx, brush, &p, self.count);
+            self.count += 1;
         }
     }
 }
@@ -133,7 +257,7 @@ fn airbrush_puff(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, amount: 
     if alpha <= 0.0 {
         return;
     }
-    let color = jitter_color(cx.color, brush, cx.rng).premul(1.0);
+    let color = shifted(cx.color, colour_shift(brush, p, cx.rng)).premul(1.0);
     let dab = Dab {
         roundness: brush.roundness_at(p),
         angle: brush.angle_at(p),
@@ -333,18 +457,39 @@ pub struct SprayEngine {
 }
 
 fn spray_burst(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, count: f32) {
+    let falloff = brush.falloff.as_ref().map(|c| c.table(FALLOFF));
     let whole = count.floor();
     let n = whole as usize + usize::from(cx.rng.f32() < count - whole);
     let radius = brush.radius_at(p);
     let flow = brush.flow_at(p);
-    for _ in 0..n {
+    for i in 0..n {
         let [x, y] = cx.rng.in_disc();
         let pos = p.pos + vec2(x, y) * radius;
         let pr = (brush.particle_size * brush.size * 0.5 * (0.35 + 0.65 * cx.rng.f32())).max(0.3);
         let alpha = flow * (0.4 + 0.6 * cx.rng.f32());
-        let color = jitter_color(cx.color, brush, cx.rng).premul(1.0);
-        let dab = Dab::round(pos.x, pos.y, pr, brush.hardness);
-        let d = for_each_dab_px(cx.buf, cx.clip, &dab, |px, m, _, _| deposit(px, color, m * alpha));
+        let color = shifted(cx.color, colour_shift(brush, p, cx.rng)).premul(1.0);
+        // Each drop is of the brush's tip, the pictures of it taking turns.
+        let drop = StrokePoint { seed: cx.rng.next_u64() as u32, ..*p };
+        let (tip, tint) = brush.tip_at(&drop, drop.seed as usize % 997 + i);
+        let pr = if tip.is_some() { pr * brush.size_factor(p) } else { pr };
+        let dab = Dab {
+            roundness: brush.roundness_at(p),
+            angle: brush.angle_at(p) + cx.rng.signed() * brush.jitter_angle * PI,
+            outline: if brush.tip == Tip::Square { Outline::Square } else { Outline::Round },
+            profile: falloff.as_deref().map_or(Profile::Smooth, Profile::Drawn),
+            tip,
+            flip: brush.flip.map(|f| f && cx.rng.f32() < 0.5),
+            ..Dab::round(pos.x, pos.y, pr, brush.hardness)
+        };
+        let d = match tint {
+            None => for_each_dab_px(cx.buf, cx.clip, &dab, |px, m, _, _| deposit(px, color, m * alpha)),
+            Some(tint) => {
+                let (hand, space) = (cx.color, cx.space);
+                for_each_tint_px(cx.buf, cx.clip, &dab, tint, |px, c, _, _| {
+                    deposit(px, tint_color(hand, space, brush, None, c).premul(1.0), c[3] * alpha);
+                })
+            }
+        };
         cx.dirty.add(d);
     }
 }
@@ -352,13 +497,13 @@ fn spray_burst(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, count: f32
 impl Engine for SprayEngine {
     fn begin(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
         spray_burst(cx, brush, p, brush.density);
-        self.spacer = Spacer::new(brush.step_for(brush.radius_at(p)));
+        self.spacer = Spacer::new(brush.step_at(p));
         self.last_time = p.time;
     }
 
     fn segment(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, a: &StrokePoint, b: &StrokePoint) {
         self.pts.clear();
-        self.spacer.walk(a, b, |p| brush.step_for(brush.radius_at(p)), &mut self.pts);
+        self.spacer.walk(a, b, |p| brush.step_at(p), &mut self.pts);
         for p in &self.pts {
             spray_burst(cx, brush, p, brush.density);
             self.last_time = self.last_time.max(p.time);
@@ -539,6 +684,7 @@ impl Engine for PixelEngine {
 #[derive(Default)]
 pub struct SmudgeEngine {
     spacer: Spacer,
+    count: usize,
     pts: Vec<StrokePoint>,
     carried: Vec<Pf>,
     cur: Vec<Pf>,
@@ -547,33 +693,74 @@ pub struct SmudgeEngine {
 }
 
 impl SmudgeEngine {
-    fn step(brush: &Brush) -> f32 {
-        (brush.size * brush.spacing.min(0.2)).max(1.0)
+    fn step(brush: &Brush, p: &StrokePoint) -> f32 {
+        let far = brush.size * brush.spacing.min(0.2);
+        (if brush.spread == Spread::Size { far } else { brush.step_at(p).min(brush.size * 0.2) }).max(1.0)
     }
 
     fn dab(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
+        let (tip, tint) = brush.tip_at(p, self.count);
+        self.count += 1;
+        let square = tip.is_some() || brush.tip == Tip::Square;
         // The patch has a fixed size and sits on whole pixels so that carried
         // paint lines up with the canvas from one dab to the next.
-        let reach = (brush.size * 0.5).ceil() as i32 + 1;
-        let (cxi, cyi) = (p.pos.x.round() as i32, p.pos.y.round() as i32);
+        let reach = (brush.size * if square { 0.5 * std::f32::consts::SQRT_2 } else { 0.5 }).ceil() as i32 + 1;
+        let pos = scattered(cx, brush, p);
+        let (cxi, cyi) = (pos.x.round() as i32, pos.y.round() as i32);
         let rect = IRect::new(cxi - reach, cyi - reach, cxi + reach + 1, cyi + reach + 1);
         cx.layer.read_rect(rect, &mut self.cur);
-        if !self.loaded {
-            self.carried.clone_from(&self.cur);
-            self.loaded = true;
-            return;
-        }
+        let falloff = brush.falloff.as_ref().map(|c| c.table(FALLOFF));
+        let small = if brush.jitter_size > 0.0 { 1.0 - brush.jitter_size * cx.rng.f32() } else { 1.0 };
         let shape = Dab {
             roundness: brush.roundness_at(p),
-            angle: brush.angle_at(p),
-            ..Dab::round(p.pos.x, p.pos.y, brush.radius_at(p), brush.hardness)
+            angle: brush.angle_at(p) + if brush.jitter_angle > 0.0 { cx.rng.signed() * brush.jitter_angle * PI } else { 0.0 },
+            outline: if square { Outline::Square } else { Outline::Round },
+            tip,
+            flip: brush.flip.map(|f| f && cx.rng.f32() < 0.5),
+            profile: falloff.as_deref().map_or(Profile::Smooth, Profile::Drawn),
+            ..Dab::round(pos.x, pos.y, brush.radius_at(p) * small, brush.hardness_at(p))
         };
         dab_mask(&shape, rect, &mut self.mask);
-        let strength = (brush.strength * (1.0 - brush.flow_pressure * (1.0 - p.pressure))).clamp(0.0, 1.0);
-        for ((cur, carried), m) in self.cur.iter_mut().zip(&self.carried).zip(&self.mask) {
-            let t = m * strength;
+        if brush.grain > 0.0 {
+            let touch = brush.link(Aim::Grain, p);
+            let scale = brush.grain_scale.max(0.02);
+            let places = (rect.y0..rect.y1).flat_map(|y| (rect.x0..rect.x1).map(move |x| (x as f32, y as f32)));
+            for (m, (x, y)) in self.mask.iter_mut().zip(places).filter(|(m, _)| **m > 0.0) {
+                let high = brush.paper.as_ref().map_or_else(|| library().grain.sample(x, y, scale), |paper| paper.sample(x, y, scale));
+                *m = brush.grain_mode.apply(*m, high, brush.grain, touch, p.pressure);
+            }
+        }
+        if brush.dull {
+            // One colour for all of it: what is under the middle.
+            let (mut sum, mut weight) = (PF_ZERO, 1e-6);
+            for (c, m) in self.cur.iter().zip(&self.mask) {
+                (0..4).for_each(|k| sum[k] += c[k] * m);
+                weight += m;
+            }
+            self.carried.clear();
+            self.carried.resize(self.cur.len(), sum.map(|v| v / weight));
+        } else if !self.loaded {
+            self.carried.clone_from(&self.cur);
+        }
+        let first = !std::mem::replace(&mut self.loaded, true);
+        let own = (brush.paint * brush.link(Aim::Paint, p)).clamp(0.0, 1.0);
+        if first && own <= 0.0 {
+            return;
+        }
+        let strength = brush.strength * (1.0 - brush.flow_pressure * (1.0 - p.pressure)) * brush.link(Aim::Strength, p);
+        let strength = strength.clamp(0.0, 1.0);
+        let whole = brush.link(Aim::Opacity, p) * brush.link(Aim::Flow, p);
+        let by = colour_shift(brush, p, cx.rng);
+        let base = shifted(cx.color, by).premul(1.0);
+        let tints = tint.filter(|_| own > 0.0).map(|t| dab_tints(&shape, t, rect));
+        for (i, ((cur, carried), m)) in self.cur.iter_mut().zip(&self.carried).zip(&self.mask).enumerate() {
+            let t = m * whole;
             if t > 0.0 {
-                let mixed = lerp_pf(*cur, *carried, t);
+                let mut mixed = lerp_pf(*cur, *carried, t * strength);
+                if own > 0.0 {
+                    let color = tints.as_ref().map_or(base, |t| tint_color(cx.color, cx.space, brush, by, t[i]).premul(1.0));
+                    mixed = lerp_pf(mixed, color, t * own);
+                }
                 *cur = if cx.alpha_lock { lock_alpha(mixed, *cur) } else { mixed };
             }
         }
@@ -587,14 +774,15 @@ impl SmudgeEngine {
 impl Engine for SmudgeEngine {
     fn begin(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
         self.loaded = false;
+        self.count = 0;
         self.dab(cx, brush, p);
-        self.spacer = Spacer::new(Self::step(brush));
+        self.spacer = Spacer::new(Self::step(brush, p));
     }
 
     fn segment(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, a: &StrokePoint, b: &StrokePoint) {
         let mut pts = std::mem::take(&mut self.pts);
         pts.clear();
-        self.spacer.walk(a, b, |_| Self::step(brush), &mut pts);
+        self.spacer.walk(a, b, |p| Self::step(brush, p), &mut pts);
         for p in &pts {
             self.dab(cx, brush, p);
         }
@@ -609,6 +797,7 @@ impl Engine for SmudgeEngine {
 #[derive(Default)]
 pub struct MixerEngine {
     spacer: Spacer,
+    count: usize,
     pts: Vec<StrokePoint>,
     carried: Pf,
     loaded: bool,
@@ -623,9 +812,10 @@ impl MixerEngine {
             roundness: brush.roundness_at(p),
             angle: brush.angle_at(p),
             outline: if brush.tip == Tip::Square { Outline::Square } else { Outline::Round },
-            tip: brush.tip_mask(),
-            ..Dab::round(p.pos.x, p.pos.y, radius, brush.hardness)
+            tip: brush.tip_at(p, self.count).0,
+            ..Dab::round(p.pos.x, p.pos.y, radius, brush.hardness_at(p))
         };
+        self.count += 1;
         let rect = shape.bounds();
         cx.layer.read_rect(rect, &mut self.cur);
         dab_mask(&shape, rect, &mut self.mask);
@@ -668,13 +858,13 @@ impl Engine for MixerEngine {
     fn begin(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
         self.loaded = false;
         self.dab(cx, brush, p);
-        self.spacer = Spacer::new(brush.step_for(brush.radius_at(p)));
+        self.spacer = Spacer::new(brush.step_at(p));
     }
 
     fn segment(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, a: &StrokePoint, b: &StrokePoint) {
         let mut pts = std::mem::take(&mut self.pts);
         pts.clear();
-        self.spacer.walk(a, b, |p| brush.step_for(brush.radius_at(p)), &mut pts);
+        self.spacer.walk(a, b, |p| brush.step_at(p), &mut pts);
         for p in &pts {
             self.dab(cx, brush, p);
         }
@@ -804,12 +994,12 @@ fn clone_dab(cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
 impl Engine for CloneEngine {
     fn begin(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
         clone_dab(cx, brush, p);
-        self.spacer = Spacer::new(brush.step_for(brush.radius_at(p)));
+        self.spacer = Spacer::new(brush.step_at(p));
     }
 
     fn segment(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, a: &StrokePoint, b: &StrokePoint) {
         self.pts.clear();
-        self.spacer.walk(a, b, |p| brush.step_for(brush.radius_at(p)), &mut self.pts);
+        self.spacer.walk(a, b, |p| brush.step_at(p), &mut self.pts);
         for p in &self.pts {
             clone_dab(cx, brush, p);
         }
@@ -842,11 +1032,11 @@ mod tests {
     #[test]
     fn grain_gate_opens_with_pressure() {
         // On a mid-height bit of paper, more pressure deposits more.
-        let light = grain_gate(0.5, 1.0, 0.1);
-        let heavy = grain_gate(0.5, 1.0, 1.0);
+        let light = crate::brush::tooth(0.5, 1.0, 0.1);
+        let heavy = crate::brush::tooth(0.5, 1.0, 1.0);
         assert!(light < 0.2 && heavy > 0.9, "{light} {heavy}");
         // Zero depth disables it.
-        assert_eq!(grain_gate(0.0, 0.0, 0.0), 1.0);
+        assert_eq!(crate::brush::tooth(0.0, 0.0, 0.0), 1.0);
     }
 
     #[test]

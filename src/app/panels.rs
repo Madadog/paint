@@ -3,12 +3,9 @@
 
 use super::{App, Cmd};
 use crate::blend::BlendMode;
-use crate::brush::presets::Preset;
-use crate::brush::preview::render_preview;
-use crate::brush::{Brush, EngineKind, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, Rotation, SketchMode, Tip};
+use crate::brush::{MAX_BRUSH_SIZE, MIN_BRUSH_SIZE};
 use crate::color::Rgba;
 use crate::colorspace::ColorSpace;
-use crate::composite::flatten_rgba8;
 use crate::document::{Document, LayerMask, mask_cover};
 use crate::filters::EffectKind;
 use crate::gradient::{self, Fade, Mix, Ramp, Stop};
@@ -20,10 +17,6 @@ use crate::symmetry::{MAX_COUNT, SymmetryKind};
 use crate::tools::{Tool, ToolTab};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Stroke, Vec2, vec2};
 
-/// Size of a preset thumbnail in points.
-const THUMB: Vec2 = vec2(124.0, 44.0);
-/// The heading saved brushes are listed under.
-pub(super) const MY_BRUSHES: &str = "My brushes";
 /// What the upper part of the right-hand panel shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RightTab {
@@ -34,10 +27,7 @@ pub enum RightTab {
     History,
 }
 
-const PAPER: Rgba = Rgba::rgb(0.93, 0.92, 0.9);
-const INK: Rgba = Rgba::rgb(0.12, 0.12, 0.14);
-
-fn percent(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Response {
+pub(super) fn percent(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Response {
     ui.add(
         Slider::new(value, 0.0..=1.0)
             .text(label)
@@ -47,7 +37,7 @@ fn percent(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Response {
 }
 
 /// A slider running from −100% to 100%.
-fn signed_percent(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Response {
+pub(super) fn signed_percent(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Response {
     ui.add(
         Slider::new(value, -1.0..=1.0)
             .text(label)
@@ -56,11 +46,11 @@ fn signed_percent(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Resp
     )
 }
 
-fn size_slider(ui: &mut egui::Ui, value: &mut f32) -> egui::Response {
+pub(super) fn size_slider(ui: &mut egui::Ui, value: &mut f32) -> egui::Response {
     ui.add(Slider::new(value, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).logarithmic(true).text("Size").suffix(" px").max_decimals(1))
 }
 
-fn blend_combo(ui: &mut egui::Ui, salt: &str, mode: &mut BlendMode) -> bool {
+pub(super) fn blend_combo(ui: &mut egui::Ui, salt: &str, mode: &mut BlendMode) -> bool {
     let mut changed = false;
     egui::ComboBox::from_id_salt(salt).selected_text(mode.name()).width(108.0).height(420.0).show_ui(ui, |ui| {
         for m in BlendMode::ALL {
@@ -80,7 +70,7 @@ pub(super) fn bar_percent(ui: &mut egui::Ui, label: &str, value: &mut f32) {
     );
 }
 
-fn color32(c: Rgba) -> Color32 {
+pub(super) fn color32(c: Rgba) -> Color32 {
     let [r, g, b] = c.to_rgb8();
     Color32::from_rgb(r, g, b)
 }
@@ -1258,321 +1248,6 @@ impl App {
         }
         if let Some(i) = goto {
             self.cmds.push(Cmd::HistoryGoto(i));
-        }
-    }
-
-    fn brush_presets(&mut self, ui: &mut egui::Ui) {
-        let current = self.tools.active_brush().name.clone();
-        let mut chosen: Option<Brush> = None;
-        let mut category = "";
-        let mut index = 0;
-        while index < self.ui.presets.len() {
-            let cat = self.ui.presets[index].category;
-            let end = self.ui.presets[index..].iter().position(|p| p.category != cat).map_or(self.ui.presets.len(), |n| index + n);
-            if cat != category {
-                category = cat;
-                ui.add_space(2.0);
-                ui.label(RichText::new(cat).strong());
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-                for preset in &self.ui.presets[index..end] {
-                    let brush = &preset.brush;
-                    let (rect, resp) = ui.allocate_exact_size(THUMB, Sense::click());
-                    let painter = ui.painter_at(rect);
-                    match self.ui.thumbs.get(&brush.name) {
-                        Some(tex) => {
-                            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                            painter.image(tex.id(), rect, uv, Color32::WHITE);
-                        }
-                        None => {
-                            painter.rect_filled(rect, 0.0, color32(PAPER));
-                        }
-                    }
-                    // The name sits on a scrim so it reads over any stroke.
-                    let font = egui::FontId::proportional(11.0);
-                    let galley = painter.layout_no_wrap(brush.name.clone(), font, Color32::from_gray(20));
-                    let pad = vec2(3.0, 1.0);
-                    let label =
-                        Rect::from_min_size(rect.left_bottom() - vec2(0.0, galley.size().y + pad.y * 2.0), galley.size() + pad * 2.0);
-                    painter.rect_filled(label, 0.0, Color32::from_rgba_unmultiplied(238, 236, 230, 215));
-                    painter.galley(label.min + pad, galley, Color32::from_gray(20));
-                    let selected = brush.name == current;
-                    if selected {
-                        painter.rect_stroke(rect, 2.0, egui::Stroke::new(2.0, ui.visuals().selection.bg_fill), egui::StrokeKind::Inside);
-                    } else if resp.hovered() {
-                        painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
-                    }
-                    if resp
-                        .on_hover_text(format!("{}\n{} engine: {}", brush.name, brush.engine.name(), brush.engine.description()))
-                        .clicked()
-                    {
-                        chosen = Some(brush.clone());
-                    }
-                }
-            });
-            index = end;
-        }
-        if let Some(brush) = chosen {
-            self.select_brush(brush);
-        }
-    }
-
-    /// Load a preset into the slot it belongs to and pick the matching tool.
-    fn select_brush(&mut self, brush: Brush) {
-        if brush.erase {
-            self.tools.eraser = brush;
-            self.tools.tool = Tool::Eraser;
-        } else {
-            self.tools.brush = brush;
-            // Shape tools keep going with the new brush.
-            if !self.tools.tool.uses_brush() || self.tools.tool == Tool::Eraser {
-                self.tools.tool = Tool::Brush;
-            }
-        }
-    }
-
-    fn brush_settings(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let erasing = self.tools.tool == Tool::Eraser;
-        let ink = if erasing { INK } else { self.tools.fg };
-
-        // A live sample of the brush as it is set right now.
-        let brush = self.tools.active_brush().clone();
-        let stale = self.ui.preview.as_ref().is_none_or(|(b, c, _)| *b != brush || c.to_rgb8() != ink.to_rgb8());
-        if stale {
-            let (w, h) = (544, 150);
-            let doc = render_preview(&brush, w, h, ink, PAPER, false);
-            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &flatten_rgba8(doc.source()));
-            let tex = match self.ui.preview.take() {
-                Some((_, _, mut tex)) => {
-                    tex.set(image, egui::TextureOptions::LINEAR);
-                    tex
-                }
-                None => ctx.load_texture("specks-brush-preview", image, egui::TextureOptions::LINEAR),
-            };
-            self.ui.preview = Some((brush, ink, tex));
-        }
-        if let Some((_, _, tex)) = &self.ui.preview {
-            let width = ui.available_width().min(272.0);
-            ui.add(egui::Image::new((tex.id(), vec2(width, width * 150.0 / 544.0))));
-        }
-
-        ui.spacing_mut().slider_width = 100.0;
-        let mut save_preset = false;
-        let mut reset = false;
-        let has_doc = self.active_doc().is_some();
-        let mut make_tip = None;
-        let brush = self.tools.active_brush_mut();
-        ui.horizontal(|ui| {
-            ui.label("Name");
-            ui.add(egui::TextEdit::singleline(&mut brush.name).desired_width(120.0));
-            save_preset = ui.button("Save").on_hover_text("Add these settings to the brush list as a new preset").clicked();
-            reset = ui.button("Reset").on_hover_text("Go back to the preset of this name").clicked();
-        });
-        ui.horizontal(|ui| {
-            ui.label("Engine");
-            egui::ComboBox::from_id_salt("brush-engine").selected_text(brush.engine.name()).width(150.0).height(400.0).show_ui(ui, |ui| {
-                for kind in EngineKind::ALL {
-                    ui.selectable_value(&mut brush.engine, kind, kind.name()).on_hover_text(kind.description());
-                }
-            });
-        });
-        ui.label(RichText::new(brush.engine.description()).weak().small());
-        ui.add_space(4.0);
-
-        let engine = brush.engine;
-        let direct = engine.is_direct();
-        // Engines that stamp a tip shape.
-        let dabs = matches!(
-            engine,
-            EngineKind::Stamp | EngineKind::Airbrush | EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur | EngineKind::Clone
-        );
-        let section = |ui: &mut egui::Ui, title: &str, open: bool, body: &mut dyn FnMut(&mut egui::Ui)| {
-            egui::CollapsingHeader::new(title).default_open(open).show(ui, |ui| body(ui));
-        };
-
-        section(ui, "Basics", true, &mut |ui| {
-            size_slider(ui, &mut brush.size);
-            percent(ui, &mut brush.opacity, "Opacity").on_hover_text("The most a single stroke can cover, however much it overlaps itself");
-            if !matches!(engine, EngineKind::Smudge | EngineKind::Blur) {
-                percent(ui, &mut brush.flow, "Flow").on_hover_text("Paint laid down by each dab; low values build up gradually");
-            }
-            percent(ui, &mut brush.smoothing, "Smoothing").on_hover_text("Steadies the line; higher values lag further behind the pen");
-            if !direct {
-                ui.horizontal(|ui| {
-                    blend_combo(ui, "brush-blend", &mut brush.blend);
-                    ui.label("Blend mode");
-                });
-                ui.checkbox(&mut brush.erase, "Erase").on_hover_text("Remove paint instead of adding it");
-            }
-        });
-
-        match engine {
-            EngineKind::Airbrush => section(ui, "Airbrush", true, &mut |ui| {
-                ui.add(Slider::new(&mut brush.rate, 1.0..=120.0).text("Rate").suffix("/s"))
-                    .on_hover_text("How fast paint builds while the pen rests");
-            }),
-            EngineKind::Bristle => section(ui, "Bristles", true, &mut |ui| {
-                ui.add(Slider::new(&mut brush.bristles, 4..=400).logarithmic(true).text("Hairs"));
-                ui.add(Slider::new(&mut brush.fibre_width, 0.5..=8.0).text("Hair width").suffix(" px"));
-            }),
-            EngineKind::Spray => section(ui, "Spray", true, &mut |ui| {
-                ui.add(Slider::new(&mut brush.density, 0.5..=100.0).logarithmic(true).text("Density"));
-                ui.add(Slider::new(&mut brush.particle_size, 0.005..=0.3).logarithmic(true).text("Drop size"));
-                ui.add(Slider::new(&mut brush.rate, 1.0..=120.0).text("Rate").suffix("/s"));
-            }),
-            EngineKind::Sketch => section(ui, "Sketch", true, &mut |ui| {
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("sketch-mode").selected_text(brush.sketch.name()).show_ui(ui, |ui| {
-                        for mode in SketchMode::ALL {
-                            ui.selectable_value(&mut brush.sketch, mode, mode.name());
-                        }
-                    });
-                    ui.label("Style");
-                });
-                ui.add(Slider::new(&mut brush.density, 1.0..=200.0).logarithmic(true).text("Density"));
-                ui.add(Slider::new(&mut brush.fibre_width, 0.5..=6.0).text("Line width").suffix(" px"));
-            }),
-            EngineKind::Smudge | EngineKind::Blur => section(ui, engine.name(), true, &mut |ui| {
-                percent(ui, &mut brush.strength, "Strength");
-            }),
-            EngineKind::Mixer => section(ui, "Wet paint", true, &mut |ui| {
-                percent(ui, &mut brush.wetness, "Wetness").on_hover_text("How much the brush drags the paint already on the canvas");
-                percent(ui, &mut brush.pickup, "Pick-up").on_hover_text("How fast the brush takes on the colours it passes over");
-                percent(ui, &mut brush.strength, "Strength");
-            }),
-            _ => {}
-        }
-
-        if dabs || matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle | EngineKind::Spray | EngineKind::Pixel) {
-            section(ui, "Tip", true, &mut |ui| {
-                if dabs || engine == EngineKind::Spray {
-                    percent(ui, &mut brush.hardness, "Hardness");
-                }
-                if !matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle) {
-                    ui.add(Slider::new(&mut brush.spacing, 0.01..=2.0).logarithmic(true).text("Spacing"))
-                        .on_hover_text("Distance between dabs, as a fraction of the brush size");
-                }
-                if engine != EngineKind::Pixel && engine != EngineKind::Spray {
-                    ui.add(Slider::new(&mut brush.angle, -180.0..=180.0).text("Angle").suffix("°"));
-                    ui.add(Slider::new(&mut brush.roundness, 0.03..=1.0).text("Roundness"));
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("brush-rotation").selected_text(brush.rotation.name()).show_ui(ui, |ui| {
-                            for r in Rotation::ALL {
-                                ui.selectable_value(&mut brush.rotation, r, r.name());
-                            }
-                        });
-                        ui.label("Turns with");
-                    });
-                }
-                if matches!(engine, EngineKind::Stamp | EngineKind::Smudge) {
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("brush-tip").selected_text(brush.tip.name()).show_ui(ui, |ui| {
-                            for tip in Tip::ALL {
-                                ui.selectable_value(&mut brush.tip, tip, tip.name());
-                            }
-                            if let Some(own) = &brush.own_tip {
-                                ui.selectable_value(&mut brush.tip, Tip::Own, &own.name);
-                            }
-                        });
-                        ui.label("Shape");
-                    });
-                    ui.horizontal(|ui| {
-                        let tip = "Make a tip of a picture: of its dark parts, or of what is solid if some of it is clear. \
-                                   GIMP brushes (.gbr) can be read too.";
-                        if ui.button("From File…").on_hover_text(tip).clicked() {
-                            make_tip = Some(true);
-                        }
-                        let tip = "Make a tip of what the selection holds of the image in front, or of all of it";
-                        if ui.add_enabled(has_doc, egui::Button::new("From Image")).on_hover_text(tip).clicked() {
-                            make_tip = Some(false);
-                        }
-                    });
-                }
-            });
-        }
-
-        section(ui, "Pen dynamics", true, &mut |ui| {
-            if engine != EngineKind::Pixel {
-                percent(ui, &mut brush.size_pressure, "Pressure → size");
-            }
-            percent(ui, &mut brush.flow_pressure, "Pressure → flow");
-            if !direct {
-                signed_percent(ui, &mut brush.size_speed, "Speed → size")
-                    .on_hover_text("Positive: fast strokes get thinner. Negative: slow strokes get thinner.");
-                signed_percent(ui, &mut brush.flow_speed, "Speed → flow");
-            }
-            if dabs {
-                percent(ui, &mut brush.tilt_stretch, "Tilt → stretch")
-                    .on_hover_text("Leaning the pen elongates the tip, like the side of a pencil");
-            }
-        });
-
-        if matches!(engine, EngineKind::Stamp | EngineKind::Bristle | EngineKind::Spray) {
-            section(ui, "Randomness", false, &mut |ui| {
-                if engine == EngineKind::Stamp {
-                    percent(ui, &mut brush.jitter_size, "Size");
-                    percent(ui, &mut brush.jitter_angle, "Angle");
-                    ui.add(Slider::new(&mut brush.scatter, 0.0..=2.0).text("Scatter"));
-                    percent(ui, &mut brush.jitter_flow, "Flow");
-                }
-                percent(ui, &mut brush.jitter_hue, "Hue");
-                percent(ui, &mut brush.jitter_sat, "Saturation");
-                percent(ui, &mut brush.jitter_val, "Brightness");
-            });
-        }
-        if engine == EngineKind::Stamp {
-            section(ui, "Paper texture", false, &mut |ui| {
-                percent(ui, &mut brush.grain, "Depth").on_hover_text("How strongly the paper's tooth shows through light strokes");
-                ui.add(Slider::new(&mut brush.grain_scale, 0.25..=8.0).logarithmic(true).text("Scale"));
-            });
-        }
-        brush.clamp_size();
-
-        if let Some(file) = make_tip {
-            self.cmds.push(Cmd::BrushTip { file });
-        }
-        if reset {
-            let name = self.tools.active_brush().name.clone();
-            match self.ui.presets.iter().find(|p| p.brush.name == name) {
-                Some(p) => *self.tools.active_brush_mut() = p.brush.clone(),
-                None => self.notify("No preset has this name."),
-            }
-        }
-        if save_preset {
-            let mut brush = self.tools.active_brush().clone();
-            brush.erase |= erasing;
-            if self.ui.presets.iter().any(|p| p.brush.name == brush.name) {
-                // Never silently replace a preset: give the copy its own name.
-                self.ui.custom_count += 1;
-                brush.name = format!("{} {}", brush.name, self.ui.custom_count + 1);
-                self.tools.active_brush_mut().name = brush.name.clone();
-            }
-            self.notify(format!("Added “{}” to the brush list", brush.name));
-            self.ui.presets.push(Preset { category: MY_BRUSHES, brush });
-        }
-    }
-
-    /// Render a couple of missing preset thumbnails per frame.
-    pub(super) fn make_thumbnails(&mut self, ctx: &egui::Context) {
-        let mut budget = 2;
-        for preset in &self.ui.presets {
-            let brush = &preset.brush;
-            if self.ui.thumbs.contains_key(&brush.name) {
-                continue;
-            }
-            if budget == 0 {
-                ctx.request_repaint();
-                break;
-            }
-            budget -= 1;
-            // Twice the point size, so it stays sharp on dense screens.
-            let (w, h) = ((THUMB.x * 2.0) as i32, (THUMB.y * 2.0) as i32);
-            let doc = render_preview(brush, w, h, INK, PAPER, true);
-            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &flatten_rgba8(doc.source()));
-            let tex = ctx.load_texture(format!("specks-thumb-{}", brush.name), image, egui::TextureOptions::LINEAR);
-            self.ui.thumbs.insert(brush.name.clone(), tex);
         }
     }
 

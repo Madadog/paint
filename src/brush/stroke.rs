@@ -2,12 +2,12 @@
 //! engine, and manages the document's stroke overlay and undo step.
 
 use super::path::PathBuilder;
-use super::{Brush, Engine, PaintCtx, RawSample, StrokePoint, make_engine};
-use crate::color::{Rgba, Rng};
+use super::{Brush, Engine, Meld, PaintCtx, RawSample, StrokePoint, make_engine};
+use crate::color::{Rgba, Rng, f_to_px, px_to_f};
 use crate::document::{Document, StrokeMode};
 use crate::selection;
 use crate::symmetry::Arm;
-use crate::tiles::{IRect, TileLayer};
+use crate::tiles::{IRect, TILE, TILE_AREA, TileLayer};
 use eframe::egui::Vec2;
 
 pub struct StrokeParams {
@@ -32,10 +32,33 @@ struct Limb {
     map: Arm,
     brush: Brush,
     engine: Box<dyn Engine>,
+    /// The brush that takes away from what the first lays down.
+    second: Option<(Brush, Box<dyn Engine>)>,
     path: PathBuilder,
     last: StrokePoint,
     scratch: Vec<StrokePoint>,
     clone_offset: [i32; 2],
+}
+
+/// Where a copy of the stroke has got to, and where it goes next.
+#[derive(Clone, Copy)]
+struct Going<'a> {
+    last: &'a StrokePoint,
+    next: &'a [StrokePoint],
+}
+
+/// What the first brush laid down, less what the second leaves of it.
+fn put_together(out: &mut TileLayer, first: &TileLayer, second: &TileLayer, (meld, opacity): (Meld, f32), dirty: IRect) {
+    out.for_each_tile_mut(dirty, |tile, r| {
+        let (tx, ty) = (r.x0.div_euclid(TILE), r.y0.div_euclid(TILE));
+        let (Some(a), other) = (first.tile(tx, ty), second.tile(tx, ty)) else { return };
+        for i in 0..TILE_AREA {
+            let paint = px_to_f(a[i]);
+            let left = meld.apply(paint[3], other.map_or(0.0, |o| o[i][3] as f32 / 65535.0 * opacity));
+            let k = if paint[3] > 0.0 { left / paint[3] } else { 0.0 };
+            tile[i] = f_to_px(paint.map(|v| v * k));
+        }
+    });
 }
 
 pub struct Stroke {
@@ -50,6 +73,9 @@ pub struct Stroke {
     color: Rgba,
     rng: Rng,
     snapshot: TileLayer,
+    /// What the first and the second brush have laid down each, before
+    /// they are put together, and how they are.
+    apart: Option<(Box<[TileLayer; 2]>, Meld, f32)>,
     dirty: IRect,
     t0: f64,
     zoom: f32,
@@ -70,6 +96,8 @@ impl Stroke {
         if symmetry.is_empty() {
             symmetry.push(Arm::SAME);
         }
+        let blank = || TileLayer::new(doc.state.width, doc.state.height);
+        let apart = brush.second.as_ref().filter(|_| !direct).map(|s| (Box::new([blank(), blank()]), s.meld, s.brush.opacity));
         let limbs = symmetry
             .into_iter()
             .map(|map| {
@@ -77,11 +105,18 @@ impl Stroke {
                     let d = map.direction(src - first.pos);
                     [d.x.round() as i32, d.y.round() as i32]
                 });
-                let mut path = PathBuilder::new(brush.smoothing, zoom);
+                let mut path = PathBuilder::new(brush.smoothing, zoom).seeded(seed as u32);
                 let last = path.begin(map.sample(first));
                 let mut brush = brush.clone();
                 brush.angle = map.brush_angle(brush.angle, brush.rotation);
-                Limb { map, engine: make_engine(brush.engine), brush, path, last, scratch: Vec::new(), clone_offset }
+                let second = brush.second.take().filter(|_| !direct).map(|s| {
+                    let mut second = Brush { size: brush.size * s.scale, ..s.brush };
+                    second.angle = map.brush_angle(second.angle, second.rotation);
+                    second.clamp_size();
+                    let engine = make_engine(second.engine);
+                    (second, engine)
+                });
+                Limb { map, engine: make_engine(brush.engine), second, brush, path, last, scratch: Vec::new(), clone_offset }
             })
             .collect();
         let mut stroke = Stroke {
@@ -92,35 +127,57 @@ impl Stroke {
             color,
             rng: Rng::new(seed),
             snapshot,
+            apart,
             dirty: IRect::EMPTY,
             t0: first.time,
             zoom,
         };
-        stroke.with_ctx(doc, |limb, cx| limb.engine.begin(cx, &limb.brush, &limb.last));
+        stroke.with_ctx(doc, |engine, cx, brush, limb| engine.begin(cx, brush, limb.last));
         stroke
     }
 
-    /// Let each copy of the stroke paint in turn.
-    fn with_ctx(&mut self, doc: &mut Document, mut f: impl FnMut(&mut Limb, &mut PaintCtx<'_>)) {
+    /// Let each copy of the stroke paint in turn, with each of its brushes.
+    fn with_ctx(&mut self, doc: &mut Document, mut f: impl FnMut(&mut dyn Engine, &mut PaintCtx<'_>, &Brush, Going<'_>)) {
         let clip = doc.state.bounds();
         let Some(overlay) = doc.overlay.as_mut().filter(|o| o.serial() == self.id) else { return };
         let Some(layer) = doc.state.layers.get_mut(overlay.layer).and_then(|l| l.picture_mut(overlay.on_mask)) else { return };
+        let (first, mut other) = match &mut self.apart {
+            Some((apart, ..)) => {
+                let [a, b] = &mut **apart;
+                (a, Some(b))
+            }
+            None => (&mut overlay.buf, None),
+        };
         let mut cx = PaintCtx {
             layer: &mut *layer,
-            buf: &mut overlay.buf,
+            buf: first,
             snapshot: &self.snapshot,
             clip,
             dirty: IRect::EMPTY,
             rng: &mut self.rng,
             color: self.color,
+            space: &doc.state.space,
             alpha_lock: overlay.alpha_lock,
             clone_offset: [0, 0],
         };
         for limb in &mut self.limbs {
             cx.clone_offset = limb.clone_offset;
-            f(limb, &mut cx);
+            let going = Going { last: &limb.last, next: &limb.scratch };
+            f(&mut *limb.engine, &mut cx, &limb.brush, going);
+            if let (Some((brush, engine)), Some(buf)) = (&mut limb.second, &mut other) {
+                std::mem::swap(&mut cx.buf, buf);
+                f(&mut **engine, &mut cx, brush, going);
+                std::mem::swap(&mut cx.buf, buf);
+            }
+            if let Some(last) = limb.scratch.last() {
+                limb.last = *last;
+            }
+            limb.scratch.clear();
         }
         let dirty = cx.dirty;
+        if let Some((apart, meld, opacity)) = &self.apart {
+            put_together(&mut overlay.buf, &apart[0], &apart[1], (*meld, *opacity), dirty.intersect(clip));
+        }
         // Indirect brushes are held to the selection when their buffer is
         // merged; direct ones have just edited the layer and are held here.
         if self.direct
@@ -142,12 +199,12 @@ impl Stroke {
         if self.limbs.iter().all(|l| l.scratch.is_empty()) {
             return;
         }
-        self.with_ctx(doc, |limb, cx| {
-            for p in &limb.scratch {
-                limb.engine.segment(cx, &limb.brush, &limb.last, p);
-                limb.last = *p;
+        self.with_ctx(doc, |engine, cx, brush, going| {
+            let mut last = going.last;
+            for p in going.next {
+                engine.segment(cx, brush, last, p);
+                last = p;
             }
-            limb.scratch.clear();
         });
     }
 
@@ -166,7 +223,7 @@ impl Stroke {
             limb.path.finish(&mut limb.scratch);
         }
         self.run_scratch(doc);
-        self.with_ctx(doc, |limb, cx| limb.engine.end(cx, &limb.brush, &limb.last));
+        self.with_ctx(doc, |engine, cx, brush, limb| engine.end(cx, brush, limb.last));
     }
 
     /// Lift the brush and set it down again at `first` without ending the
@@ -175,17 +232,17 @@ impl Stroke {
     pub fn jump(&mut self, doc: &mut Document, first: RawSample) {
         self.finish_paths(doc);
         for limb in &mut self.limbs {
-            limb.path = PathBuilder::new(self.smoothing, self.zoom);
+            limb.path = PathBuilder::new(self.smoothing, self.zoom).seeded(limb.last.seed);
             limb.last = limb.path.begin(limb.map.sample(first));
         }
-        self.with_ctx(doc, |limb, cx| limb.engine.begin(cx, &limb.brush, &limb.last));
+        self.with_ctx(doc, |engine, cx, brush, limb| engine.begin(cx, brush, limb.last));
     }
 
     /// Let time-based engines keep depositing while the pen rests.
     /// `now` is on the same clock as the samples' timestamps.
     pub fn tick(&mut self, doc: &mut Document, now: f64) {
         let time = (now - self.t0) as f32;
-        self.with_ctx(doc, |limb, cx| limb.engine.tick(cx, &limb.brush, &limb.last, time));
+        self.with_ctx(doc, |engine, cx, brush, limb| engine.tick(cx, brush, limb.last, time));
     }
 
     /// Finish the stroke and bake it into the layer.

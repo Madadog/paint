@@ -13,12 +13,27 @@ pub fn encode(data: &[u8]) -> String {
     out
 }
 
+/// What each letter stands for; 64 for those that stand for nothing.
+const VALUES: [u8; 256] = {
+    let mut out = [64; 256];
+    let mut i = 0;
+    while i < 64 {
+        out[LETTERS[i] as usize] = i as u8;
+        i += 1;
+    }
+    out
+};
+
 /// `None` if there is anything in it that does not belong.
 pub fn decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let (mut bits, mut have) = (0u32, 0);
     for c in s.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
-        bits = bits << 6 | LETTERS.iter().position(|b| *b == c)? as u32;
+        let v = VALUES[c as usize];
+        if v == 64 {
+            return None;
+        }
+        bits = bits << 6 | v as u32;
         have += 6;
         if have >= 8 {
             have -= 8;

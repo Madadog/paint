@@ -2,18 +2,22 @@
 //! variable-width capsules, butt-ended fibres and rounded triangles. All of
 //! them antialias by estimating pixel coverage from a distance function.
 
+use super::own::Tint;
 use super::tips::TipMask;
 use crate::color::{Pf, Px, f_to_px, px_to_f};
 use crate::tiles::{IRect, TileLayer, tile_index};
 use eframe::egui::{Vec2, vec2};
 
 /// Falloff profile of a round dab between its hard core and its edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Profile {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Profile<'a> {
     /// Smoothstep falloff controlled by hardness.
     Smooth,
     /// Bell curve, ignoring hardness. Used by the airbrush.
     Gaussian,
+    /// As it says, evenly from the middle to the edge. Less hardness than 1
+    /// draws it in towards the middle.
+    Drawn(&'a [f32]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,14 +40,27 @@ pub struct Dab<'a> {
     /// Rotation of the major axis, radians.
     pub angle: f32,
     pub outline: Outline,
-    pub profile: Profile,
+    pub profile: Profile<'a>,
     /// A sampled tip replaces the analytic outline.
     pub tip: Option<&'a TipMask>,
+    /// The sampled tip is turned over, left to right and top to bottom.
+    pub flip: [bool; 2],
 }
 
 impl<'a> Dab<'a> {
     pub fn round(cx: f32, cy: f32, radius: f32, hardness: f32) -> Self {
-        Self { cx, cy, radius, hardness, roundness: 1.0, angle: 0.0, outline: Outline::Round, profile: Profile::Smooth, tip: None }
+        Self {
+            cx,
+            cy,
+            radius,
+            hardness,
+            roundness: 1.0,
+            angle: 0.0,
+            outline: Outline::Round,
+            profile: Profile::Smooth,
+            tip: None,
+            flip: [false; 2],
+        }
     }
 
     pub fn bounds(&self) -> IRect {
@@ -72,6 +89,7 @@ impl<'a> Dab<'a> {
             outline: self.outline,
             profile: self.profile,
             tip: self.tip,
+            turn: self.flip.map(|f| if f { -1.0 } else { 1.0 }),
             tip_level: self.tip.map_or(0, |t| t.level_for(r_eff * 2.0)),
         }
     }
@@ -87,20 +105,30 @@ struct PreparedDab<'a> {
     inv_round: f32,
     elliptical: bool,
     outline: Outline,
-    profile: Profile,
+    profile: Profile<'a>,
     tip: Option<&'a TipMask>,
+    turn: [f32; 2],
     tip_level: usize,
 }
 
 impl PreparedDab<'_> {
+    /// Where on the tip an offset from the dab centre is, −1 to 1 each way.
+    #[inline(always)]
+    fn place(&self, dx: f32, dy: f32) -> [f32; 2] {
+        let u = dx * self.cos + dy * self.sin;
+        let v = (dy * self.cos - dx * self.sin) * self.inv_round;
+        [u * self.inv_r * self.turn[0], v * self.inv_r * self.turn[1]]
+    }
+
     /// Coverage in `0..=1` at an offset from the dab centre.
     #[inline(always)]
     fn mask(&self, dx: f32, dy: f32) -> f32 {
+        if let Some(tip) = self.tip {
+            let [u, v] = self.place(dx, dy);
+            return tip.sample(u, v, self.tip_level) * self.gain;
+        }
         let u = dx * self.cos + dy * self.sin;
         let v = (dy * self.cos - dx * self.sin) * self.inv_round;
-        if let Some(tip) = self.tip {
-            return tip.sample(u * self.inv_r, v * self.inv_r, self.tip_level) * self.gain;
-        }
         let d = match self.outline {
             Outline::Round => (u * u + v * v).sqrt(),
             Outline::Square => u.abs().max(v.abs()),
@@ -141,6 +169,12 @@ impl PreparedDab<'_> {
                     1.0 - s * s * (3.0 - 2.0 * s)
                 }
             }
+            Profile::Drawn(table) => {
+                let far = if self.hardness < 1.0 { t.powf(self.hardness.max(0.05)) } else { t };
+                let at = far.min(1.0) * (table.len() - 1) as f32;
+                let i = (at as usize).min(table.len() - 2);
+                table[i] + (table[i + 1] - table[i]) * (at - i as f32)
+            }
             Profile::Gaussian => {
                 const K: f32 = 4.5;
                 const FLOOR: f32 = 0.011_108_997; // exp(-K)
@@ -154,23 +188,52 @@ impl PreparedDab<'_> {
 /// Visit every pixel a dab covers. The callback gets the stored pixel, the
 /// coverage and the pixel coordinates. Returns the touched rectangle.
 pub fn for_each_dab_px(target: &mut TileLayer, clip: IRect, dab: &Dab<'_>, mut f: impl FnMut(&mut Px, f32, i32, i32)) -> IRect {
-    let b = dab.bounds().intersect(clip);
-    if b.is_empty() {
-        return b;
-    }
-    let p = dab.prepared();
-    target.for_each_tile_mut(b, |tile, r| {
-        for y in r.y0..r.y1 {
-            let dy = y as f32 + 0.5 - dab.cy;
-            for x in r.x0..r.x1 {
-                let m = p.mask(x as f32 + 0.5 - dab.cx, dy);
-                if m > 0.0 {
-                    f(&mut tile[tile_index(x, y)], m, x, y);
+    let (centre, p) = (vec2(dab.cx, dab.cy), dab.prepared());
+    visit(target, dab.bounds().intersect(clip), |px, x, y| {
+        let m = p.mask(x as f32 + 0.5 - centre.x, y as f32 + 0.5 - centre.y);
+        if m > 0.0 {
+            f(px, m, x, y);
+        }
+    })
+}
+
+/// The same for a tip with colours, which are given too, premultiplied.
+pub fn for_each_tint_px(
+    target: &mut TileLayer,
+    clip: IRect,
+    dab: &Dab<'_>,
+    tint: &Tint,
+    mut f: impl FnMut(&mut Px, Pf, i32, i32),
+) -> IRect {
+    let (centre, p) = (vec2(dab.cx, dab.cy), dab.prepared());
+    visit(target, dab.bounds().intersect(clip), |px, x, y| {
+        let [u, v] = p.place(x as f32 + 0.5 - centre.x, y as f32 + 0.5 - centre.y);
+        let c = tint.sample(u, v, p.tip_level);
+        if c[3] > 0.0 {
+            f(px, c, x, y);
+        }
+    })
+}
+
+fn visit(target: &mut TileLayer, b: IRect, mut f: impl FnMut(&mut Px, i32, i32)) -> IRect {
+    if !b.is_empty() {
+        target.for_each_tile_mut(b, |tile, r| {
+            for y in r.y0..r.y1 {
+                for x in r.x0..r.x1 {
+                    f(&mut tile[tile_index(x, y)], x, y);
                 }
             }
-        }
-    });
+        });
+    }
     b
+}
+
+/// The colours a dab's tip has over a rectangle, row by row.
+pub fn dab_tints(dab: &Dab<'_>, tint: &Tint, rect: IRect) -> Vec<Pf> {
+    let p = dab.prepared();
+    let places = (rect.y0..rect.y1).flat_map(|y| (rect.x0..rect.x1).map(move |x| (x, y)));
+    let at = places.map(|(x, y)| p.place(x as f32 + 0.5 - dab.cx, y as f32 + 0.5 - dab.cy));
+    at.map(|[u, v]| tint.sample(u, v, p.tip_level)).collect()
 }
 
 /// Evaluate a dab's coverage without touching any pixels (for engines that
@@ -193,6 +256,20 @@ pub fn deposit(px: &mut Px, src: Pf, a: f32) {
     let d = px_to_f(*px);
     let k = 1.0 - src[3] * a;
     *px = f_to_px([src[0] * a + d[0] * k, src[1] * a + d[1] * k, src[2] * a + d[2] * k, src[3] * a + d[3] * k]);
+}
+
+/// Deposit `src · a`, but never come to cover more than `most`: dabs of a
+/// faint touch do not add up to a firm one.
+#[inline(always)]
+pub fn deposit_up_to(px: &mut Px, src: Pf, a: f32, most: f32) {
+    let d = px_to_f(*px);
+    let whole = d[3] + (most * src[3] - d[3]).max(0.0) * a;
+    if whole <= 0.0 || src[3] <= 0.0 {
+        return;
+    }
+    let share = if d[3] <= 0.0 { 1.0 } else { a };
+    let mix = |c: usize| (d[c] / d[3].max(1e-6) * (1.0 - share) + src[c] / src[3] * share) * whole;
+    *px = f_to_px([mix(0), mix(1), mix(2), whole]);
 }
 
 /// Raise a stored pixel to coverage `a` of a uniform colour, never lowering

@@ -1,7 +1,9 @@
 //! The application: open documents, their views, the tools, and the frame loop.
 
+mod brushes;
 mod canvas;
 pub mod colors;
+mod curves;
 mod dialogs;
 mod indexed;
 mod panels;
@@ -15,9 +17,10 @@ mod vector;
 pub use panels::RightTab;
 mod transform;
 
-use crate::brush::EngineKind;
-use crate::brush::presets::{self, Preset};
-use crate::brush::tips::{OwnTip, Tip};
+use crate::brush::own::Picture;
+use crate::brush::sets::{self, Library};
+use crate::brush::tips::Tip;
+use crate::brush::{EngineKind, OwnTip};
 use crate::color::{ColorState, Rgba};
 use crate::colorspace::ColorSpace;
 use crate::document::{Clip, DocId, Document, Target};
@@ -174,6 +177,13 @@ pub enum Cmd {
     /// Ask for a picture of tiles, or for pictures to add as frames.
     ImportTiles,
     ImportFrames,
+    /// Ask for a picture to be the brush's paper.
+    BrushPaper,
+    /// Ask for files of brushes to add.
+    ImportBrushes,
+    ReadBrushes(Vec<PathBuf>),
+    /// Ask where to save a set of brushes.
+    ExportBrushes(usize),
     /// Make a brush tip of a file, or else of what is selected.
     BrushTip {
         file: bool,
@@ -197,6 +207,9 @@ enum FileResult {
     Profile(PathBuf),
     ImportPalette(PathBuf),
     BrushTip(PathBuf),
+    BrushPaper(PathBuf),
+    Brushes(Vec<PathBuf>),
+    ExportBrushes(usize, PathBuf),
     ExportPalette(PathBuf),
     Export(DocId, dialogs::ExportKind, PathBuf),
     Tiles(DocId, PathBuf),
@@ -214,8 +227,20 @@ struct PendingClose {
 
 /// Interface state that is not part of any document.
 struct UiState {
-    presets: Vec<Preset>,
+    library: Library,
+    /// The set the brush in hand was picked from.
+    brush_set: String,
+    /// What is typed to find a brush.
+    brush_filter: String,
+    /// A set that is to be shown open, as it has just been added.
+    open_set: Option<String>,
+    /// The set being renamed, with the text so far, and the one that may be
+    /// about to be removed.
+    set_rename: Option<(String, String, bool)>,
+    set_remove: Option<String>,
     thumbs: HashMap<String, egui::TextureHandle>,
+    /// Sample strokes that were not there when the list was last drawn.
+    thumbs_wanted: Vec<(usize, usize)>,
     /// The brush whose preview texture is current.
     preview: Option<(crate::brush::Brush, Rgba, egui::TextureHandle)>,
     /// The colours as the picker holds them: hue survives a trip through
@@ -283,7 +308,6 @@ struct UiState {
     deep_new: bool,
     /// The space the colour pickers' numbers are in: the active image's.
     picker_space: ColorSpace,
-    custom_count: u32,
 }
 
 pub struct App {
@@ -373,6 +397,8 @@ pub struct App {
     allow_quit: bool,
     file_tx: Sender<FileResult>,
     file_rx: Receiver<FileResult>,
+    brushes_tx: Sender<brushes::Read>,
+    brushes_rx: Receiver<brushes::Read>,
     native_dialog_open: bool,
     simple_dialogs: bool,
     /// The main window's size, place and state, as last seen.
@@ -409,20 +435,14 @@ fn start_folder() -> PathBuf {
 
 /// Make a brush tip of part of an image as it looks, with its size there.
 fn tip_of(d: &Document, name: &str, area: crate::tiles::IRect) -> Result<(OwnTip, f32), String> {
-    let flat = crate::composite::flatten_to_layer(d.source());
-    let inside = |x: i32, y: i32| d.selection().map_or(1.0, |s| s.get(x, y) as f32 / 255.0);
-    let grey = |x: i32, y: i32| {
-        let p = crate::tiles::px_to_rgba8(flat.get(x, y)).map(|v| v as f32 / 255.0);
-        [0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2], p[3] * inside(x, y)]
-    };
-    let pixels: Vec<[f32; 2]> = (area.y0..area.y1).flat_map(|y| (area.x0..area.x1).map(move |x| (x, y))).map(|(x, y)| grey(x, y)).collect();
-    OwnTip::from_picture(name, area.width() as usize, area.height() as usize, &pixels)
+    OwnTip::from_picture(name, Picture::part_of(d, area))
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Self {
         let tablet = Tablet::new(cc, options.tablet);
         let (file_tx, file_rx) = channel();
+        let (brushes_tx, brushes_rx) = channel();
         let tools = ToolState::default();
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = vec2(6.0, 5.0);
@@ -435,8 +455,14 @@ impl App {
             next_id: 1,
             name_pattern: filename::DEFAULT.to_owned(),
             ui: UiState {
-                presets: presets::catalog(),
+                library: Library::new(),
+                brush_set: String::new(),
+                brush_filter: String::new(),
+                open_set: None,
+                set_rename: None,
+                set_remove: None,
                 thumbs: HashMap::new(),
+                thumbs_wanted: Vec::new(),
                 preview: None,
                 fg: ColorState::new(tools.fg),
                 bg: ColorState::new(tools.bg),
@@ -475,7 +501,6 @@ impl App {
                 ramp_steps: 5,
                 deep_new: false,
                 picker_space: ColorSpace::srgb(),
-                custom_count: 0,
             },
             tools,
             tablet,
@@ -526,6 +551,8 @@ impl App {
             allow_quit: false,
             file_tx,
             file_rx,
+            brushes_tx,
+            brushes_rx,
             native_dialog_open: false,
             simple_dialogs: options.simple_dialogs,
             window: settings::WindowSettings::default(),
@@ -656,7 +683,7 @@ impl App {
             keys: self.keymap.to_settings(),
             brush: Some(self.tools.brush.clone()),
             eraser: Some(self.tools.eraser.clone()),
-            brushes: self.ui.presets.iter().filter(|p| p.category == panels::MY_BRUSHES).map(|p| p.brush.clone()).collect(),
+            brushes: Vec::new(),
             colors: settings::Colors {
                 foreground: self.tools.fg.hex(),
                 background: self.tools.bg.hex(),
@@ -722,10 +749,15 @@ impl App {
         if let Some(b) = &s.eraser {
             self.tools.eraser = b.clone();
         }
-        for brush in &s.brushes {
-            if !self.ui.presets.iter().any(|p| p.brush.name == brush.name) {
-                self.ui.presets.push(Preset { category: panels::MY_BRUSHES, brush: brush.clone() });
-            }
+        if let Some(folder) = self.settings_path.as_ref().and_then(|p| p.parent()) {
+            self.ui.library.load(folder.join("brushes"));
+        }
+        // Earlier versions kept one's own brushes with the settings.
+        if !s.brushes.is_empty() {
+            let missing: Vec<_> =
+                s.brushes.iter().filter(|b| self.ui.library.find(sets::MINE, &b.name).is_none_or(|o| o != *b)).cloned().collect();
+            let (_, kept) = self.ui.library.add_mine(missing);
+            self.brushes_kept(kept);
         }
         self.tools.recent = s.colors.recent.iter().filter_map(|c| Rgba::parse_hex(c)).take(16).collect();
         if let Some(c) = Rgba::parse_hex(&s.colors.background) {
@@ -875,6 +907,10 @@ impl App {
     }
 
     fn open_paths(&mut self, paths: &[PathBuf]) {
+        let (brushes, paths): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| sets::holds_brushes(p));
+        if !brushes.is_empty() {
+            self.cmds.push(Cmd::ReadBrushes(brushes.into_iter().cloned().collect()));
+        }
         for path in paths {
             // A file that is already open gets its window raised instead.
             if let Some(entry) = self.docs.iter().find(|e| e.doc.path.as_deref() == Some(path.as_path())) {
@@ -999,6 +1035,7 @@ impl App {
     }
 
     fn poll_file_results(&mut self) {
+        self.poll_brushes();
         while let Ok(result) = self.file_rx.try_recv() {
             self.native_dialog_open = false;
             self.file_result(result);
@@ -1018,6 +1055,17 @@ impl App {
             }
             FileResult::ImportPalette(path) => self.import_palette(&path),
             FileResult::BrushTip(path) => self.tip_from_file(&path),
+            FileResult::BrushPaper(path) => self.paper_from_file(&path),
+            FileResult::Brushes(paths) => self.cmds.push(Cmd::ReadBrushes(paths)),
+            FileResult::ExportBrushes(set, mut path) => {
+                if path.extension().is_none() {
+                    path.set_extension(sets::EXTENSION);
+                }
+                match self.ui.library.export(set, &path) {
+                    Ok(()) => self.notify(format!("Saved the brushes to {}", path.display())),
+                    Err(e) => self.dialogs.error = Some(format!("Could not save {}:\n{e}.", path.display())),
+                }
+            }
             FileResult::ExportPalette(path) => self.export_palette(path),
             FileResult::Export(doc, what, path) => self.export(doc, what, &path),
             FileResult::Tiles(doc, path) => self.import_tiles(doc, &path),
@@ -1079,9 +1127,14 @@ impl App {
         let stem = d.map_or_else(String::new, |d| d.path.as_ref().and_then(|p| p.file_stem()?.to_str()).unwrap_or(&d.name).to_owned());
         let stem = match (purpose, d) {
             (PathPurpose::Export(_, ExportKind::Tileset(id)), Some(d)) => d.state.tileset(id).map_or(stem, |t| t.name.clone()),
+            (PathPurpose::ExportBrushes(i), _) => self.ui.library.sets.get(i).map_or(stem, |s| s.name.clone()),
             _ => stem,
         };
-        let extension = if let PathPurpose::Export(_, what) = purpose { what.extension() } else { "" };
+        let extension = match purpose {
+            PathPurpose::Export(_, what) => what.extension(),
+            PathPurpose::ExportBrushes(_) => sets::EXTENSION,
+            _ => "",
+        };
         if self.simple_dialogs {
             let folder = folder.unwrap_or_else(start_folder);
             let text = if purpose.saves() {
@@ -1105,10 +1158,14 @@ impl App {
             if let Some(folder) = folder {
                 dialog = dialog.set_directory(folder);
             }
-            if !purpose.saves() {
+            if purpose == PathPurpose::ImportBrushes {
+                dialog = dialog.add_filter("Brushes", sets::READABLE).add_filter("All files", &["*"]);
+            } else if !purpose.saves() {
                 let mut all: Vec<&str> = io::readable().collect();
-                if purpose == PathPurpose::BrushTip {
-                    all.push("gbr");
+                match purpose {
+                    PathPurpose::BrushTip => all.extend(["gbr", "gih"]),
+                    PathPurpose::BrushPaper => all.push("pat"),
+                    _ => {}
                 }
                 dialog = dialog.add_filter("Images", &all).add_filter("All files", &["*"]);
             }
@@ -1122,6 +1179,14 @@ impl App {
                 PathPurpose::ImportFrames(doc) => {
                     pollster::block_on(dialog.pick_files()).map(|f| FileResult::Frames(doc, f.into_iter().map(one).collect()))
                 }
+                PathPurpose::ExportBrushes(set) => {
+                    let dialog = dialog.set_file_name(format!("{stem}.{extension}")).add_filter(format!("*.{extension}"), &[extension]);
+                    pollster::block_on(dialog.save_file()).map(|f| FileResult::ExportBrushes(set, one(f)))
+                }
+                PathPurpose::ImportBrushes => {
+                    pollster::block_on(dialog.pick_files()).map(|f| FileResult::Brushes(f.into_iter().map(one).collect()))
+                }
+                PathPurpose::BrushPaper => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushPaper(one(f))),
                 PathPurpose::BrushTip => pollster::block_on(dialog.pick_file()).map(|f| FileResult::BrushTip(one(f))),
                 _ => pollster::block_on(dialog.pick_files()).map(|f| FileResult::References(f.into_iter().map(one).collect())),
             };
@@ -1183,17 +1248,15 @@ impl App {
     }
 
     fn tip_from_file(&mut self, path: &std::path::Path) {
-        let gbr = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gbr"));
-        let read = if gbr {
-            std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
-                let (name, w, h, pixels) = crate::brush::tips::read_gbr(&bytes)?;
-                OwnTip::from_picture(&name, w, h, &pixels)
-            })
+        let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Picture");
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let read = if matches!(&*extension, "gbr" | "gih") {
+            std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| crate::gimp::read_tip(&bytes, name))
+                .map(|(tip, size, _)| (tip, size))
         } else {
-            io::load_noted(path, 0).and_then(|(d, _)| {
-                let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Picture");
-                tip_of(&d, name, d.bounds())
-            })
+            io::load_noted(path, 0).and_then(|(d, _)| tip_of(&d, name, d.bounds()))
         };
         match read {
             Ok(tip) => self.use_tip(tip),
@@ -1776,6 +1839,10 @@ impl App {
             }
             Cmd::TilemapDialog(of_layer) => self.ask_tile_size(of_layer),
             Cmd::Outline(inside) => self.outline_layer(inside),
+            Cmd::BrushPaper => self.ask_file(ctx, dialogs::PathPurpose::BrushPaper),
+            Cmd::ImportBrushes => self.ask_file(ctx, dialogs::PathPurpose::ImportBrushes),
+            Cmd::ExportBrushes(set) => self.ask_file(ctx, dialogs::PathPurpose::ExportBrushes(set)),
+            Cmd::ReadBrushes(paths) => self.import_brushes(ctx, paths),
             Cmd::BrushTip { file: true } => self.ask_file(ctx, dialogs::PathPurpose::BrushTip),
             Cmd::BrushTip { file: false } => self.tip_from_image(),
             Cmd::TakeStamp => self.take_stamp(),

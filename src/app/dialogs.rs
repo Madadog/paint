@@ -401,11 +401,16 @@ pub enum PathPurpose {
     Reference,
     /// A picture to make a brush tip of.
     BrushTip,
+    /// And one for the paper under a brush.
+    BrushPaper,
+    ImportBrushes,
+    /// Which of the sets.
+    ExportBrushes(usize),
 }
 
 impl PathPurpose {
     pub fn saves(self) -> bool {
-        matches!(self, PathPurpose::Save(_) | PathPurpose::ExportPalette | PathPurpose::Export(..))
+        matches!(self, PathPurpose::Save(_) | PathPurpose::ExportPalette | PathPurpose::ExportBrushes(_) | PathPurpose::Export(..))
     }
 
     pub fn title(self) -> &'static str {
@@ -421,6 +426,9 @@ impl PathPurpose {
             PathPurpose::ImportFrames(_) => "Add Images as Frames",
             PathPurpose::Reference => "Open Reference Image",
             PathPurpose::BrushTip => "Brush Tip from a Picture",
+            PathPurpose::BrushPaper => "Brush Paper from a Picture",
+            PathPurpose::ImportBrushes => "Import Brushes",
+            PathPurpose::ExportBrushes(_) => "Export Brushes",
         }
     }
 }
@@ -430,6 +438,12 @@ pub struct PathDialog {
     pub purpose: PathPurpose,
     pub text: String,
     pub focus: bool,
+}
+
+/// Things to be told of that went only so far.
+pub struct Notes {
+    pub title: String,
+    pub lines: Vec<String>,
 }
 
 /// The shortcut editor's own state.
@@ -511,6 +525,7 @@ pub struct Dialogs {
     pub tile_size: Option<TileSizeDialog>,
     pub path: Option<PathDialog>,
     pub error: Option<String>,
+    pub notes: Option<Notes>,
     pub tablet: bool,
     pub shortcuts: bool,
     pub keys: KeyEditor,
@@ -549,6 +564,7 @@ impl Dialogs {
             || self.tile_size.is_some()
             || self.path.is_some()
             || self.error.is_some()
+            || self.notes.is_some()
     }
 }
 
@@ -657,6 +673,7 @@ impl App {
         self.tile_size_dialog(ctx);
         self.path_dialog(ctx);
         self.unsaved_dialog(ctx);
+        self.notes_dialog(ctx);
         self.error_dialog(ctx);
         self.tablet_window(ctx);
         self.shortcuts_window(ctx);
@@ -1320,7 +1337,10 @@ impl App {
                 PathPurpose::ImportTiles(_) => "A picture with tiles of one size side by side.",
                 PathPurpose::ImportFrames(_) => "An image, or an animated GIF for all of its frames.",
                 PathPurpose::Reference => "A picture to keep in view while painting.",
-                PathPurpose::BrushTip => "Dark shapes on light paper, a picture with clear parts, or a GIMP brush (.gbr).",
+                PathPurpose::BrushTip => "Dark shapes on light paper, a picture with clear parts, or a GIMP brush (.gbr, .gih).",
+                PathPurpose::BrushPaper => "Light is high and dark is low. A GIMP pattern (.pat) will do too.",
+                PathPurpose::ImportBrushes => "Krita (.bundle, .kpp), Photoshop (.abr), GIMP (.gbr, .gih), or a set saved from here.",
+                PathPurpose::ExportBrushes(_) => "",
             };
             if !hint.is_empty() {
                 ui.label(RichText::new(hint).weak().small());
@@ -1346,6 +1366,9 @@ impl App {
                     PathPurpose::ImportFrames(doc) => super::FileResult::Frames(doc, vec![path]),
                     PathPurpose::Reference => super::FileResult::References(vec![path]),
                     PathPurpose::BrushTip => super::FileResult::BrushTip(path),
+                    PathPurpose::BrushPaper => super::FileResult::BrushPaper(path),
+                    PathPurpose::ImportBrushes => super::FileResult::Brushes(vec![path]),
+                    PathPurpose::ExportBrushes(set) => super::FileResult::ExportBrushes(set, path),
                 };
                 self.file_result(message);
             }
@@ -1420,6 +1443,29 @@ impl App {
             Some(Choice::Discard) => self.finish_pending_close(doc),
             Some(Choice::Cancel) => self.pending_close = None,
             None => {}
+        }
+    }
+
+    fn notes_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialogs.error.is_some() {
+            return;
+        }
+        let Some(notes) = &self.dialogs.notes else { return };
+        let mut done = false;
+        let modal = egui::Modal::new(egui::Id::unique("specks-notes")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(&notes.title);
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                for line in &notes.lines {
+                    ui.label(line);
+                }
+            });
+            ui.add_space(8.0);
+            done = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+        });
+        if done || modal.should_close() {
+            self.dialogs.notes = None;
         }
     }
 

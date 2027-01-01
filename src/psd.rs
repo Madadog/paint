@@ -6,6 +6,7 @@
 //! program has and the other has not goes as paint (text, shapes, tiles) or
 //! stays behind (adjustments), and both ways the person is told so.
 
+use crate::adobe::{Bytes, unpack_bits};
 use crate::blend::BlendMode;
 use crate::color::Px;
 use crate::colorspace::ColorSpace;
@@ -16,55 +17,6 @@ use std::io::Read;
 
 /// The longest side the format has room for.
 const LONGEST: i32 = 30_000;
-
-/// The bytes of a part of the file, taken off from the front. Numbers have
-/// their large end first.
-#[derive(Clone, Copy)]
-struct Bytes<'a>(&'a [u8]);
-
-impl<'a> Bytes<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let (head, rest) = self.0.split_at_checked(n).ok_or("the file ends too soon")?;
-        self.0 = rest;
-        Ok(head)
-    }
-
-    fn u8(&mut self) -> Result<u8, String> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
-    }
-
-    fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn i32(&mut self) -> Result<i32, String> {
-        Ok(self.u32()? as i32)
-    }
-
-    /// A length, which the format for large files has more room for.
-    fn length(&mut self, large: bool) -> Result<usize, String> {
-        if large {
-            let n = u64::from_be_bytes(self.take(8)?.try_into().unwrap());
-            usize::try_from(n).map_err(|_| "a length makes no sense".to_owned())
-        } else {
-            Ok(self.u32()? as usize)
-        }
-    }
-
-    fn part(&mut self, large: bool) -> Result<Bytes<'a>, String> {
-        let n = self.length(large)?;
-        Ok(Bytes(self.take(n)?))
-    }
-
-    fn rect(&mut self) -> Result<IRect, String> {
-        let (y0, x0, y1, x1) = (self.i32()?, self.i32()?, self.i32()?, self.i32()?);
-        Ok(IRect::new(x0, y0, x1, y1))
-    }
-}
 
 // ------------------------------------------------------------- blend modes
 
@@ -143,24 +95,6 @@ fn wide(data: &[u8], i: usize, bytes: usize) -> u16 {
         1 => data.get(i).map_or(0, |v| *v as u16 * 257),
         _ => data.get(i * 2..i * 2 + 2).map_or(0, |v| u16::from_be_bytes([v[0], v[1]])),
     }
-}
-
-/// Unpack rows that each begin with how many times to repeat what.
-fn unpack_bits(packed: &[u8], row: usize, out: &mut Vec<u8>) -> Result<(), String> {
-    let end = out.len() + row;
-    let mut b = Bytes(packed);
-    while out.len() < end {
-        match b.u8()? as i8 {
-            -128 => {}
-            n if n < 0 => {
-                let v = b.u8()?;
-                out.resize(out.len() + (1 - n as i32) as usize, v);
-            }
-            n => out.extend(b.take(n as usize + 1)?),
-        }
-    }
-    out.truncate(end);
-    Ok(())
 }
 
 /// The numbers of one channel, `w` × `h` of them, as bytes.

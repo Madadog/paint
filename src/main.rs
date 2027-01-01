@@ -3,6 +3,8 @@
 // No console window behind the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod abr;
+mod adobe;
 mod anim;
 mod app;
 mod aseprite;
@@ -12,16 +14,19 @@ mod brush;
 mod color;
 mod colorspace;
 mod composite;
+mod curve;
 mod document;
 mod export;
 mod filename;
 mod files;
 mod fill;
 mod filters;
+mod gimp;
 mod gradient;
 mod indexed;
 mod io;
 mod keymap;
+mod krita;
 mod layers;
 mod palette;
 mod pixel;

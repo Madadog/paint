@@ -7,6 +7,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
 - **Twelve brush engines** behind 35 ready-made brushes, every setting editable.
+- **Brushes of other programs** — Krita's bundles and presets, Photoshop's
+  `.abr` and GIMP's brushes come in with their settings, as sets that can be
+  searched, renamed and passed on.
 - **Many images, many views** — each image opens in its own window inside the
   main window, and an image can have several views at different zoom, rotation
   and mirroring that all update live as you paint.
@@ -83,7 +86,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 329 tests
+cargo test                       # 349 tests
 ```
 
 On Linux the build should not need any extra development packages: the X11,
@@ -173,13 +176,41 @@ the window with the mouse or the keyboard.
 
 `docs/brush-sheet.png` shows a stroke of every preset. Edit any brush in the
 **Brush settings** tab — the preview at the top redraws as you change it — and
-**Save** adds it to **My brushes**, which are kept with the settings.
+**Save** adds it to **My brushes**.
+
+**What moves a brush.** Beside the plain sliders for pressure, speed and tilt,
+**Moved by the pen and chance** leads anything about the pen — pressure, speed,
+tilt, direction, chance, distance, time — through a curve of your own to
+anything about the brush: its size, opacity, angle, spacing, colour and so on.
+A brush can also have a **second brush** that paints along with it and leaves
+only what both do, **paper** made from a picture, an edge drawn as a curve or
+hard to the pixel, and go on painting while the pen is held still.
 
 **Tips from pictures.** Under **Tip**, **From File…** makes a stamp of any
 picture: of its dark parts, as for a scan of a mark on white paper, or of what
-is solid if some of it is clear. Brushes of GIMP's (`.gbr`) can be read too.
+is solid if some of it is clear. Brushes of GIMP's (`.gbr`, `.gih`) can be read
+too. A tip that has colours can paint with them as they are, like a rubber
+stamp, or lend only its light and shade to the colour in hand.
 **From Image** makes one of what the selection holds, or of the whole image in
 front. The tip goes wherever the brush is saved.
+
+### Brushes from other programs
+
+**Import…** in the **Brushes** tab, or dropping files on the window, adds
+brushes as a set of their own. **Find a brush** searches all sets. Sets can be
+renamed, removed, and exported to a file (`.speckbrushes`) for another computer.
+
+| | What comes over |
+|---|---|
+| **Krita** (`.bundle`, `.kpp`) | Pixel, colour smudge, sketch, bristle, spray, quick (marker), clone and blur brushes, with their tips, patterns, masking brush, and what pressure, speed, tilt and the rest do through their curves. Of the 117 brushes that come with Krita 4 and 5, 107 do. Presets that use Krita's own tips find them if Krita is installed |
+| **Photoshop** (`.abr`, any version) | Tips, shape dynamics, scattering, texture, dual brush, colour dynamics, transfer, noise, build-up, and the tool's mode, opacity and flow; mixer, smudge and eraser brushes too. Groups become sets |
+| **GIMP** (`.gbr`, `.gih`) | The tip, or all tips of a pipe and how they take turns, and the spacing |
+
+They are played by Specks's own engines, so they come close rather than being
+the same to the pixel; most of Krita's are hard to tell apart. What a file
+holds that has no counterpart is listed after the import: Krita's hatching,
+grid, curve, particle, shape, deform and filter brushes, and wet edges in
+Photoshop's.
 
 ## Working with windows
 
@@ -801,14 +832,15 @@ Specks keeps one file, written a moment after something in it changes:
 | macOS | `~/Library/Application Support/specks/settings.json` |
 
 It holds the keyboard shortcuts you changed, the brush and eraser as you left
-them, brushes saved to **My brushes**, the colours and recent colours, your
+them, the colours and recent colours, your
 palettes, which colour picker and sliders you use, what new images are called, the tool options, the tablet's pressure
 curve and button assignments, the recently used files (**File ▸ Open
 Recent**), and how the window was left: its size, whether it was maximised,
 which panels were showing, how tall the layer list and the timeline were, and whether image
 windows fill the work area. On Linux under X11 the window also comes back
 where it was; elsewhere the system places it. It is plain JSON and safe to edit or delete; a part Specks cannot
-make sense of is ignored rather than taking the rest with it.
+make sense of is ignored rather than taking the rest with it. Your brushes and
+the sets you added are files of their own in a folder `brushes` beside it.
 
 ### If it crashes
 
@@ -985,7 +1017,12 @@ src/
   composite.rs     layer stack → display pixels at any level of detail
   document.rs      layers, undo history, damage tracking, image operations
   selection.rs     selection masks: shapes, combining, feathering, outlines
-  brush/           brush model, tips, stroke path smoothing, the engines, presets
+  brush/           brush model, tips, what moves them, stroke path smoothing, the
+                   engines, presets, sets and their files
+  curve.rs         curves through points, for brushes and adjustments
+  krita.rs         reading Krita's brushes
+  abr.rs           reading Photoshop's
+  gimp.rs          reading GIMP's brushes and patterns
   filename.rs      what new images are called: the pattern and the date in it
   fill.rs          bucket fill
   layers.rs        picking several rows, and moving, grouping and merging them
@@ -1005,6 +1042,7 @@ src/
   keymap.rs        what keys can do, the default keys, the user's changes
   settings.rs      the settings file
   io.rs            flat image formats and OpenRaster, with their colour profiles
+  adobe.rs         what Photoshop's kinds of files have in common
   psd.rs           Photoshop's files
   svg.rs           SVG drawings
   aseprite.rs      reading Aseprite's files
@@ -1048,7 +1086,8 @@ the format.
   what a window's colours are: the screen's space is set by hand (see Colour
   spaces). No HDR, no soft-proofing, and no CMYK images.
 - More for pixel art: sound, isometric and hexagonal grids, reading Tiled files.
-- Photoshop brushes (`.abr`), and tips that stamp in colour.
+- More for brushes: Krita's grid, curve, hatching and particle engines, and
+  Photoshop's wet edges.
 
 ## Licence
 

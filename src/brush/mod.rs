@@ -1,16 +1,25 @@
 //! Brushes: settings, the engine interface and the preset library.
 
 pub mod engines;
+pub mod links;
+pub mod meld;
+pub mod own;
 pub mod path;
 pub mod presets;
 pub mod preview;
 pub mod raster;
+pub mod sets;
 pub mod stroke;
 pub mod tips;
 
 use crate::blend::BlendMode;
 use crate::color::{Rgba, Rng};
+use crate::colorspace::ColorSpace;
+use crate::curve::Curve;
 use crate::tiles::{IRect, TileLayer};
+pub use links::{Aim, Link, Sensor};
+pub use meld::Meld;
+pub use own::{OwnTip, Paper};
 pub use path::{RawSample, StrokePoint};
 use serde::{Deserialize, Serialize};
 pub use stroke::{Stroke, StrokeParams, lay_paths};
@@ -145,6 +154,125 @@ impl SketchMode {
     }
 }
 
+/// What the colours of a tip that has some are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TipColour {
+    /// Nothing: the tip paints with the colour in hand.
+    #[default]
+    Paint,
+    /// They go down as they are, like a rubber stamp.
+    Own,
+    /// The colour in hand, lighter and darker as the tip is: thick paint.
+    Light,
+}
+
+impl TipColour {
+    pub const ALL: [TipColour; 3] = [TipColour::Paint, TipColour::Own, TipColour::Light];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TipColour::Paint => "The colour in hand",
+            TipColour::Own => "Its own colours",
+            TipColour::Light => "Its light and shade",
+        }
+    }
+}
+
+/// What the spacing of dabs is a fraction of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Spread {
+    /// The size of the tip.
+    #[default]
+    Size,
+    /// How far the tip reaches the way the stroke goes: less for a flat one
+    /// that goes broadside.
+    Reach,
+    /// Grows ever slower with the size, so that large brushes stay smooth.
+    Root,
+}
+
+impl Spread {
+    pub const ALL: [Spread; 3] = [Spread::Size, Spread::Reach, Spread::Root];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Spread::Size => "Of the size",
+            Spread::Reach => "Of the reach",
+            Spread::Root => "Automatic",
+        }
+    }
+}
+
+/// Where scattered dabs may go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ScatterWay {
+    #[default]
+    Around,
+    Along,
+    Across,
+}
+
+impl ScatterWay {
+    pub const ALL: [ScatterWay; 3] = [ScatterWay::Around, ScatterWay::Along, ScatterWay::Across];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ScatterWay::Around => "All round",
+            ScatterWay::Along => "Along the stroke",
+            ScatterWay::Across => "Across the stroke",
+        }
+    }
+}
+
+/// How paper shows in what is painted on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum GrainMode {
+    /// Light strokes catch the high places only, firm ones fill the low.
+    #[default]
+    Tooth,
+    Meld(Meld),
+    /// The same, and a light touch leaves less paint.
+    Press(Meld),
+}
+
+impl GrainMode {
+    /// What is left of `m` on paper that stands `high`. `touch` is how
+    /// firmly it is pressed there.
+    #[inline]
+    fn apply(self, m: f32, high: f32, depth: f32, touch: f32, pressure: f32) -> f32 {
+        match self {
+            GrainMode::Tooth => m * tooth(high, depth * touch, pressure),
+            GrainMode::Meld(meld) => m + (meld.apply(m, high) - m) * depth * touch,
+            GrainMode::Press(meld) => {
+                let left = match meld {
+                    Meld::Subtract => meld.apply(m, high + 1.0 - touch),
+                    Meld::LinearBurn => meld.apply(m, high - 1.0 + touch),
+                    _ => meld.apply(m, high) * touch,
+                };
+                m + (left - m) * depth
+            }
+        }
+    }
+}
+
+/// How much pigment the paper takes at a given tooth height: light pressure
+/// only catches the peaks, heavy pressure fills the valleys.
+#[inline]
+fn tooth(height: f32, depth: f32, pressure: f32) -> f32 {
+    let threshold = 0.15 + 0.75 * (1.0 - pressure);
+    let t = ((height - (threshold - 0.25)) / 0.5).clamp(0.0, 1.0);
+    1.0 - depth * (1.0 - t * t * (3.0 - 2.0 * t))
+}
+
+/// A second brush that paints along with the first and takes away from it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Second {
+    pub brush: Brush,
+    pub meld: Meld,
+    /// How large it is beside the first.
+    pub scale: f32,
+}
+
 /// All the settings of a brush. Not every engine uses every field.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -194,10 +322,39 @@ pub struct Brush {
     pub tip: Tip,
     /// The tip made from a picture, if the brush has one.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub own_tip: Option<std::sync::Arc<tips::OwnTip>>,
+    pub own_tip: Option<std::sync::Arc<OwnTip>>,
+    pub tip_colour: TipColour,
+    /// Turn the tip over, left to right and top to bottom, as chance has it.
+    pub flip: [bool; 2],
+    /// How many of a dab's pixels are left out, 0 to 1.
+    pub speckle: f32,
+    /// How unevenly the others are painted.
+    pub roughness: f32,
+    /// Every pixel whole or not at all: how much paint it takes for one to
+    /// be whole, or 0 to have them in between.
+    pub cut: f32,
+    /// How the paint thins out from the middle of the tip to its edge, for
+    /// round and square ones, in place of a plain soft edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub falloff: Option<Curve>,
+    /// Go on painting while the pen is held still, `rate` dabs a second.
+    pub hold: bool,
+    pub spread: Spread,
+    /// How many dabs there are at each place.
+    pub count: u32,
+    pub scatter_way: ScatterWay,
+    /// What the pen and chance do to it, beyond the simple settings above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second: Option<Box<Second>>,
     /// Paper texture strength.
     pub grain: f32,
     pub grain_scale: f32,
+    pub grain_mode: GrainMode,
+    /// Paper made from a picture, used instead of what is built in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paper: Option<std::sync::Arc<Paper>>,
 
     /// Airbrush / spray: deposits per second.
     pub rate: f32,
@@ -212,6 +369,11 @@ pub struct Brush {
     pub sketch: SketchMode,
     /// Smudge and blur strength.
     pub strength: f32,
+    /// Smudge: how much of its own colour the brush adds.
+    pub paint: f32,
+    /// Smudge: drag the one colour that is under the brush, not the paint
+    /// as it lies.
+    pub dull: bool,
     /// Wet mix: how much canvas colour replaces the brush colour.
     pub wetness: f32,
     /// Wet mix: how quickly the brush takes on the colour beneath it.
@@ -248,8 +410,22 @@ impl Default for Brush {
             jitter_val: 0.0,
             tip: Tip::Round,
             own_tip: None,
+            tip_colour: TipColour::Paint,
+            flip: [false; 2],
+            speckle: 0.0,
+            roughness: 0.0,
+            cut: 0.0,
+            falloff: None,
+            hold: false,
+            spread: Spread::Size,
+            count: 1,
+            scatter_way: ScatterWay::Around,
+            links: Vec::new(),
+            second: None,
             grain: 0.0,
             grain_scale: 1.0,
+            grain_mode: GrainMode::Tooth,
+            paper: None,
             rate: 30.0,
             bristles: 40,
             fibre_width: 1.0,
@@ -257,6 +433,8 @@ impl Default for Brush {
             particle_size: 0.08,
             sketch: SketchMode::Sketchy,
             strength: 0.7,
+            paint: 0.0,
+            dull: false,
             wetness: 0.6,
             pickup: 0.3,
         }
@@ -267,11 +445,15 @@ pub const MIN_BRUSH_SIZE: f32 = 1.0;
 pub const MAX_BRUSH_SIZE: f32 = 1000.0;
 
 impl Brush {
-    /// The picture of the tip, or `None` for one that is worked out.
-    pub fn tip_mask(&self) -> Option<&tips::TipMask> {
+    /// The picture of the tip for the `n`th dab, or `None` for one that is
+    /// worked out, and its colours if they are to be used.
+    pub fn tip_at(&self, p: &StrokePoint, n: usize) -> (Option<&tips::TipMask>, Option<&own::Tint>) {
         match &self.own_tip {
-            Some(own) if self.tip == Tip::Own => Some(own.mask()),
-            _ => self.tip.mask(),
+            Some(own) if self.tip == Tip::Own => {
+                let (mask, tint) = own.at(p, n);
+                (Some(mask), tint.filter(|_| self.tip_colour != TipColour::Paint))
+            }
+            _ => (self.tip.mask(), None),
         }
     }
 
@@ -282,7 +464,7 @@ impl Brush {
     /// Size multiplier from pressure and speed at a path point.
     pub fn size_factor(&self, p: &StrokePoint) -> f32 {
         let pressure = 1.0 - self.size_pressure * (1.0 - p.pressure);
-        (pressure * Self::speed_factor(self.size_speed, p.speed)).clamp(0.0, 1.0)
+        (pressure * Self::speed_factor(self.size_speed, p.speed) * self.link(Aim::Size, p)).clamp(0.0, 1.0)
     }
 
     /// Dab radius in pixels at a path point.
@@ -293,12 +475,27 @@ impl Brush {
     /// Per-dab deposit at a path point.
     pub fn flow_at(&self, p: &StrokePoint) -> f32 {
         let pressure = 1.0 - self.flow_pressure * (1.0 - p.pressure);
-        (self.flow * pressure * Self::speed_factor(self.flow_speed, p.speed)).clamp(0.0, 1.0)
+        (self.flow * pressure * Self::speed_factor(self.flow_speed, p.speed) * self.link(Aim::Flow, p)).clamp(0.0, 1.0)
+    }
+
+    /// The most a dab at a path point may cover, if that changes along the
+    /// stroke.
+    pub fn most_at(&self, p: &StrokePoint) -> Option<f32> {
+        self.links.iter().any(|l| l.to == Aim::Opacity).then(|| self.link(Aim::Opacity, p))
+    }
+
+    /// What the links make of something, as what to multiply it by.
+    pub fn link(&self, to: Aim, p: &StrokePoint) -> f32 {
+        if self.links.is_empty() { 1.0 } else { links::scale(&self.links, to, p) }
+    }
+
+    pub fn hardness_at(&self, p: &StrokePoint) -> f32 {
+        self.hardness * self.link(Aim::Hardness, p)
     }
 
     /// Tip rotation in radians at a path point.
     pub fn angle_at(&self, p: &StrokePoint) -> f32 {
-        let base = self.angle.to_radians();
+        let base = self.angle.to_radians() + links::shift(&self.links, Aim::Angle, p) * std::f32::consts::PI;
         match self.rotation {
             Rotation::Fixed => base,
             Rotation::Direction => base + p.dir,
@@ -314,12 +511,27 @@ impl Brush {
 
     /// Tip roundness after tilt stretching.
     pub fn roundness_at(&self, p: &StrokePoint) -> f32 {
-        (self.roundness * (1.0 - self.tilt_stretch * p.tilt.length().min(1.0) * 0.85)).clamp(0.03, 1.0)
+        let stretch = 1.0 - self.tilt_stretch * p.tilt.length().min(1.0) * 0.85;
+        (self.roundness * stretch * self.link(Aim::Roundness, p)).clamp(0.03, 1.0)
     }
 
-    /// Distance between dabs for a given radius.
-    pub fn step_for(&self, radius: f32) -> f32 {
-        (self.spacing * radius * 2.0).max(0.5)
+    /// How far on the dab after one at a path point comes.
+    pub fn step_at(&self, p: &StrokePoint) -> f32 {
+        let size = self.radius_at(p) * 2.0;
+        let of = match self.spread {
+            Spread::Size => size,
+            Spread::Reach => {
+                // Across an ellipse, the way the stroke goes.
+                let (s, c) = (p.dir - self.angle_at(p)).sin_cos();
+                let [wide, high] = match &self.own_tip {
+                    Some(own) if self.tip == Tip::Own => own.extent,
+                    _ => [1.0, 1.0],
+                };
+                size / ((c / wide).powi(2) + (s / (high * self.roundness_at(p))).powi(2)).sqrt()
+            }
+            Spread::Root => size.max(1.0).sqrt(),
+        };
+        (self.spacing * of * self.link(Aim::Spacing, p)).max(0.5)
     }
 
     pub fn clamp_size(&mut self) {
@@ -341,6 +553,8 @@ pub struct PaintCtx<'a> {
     pub dirty: IRect,
     pub rng: &'a mut Rng,
     pub color: Rgba,
+    /// What the image's numbers mean, for tips with colours of their own.
+    pub space: &'a ColorSpace,
     pub alpha_lock: bool,
     /// Clone engine: offset from the brush to its source, in pixels.
     pub clone_offset: [i32; 2],

@@ -40,6 +40,8 @@ pub struct StrokePoint {
     pub time: f32,
     /// Path length so far, in document pixels.
     pub dist: f32,
+    /// A number of the stroke's own, for what is left to chance.
+    pub seed: u32,
 }
 
 impl StrokePoint {
@@ -53,6 +55,7 @@ impl StrokePoint {
             dir: b.dir,
             time: l(a.time, b.time),
             dist: l(a.dist, b.dist),
+            seed: b.seed,
         }
     }
 }
@@ -72,6 +75,7 @@ const FAST_SPEED: f32 = 2400.0;
 const MAX_PIECE: f32 = 2.0;
 
 pub struct PathBuilder {
+    seed: u32,
     smoothing: f32,
     zoom: f32,
     t0: f64,
@@ -89,6 +93,7 @@ impl PathBuilder {
     /// points so that speed feels the same at any magnification.
     pub fn new(smoothing: f32, zoom: f32) -> Self {
         Self {
+            seed: 0,
             smoothing: smoothing.clamp(0.0, 1.0),
             zoom: zoom.max(1e-3),
             t0: 0.0,
@@ -99,6 +104,11 @@ impl PathBuilder {
         }
     }
 
+    /// Give every point a number that is the stroke's own.
+    pub fn seeded(self, seed: u32) -> Self {
+        Self { seed, ..self }
+    }
+
     /// Start the path. Returns its first point.
     pub fn begin(&mut self, s: RawSample) -> StrokePoint {
         self.t0 = s.time;
@@ -107,7 +117,7 @@ impl PathBuilder {
         self.cur = Some(node);
         self.nodes.clear();
         self.nodes.push(node);
-        let p = StrokePoint { pos: s.pos, pressure: s.pressure, tilt: s.tilt, ..Default::default() };
+        let p = StrokePoint { pos: s.pos, pressure: s.pressure, tilt: s.tilt, seed: self.seed, ..Default::default() };
         self.tail = Some(p);
         p
     }
@@ -215,6 +225,7 @@ impl PathBuilder {
                 dir: delta.y.atan2(delta.x),
                 time: l(p1.time, p2.time),
                 dist: prev.dist + len,
+                seed: self.seed,
             };
             out.push(point);
             prev = point;

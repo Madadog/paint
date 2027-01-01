@@ -226,6 +226,11 @@ fn read_profile(icc: Option<&[u8]>) -> Tagged {
 
 // ------------------------------------------------------------------ load
 
+/// An SVG drawing that is part of something else.
+pub fn read_drawing(text: &str, name: &str) -> Result<Document, String> {
+    crate::svg::read(text, name, 0, &decode_picture).map(|(doc, _)| doc)
+}
+
 /// Open a file, whatever there is to say about its colours.
 pub fn load(path: &Path, id: DocId) -> Result<Document, String> {
     load_noted(path, id).map(|(doc, _)| doc)
