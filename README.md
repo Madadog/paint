@@ -26,8 +26,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Gradients** — linear, radial, conical or mirrored, of any number of
   colours you can edit and keep, or just into the background colour or into
   nothing, mixed perceptually, and shown as you drag.
-- **Filters and adjustments** — brightness, hue, levels, curves, colour
-  balance, selective colour, a channel mixer, gradient maps, blurs of four
+- **Filters and adjustments** — brightness, hue, levels, curves, exposure,
+  vibrance, colour balance, selective colour, a channel mixer, photo filters,
+  black and white, gradient maps, blurs of four
   kinds, sharpen, median, clouds and more, shown on the image while you move the sliders.
 - **Transform, warp and scale** — a frame with handles moves, scales, turns and
   flips the selection or a whole layer, pulls it into perspective by its
@@ -107,7 +108,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 516 tests
+cargo test                       # 520 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -539,6 +540,10 @@ does the last one again with the same settings.
   image should be lighter, down where darker. Click the line for a point, drag
   it, double-click it to take it out. **All** works on red, green and blue
   alike, after what each of them has of its own.
+- **Exposure** — more or less light in stops, as if the picture had been taken
+  so, with light added to the darks and the middle tones on their own.
+- **Vibrance** — makes weak colours stronger and leaves strong ones much as they
+  are, and skin more than other colours; or all of them alike.
 - **Colour balance** — pushes the darks, the middle tones and the lights, each
   on their own, from cyan to red, from magenta to green and from yellow to
   blue. **Keep how light it is** lets only the colour change.
@@ -551,6 +556,11 @@ does the last one again with the same settings.
   image's red, green and blue, and likewise its green and its blue. **In
   greys** makes one mixture of them for a black and white picture, such as
   mostly red for dark skies.
+- **Photo filter** — a coloured glass before the lens: warm, cool, sepia or any
+  colour, as dense as you like, and the picture stays as light as it was unless
+  you say otherwise.
+- **Black and white** — with a say in how light the reds, yellows, greens,
+  cyans, blues and magentas each come out, and a tint for all of it if wanted.
 - **Gradient map** — gives each colour the one a gradient has at its
   brightness: the gradient's start for the darks, its end for the lights. Pick
   a saved gradient or make one there, as in the gradient editor. Where the
@@ -1365,7 +1375,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer; outlines of a gradient or pattern are left out, and where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint; photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour, black and white and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, photo filters, tints, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer; outlines of a gradient or pattern are left out, and where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains and grounds of several kinds, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
@@ -1427,6 +1437,7 @@ src/
   timelapse.rs     recording how an image is painted, and cutting that to length
   video/           VP8 in WebM files, written and read
   mixing.rs        colour balance, selective colour, the channel mixer
+  photo.rs         exposure, vibrance, black and white, photo filters
   resample.rs      scaling layers; placing pixels at another size and angle
   mesh.rs          bending a block of pixels by a mesh of points
   tools.rs         tools, shape construction, selection areas

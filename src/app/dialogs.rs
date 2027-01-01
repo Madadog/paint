@@ -15,6 +15,7 @@ use crate::filters::{self, Effect};
 use crate::gradient::{Fade, MAX_STOPS, Mix, Stop, Stops};
 use crate::keymap::{self, Action};
 use crate::mixing::{Balance, Inks, Mixer};
+use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
 use crate::selection::Reshape;
@@ -471,6 +472,60 @@ fn balance_controls(ui: &mut egui::Ui, balance: &mut Balance) {
     ui.checkbox(&mut balance.keep_light, "Keep how light it is").on_hover_text("Only the hue changes, and how strong it is");
 }
 
+fn exposure_controls(ui: &mut egui::Ui, exposure: &mut Exposure) {
+    ui.add(Slider::new(&mut exposure.stops, -6.0..=6.0).text("Stops").max_decimals(2)).on_hover_text("Each is twice the light");
+    ui.add(Slider::new(&mut exposure.offset, -0.5..=0.5).text("Offset").fixed_decimals(3).smallest_positive(0.001))
+        .on_hover_text("Light added everywhere, which shows most in the darks");
+    ui.add(Slider::new(&mut exposure.gamma, 0.1..=10.0).logarithmic(true).text("Midtones").max_decimals(2));
+}
+
+/// A colour of the image that is not see-through.
+fn flat_colour(ui: &mut egui::Ui, colour: &mut [f32; 3]) {
+    let mut rgb = colour.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    if ui.color_edit_button_srgb(&mut rgb).changed() {
+        *colour = rgb.map(|v| v as f32 / 255.0);
+    }
+}
+
+fn greys_controls(ui: &mut egui::Ui, greys: &mut Greys) {
+    ui.label("How light these become:");
+    for (part, name) in greys.parts.iter_mut().zip(Greys::NAMES) {
+        let mut shown = *part * 100.0;
+        if ui.add(Slider::new(&mut shown, -200.0..=300.0).text(name).suffix("%").max_decimals(0)).changed() {
+            *part = shown / 100.0;
+        }
+    }
+    ui.horizontal(|ui| {
+        let mut tinted = greys.tint.is_some();
+        if ui.checkbox(&mut tinted, "Tint").on_hover_text("Give the greys a colour, as old photographs have").changed() {
+            greys.tint = tinted.then_some(Greys::TINT);
+        }
+        if let Some(tint) = &mut greys.tint {
+            flat_colour(ui, tint);
+        }
+    });
+}
+
+fn glass_controls(ui: &mut egui::Ui, glass: &mut Glass) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (name, [r, g, b]) in Glass::SORTS {
+            let (rect, spot) = ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
+            ui.painter().rect_filled(rect.shrink(2.0), 3.0, Color32::from_rgb(r, g, b));
+            let colour = [r, g, b].map(|v| v as f32 / 255.0);
+            if glass.colour == colour {
+                ui.painter().rect_stroke(rect.shrink(1.0), 3.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Middle);
+            }
+            if spot.on_hover_text(name).clicked() {
+                glass.colour = colour;
+            }
+        }
+        flat_colour(ui, &mut glass.colour);
+    });
+    percent(ui, &mut glass.density, 1.0, "Density");
+    ui.checkbox(&mut glass.keep_light, "Keep how light it is").on_hover_text("Else the glass takes light away, as a real one does");
+}
+
 fn inks_controls(ui: &mut egui::Ui, inks: &mut Inks) {
     const COLOURS: [[u8; 3]; 9] = [
         [230, 50, 50],
@@ -582,6 +637,13 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids
         Effect::Balance(balance) => balance_controls(ui, balance),
         Effect::Inks(inks) => inks_controls(ui, inks),
         Effect::Mixer(mixer) => mixer_controls(ui, mixer),
+        Effect::Exposure(exposure) => exposure_controls(ui, exposure),
+        Effect::Vibrance(Vibrance { vibrance, saturation }) => {
+            swing(ui, vibrance, "Vibrance");
+            swing(ui, saturation, "Saturation");
+        }
+        Effect::Greys(greys) => greys_controls(ui, greys),
+        Effect::Glass(glass) => glass_controls(ui, glass),
         Effect::Blur { radius } => {
             ui.add(Slider::new(radius, 0.2..=250.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
         }

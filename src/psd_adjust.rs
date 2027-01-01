@@ -13,6 +13,7 @@ use crate::device::{self, Press, Taking, Which};
 use crate::filters::Effect;
 use crate::gradient::{Mix, Stop, Stops};
 use crate::mixing::{Balance, Inks, Mixer};
+use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::tones::{Curves, GradientMap};
 
 /// The names of the settings of all its adjustments.
@@ -117,13 +118,16 @@ pub fn read(name: &[u8; 4], mut b: Bytes, space: &ColorSpace) -> Result<Option<F
             if ![exposure, offset, gamma].iter().all(|v| v.is_finite()) {
                 return Ok(None);
             }
-            let light = move |v: f32| (v.powf(2.2) * exposure.exp2() + offset).max(0.0).powf(1.0 / (2.2 * gamma.clamp(0.01, 10.0)));
-            near(Effect::Curves(Curves::of(sampled(light))))
+            near(Effect::Exposure(Exposure {
+                stops: exposure.clamp(-20.0, 20.0),
+                offset: offset.clamp(-0.5, 0.5),
+                gamma: gamma.clamp(0.01, 10.0),
+            }))
         }
         b"vibA" => {
             let o = Object::read(b)?;
-            let by = (o.number("Strt").unwrap_or(0.0) + o.number("vibrance").unwrap_or(0.0) * 0.5) / 100.0;
-            near(Effect::HueSaturation { hue: 0.0, saturation: by.clamp(-1.0, 1.0), lightness: 0.0 })
+            let part = |name| (o.number(name).unwrap_or(0.0) / 100.0).clamp(-1.0, 1.0);
+            near(Effect::Vibrance(Vibrance { vibrance: part("vibrance"), saturation: part("Strt") }))
         }
         b"hue2" => {
             b.u16()?;
@@ -150,11 +154,30 @@ pub fn read(name: &[u8; 4], mut b: Bytes, space: &ColorSpace) -> Result<Option<F
         }
         b"blwh" => {
             let o = Object::read(b)?;
-            if let Some(tint) = o.object("tintColor").filter(|_| o.is("useTint")).and_then(|c| colour(c, space)) {
-                return near(tinted(Rgba::BLACK, tint, Rgba::WHITE, space));
-            }
+            let tint = o.object("tintColor").filter(|_| o.is("useTint")).and_then(|c| colour(c, space)).map(|c| [c.r, c.g, c.b]);
             let same = GREYS.iter().all(|(name, share)| o.number(name).is_some_and(|v| (v - share).abs() < 1.5));
-            Ok(Some(Found { effect: Effect::Desaturate, near: !same }))
+            if same && tint.is_none() {
+                return exact(Effect::Desaturate);
+            }
+            let usual = Greys::default().parts;
+            let parts = std::array::from_fn(|i| o.number(GREYS[i].0).map_or(usual[i], |v| (v / 100.0).clamp(-2.0, 3.0)));
+            // How strong a tint is at each grey is a guess.
+            Ok(Some(Found { effect: Effect::Greys(Greys { parts, tint }), near: tint.is_some() }))
+        }
+        b"phfl" => {
+            let colour = match b.u16()? {
+                2 => short_colour(b, space)?,
+                3 => {
+                    let [x, y, z] = [b.u32()?, b.u32()?, b.u32()?].map(|v| (v as i32 as f32 / 32768.0).clamp(0.0, 2.0));
+                    let f = |v: f32| if v > 216.0 / 24389.0 { v.cbrt() } else { (v * 24389.0 / 27.0 + 16.0) / 116.0 };
+                    // Each is a share of what white has.
+                    let [x, y, z] = [x, y, z].map(f);
+                    lab([116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)], space).unwrap_or(Rgba::WHITE)
+                }
+                _ => return Ok(None),
+            };
+            let density = (b.u32()? as f32 / 100.0).clamp(0.0, 1.0);
+            near(Effect::Glass(Glass { colour: [colour.r, colour.g, colour.b], density, keep_light: b.u8()? != 0 }))
         }
         b"grdm" => gradient_map(b, space),
         b"blnc" => {
@@ -397,16 +420,32 @@ pub fn write(effect: &Effect, space: &ColorSpace) -> Option<(&'static [u8; 4], V
         Effect::BrightnessContrast { .. } => (b"curv", curves(&Curves::of(as_curve(effect, space))), true),
         Effect::Curves(c) => (b"curv", curves(c), true),
         Effect::Desaturate => {
-            let mut items = GREYS.map(|(n, v)| (n, Value::Number(v as f64))).to_vec();
-            let tint = [("Rd", 225.0), ("Grn", 211.0), ("Bl", 179.0)].map(|(n, v)| (n, Value::Number(v)));
-            items.push(("useTint", Value::Bool(false)));
-            items.push(("tintColor", Value::Object(made::obj("RGBC", tint))));
-            items.push(("bwPresetKind", Value::Number(1.0)));
-            items.push(("blackAndWhitePresetFileName", Value::Text(String::new())));
-            out.extend(16u32.to_be_bytes());
-            let items = items.into_iter().map(|(n, v)| (n.to_owned(), v)).collect();
-            made::object(&mut out, &Object { class: "null".to_owned(), items });
+            greys(&mut out, GREYS.map(|(_, v)| v), None);
             (b"blwh", out, true)
+        }
+        Effect::Greys(Greys { parts, tint }) => {
+            greys(&mut out, parts.map(|v| (v * 100.0).round()), *tint);
+            (b"blwh", out, true)
+        }
+        Effect::Exposure(Exposure { stops, offset, gamma }) => {
+            put(&mut out, &[1]);
+            out.extend([stops, offset, gamma].iter().flat_map(|v| v.to_be_bytes()));
+            put(&mut out, &[0]);
+            (b"expA", out, true)
+        }
+        Effect::Vibrance(Vibrance { vibrance, saturation }) => {
+            let parts = [("vibrance", vibrance), ("Strt", saturation)];
+            out.extend(16u32.to_be_bytes());
+            made::object(&mut out, &made::obj("null", parts.map(|(n, v)| (n, Value::Number((v * 100.0).round() as f64)))));
+            (b"vibA", out, true)
+        }
+        Effect::Glass(Glass { colour, density, keep_light }) => {
+            put(&mut out, &[2, 0]);
+            put(&mut out, &colour.map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16));
+            put(&mut out, &[0]);
+            out.extend(((density * 100.0).round() as u32).to_be_bytes());
+            out.extend([*keep_light as u8, 0, 0, 0]);
+            (b"phfl", out, true)
         }
         Effect::GradientMap(map) => {
             let even = map.mix() == Mix::Perceptual;
@@ -457,6 +496,19 @@ pub fn write(effect: &Effect, space: &ColorSpace) -> Option<(&'static [u8; 4], V
         }
         _ => return None,
     })
+}
+
+/// Greys made of so much of each colour, in per cent.
+fn greys(out: &mut Vec<u8>, parts: [f32; 6], tint: Option<[f32; 3]>) {
+    let mut items: Vec<_> = GREYS.iter().zip(parts).map(|((name, _), v)| (*name, Value::Number(v as f64))).collect();
+    let [r, g, b] = tint.unwrap_or(Greys::TINT).map(|v| Value::Number(v as f64 * 255.0));
+    items.push(("useTint", Value::Bool(tint.is_some())));
+    items.push(("tintColor", Value::Object(made::obj("RGBC", [("Rd", r), ("Grn", g), ("Bl", b)]))));
+    items.push(("bwPresetKind", Value::Number(1.0)));
+    items.push(("blackAndWhitePresetFileName", Value::Text(String::new())));
+    out.extend(16u32.to_be_bytes());
+    let items = items.into_iter().map(|(n, v)| (n.to_owned(), v)).collect();
+    made::object(out, &Object { class: "null".to_owned(), items });
 }
 
 /// Curves by their points, or, where whole numbers would put those in the
@@ -563,6 +615,19 @@ mod tests {
             Effect::Balance(Balance { darks: [0.2, -1.0, 0.0], middles: [0.5, 0.1, -0.3], lights: [1.0, 0.0, -0.07], keep_light: false });
         let back = there_and_back(&balance, &wide);
         assert!(back.near && apart(&balance, &back.effect, &wide) < 1e-3);
+        // So do these, which are not worked out as they are there.
+        for effect in [
+            Effect::Exposure(Exposure { stops: -1.5, offset: 0.02, gamma: 1.3 }),
+            Effect::Vibrance(Vibrance { vibrance: 0.6, saturation: -0.25 }),
+            Effect::Glass(Glass { colour: [0.1, 0.4, 0.9], density: 0.4, keep_light: false }),
+            Effect::Greys(Greys { parts: [-0.5, 0.2, 1.4, 0.0, 0.7, 2.0], tint: Some([0.9, 0.7, 0.3]) }),
+        ] {
+            let back = there_and_back(&effect, &wide);
+            assert!(back.near && apart(&effect, &back.effect, &wide) < 1e-3, "{effect:?} {:?}", back.effect);
+        }
+        let greys = Effect::Greys(Greys::default());
+        let back = there_and_back(&greys, &wide);
+        assert!(!back.near && apart(&greys, &back.effect, &wide) < 1e-3);
         // Nothing is left out but what is no adjustment.
         assert!(EffectKind::ALL.iter().all(|k| write(&k.start(), &wide).is_some() == EffectKind::ADJUSTMENTS.contains(k)));
     }
@@ -601,6 +666,12 @@ mod tests {
         let f = found.effect.recolour(&srgb).unwrap();
         let [r, _, b] = f([0.5; 3]);
         assert!(found.near && b > r + 0.3 && f([0.0; 3])[2] < 0.01 && f([1.0; 3])[0] > 0.99);
-        assert_eq!(read(b"phfl", Bytes(&data), &srgb), Ok(None));
+        // A glass, its colour told as light: that of the usual warm one.
+        let mut data = numbers(&[3]);
+        data.extend([14_500i32, 12_600, 1_020, 25].iter().flat_map(|v| v.to_be_bytes()));
+        data.push(1);
+        let Effect::Glass(glass) = read(b"phfl", Bytes(&data), &srgb).unwrap().unwrap().effect else { panic!() };
+        let [r, g, b] = glass.colour;
+        assert!(r > 0.85 && (0.45..0.65).contains(&g) && b < 0.15 && glass.density == 0.25 && glass.keep_light, "{glass:?}");
     }
 }

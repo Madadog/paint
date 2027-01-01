@@ -40,6 +40,7 @@ mod mesh;
 mod mixing;
 mod monitor;
 mod palette;
+mod photo;
 mod pixel;
 mod print;
 mod projection;

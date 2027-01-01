@@ -1268,7 +1268,7 @@ impl App {
             // back: each of these remembers a height of its own.
             let kind = self.active_doc().and_then(|d| d.active_layer().adjust.as_ref()).map(|e| e.kind());
             let (name, least) = match kind {
-                Some(EffectKind::Curves | EffectKind::Inks | EffectKind::Mixer) => ("specks-layers-tall", 430.0),
+                Some(EffectKind::Curves | EffectKind::Inks | EffectKind::Mixer | EffectKind::Greys) => ("specks-layers-tall", 430.0),
                 Some(EffectKind::Levels | EffectKind::GradientMap | EffectKind::Balance) => ("specks-layers-adjust", 340.0),
                 _ => ("specks-layers", 150.0),
             };

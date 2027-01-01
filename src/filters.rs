@@ -13,6 +13,7 @@ use crate::blurs;
 use crate::color::{PX_ZERO, Px, Rgba, hsl_to_rgb, rgb_to_hsl};
 use crate::colorspace::ColorSpace;
 use crate::mixing::{Balance, Inks, Mixer};
+use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::resample::Dense;
 use crate::selection::{MaskTile, Selection};
 use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
@@ -42,6 +43,10 @@ pub enum EffectKind {
     Balance,
     Inks,
     Mixer,
+    Exposure,
+    Vibrance,
+    Greys,
+    Glass,
     Blur,
     Sharpen,
     Pixelate,
@@ -55,16 +60,20 @@ pub enum EffectKind {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 22] = [
+    pub const ALL: [EffectKind; 26] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
         EffectKind::Curves,
+        EffectKind::Exposure,
+        EffectKind::Vibrance,
         EffectKind::Balance,
         EffectKind::Inks,
         EffectKind::Mixer,
+        EffectKind::Glass,
         EffectKind::Invert,
         EffectKind::Desaturate,
+        EffectKind::Greys,
         EffectKind::Posterize,
         EffectKind::Threshold,
         EffectKind::GradientMap,
@@ -94,6 +103,10 @@ impl EffectKind {
             EffectKind::Balance => "Colour balance",
             EffectKind::Inks => "Selective colour",
             EffectKind::Mixer => "Channel mixer",
+            EffectKind::Exposure => "Exposure",
+            EffectKind::Vibrance => "Vibrance",
+            EffectKind::Greys => "Black and white",
+            EffectKind::Glass => "Photo filter",
             EffectKind::Blur => "Gaussian blur",
             EffectKind::Sharpen => "Sharpen",
             EffectKind::Pixelate => "Pixelate",
@@ -109,16 +122,20 @@ impl EffectKind {
 
     /// The kinds that go colour by colour, and so can be a layer that
     /// adjusts what is below it.
-    pub const ADJUSTMENTS: [EffectKind; 12] = [
+    pub const ADJUSTMENTS: [EffectKind; 16] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
         EffectKind::Curves,
+        EffectKind::Exposure,
+        EffectKind::Vibrance,
         EffectKind::Balance,
         EffectKind::Inks,
         EffectKind::Mixer,
+        EffectKind::Glass,
         EffectKind::Invert,
         EffectKind::Desaturate,
+        EffectKind::Greys,
         EffectKind::Posterize,
         EffectKind::Threshold,
         EffectKind::GradientMap,
@@ -144,6 +161,10 @@ impl EffectKind {
             EffectKind::Balance => Effect::Balance(Balance::default()),
             EffectKind::Inks => Effect::Inks(Inks::default()),
             EffectKind::Mixer => Effect::Mixer(Mixer::default()),
+            EffectKind::Exposure => Effect::Exposure(Exposure::default()),
+            EffectKind::Vibrance => Effect::Vibrance(Vibrance::default()),
+            EffectKind::Greys => Effect::Greys(Greys::default()),
+            EffectKind::Glass => Effect::Glass(Glass::default()),
             EffectKind::Blur => Effect::Blur { radius: 4.0 },
             EffectKind::Sharpen => Effect::Sharpen { amount: 0.6, radius: 1.5, threshold: 0.0 },
             EffectKind::Pixelate => Effect::Pixelate { size: 8 },
@@ -201,6 +222,14 @@ pub enum Effect {
     Inks(Inks),
     /// Channels made of one another.
     Mixer(Mixer),
+    /// More or less light.
+    Exposure(Exposure),
+    /// Stronger colours, the weak ones above all.
+    Vibrance(Vibrance),
+    /// Black and white, with a say in how light each colour comes out.
+    Greys(Greys),
+    /// A coloured glass before the lens.
+    Glass(Glass),
     /// A Gaussian blur of this standard deviation, in pixels.
     Blur {
         radius: f32,
@@ -280,6 +309,10 @@ impl Effect {
             Effect::Balance(_) => EffectKind::Balance,
             Effect::Inks(_) => EffectKind::Inks,
             Effect::Mixer(_) => EffectKind::Mixer,
+            Effect::Exposure(_) => EffectKind::Exposure,
+            Effect::Vibrance(_) => EffectKind::Vibrance,
+            Effect::Greys(_) => EffectKind::Greys,
+            Effect::Glass(_) => EffectKind::Glass,
             Effect::Blur { .. } => EffectKind::Blur,
             Effect::Sharpen { .. } => EffectKind::Sharpen,
             Effect::Pixelate { .. } => EffectKind::Pixelate,
@@ -334,6 +367,13 @@ impl Effect {
             Effect::Balance(balance) => Box::new(move |rgb| balance.of(rgb)),
             Effect::Inks(inks) => Box::new(move |rgb| inks.of(rgb)),
             Effect::Mixer(mixer) => Box::new(move |rgb| mixer.of(rgb)),
+            Effect::Exposure(exposure) => {
+                let linear = space.is_linear();
+                Box::new(move |rgb| exposure.of(rgb, linear))
+            }
+            Effect::Vibrance(vibrance) => Box::new(move |rgb| vibrance.of(rgb)),
+            Effect::Greys(greys) => Box::new(move |rgb| greys.of(rgb)),
+            Effect::Glass(glass) => Box::new(move |rgb| glass.of(rgb)),
             _ => return None,
         })
     }
