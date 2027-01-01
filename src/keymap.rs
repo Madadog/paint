@@ -156,6 +156,7 @@ pub enum Action {
     Shortcuts,
     TabletSettings,
     FileNames,
+    Interface,
     Find,
     CanvasSize,
     ScaleImage,
@@ -296,6 +297,7 @@ impl Action {
             Shortcuts,
             TabletSettings,
             FileNames,
+            Interface,
             Find,
             CanvasSize,
             ScaleImage,
@@ -430,6 +432,7 @@ impl Action {
             Shortcuts => "edit.shortcuts",
             TabletSettings => "edit.tablet",
             FileNames => "edit.file_names",
+            Interface => "edit.interface",
             Find => "edit.find",
             CanvasSize => "image.canvas_size",
             ScaleImage => "image.scale",
@@ -628,6 +631,7 @@ impl Action {
             Shortcuts => "Keyboard shortcuts",
             TabletSettings => "Tablet settings",
             FileNames => "Names of new images",
+            Interface => "Interface: light or dark, and its size",
             Find => "Find a command",
             CanvasSize => "Canvas size",
             ScaleImage => "Scale image",
@@ -856,8 +860,10 @@ impl Action {
     /// Can be done with no image open.
     pub fn without_image(self) -> bool {
         use Action::*;
-        matches!(self, New | Open | Quit | Paste | SwapColors | DefaultColors | Shortcuts | TabletSettings | FileNames | ScreenColors)
-            || matches!(self, ProofSetup | ReferenceOpen | TogglePanels | PixelMode | About | Tool(_))
+        matches!(
+            self,
+            New | Open | Quit | Paste | SwapColors | DefaultColors | Shortcuts | TabletSettings | FileNames | Interface | ScreenColors
+        ) || matches!(self, ProofSetup | ReferenceOpen | TogglePanels | PixelMode | About | Tool(_))
     }
 }
 

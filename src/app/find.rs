@@ -6,7 +6,7 @@ use super::dialogs::ABOVE_IMAGES;
 use super::{App, Cmd};
 use crate::filters::EffectKind;
 use crate::keymap::{Action, GROUPS, Shortcut};
-use eframe::egui::{self, Align, Color32, Key, Modifiers, RichText, Sense, vec2};
+use eframe::egui::{self, Align, Key, Modifiers, RichText, Sense, vec2};
 use std::path::PathBuf;
 
 /// How many are shown at once.
@@ -87,6 +87,7 @@ fn also(what: &What) -> &'static str {
             Action::SwapColors => "foreground background",
             Action::DefaultColors => "black white reset",
             Action::Trim => "crop",
+            Action::Interface => "theme dark light scale zoom size colour background preferences settings",
             Action::Steps | Action::StepsRecord | Action::StepsPlay => "actions macro batch",
             Action::Wheel => "radial palette favourite favorite quick ring popup brushes",
             Action::MixingPad => "palette blend pigment paint colours scratch",
@@ -264,7 +265,11 @@ impl App {
                     let mut ui = ui.new_child(
                         egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(Align::Center)),
                     );
-                    ui.label(RichText::new(&f.name).color(if finder.at == i { Color32::WHITE } else { ui.visuals().text_color() }));
+                    ui.label(RichText::new(&f.name).color(if finder.at == i {
+                        ui.visuals().selection.stroke.color
+                    } else {
+                        ui.visuals().text_color()
+                    }));
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if let What::Do(action) = f.what
                             && let Some(key) = keys.get(&action).filter(|k| !k.is_empty())

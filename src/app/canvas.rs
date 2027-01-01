@@ -467,7 +467,7 @@ impl App {
         }
         let painter = ui.painter_at(rect);
         let style = CanvasStyle {
-            backdrop: Color32::from_gray(38),
+            backdrop: super::interface::around(&self.interface, ui.visuals())[1],
             checker: self.checker.as_ref().map(|t| t.id()).unwrap_or_default(),
             checker_size: 8.0,
             pixel_grid: self.ui.pixel_grid,

@@ -130,7 +130,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 572 tests
+cargo test                       # 574 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1341,6 +1341,14 @@ that other programs have for things, such as `marquee` or `grayscale`.
 | Ctrl+`F` | Repeat the last filter |
 | `Del`, Shift+Backspace | Clear, fill — the selection if there is one, otherwise the layer |
 
+## How Specks looks
+
+**Edit ▸ Interface…** makes the panels and menus dark, light, or a middle grey
+beside which colours are easiest to judge, or leaves that to the system. It also
+sets how large everything in them is, from 75% to 200%; images stay the size
+they are. What is round an image goes with the panels unless it is given a grey
+of its own, as what surrounds a picture changes how light it looks.
+
 ## Settings
 
 Specks keeps one file, written a moment after something in it changes:
@@ -1354,7 +1362,7 @@ Specks keeps one file, written a moment after something in it changes:
 It holds the keyboard shortcuts you changed, the brush and eraser as you left
 them, the colours and recent colours, your
 palettes, which colour picker and sliders you use, what new images are called, the tool options, the tablet's pressure
-curve and button assignments, the recently used files (**File ▸ Open
+curve and button assignments, how the interface looks, your recorded steps, the recently used files (**File ▸ Open
 Recent**), and how the window was left: its size, whether it was maximised,
 which panels were showing, how tall the layer list and the timeline were, and whether image
 windows fill the work area. On Linux under X11 the window also comes back

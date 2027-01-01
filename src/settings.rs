@@ -47,6 +47,7 @@ pub struct Settings {
     pub colors: Colors,
     pub tools: Tools,
     pub tablet: TabletSettings,
+    pub interface: InterfaceSettings,
     pub view: ViewSettings,
     pub files: FileSettings,
     pub window: WindowSettings,
@@ -306,6 +307,46 @@ impl Default for FileSettings {
 /// The smallest the main window can be made, in points.
 pub const MIN_WINDOW: [f32; 2] = [900.0, 560.0];
 
+/// Whether panels and menus are light or dark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shade {
+    #[default]
+    System,
+    Dark,
+    Grey,
+    Light,
+}
+
+impl Shade {
+    pub const ALL: [Shade; 4] = [Shade::System, Shade::Dark, Shade::Grey, Shade::Light];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Shade::System => "As the system's",
+            Shade::Dark => "Dark",
+            Shade::Grey => "Grey",
+            Shade::Light => "Light",
+        }
+    }
+}
+
+/// How Specks itself looks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterfaceSettings {
+    pub shade: Shade,
+    /// In percent.
+    pub size: u32,
+    /// How light it is round an image, or nothing for what goes with the rest.
+    pub around: Option<u8>,
+}
+
+impl Default for InterfaceSettings {
+    fn default() -> Self {
+        Self { shade: Shade::System, size: 100, around: None }
+    }
+}
+
 /// How the main window and what is docked in it were left.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -427,9 +468,12 @@ impl Settings {
                 }
             }
         }
+        take(&mut file, "ring_brushes", &mut out.ring_brushes);
+        take(&mut file, "used_brushes", &mut out.used_brushes);
         take(&mut file, "colors", &mut out.colors);
         take(&mut file, "tools", &mut out.tools);
         take(&mut file, "tablet", &mut out.tablet);
+        take(&mut file, "interface", &mut out.interface);
         take(&mut file, "view", &mut out.view);
         take(&mut file, "files", &mut out.files);
         take(&mut file, "window", &mut out.window);
@@ -507,6 +551,16 @@ mod tests {
             timeline_height: 240.0,
         };
         s.recent_files = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.ora")];
+        s.ring_brushes = vec!["Basic\nHard round".to_owned()];
+        s.used_brushes = vec!["Basic\nPencil".to_owned()];
+        s.interface = InterfaceSettings { shade: Shade::Grey, size: 125, around: Some(90) };
+        s.steps = vec![crate::routine::Routine { name: "Glow".to_owned(), steps: Vec::new(), key: Some("F7".to_owned()) }];
+        // Each part has to have something in it, to be seen to come back.
+        let parts = |s: &Settings| serde_json::to_value(s).unwrap().as_object().unwrap().clone();
+        let plain = parts(&Settings::default());
+        for (name, part) in parts(&s) {
+            assert!(plain.get(&name) != Some(&part), "the sample has nothing for {name}");
+        }
         s
     }
 

@@ -12,6 +12,7 @@ mod dialogs;
 mod effects;
 mod find;
 mod indexed;
+mod interface;
 mod keep;
 mod mend;
 mod pad;
@@ -470,6 +471,9 @@ pub struct App {
     recent_files: Vec<PathBuf>,
     /// Steps that were recorded, and those being recorded now.
     routines: Vec<crate::routine::Routine>,
+    /// How it looks, and that as it was last put into effect.
+    interface: settings::InterfaceSettings,
+    interface_shown: Option<settings::InterfaceSettings>,
     recording: Option<steps::Recorder>,
     /// The rulers tool.
     ruler: rulers::RulerTool,
@@ -537,6 +541,8 @@ impl App {
         let (file_tx, file_rx) = channel();
         let (brushes_tx, brushes_rx) = channel();
         let tools = ToolState::default();
+        // The size is among the settings, and not only the keys'.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = vec2(6.0, 5.0);
             style.interaction.tooltip_delay = 0.6;
@@ -659,6 +665,8 @@ impl App {
             saved_at: 0.0,
             recent_files: Vec::new(),
             routines: Vec::new(),
+            interface: Default::default(),
+            interface_shown: None,
             recording: None,
             frame: 0,
             ruler: rulers::RulerTool::default(),
@@ -835,6 +843,7 @@ impl App {
             ring_brushes: self.ui.ring_brushes.clone(),
             used_brushes: self.ui.used_brushes.clone(),
             tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
+            interface: self.interface.clone(),
             view: settings::ViewSettings {
                 pixel_grid: self.ui.pixel_grid,
                 tile_grid: self.ui.tile_grid,
@@ -948,6 +957,7 @@ impl App {
         self.ui.timeline_height = s.window.timeline_height;
         self.recent_files = s.recent_files.clone();
         self.routines = s.steps.clone();
+        self.interface = s.interface.clone();
     }
 
     /// Write the settings file if anything in it has changed: at most once
@@ -2643,6 +2653,10 @@ impl App {
                 self.dialogs.shortcuts = true;
                 return;
             }
+            Action::Interface => {
+                self.dialogs.interface = true;
+                return;
+            }
             Action::FileNames => {
                 self.dialogs.names = Some(dialogs::NamesDialog::new(&self.name_pattern));
                 return;
@@ -2677,14 +2691,16 @@ impl App {
             return;
         }
         self.window.maximized = maximized;
+        // What is kept is for when nothing is enlarged yet.
+        let zoom = ctx.zoom_factor();
         // The size to come back to is the one from before maximising, and the
         // frame on which the state flips may report either.
         if !maximized && self.window_settled {
             if let Some(r) = inner.filter(|r| r.width() >= 1.0 && r.height() >= 1.0) {
-                self.window.size = [r.width().round(), r.height().round()];
+                self.window.size = [(r.width() * zoom).round(), (r.height() * zoom).round()];
             }
             if let Some(r) = outer {
-                self.window.position = Some([r.min.x.round(), r.min.y.round()]);
+                self.window.position = Some([(r.min.x * zoom).round(), (r.min.y * zoom).round()]);
             }
         }
         self.window_settled = !maximized;
@@ -2753,6 +2769,7 @@ impl eframe::App for App {
 
         self.poll_file_results();
         self.poll_writer();
+        self.show_interface(&ctx);
         self.watch_window(&ctx);
         self.handle_close_request(&ctx);
         self.transform_guard();
@@ -2775,7 +2792,7 @@ impl eframe::App for App {
             self.timeline_panel(ui);
         }
         let area = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_gray(24)))
+            .frame(egui::Frame::NONE.fill(interface::around(&self.interface, ui.visuals())[0]))
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 if self.views.is_empty() {

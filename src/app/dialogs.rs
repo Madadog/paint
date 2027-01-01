@@ -345,7 +345,9 @@ fn curves_controls(ui: &mut egui::Ui, curves: &mut Curves, aids: Aids) {
     ui.horizontal(|ui| {
         for (i, name) in Curves::NAMES.into_iter().enumerate() {
             let changed = !curves.channel(i).is_plain();
-            let text = RichText::new(name).color(if at == i { Color32::WHITE } else { COLOURS[i] });
+            // On light panels those colours are too light to read.
+            let own = if ui.visuals().dark_mode { COLOURS[i] } else { COLOURS[i].lerp_to_gamma(Color32::BLACK, 0.45) };
+            let text = RichText::new(name).color(if at == i { ui.visuals().selection.stroke.color } else { own });
             let hover = if i == 0 { "All three channels, after what their own curves do" } else { "This channel by itself" };
             if ui.selectable_label(at == i, if changed { text.strong().underline() } else { text }).on_hover_text(hover).clicked() {
                 at = i;
@@ -978,6 +980,7 @@ pub struct Dialogs {
     pub notes: Option<Notes>,
     pub tablet: bool,
     pub shortcuts: bool,
+    pub interface: bool,
     pub keys: KeyEditor,
     pub gradients: GradientEditor,
     pub effects: super::effects::EffectsWindow,
@@ -1144,6 +1147,7 @@ impl App {
         self.error_dialog(ctx);
         self.tablet_window(ctx);
         self.shortcuts_window(ctx);
+        self.interface_window(ctx);
         self.gradients_window(ctx);
         self.effects_window(ctx);
         self.timelapse_window(ctx);
