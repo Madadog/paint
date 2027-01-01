@@ -83,7 +83,7 @@ x11rb = { version = "0.14", features = ["xinput", "randr"] }
 
 # The profile of the screen on Windows.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_ColorSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_UI_ColorSystem"] }
 
 # Pen input on macOS, read from AppKit's events, and the profile of the
 # screen: the bindings winit uses.

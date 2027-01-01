@@ -9,6 +9,7 @@ mod anim;
 mod app;
 mod aseprite;
 mod base64;
+mod batch;
 mod blend;
 mod blurs;
 mod brush;
@@ -119,6 +120,8 @@ struct Cli {
     simple_dialogs: bool,
     settings: Option<PathBuf>,
     brush_sheet: Option<PathBuf>,
+    /// Work to be done without a window.
+    batch: Option<batch::Batch>,
     files: Vec<PathBuf>,
 }
 
@@ -129,6 +132,7 @@ fn parse_args() -> Result<Cli, String> {
         simple_dialogs: false,
         settings: settings::default_path(),
         brush_sheet: None,
+        batch: None,
         files: Vec::new(),
     };
     let mut args = std::env::args_os().skip(1);
@@ -142,10 +146,12 @@ fn parse_args() -> Result<Cli, String> {
         match text.as_ref() {
             "--" => only_files = true,
             "-h" | "--help" => {
-                println!("{HELP}");
+                batch::speak();
+                println!("{HELP}\n\n{}", batch::HELP);
                 std::process::exit(0);
             }
             "-V" | "--version" => {
+                batch::speak();
                 println!("specks {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
@@ -164,7 +170,13 @@ fn parse_args() -> Result<Cli, String> {
             "--brush-sheet" => {
                 cli.brush_sheet = Some(PathBuf::from(args.next().ok_or("--brush-sheet needs a file name")?));
             }
-            other => return Err(format!("unknown option “{other}”\n\n{HELP}")),
+            other => {
+                let mut batch = cli.batch.take().unwrap_or_default();
+                if !batch.take(other, || args.next())? {
+                    return Err(format!("unknown option “{other}”\n\n{HELP}\n\n{}", batch::HELP));
+                }
+                cli.batch = Some(batch);
+            }
         }
     }
     Ok(cli)
@@ -214,6 +226,7 @@ fn main() {
     let cli = match parse_args() {
         Ok(cli) => cli,
         Err(e) => {
+            batch::speak();
             eprintln!("specks: {e}");
             std::process::exit(2);
         }
@@ -227,6 +240,17 @@ fn main() {
     }
 
     let saved = cli.settings.as_deref().map(settings::Settings::load).unwrap_or_default();
+    if let Some(batch) = &cli.batch {
+        batch::speak();
+        std::process::exit(match batch.run(&cli.files, &saved.steps) {
+            Ok(0) => 0,
+            Ok(_) => 1,
+            Err(e) => {
+                eprintln!("specks: {e}");
+                2
+            }
+        });
+    }
     let result = match cli.renderer {
         Some(renderer) => run(renderer, &cli, &saved),
         // wgpu covers Vulkan, Metal, DX12 and GL; if it cannot start at all

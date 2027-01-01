@@ -101,7 +101,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Copies to send** — a flattened JPEG, PNG or WebP in any size, with how it
   looks and how many bytes it takes shown before it is written.
 - **Recorded steps** — what was done to one image, done to another or to a
-  folder of files, with every step open to change.
+  folder of files, with every step open to change; also [without a
+  window](#without-a-window), from the command line.
 - **Everything by name** — Ctrl+K finds any command, tool, filter or brush.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
@@ -138,7 +139,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 605 tests
+cargo test                       # 607 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -157,9 +158,39 @@ specks [OPTIONS] [FILES…]
   --brush-sheet <PNG>      render a sample of every brush to a file and exit
 ```
 
+With any of the options below it opens no window, and needs no display: it goes
+through the files named, or those in a folder, and writes what comes of them to
+new ones. See *[Without a window](#without-a-window)*.
+
 If the window stays black or fails to open, try `--renderer glow`. If the
 system file dialog does not appear (it goes through the desktop portal on
 Linux), use `--simple-dialogs`.
+
+## Without a window
+
+```sh
+specks --to png *.psd                              # other kinds of files
+specks --to jpg --size 1600 --quality 80 --out web photos/
+specks --do clean.specksteps --out done scans/     # recorded steps
+specks --do "My steps" --to ora drawing.png        # those kept in Specks
+specks --size 400% --method shapes sprite.png      # pixel art by its shapes
+specks --info *.ora                                # only say what they hold
+```
+
+`--to` gives the format (png, jpg, webp, bmp, tga, tiff, gif, qoi, ora, psd or
+svg), and everything Specks opens can go in. `--do` does recorded steps, from a
+`.specksteps` file or by the name they have in **Edit ▸ Recorded Steps…**, and can
+be given several times. `--size` then scales the image: `50%`, `800x600`, `800x` as
+wide, `x600` as high, or `1200` for the longer side; `--method` is smooth, sharper,
+linear, nearest or shapes. `--out` names a folder for the results, made if it is
+not there; otherwise they go beside the files. `--ending` goes at the end of each
+name. Nothing is written over: a number is added to the name, or with
+`--replace` what was there before goes, but never the file that is being read.
+
+The names of the files written go to standard output, one on a line, and what
+there is to say about them to standard error. It ends with 1 if something could not
+be done to some file, and with 2 if the command makes no sense. On Windows a
+prompt does not wait for it unless it is started with `start /wait specks …`.
 
 ## Tablets
 
@@ -1681,6 +1712,7 @@ each of its lines, whose nodes can then be worked on.
 ```
 src/
   main.rs          command line, window set-up
+  batch.rs         work without a window
   color.rs         pixel formats, colour models (HSV, HSL, OKLCH, CMYK), RNG
   colorspace.rs    document colour spaces: ICC profiles and conversions (via moxcms)
   device.rs        printers and screens by their profiles, and the way to and from them

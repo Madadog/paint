@@ -522,7 +522,7 @@ impl Routine {
 }
 
 /// Where files go that steps are done to, and as what.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Output {
     /// Nothing for the folder that each is in.
     pub folder: Option<PathBuf>,
@@ -530,35 +530,48 @@ pub struct Output {
     pub ending: String,
     /// The extension, or nothing to keep that of each file.
     pub format: Option<&'static str>,
+    /// Write over what is there. Otherwise a number is put to the name.
+    pub replace: bool,
+    /// Of a JPEG, from 1 to 100.
+    pub quality: Option<u8>,
 }
 
 /// The formats there are to choose from.
 pub const FORMATS: [&str; 6] = ["png", "jpg", "webp", "tiff", "ora", "psd"];
 
 impl Output {
-    /// Where a file is to go: never over one that is there.
-    fn path(&self, of: &Path) -> PathBuf {
+    /// Where a file is to go, and never over itself.
+    fn path(&self, of: &Path) -> Result<PathBuf, String> {
         let folder = self.folder.as_deref().or(of.parent()).unwrap_or(Path::new("."));
         let stem = of.file_stem().unwrap_or_default().to_string_lossy();
         let own = of.extension().and_then(|e| e.to_str()).filter(|_| io::is_supported(of) && !io::only_read(of));
         let extension = self.format.or(own).unwrap_or("png");
-        (1..)
+        if self.replace {
+            let path = folder.join(format!("{stem}{}.{extension}", self.ending));
+            let itself = path.canonicalize().is_ok_and(|p| of.canonicalize().is_ok_and(|of| of == p));
+            return if itself { Err("it would be written over by what is made of it".to_owned()) } else { Ok(path) };
+        }
+        let free = (1..)
             .map(|n| if n == 1 { String::new() } else { format!("-{n}") })
             .map(|n| folder.join(format!("{stem}{}{n}.{extension}", self.ending)))
-            .find(|path| !path.exists())
-            .unwrap_or_default()
+            .find(|path| !path.exists());
+        Ok(free.unwrap_or_default())
     }
 
     /// Do the steps to a file and write what comes of it to another.
     /// Returns where that is, and what there is to say about it.
     pub fn run(&self, routine: &Routine, file: &Path) -> Result<(PathBuf, Vec<String>), String> {
-        let mut doc = io::load(file, 0)?;
-        let notes = routine.play(&mut doc);
+        let (mut doc, note) = io::load_noted(file, 0)?;
+        let mut notes = routine.play(&mut doc);
         if let Some(folder) = &self.folder {
             std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         }
-        let path = self.path(file);
-        io::save(&doc, &path)?;
+        let path = self.path(file)?;
+        // What was said on opening it matters less than what it is now.
+        notes.extend(io::save_as(&doc, &path, self.quality.unwrap_or(io::QUALITY))?.or(note));
+        if doc.state.animated() && !io::keeps_frames(&path) {
+            notes.push("only the frame it was left at".to_owned());
+        }
         Ok((path, notes))
     }
 }
@@ -663,13 +676,13 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("a.png");
         io::save(&Document::new(0, "a", 100, 60, Some(Rgba::WHITE)), &file).unwrap();
-        let out = Output { folder: None, ending: String::new(), format: None };
+        let out = Output::default();
         let half =
             Routine { name: "Half".into(), steps: vec![entry(Step::Scale { to: Size::Percent(50.0), by: Filter::Linear })], key: None };
         assert_eq!(out.run(&half, &file).unwrap(), (folder.join("a-2.png"), vec![]));
         assert_eq!(io::load(&folder.join("a-2.png"), 0).unwrap().width(), 50);
         assert_eq!(io::load(&file, 0).unwrap().width(), 100);
-        let out = Output { folder: Some(folder.join("b")), ending: "-s".into(), format: Some("jpg") };
+        let out = Output { folder: Some(folder.join("b")), ending: "-s".into(), format: Some("jpg"), ..Default::default() };
         assert_eq!(out.run(&half, &file).unwrap().0, folder.join("b/a-s.jpg"));
         assert!(out.run(&half, &folder.join("none.png")).is_err());
         std::fs::remove_dir_all(&folder).unwrap();

@@ -908,8 +908,16 @@ fn colours_for(space: &ColorSpace, format: ImageFormat) -> Colours {
 /// The file is put together beside the one it replaces, so a save that fails
 /// cannot destroy the previous version.
 pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
+    save_as(doc, path, QUALITY)
+}
+
+/// How good a JPEG is if nothing else is asked for.
+pub const QUALITY: u8 = 92;
+
+/// The same with the quality of a JPEG, from 1 to 100.
+pub fn save_as(doc: &Document, path: &Path, quality: u8) -> Result<Option<String>, String> {
     crate::files::replace(path, |part| {
-        let note = write_image(doc, path, part)?;
+        let note = write_image(doc, path, part, quality)?;
         if let Some(ppi) = doc.state.ppi.filter(|_| !keeps_layers(path)) {
             crate::paper::stamp_file(part, ppi).map_err(|e| e.to_string())?;
         }
@@ -918,7 +926,7 @@ pub fn save(doc: &Document, path: &Path) -> Result<Option<String>, String> {
 }
 
 /// Write the document to `file`, in the format that `path` asks for.
-fn write_image(doc: &Document, path: &Path, file: &Path) -> Result<Option<String>, String> {
+fn write_image(doc: &Document, path: &Path, file: &Path, quality: u8) -> Result<Option<String>, String> {
     if keeps_layers(path) {
         return save_ora(doc, file).map(|()| None);
     }
@@ -987,7 +995,7 @@ fn write_image(doc: &Document, path: &Path, file: &Path) -> Result<Option<String
                     [over(p[0]), over(p[1]), over(p[2])]
                 })
                 .collect();
-            write(image::codecs::jpeg::JpegEncoder::new_with_quality(create()?, 92), icc, &rgb, w, h, ExtendedColorType::Rgb8)?;
+            write(image::codecs::jpeg::JpegEncoder::new_with_quality(create()?, quality), icc, &rgb, w, h, ExtendedColorType::Rgb8)?;
         }
         ImageFormat::Png => write(image::codecs::png::PngEncoder::new(create()?), icc, &pixels, w, h, color)?,
         ImageFormat::Tiff => write(image::codecs::tiff::TiffEncoder::new(create()?), icc, &pixels, w, h, color)?,

@@ -683,8 +683,12 @@ impl App {
                 None => {
                     let ready = !w.files.is_empty() && (w.beside || w.folder.is_some());
                     if ui.add_enabled(ready, egui::Button::new("Start")).clicked() {
-                        let output =
-                            Output { folder: w.folder.clone().filter(|_| !w.beside), ending: w.ending.trim().to_owned(), format: w.format };
+                        let output = Output {
+                            folder: w.folder.clone().filter(|_| !w.beside),
+                            ending: w.ending.trim().to_owned(),
+                            format: w.format,
+                            ..Default::default()
+                        };
                         w.job = Some(start(routine.clone(), w.files.clone(), output, ctx.clone()));
                     }
                 }
