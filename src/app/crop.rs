@@ -2,6 +2,7 @@
 //! and turned to set what leans straight.
 
 use super::canvas::Drag;
+use super::rulers::Moving;
 use super::transform::{Handle, hit_frame, resize_icon};
 use super::{App, ViewId};
 use crate::crop::{Frame, off_straight};
@@ -177,7 +178,7 @@ impl App {
                 let moved = Frame { center: start.center + g.at - g.from, ..start };
                 let joined = if start.angle == 0.0 {
                     let (min, max) = (moved.point(vec2(-1.0, -1.0)), moved.point(vec2(1.0, 1.0)));
-                    Frame { center: moved.center + self.joined_box(di, min, max, g.zoom), ..moved }
+                    Frame { center: moved.center + self.line_up_box(di, Moving::Frame, min, max, g.zoom), ..moved }
                 } else {
                     moved
                 };
@@ -194,7 +195,8 @@ impl App {
             }
             Hold::Pull(at) => {
                 let to = start.point(at) + g.at - g.from;
-                let to = if start.angle == 0.0 { self.joined(di, to, g.zoom) } else { to };
+                let sides = [at.x != 0.0, at.y != 0.0];
+                let to = if start.angle == 0.0 { to + self.line_up_point(di, Moving::Frame, to, sides, g.zoom) } else { to };
                 start.pulled(at, to, modifiers.alt, shape.or(modifiers.shift.then_some(start.size.x / start.size.y)), within)
             }
             Hold::Level => return,

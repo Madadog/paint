@@ -3,6 +3,7 @@
 
 use super::crop::CropDrag;
 use super::pixel::{PixelDrag, TileDrag};
+use super::rulers::Moving;
 use super::rulers::RulerDrag;
 use super::vector::VectorDrag;
 use super::{App, Cmd};
@@ -155,7 +156,7 @@ pub struct MoveDrag {
     /// Several layers, or a group, that are moved together: all of them as
     /// they were.
     rows: Vec<(usize, Layer)>,
-    /// The corners of what is moved, if there are guides for it to join.
+    /// The corners of what is moved.
     extent: Option<[Vec2; 2]>,
 }
 
@@ -976,14 +977,11 @@ impl App {
                     Drag::Shape(Box::new(ShapeDrag { view, doc, button, tool, start: at, end: at, seed, moved_at: now, preview: None }));
             }
             Tool::Move => {
-                let guided = self.holding(di).iter().any(|r| r.straight().is_some());
                 let d = &mut self.docs[di].doc;
-                let corners =
-                    |b: IRect| (guided && !b.is_empty()).then(|| [vec2(b.x0 as f32, b.y0 as f32), vec2(b.x1 as f32, b.y1 as f32)]);
+                let corners = |b: IRect| (!b.is_empty()).then(|| [vec2(b.x0 as f32, b.y0 as f32), vec2(b.x1 as f32, b.y1 as f32)]);
                 if moves_rows(d) {
                     let rows = d.picked_layers();
-                    let extent =
-                        if guided { corners(rows.iter().fold(IRect::EMPTY, |b, (_, l)| b.union(l.pixels.content_bounds()))) } else { None };
+                    let extent = corners(rows.iter().fold(IRect::EMPTY, |b, (_, l)| b.union(l.pixels.content_bounds())));
                     d.checkpoint(if d.several() { "Move layers" } else { "Move layer" });
                     let original = TileLayer::new(1, 1);
                     let drag = MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted: None, map: None, rows, extent };
@@ -994,7 +992,6 @@ impl App {
                 d.checkpoint(if selection.is_some() { "Move selection" } else { "Move layer" });
                 let original = d.target().clone();
                 let extent = match &selection {
-                    _ if !guided => None,
                     Some(s) => corners(s.bounds()),
                     None => corners(original.content_bounds()),
                 };
@@ -1139,7 +1136,7 @@ impl App {
             Drag::Move(m) => {
                 let mut d = at - m.start;
                 if let Some([min, max]) = m.extent {
-                    d += self.joined_box(di, min + d, max + d, t.zoom);
+                    d += self.line_up_box(di, Moving::Layers, min + d, max + d, t.zoom);
                 }
                 let new = [d.x.round() as i32, d.y.round() as i32];
                 if new != m.offset {
@@ -1519,6 +1516,7 @@ impl App {
         let aimed = pointer.filter(|_| hovered || owns);
         let ruler_icon = self.ruler_overlay(painter, v, &t, rect, di, aimed);
         let crop_icon = self.crop_overlay(painter, &t, di, aimed);
+        self.lining_overlay(painter, &t, di);
         let v = &self.views[vi];
 
         // The shape being dragged out, in outline until it has been painted

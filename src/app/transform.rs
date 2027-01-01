@@ -9,6 +9,7 @@
 
 use super::App;
 use super::canvas::Drag;
+use super::rulers::Moving;
 use crate::document::{DocId, Document, Target};
 use crate::mesh::{self, Mesh};
 use crate::resample::{Dense, Placement, Projection, Pyramid, Warp, proper_quad};
@@ -333,6 +334,7 @@ struct Grab {
     start_mesh: Option<Arc<Mesh>>,
     from: Vec2,
     to: Vec2,
+    zoom: f32,
     /// The press that took the handle also began the session.
     fresh: bool,
 }
@@ -405,6 +407,13 @@ impl Session {
     /// The block's corners in its own coordinates.
     fn corners(&self) -> [Vec2; 4] {
         self.quad.unwrap_or_else(|| corners_of(self.rect()))
+    }
+
+    /// The upright box round the block, were it put somewhere.
+    fn extent(&self, placement: &Placement) -> Option<(Vec2, Vec2)> {
+        let corners = self.corners().map(|c| placement.to_doc(c));
+        let round = |f: fn(Vec2, Vec2) -> Vec2| corners.into_iter().reduce(f);
+        round(Vec2::min).zip(round(Vec2::max)).filter(|(a, b)| (*b - *a).is_finite())
     }
 
     /// The size of the frame the scaling handles sit on.
@@ -603,7 +612,16 @@ impl App {
             Reshape::Mesh => hit_mesh(&s.mesh_or(options.parts), &s.flat(), &t, pos),
             kind => hit_frame(&s.placement, s.frame(), (kind == Reshape::Corners).then_some(&corners), &t, pos),
         };
-        s.grab = Some(Grab { handle, start: s.placement, start_quad: s.quad, start_mesh: s.mesh.clone(), from: at, to: at, fresh });
+        s.grab = Some(Grab {
+            handle,
+            start: s.placement,
+            start_quad: s.quad,
+            start_mesh: s.mesh.clone(),
+            from: at,
+            to: at,
+            zoom: t.zoom,
+            fresh,
+        });
         true
     }
 
@@ -614,14 +632,42 @@ impl App {
         }
     }
 
+    /// How much further the pointer should be for what it drags to line up.
+    fn lined_up(&self, di: usize, modifiers: Modifiers) -> Vec2 {
+        let Some((s, g)) = self.transform.as_ref().and_then(|s| Some((s, s.grab.as_ref()?))) else { return Vec2::ZERO };
+        // A press that has not moved is to change nothing.
+        if s.doc != self.docs[di].doc.id || (g.to - g.from).length() * g.zoom < 3.0 {
+            return Vec2::ZERO;
+        }
+        match g.handle {
+            Handle::Move => {
+                let put = dragged_frame(g.handle, &g.start, s.frame(), None, g.from, g.to, modifiers);
+                let Some((min, max)) = s.extent(&put) else { return Vec2::ZERO };
+                self.line_up_box(di, Moving::Layers, min, max, g.zoom)
+            }
+            Handle::Scale { x, y } if g.start.quarter_turns().is_some() => {
+                let at = handle_point(&g.start, s.frame(), x, y) + g.to - g.from;
+                let way = (g.start.axes().0 * f32::from(x) + g.start.axes().1 * f32::from(y)).abs();
+                self.line_up_point(di, Moving::Layers, at, [way.x > 0.5, way.y > 0.5], g.zoom)
+            }
+            Handle::Pin { x, y } => {
+                let quad = g.start_quad.unwrap_or_else(|| corners_of(s.rect()));
+                let at = pin_point(&g.start, &quad, x, y) + g.to - g.from;
+                self.line_up_point(di, Moving::Layers, at, [true, true], g.zoom)
+            }
+            _ => Vec2::ZERO,
+        }
+    }
+
     /// Once a frame while a handle is held: follow the pointer and the
     /// keys that change what the drag means.
     pub(super) fn transform_drag(&mut self, di: usize, modifiers: Modifiers) {
         let hard = self.hard_pixels();
         let parts = self.tools.transform.parts;
+        let by = self.lined_up(di, modifiers);
         let Some(s) = self.transform.as_mut() else { return };
         if let Some(g) = &s.grab {
-            let (start, start_quad, from, to) = (g.start, g.start_quad, g.from, g.to);
+            let (start, start_quad, from, to) = (g.start, g.start_quad, g.from, g.to + by);
             match g.handle {
                 Handle::Pin { x, y } => {
                     let before = start_quad.unwrap_or_else(|| corners_of(s.rect()));

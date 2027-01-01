@@ -6,8 +6,11 @@ use super::vector::dot;
 use super::{App, ViewId};
 use crate::brush::RawSample;
 use crate::document::{DocId, Document};
+use crate::lineup::{Line, Marks};
 use crate::rulers::{self, Layout, Ruled, Ruler, RulerKind, Track};
+use crate::tiles::IRect;
 use crate::tools::{Tool, constrain_shape};
+use crate::vector::Vector;
 use crate::view::{View, ViewTransform};
 use eframe::egui::{self, Color32, CursorIcon, Modifiers, PointerButton, Pos2, Rect, Vec2, vec2};
 
@@ -21,6 +24,59 @@ const COLOR: Color32 = Color32::from_rgb(255, 96, 176);
 pub struct RulerTool {
     kind: RulerKind,
     picked: Option<(DocId, usize)>,
+}
+
+/// What a drag lines up with, and what it has.
+#[derive(Default)]
+pub struct Lining {
+    marks: Option<Marks>,
+    lines: Vec<Line>,
+    /// Ctrl is held: nothing lines up.
+    pub free: bool,
+}
+
+impl Lining {
+    /// The drag is over.
+    pub fn end(&mut self) {
+        (self.marks, self.lines) = (None, Vec::new());
+    }
+}
+
+/// What is moved, and so does not count among what it lines up with.
+#[derive(Clone, Copy)]
+pub enum Moving<'a> {
+    /// The picked layers, or something on the active one.
+    Layers,
+    /// Some shapes, of all those on a layer as they were.
+    Shapes(u64, &'a Vector, &'a [u64]),
+    /// Nothing of the image.
+    Frame,
+}
+
+/// Line up with the canvas, and with everything on it that is not moved.
+fn add_rest(marks: &mut Marks, d: &Document, moving: Moving) {
+    let whole = |b: IRect| [vec2(b.x0 as f32, b.y0 as f32), vec2(b.x1 as f32, b.y1 as f32)];
+    let mut boxes = vec![whole(d.bounds())];
+    let moved: Vec<u64> = match moving {
+        Moving::Layers => d.picked_layers().iter().map(|(_, l)| l.id).chain([d.active_layer().id]).collect(),
+        Moving::Shapes(layer, shapes, ids) => {
+            let rest = shapes.objects.iter().filter(|o| !ids.contains(&o.id)).filter_map(|o| shapes.bounds(o));
+            boxes.extend(rest.map(|b| [vec2(b[0], b[1]), vec2(b[2], b[3])]));
+            vec![layer]
+        }
+        Moving::Frame => Vec::new(),
+    };
+    for (i, layer) in d.state.layers.iter().enumerate() {
+        if layer.has_paint() && !moved.contains(&layer.id) && d.state.shown(i) {
+            let content = layer.pixels.content_bounds();
+            if !content.is_empty() {
+                boxes.push(whole(content));
+            }
+        }
+    }
+    for [min, max] in boxes {
+        marks.add_box(min, max);
+    }
 }
 
 pub struct RulerDrag {
@@ -116,9 +172,49 @@ impl App {
         if to == at && matches!(tool, Tool::Line | Tool::PixelLine) { rulers::aim(self.holding(di), from, at) } else { to }
     }
 
-    /// How far to move a box more, for it to join up with guides.
-    pub(super) fn joined_box(&self, di: usize, min: Vec2, max: Vec2, zoom: f32) -> Vec2 {
-        rulers::join_box(self.holding(di), min, max, REACH / zoom)
+    /// How far to move a box more, for it to line up with guides, the canvas
+    /// and what stays where it is.
+    pub(super) fn line_up_box(&self, di: usize, moving: Moving, min: Vec2, max: Vec2, zoom: f32) -> Vec2 {
+        self.line_up(di, moving, |marks| marks.catch_box(min, max, REACH / zoom))
+    }
+
+    /// The same for a side or a corner of an upright box that is pulled at a
+    /// place: `sides` says whether that goes across, and down.
+    pub(super) fn line_up_point(&self, di: usize, moving: Moving, at: Vec2, sides: [bool; 2], zoom: f32) -> Vec2 {
+        self.line_up(di, moving, |marks| marks.catch_point(at, sides, REACH / zoom))
+    }
+
+    fn line_up(&self, di: usize, moving: Moving, catch: impl FnOnce(&Marks) -> (Vec2, Vec<Line>)) -> Vec2 {
+        let lining = &mut *self.lining.borrow_mut();
+        if lining.free {
+            lining.lines.clear();
+            return Vec2::ZERO;
+        }
+        // What stays where it is does so for as long as a drag goes on.
+        let marks = lining.marks.get_or_insert_with(|| {
+            let mut marks = Marks::default();
+            marks.add_guides(self.holding(di));
+            if self.ui.line_up {
+                add_rest(&mut marks, &self.docs[di].doc, moving);
+            }
+            marks
+        });
+        let by;
+        (by, lining.lines) = catch(marks);
+        by
+    }
+
+    /// Show what the thing being moved has lined up with.
+    pub(super) fn lining_overlay(&self, painter: &egui::Painter, t: &ViewTransform, di: usize) {
+        let doc = self.drag.view().and_then(|v| self.view_index(v)).map(|i| self.views[i].doc);
+        if doc != Some(self.docs[di].doc.id) {
+            return;
+        }
+        for [a, b] in self.lining.borrow().lines.iter().filter_map(Line::ends) {
+            let ends = [t.doc_to_screen(a), t.doc_to_screen(b)];
+            painter.line_segment(ends, egui::Stroke::new(3.0, Color32::from_white_alpha(110)));
+            painter.line_segment(ends, egui::Stroke::new(1.5, COLOR));
+        }
     }
 
     /// Set a stroke out along the rulers, if there are any for it.

@@ -21,6 +21,7 @@ pub(super) use show::{dot, guides, line, outline, path_marks};
 
 use super::canvas::Drag;
 use super::{App, ViewId};
+use crate::app::rulers::Moving;
 use crate::document::{DocId, Document};
 use crate::tools::{Tool, constrain_shape};
 use crate::vector::{Affine, Along, Frame, HANDLES, Kind, Node, Object, Path, Side, Vector, Wash};
@@ -528,9 +529,10 @@ impl App {
     /// comes near a guide joins up with it.
     pub(in crate::app) fn vector_moved(&self, g: &mut VectorDrag, di: usize, at: Vec2, zoom: f32) {
         g.pointer(at, zoom);
-        if self.holding(di).is_empty() {
+        if !g.moved {
             return;
         }
+        let moving = Moving::Shapes(g.layer, &g.before, &g.group);
         let join = |p: Vec2| self.joined(di, p + g.at - g.from, zoom) - (p + g.at - g.from);
         let frame = || g.before.frame_of(&g.group);
         let by = match g.grip {
@@ -540,11 +542,18 @@ impl App {
                 let node = object.and_then(|o| Some(o.matrix.apply(o.path()?.nodes.get(i)?.pos())));
                 node.map_or(Vec2::ZERO, join)
             }
-            Grip::Scale(i) => frame().map_or(Vec2::ZERO, |f| join(f.point(HANDLES[i][0], HANDLES[i][1]))),
+            Grip::Scale(i) => frame().map_or(Vec2::ZERO, |f| {
+                let [u, v] = HANDLES[i];
+                let [a, b, c, _] = f.corners();
+                if (a.y - b.y).abs() > 0.01 || (b.x - c.x).abs() > 0.01 {
+                    return join(f.point(u, v));
+                }
+                self.line_up_point(di, moving, f.point(u, v) + g.at - g.from, [u != 0.5, v != 0.5], zoom)
+            }),
             Grip::Move => frame().map_or(Vec2::ZERO, |f| {
                 let corners = f.corners();
                 let (min, max) = corners.iter().fold((corners[0], corners[0]), |(a, b), c| (a.min(*c), b.max(*c)));
-                self.joined_box(di, min + g.at - g.from, max + g.at - g.from, zoom)
+                self.line_up_box(di, moving, min + g.at - g.from, max + g.at - g.from, zoom)
             }),
             _ => Vec2::ZERO,
         };

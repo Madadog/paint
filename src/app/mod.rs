@@ -310,6 +310,8 @@ struct UiState {
     /// Rulers are shown, and tools keep to them.
     rulers: bool,
     rulers_hold: bool,
+    /// What is moved lines up with the canvas and what else is on it.
+    line_up: bool,
     /// The timeline is wanted, where there is a use for it.
     timeline: bool,
     timeline_height: f32,
@@ -370,6 +372,7 @@ pub struct App {
     references: Vec<reference::Reference>,
     writer: saving::Writer,
     recorder: crate::timelapse::Recorder,
+    lining: std::cell::RefCell<rulers::Lining>,
     /// Record how new images are painted, and how large.
     record_new: bool,
     film_side: i32,
@@ -547,6 +550,7 @@ impl App {
                 tile_grid: true,
                 rulers: true,
                 rulers_hold: true,
+                line_up: true,
                 timeline: true,
                 timeline_height: 170.0,
                 frame_anchor: None,
@@ -579,6 +583,7 @@ impl App {
             references: Vec::new(),
             writer: saving::Writer::new(cc.egui_ctx.clone()),
             recorder: crate::timelapse::Recorder::new(cc.egui_ctx.clone()),
+            lining: Default::default(),
             record_new: false,
             film_side: 1280,
             copies: saving::Copies::default(),
@@ -793,6 +798,7 @@ impl App {
                 tile_grid: self.ui.tile_grid,
                 rulers: self.ui.rulers,
                 rulers_hold: self.ui.rulers_hold,
+                line_up: self.ui.line_up,
                 screen: self.screen_choice.clone(),
                 proof: self.proof_choice.clone(),
                 print: self.print_choice.clone(),
@@ -876,6 +882,7 @@ impl App {
         self.ui.pixel_grid = s.view.pixel_grid;
         self.ui.tile_grid = s.view.tile_grid;
         (self.ui.rulers, self.ui.rulers_hold) = (s.view.rulers, s.view.rulers_hold);
+        self.ui.line_up = s.view.line_up;
         self.ui.onion = s.view.onion;
         self.set_screen(s.view.screen.clone());
         self.set_proof(s.view.proof.clone());
@@ -2564,6 +2571,10 @@ impl eframe::App for App {
         }
         self.tablet.keep_polling(&ctx);
         self.now = ctx.input(|i| i.time);
+        self.lining.get_mut().free = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        if self.drag.is_none() {
+            self.lining.get_mut().end();
+        }
         if self.checker.is_none() {
             self.checker = Some(crate::view::checker_texture(&ctx));
             self.ants = Some(crate::view::ants_texture(&ctx));

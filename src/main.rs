@@ -34,6 +34,7 @@ mod io;
 mod keymap;
 mod krita;
 mod layers;
+mod lineup;
 mod looks;
 mod mesh;
 mod mixing;

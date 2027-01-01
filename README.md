@@ -107,7 +107,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 513 tests
+cargo test                       # 516 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -485,6 +485,12 @@ Shift+click draws, turn to a ruler only if they nearly run by it already.
 leaves them showing without holding anything to them. They belong to the image:
 they are undone with it, turn and scale along with it, and are saved in `.ora`
 files. Upright and level guides go to and from `.psd` files too.
+
+**Lining things up.** What is dragged with the Move and Transform tools, a
+shape, and the crop frame line up by themselves with the sides and the middle
+of the canvas and of what is on its other layers, when they come near; a line
+shows with what. Hold **Ctrl** to move freely, or switch it off with **View ▸
+Line Up What Is Moved**.
 
 ## Gradients
 
@@ -1408,6 +1414,7 @@ src/
   terrain.rs       tiles that choose themselves to join up
   ground.rs        tiles in which several kinds of ground meet
   gradient.rs      gradient fills
+  lineup.rs        lining up what is moved with what is not
   rulers.rs        lines to draw by: guides, vanishing points, ovals
   symmetry.rs      mirror lines and turns for painting in several places at once
   text/            the system's fonts, what a text says and how its parts look, setting it

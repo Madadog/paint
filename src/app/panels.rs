@@ -581,6 +581,15 @@ impl App {
                         }
                     }
                     if ui
+                        .checkbox(&mut self.ui.line_up, "Line Up What Is Moved")
+                        .on_hover_text(
+                            "Sides and middles join up with those of the canvas and of what else is on it. Hold Ctrl to move freely.",
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                    if ui
                         .checkbox(&mut self.ui.timeline, "Timeline")
                         .on_hover_text("Shown in pixel mode, and for images with frames")
                         .clicked()

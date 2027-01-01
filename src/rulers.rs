@@ -307,19 +307,6 @@ pub fn aim(rulers: &[Ruler], from: Vec2, to: Vec2) -> Vec2 {
     best.filter(|t| off(t) < 0.14).map_or(to, |t| t.keep(to))
 }
 
-/// How far to move something so that one of its sides or its middle joins
-/// up with an upright guide, and another with a level one.
-pub fn join_box(rulers: &[Ruler], from: Vec2, to: Vec2, reach: f32) -> Vec2 {
-    let mut by = Vec2::ZERO;
-    for side in 0..2 {
-        let own = [from[side], to[side], (from[side] + to[side]) / 2.0];
-        let guides = rulers.iter().filter_map(|r| r.straight()).filter(|(s, _)| *s == side);
-        let off = guides.flat_map(|(_, at)| own.map(|o| at - o)).min_by(|a, b| a.abs().total_cmp(&b.abs()));
-        by[side] = off.filter(|o| o.abs() <= reach).unwrap_or(0.0);
-    }
-    by
-}
-
 /// The ways a stroke can go from a place: along the guides that it is on or
 /// near to, else by all the other rulers.
 pub fn ways(rulers: &[Ruler], at: Vec2, reach: f32) -> Vec<Track> {
@@ -462,8 +449,6 @@ mod tests {
         assert_eq!(join(&rulers, vec2(97.0, 47.0), 5.0), vec2(100.0, 50.0));
         assert_eq!(join(&rulers, vec2(80.0, 12.0), 5.0), vec2(80.0, 12.0));
         // A box goes to what is nearest: a side or its middle.
-        assert_eq!(join_box(&rulers, vec2(10.0, 30.0), vec2(97.0, 74.0), 5.0), vec2(3.0, -2.0));
-        assert_eq!(join_box(&rulers, vec2(10.0, 30.0), vec2(50.0, 40.0), 5.0), Vec2::ZERO);
     }
 
     #[test]
