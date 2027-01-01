@@ -2,7 +2,7 @@
 //! turned if what is in it should be set straight.
 
 use crate::document::Document;
-use crate::resample::{Dense, Placement, Pyramid, Warp};
+use crate::resample::{Dense, Placement, Projection, Pyramid, Warp, proper_quad};
 use crate::selection::Selection;
 use crate::tilemap::Reframe;
 use crate::tiles::{IRect, TileLayer};
@@ -152,7 +152,91 @@ pub fn off_straight(way: Vec2) -> f32 {
     angle - (angle / FRAC_PI_2).round() * FRAC_PI_2
 }
 
+/// Four corners of something flat and rectangular as a picture shows it, in
+/// the order of [`CORNERS`].
+pub type Quad = [Vec2; 4];
+
+/// Whether they are in that order, and make a shape that a rectangle can
+/// look like.
+pub fn sound(quad: &Quad) -> bool {
+    let (a, b) = (quad[1] - quad[0], quad[3] - quad[0]);
+    proper_quad(quad) && a.x * b.y > a.y * b.x
+}
+
+/// How far a lens is from the picture, for its diagonal, where that cannot
+/// be told from the picture itself: as in a telephone or an ordinary camera.
+const USUAL_LENS: f64 = 0.75;
+
+/// How many times as wide as high the rectangle is that a picture shows with
+/// its corners there, told by how it recedes (Zhang and He, 2006). The lens
+/// is taken to have looked at the middle of the canvas.
+pub fn true_ratio(quad: &Quad, canvas: Vec2) -> f32 {
+    let size = canvas.length() as f64;
+    let [m1, m2, m4, m3] = quad.map(|c| [(c.x - canvas.x / 2.0) as f64 / size, (c.y - canvas.y / 2.0) as f64 / size, 1.0]);
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // How much further off the other ends of the top and the left side are,
+    // which gives the ways those sides run in space.
+    let across = dot(cross(m1, m4), m3) / dot(cross(m2, m4), m3);
+    let down = dot(cross(m1, m4), m2) / dot(cross(m3, m4), m2);
+    let along = |k: f64, m: [f64; 3]| [k * m[0] - m1[0], k * m[1] - m1[1], k * m[2] - m1[2]];
+    let (n2, n3) = (along(across, m2), along(down, m3));
+    // They are at right angles for one lens only, unless one of them does
+    // not recede at all.
+    let lens = -(n2[0] * n3[0] + n2[1] * n3[1]) / (n2[2] * n3[2]);
+    let told = n2[2].abs() > 0.02 && n3[2].abs() > 0.02 && (0.09..25.0).contains(&lens);
+    let lens = if told { lens } else { USUAL_LENS * USUAL_LENS };
+    let long = |n: [f64; 3]| ((n[0] * n[0] + n[1] * n[1]) / lens + n[2] * n[2]).sqrt();
+    let ratio = (long(n2) / long(n3)) as f32;
+    if ratio.is_finite() { ratio.clamp(0.02, 50.0) } else { 1.0 }
+}
+
+/// The size of the image they make with these proportions: none of what the
+/// picture shows gets smaller.
+pub fn flat_size(quad: &Quad, ratio: f32, most: f32) -> Vec2 {
+    let long = |a: usize, b: usize| (quad[a] - quad[b]).length();
+    let (wide, high) = (long(0, 1).max(long(3, 2)), long(0, 3).max(long(1, 2)));
+    let size = if wide < high * ratio { vec2(high * ratio, high) } else { vec2(wide, wide / ratio) };
+    (size * (most / size.max_elem()).min(1.0)).round().max(Vec2::splat(1.0))
+}
+
 impl Document {
+    /// Make the image what is in four corners, seen from straight above.
+    /// Shapes, text and tilemaps become paint, and it says if there were any;
+    /// none if the corners make no proper shape.
+    pub fn crop_flat(&mut self, quad: &Quad, size: Vec2, hard: bool) -> Option<bool> {
+        let size = size.round().max(Vec2::splat(1.0));
+        let warp = Warp::Projected(Projection::flatten(*quad, size).filter(|_| sound(quad))?);
+        let (w, h) = (size.x as i32, size.y as i32);
+        self.checkpoint("Crop in perspective");
+        let frame = self.state.frame;
+        let mut drawn = false;
+        for layer in &mut self.state.layers {
+            layer.each_cel(frame, |cel| {
+                drawn |= cel.vector.is_some() || cel.map.is_some();
+                (cel.vector, cel.map) = (None, None);
+            });
+        }
+        // Guides only go along with the whole of it.
+        let (a, b) = ((quad[1] - quad[0] + quad[2] - quad[3]) / 2.0, (quad[3] - quad[0] + quad[2] - quad[1]) / 2.0);
+        let det = a.x * b.y - a.y * b.x;
+        let turn = Affine([b.y * size.x / det, -a.y * size.y / det, -b.x * size.x / det, a.x * size.y / det, 0.0, 0.0]);
+        let middle = quad.iter().fold(Vec2::ZERO, |sum, c| sum + *c) / 4.0;
+        let m = Affine::translate(-middle).then(&turn).then(&Affine::translate(size / 2.0));
+        let layer = |p: &TileLayer| {
+            let from = p.content_bounds();
+            let blank = TileLayer::new(w, h);
+            if from.is_empty() { blank } else { Pyramid::new(from, Dense::from_layer(p, from)).place(&warp, &blank, hard).0 }
+        };
+        let selected = |s: &Selection| {
+            let from = s.bounds();
+            Pyramid::new(from, Dense::from_selection(s, from)).place_selection(&warp, w, h, hard)
+        };
+        self.replace_pixels((w, h), Reframe::Lean, m, layer, selected);
+        self.keep_all_to_palette();
+        Some(drawn)
+    }
+
     /// Make the image what is in a frame, turned to stand upright. What is
     /// `hard` keeps its pixels whole. False if that is what it is already.
     pub fn crop_to(&mut self, frame: &Frame, hard: bool) -> bool {
@@ -280,5 +364,75 @@ mod tests {
         let red = d.active_layer().pixels.get(100, 80);
         assert!(d.crop_to(&Frame::between(vec2(-10.0, 30.0), vec2(120.0, 100.0)), false));
         assert_eq!((d.width(), d.height(), d.active_layer().pixels.get(110, 50)), (130, 70, red));
+    }
+
+    /// A sheet as a lens so far from the picture (for its diagonal) sees it,
+    /// turned about all three axes.
+    fn seen(wide: f32, high: f32, turns: [f32; 3], lens: f32, canvas: Vec2) -> Quad {
+        CORNERS.map(|c| {
+            let (x, y) = (c.x * wide / 2.0, c.y * high / 2.0);
+            let (s, k) = turns[0].sin_cos();
+            let (x, y) = (x * k - y * s, x * s + y * k);
+            let (s, k) = turns[1].sin_cos();
+            let (x, z) = (x * k, x * s);
+            let (s, k) = turns[2].sin_cos();
+            let (y, z) = (y * k - z * s, y * s + z * k + 3.0);
+            canvas / 2.0 + vec2(x + 0.2, y - 0.1) / z * lens * canvas.length()
+        })
+    }
+
+    #[test]
+    fn the_shape_of_a_page_is_told_from_how_it_recedes() {
+        let canvas = vec2(1200.0, 900.0);
+        for ratio in [0.5, 0.707, 1.0, 1.5, 3.0] {
+            // From aslant, by any lens; level or head on, by the usual one.
+            for (turns, lens) in
+                [([0.1, 0.5, 0.4], 0.6), ([0.0, -0.6, 0.5], 1.4), ([0.0, 0.0, 0.7], 0.75), ([0.3, 0.0, 0.0], 0.75), ([0.0; 3], 2.0)]
+            {
+                let quad = seen(ratio, 1.0, turns, lens, canvas);
+                let got = true_ratio(&quad, canvas);
+                assert!((got / ratio - 1.0).abs() < 0.01, "{ratio} {turns:?} {lens}: {got}");
+                assert!(sound(&quad));
+            }
+        }
+        let quad = [vec2(0.0, 0.0), vec2(100.0, 0.0), vec2(100.0, 50.0), vec2(0.0, 50.0)];
+        assert_eq!(flat_size(&quad, 2.0, 1e4), vec2(100.0, 50.0));
+        assert_eq!(flat_size(&quad, 1.0, 1e4), vec2(100.0, 100.0));
+        assert_eq!(flat_size(&quad, 4.0, 100.0), vec2(100.0, 25.0));
+        assert!(!sound(&[quad[1], quad[0], quad[3], quad[2]]) && !sound(&[quad[0], quad[2], quad[1], quad[3]]));
+    }
+
+    #[test]
+    fn a_page_seen_aslant_is_made_square() {
+        let canvas = vec2(400.0, 300.0);
+        let quad = seen(1.5, 1.0, [0.1, 0.5, 0.4], 0.75, canvas);
+        // A page in quarters, each of its own colour, on black.
+        let page = Projection::pin(Vec2::ZERO, vec2(60.0, 40.0), quad).unwrap();
+        let colours = [Rgba::WHITE, Rgba::rgb(1.0, 0.0, 0.0), Rgba::rgb(0.0, 1.0, 0.0), Rgba::rgb(0.0, 0.0, 1.0)];
+        let at = |p: Vec2| colours[(p.x > 30.0) as usize + 2 * (p.y > 20.0) as usize];
+        let mut d = Document::new(1, "c", 400, 300, Some(Rgba::BLACK));
+        for (x, y) in (0..300).flat_map(|y| (0..400).map(move |x| (x, y))) {
+            if let Some((p, _)) = page.to_source(vec2(x as f32 + 0.5, y as f32 + 0.5))
+                && (0.0..60.0).contains(&p.x)
+                && (0.0..40.0).contains(&p.y)
+            {
+                d.active_layer_mut().pixels.put(x, y, at(p).to_px());
+            }
+        }
+        d.add_vector_layer();
+        let size = flat_size(&quad, true_ratio(&quad, canvas), 1e4);
+        assert!((size.x / size.y - 1.5).abs() < 0.02, "{size:?}");
+        assert_eq!(d.crop_flat(&quad, size, false), Some(true));
+        assert_eq!((d.width(), d.height()), (size.x as i32, size.y as i32));
+        let out = crate::composite::flatten_to_layer(d.source());
+        for (x, y) in (1..30).flat_map(|y| (1..30).map(move |x| (x as f32 / 30.0, y as f32 / 30.0))) {
+            if (x - 0.5).abs() < 0.03 || (y - 0.5).abs() < 0.03 {
+                continue;
+            }
+            assert_eq!(out.get((x * size.x) as i32, (y * size.y) as i32), at(vec2(x * 60.0, y * 40.0)).to_px(), "{x} {y}");
+        }
+        d.undo();
+        assert_eq!((d.width(), d.height()), (400, 300));
+        assert!(d.crop_flat(&[quad[0], quad[2], quad[1], quad[3]], size, false).is_none());
     }
 }

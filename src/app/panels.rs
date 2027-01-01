@@ -943,7 +943,8 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(tool.hint()).weak()).truncate());
+                    let hint = self.crop_hint().unwrap_or(tool.hint());
+                    ui.add(egui::Label::new(RichText::new(hint).weak()).truncate());
                 });
             });
         });

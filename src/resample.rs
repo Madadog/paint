@@ -553,6 +553,14 @@ impl Projection {
         Some(Projection { forward, back })
     }
 
+    /// The other way about: what is in four corners spread over a sheet
+    /// of this size.
+    pub fn flatten(corners: [Vec2; 4], size: Vec2) -> Option<Projection> {
+        let Projection { forward, back } = Projection::pin(Vec2::ZERO, size, corners)?;
+        let depth = forward[6] * size.x as f64 / 2.0 + forward[7] * size.y as f64 / 2.0 + forward[8];
+        (depth.abs() > 1e-300).then(|| Projection { forward: back, back: forward.map(|v| v / depth) })
+    }
+
     /// Where a point of the block as it was ends up. None for a point so
     /// far outside the block that it lies beyond the horizon.
     pub fn to_doc(self, p: Vec2) -> Option<Vec2> {

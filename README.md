@@ -18,7 +18,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   Shift is held.
 - **Symmetry** — paint across a mirror, four ways, or as a kaleidoscope
   round a centre, with every brush and with the shape tools.
-- **Crop** — to any shape, and straight, by drawing along what leans
+- **Crop** — to any shape, and straight, by drawing along what leans; or by four
+  free corners, which makes a page photographed aslant square
 - **Rulers** — guides, vanishing points, directions and ovals that strokes keep to
 - **Selections** — box, oval, lasso and magic wand; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
@@ -132,7 +133,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 582 tests
+cargo test                       # 584 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -816,7 +817,13 @@ level or upright, such as a horizon. The frame shrinks to fit on the image as it
 turns, unless **Keep to the image** is off: then it can reach past the edges, which
 adds empty canvas there.
 
-Every layer, mask and frame is cropped, and shapes and text stay what they are. A
+**Perspective** makes square what was photographed aslant: a page, a painting on a
+wall, a screen. Put the four rings on its corners; the lines between them should
+run along what is on it. How wide and high it really is follows from how it
+recedes, if the picture has not been cropped before; or pick a shape for it, such as
+A4, or type a size. Shapes, text and tilemaps in the image become paint.
+
+Otherwise every layer, mask and frame is cropped, and shapes and text stay what they are. A
 tilemap becomes paint if the frame is turned. In pixel mode pixels stay whole.
 
 ## Vector shapes
