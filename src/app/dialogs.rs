@@ -14,6 +14,7 @@ use crate::filename;
 use crate::filters::{self, Effect};
 use crate::gradient::{Fade, MAX_STOPS, Mix, Stop, Stops};
 use crate::keymap::{self, Action};
+use crate::mixing::{Balance, Inks, Mixer};
 use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
 use crate::selection::Reshape;
@@ -107,6 +108,9 @@ fn read_space(path: &std::path::Path) -> Result<ColorSpace, String> {
 
 /// Saying what colours the screen shows.
 pub struct ScreenDialog {
+    /// Leave it to the system, and what that says.
+    by_system: bool,
+    system: Option<ColorSpace>,
     standard: Standard,
     /// A space read from an ICC profile file, and whether it is the choice.
     loaded: Option<ColorSpace>,
@@ -126,9 +130,11 @@ impl ScreenDialog {
         (Standard::Rec2020, "the widest video screens"),
     ];
 
-    pub fn new(current: &ScreenSettings, space: &ColorSpace) -> Self {
+    pub fn new(current: &ScreenSettings, space: &ColorSpace, system: Option<&ColorSpace>) -> Self {
         let from_file = current.profile.is_some() && space.as_standard() != Some(current.space);
         Self {
+            by_system: current.asks(),
+            system: system.cloned(),
             standard: if Self::SCREENS.iter().any(|(s, _)| *s == current.space) { current.space } else { Standard::Srgb },
             loaded: from_file.then(|| space.clone()),
             use_loaded: from_file,
@@ -145,7 +151,7 @@ impl ScreenDialog {
             Ok(space) => {
                 self.message = format!("Read “{}”.", space.name());
                 self.loaded = Some(space);
-                self.use_loaded = true;
+                (self.use_loaded, self.by_system) = (true, false);
             }
             Err(e) => {
                 self.message = format!("That file cannot be used: {e}.");
@@ -156,8 +162,11 @@ impl ScreenDialog {
     }
 
     fn choice(&self) -> ScreenSettings {
+        if self.by_system {
+            return ScreenSettings::default();
+        }
         let profile = (self.use_loaded && self.loaded.is_some()).then(|| PathBuf::from(self.file.trim()));
-        ScreenSettings { space: self.standard, profile }
+        ScreenSettings { space: self.standard, profile, by_system: false }
     }
 }
 
@@ -414,6 +423,100 @@ fn stop_colour(ui: &mut egui::Ui, stop: &mut Stop) {
     }
 }
 
+/// A row of names to pick one from, which is remembered. Those in use are
+/// underlined.
+fn one_of<const N: usize>(ui: &mut egui::Ui, salt: &str, names: [&str; N], used: [bool; N]) -> usize {
+    let id = ui.scope_id().with(salt);
+    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(N - 1);
+    ui.horizontal(|ui| {
+        for (i, name) in names.into_iter().enumerate() {
+            let text = RichText::new(name);
+            ui.selectable_value(&mut at, i, if used[i] { text.underline() } else { text });
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, at));
+    at
+}
+
+fn balance_controls(ui: &mut egui::Ui, balance: &mut Balance) {
+    let used = [balance.darks, balance.middles, balance.lights].map(|p| p != [0.0; 3]);
+    let at = one_of(ui, "balance-part", Balance::NAMES, used);
+    let part = balance.part(at);
+    for (value, [less, more]) in part.iter_mut().zip([["Cyan", "Red"], ["Magenta", "Green"], ["Yellow", "Blue"]]) {
+        swing(ui, value, &format!("{less} – {more}"));
+    }
+    ui.checkbox(&mut balance.keep_light, "Keep how light it is").on_hover_text("Only the hue changes, and how strong it is");
+}
+
+fn inks_controls(ui: &mut egui::Ui, inks: &mut Inks) {
+    const COLOURS: [[u8; 3]; 9] = [
+        [230, 50, 50],
+        [235, 220, 50],
+        [60, 190, 60],
+        [50, 200, 210],
+        [70, 90, 235],
+        [215, 60, 205],
+        [245, 245, 245],
+        [128, 128, 128],
+        [25, 25, 25],
+    ];
+    let id = ui.scope_id().with("inks-colour");
+    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(8);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, [r, g, b]) in COLOURS.into_iter().enumerate() {
+            let (rect, spot) = ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
+            ui.painter().rect_filled(rect.shrink(2.0), 3.0, Color32::from_rgb(r, g, b));
+            let edge = if i == at { Color32::WHITE } else { Color32::from_gray(70) };
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                3.0,
+                egui::Stroke::new(if i == at { 2.0 } else { 1.0 }, edge),
+                egui::StrokeKind::Middle,
+            );
+            if inks.inks[i] != [0.0; 4] {
+                let foot = rect.center_bottom() + vec2(0.0, 2.0);
+                ui.painter().circle_filled(foot, 1.5, Color32::WHITE);
+            }
+            if spot.on_hover_text(Inks::NAMES[i]).clicked() {
+                at = i;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, at));
+    ui.label(format!("In the {}:", Inks::NAMES[at].to_lowercase()));
+    for (value, name) in inks.inks[at].iter_mut().zip(["Cyan", "Magenta", "Yellow", "Black"]) {
+        swing(ui, value, name);
+    }
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut inks.absolute, false, "Of what is there")
+            .on_hover_text("Shares of the ink a colour already has: 10% more of half is 5%");
+        ui.radio_value(&mut inks.absolute, true, "Of all").on_hover_text("Shares of all the ink there could be: 10% more of half is 10%");
+    });
+}
+
+fn mixer_controls(ui: &mut egui::Ui, mixer: &mut Mixer) {
+    let plain = Mixer::default().channels;
+    let row = if mixer.in_greys {
+        ui.label("The greys are made of:");
+        &mut mixer.grey
+    } else {
+        let used = std::array::from_fn(|i| mixer.channels[i] != plain[i]);
+        let at = one_of(ui, "mixer-channel", Mixer::NAMES, used);
+        &mut mixer.channels[at]
+    };
+    for (value, name) in row.iter_mut().zip(["Red", "Green", "Blue", "Always"]) {
+        let slider = Slider::new(value, if name == "Always" { -1.0..=1.0 } else { -2.0..=2.0 }).text(name);
+        let percent = |s: &str| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0);
+        ui.add(slider.custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).custom_parser(percent));
+    }
+    let sum = row[..3].iter().sum::<f32>() * 100.0;
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut mixer.in_greys, "In greys");
+        ui.weak(format!("{sum:.0}% in all")).on_hover_text("At 100% white stays white");
+    });
+}
+
 /// The sliders for an effect.
 pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids) {
     match effect {
@@ -453,6 +556,9 @@ pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, aids: Aids
         Effect::Threshold { level: at } => level(ui, at, "Level"),
         Effect::Curves(curves) => curves_controls(ui, curves, aids),
         Effect::GradientMap(map) => map_controls(ui, map, aids),
+        Effect::Balance(balance) => balance_controls(ui, balance),
+        Effect::Inks(inks) => inks_controls(ui, inks),
+        Effect::Mixer(mixer) => mixer_controls(ui, mixer),
         Effect::Blur { radius } => {
             ui.add(Slider::new(radius, 0.2..=250.0).logarithmic(true).text("Radius").suffix(" px").max_decimals(1));
         }
@@ -636,6 +742,7 @@ pub struct Dialogs {
     pub scale_image: Option<ScaleImage>,
     pub color_space: Option<SpaceDialog>,
     pub screen: Option<ScreenDialog>,
+    pub proof: Option<super::proofing::ProofDialog>,
     pub reshape: Option<ReshapeDialog>,
     pub effect: Option<EffectDialog>,
     pub reshape_amounts: ReshapeAmounts,
@@ -677,6 +784,7 @@ impl Dialogs {
             || self.scale_image.is_some()
             || self.color_space.is_some()
             || self.screen.is_some()
+            || self.proof.is_some()
             || self.reshape.is_some()
             || self.effect.is_some()
             || self.names.is_some()
@@ -789,6 +897,7 @@ impl App {
         self.scale_image_dialog(ctx);
         self.color_space_dialog(ctx);
         self.screen_dialog(ctx);
+        self.proof_dialog(ctx);
         self.reshape_dialog(ctx);
         self.effect_dialog(ctx);
         self.names_dialog(ctx);
@@ -1324,18 +1433,29 @@ impl App {
             ui.heading("Screen Colours");
             ui.label("The colours this screen shows. Images, the colour pickers and the swatches are converted to them.");
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.radio(d.by_system, "What the system says").clicked().then(|| d.by_system = true);
+                let said = match &d.system {
+                    Some(space) => space.name(),
+                    None => "nothing, so it is taken to be sRGB",
+                };
+                ui.label(RichText::new(said).weak().small());
+            });
             for (standard, hint) in ScreenDialog::SCREENS {
                 ui.horizontal(|ui| {
-                    if ui.radio(!d.use_loaded && d.standard == standard, standard.name()).clicked() {
+                    if ui.radio(!d.by_system && !d.use_loaded && d.standard == standard, standard.name()).clicked() {
                         d.standard = standard;
-                        d.use_loaded = false;
+                        (d.use_loaded, d.by_system) = (false, false);
                     }
                     ui.label(RichText::new(hint).weak().small());
                 });
             }
             ui.horizontal(|ui| {
                 let name = d.loaded.as_ref().map_or("The screen's own profile, from a file", |s| s.name()).to_owned();
-                ui.add_enabled(d.loaded.is_some(), egui::RadioButton::new(d.use_loaded, name)).clicked().then(|| d.use_loaded = true);
+                let button = egui::RadioButton::new(d.use_loaded && !d.by_system, name);
+                if ui.add_enabled(d.loaded.is_some(), button).clicked() {
+                    (d.use_loaded, d.by_system) = (true, false);
+                }
             });
             ui.horizontal(|ui| {
                 let edit = egui::TextEdit::singleline(&mut d.file).desired_width(250.0).hint_text("/path/to/screen.icc");
@@ -1354,9 +1474,9 @@ impl App {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Specks cannot ask the system what the screen is. Change this only if the screen shows more than sRGB and nothing else \
-                     is converting for it: if the pure colours of an sRGB picture look stronger here than in a colour-managed program, \
-                     that is the case. If they look the same, the system is already converting, and this should stay at sRGB.",
+                    "Mostly this is best left to the system. Say it yourself if the screen shows more than sRGB and the system does not \
+                     know: if the pure colours of an sRGB picture look stronger here than in a colour-managed program, that is the case. \
+                     If they look duller, something is converting for the screen already, and sRGB is the choice.",
                 )
                 .weak()
                 .small(),

@@ -482,6 +482,10 @@ impl ColorSpace {
         self.0.standard
     }
 
+    pub(crate) fn profile(&self) -> &ColorProfile {
+        &self.0.profile
+    }
+
     /// The ICC profile to put in files.
     pub fn icc(&self) -> &[u8] {
         &self.0.icc
@@ -557,7 +561,7 @@ pub fn import_to_srgb(icc: &[u8]) -> Option<(Converter, String)> {
     Some((Converter::new(&profile, &ColorProfile::new_srgb()).ok()?, name))
 }
 
-fn profile_name(profile: &ColorProfile) -> Option<String> {
+pub(crate) fn profile_name(profile: &ColorProfile) -> Option<String> {
     let text = match profile.description.as_ref()? {
         ProfileText::PlainString(s) => s.clone(),
         ProfileText::Localizable(all) => all.iter().find(|l| l.language == "en").or(all.first())?.value.clone(),

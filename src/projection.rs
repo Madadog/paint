@@ -8,8 +8,9 @@
 //! the same cache. Tiles are created lazily, updated only where the document
 //! was damaged, and dropped when no view has used them for a while.
 
-use crate::colorspace::{ColorSpace, Converter};
+use crate::colorspace::ColorSpace;
 use crate::composite::{MAX_LOD, Source, render_cells};
+use crate::proof::{Proof, Way};
 use crate::tiles::{IRect, TILE, TILE_SHIFT};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::time::Instant;
@@ -87,7 +88,9 @@ pub struct Projection {
     /// The space the screen shows.
     screen: ColorSpace,
     /// The way there from the space the image was last drawn from.
-    to_screen: Option<(ColorSpace, Option<Converter>)>,
+    to_screen: Option<(ColorSpace, Option<Way>)>,
+    /// What it is shown as, if not as itself.
+    proof: Option<Proof>,
 }
 
 impl Projection {
@@ -101,16 +104,18 @@ impl Projection {
             name: name.into(),
             screen: ColorSpace::srgb(),
             to_screen: None,
+            proof: None,
         };
         p.resize(width, height);
         p
     }
 
-    /// Say what space the screen shows. Everything is drawn anew if that
-    /// is news.
-    pub fn set_screen(&mut self, screen: &ColorSpace) {
-        if self.screen != *screen {
+    /// Say what space the screen shows, and what the image is to be shown
+    /// as. Everything is drawn anew if that is news.
+    pub fn set_screen(&mut self, screen: &ColorSpace, proof: Option<&Proof>) {
+        if self.screen != *screen || self.proof.as_ref() != proof {
             self.screen = screen.clone();
+            self.proof = proof.cloned();
             self.to_screen = None;
             self.resize(self.width, self.height);
         }
@@ -164,7 +169,7 @@ impl Projection {
         let Some((cx0, cy0, cx1, cy1)) = self.cells_of(visible) else { return true };
         let space = &src.state.space;
         if self.to_screen.as_ref().is_none_or(|(from, _)| from != space) {
-            self.to_screen = Some((space.clone(), space.converter_to(&self.screen)));
+            self.to_screen = Some((space.clone(), Way::find(space, &self.screen, self.proof.as_ref())));
         }
         let to_screen = self.to_screen.as_ref().and_then(|(_, convert)| convert.clone());
         let (cells_w, cells_h) = (self.cells_w, self.cells_h);

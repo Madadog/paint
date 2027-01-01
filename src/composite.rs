@@ -3,9 +3,9 @@
 
 use crate::blend::{BlendMode, blend};
 use crate::color::{PF_ZERO, PX_ZERO, Pf, f_to_px, px_to_f, scale_pf};
-use crate::colorspace::Converter;
 use crate::document::{DocState, Layer, StrokeMode, StrokeOverlay, mask_cover};
 use crate::filters::Recolour;
+use crate::proof::Way;
 use crate::selection::MaskTile;
 use crate::tiles::{TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer};
 use eframe::egui::Color32;
@@ -285,7 +285,7 @@ pub fn render_cells(
     cx1: i32,
     cy1: i32,
     lod: u8,
-    to_screen: Option<&Converter>,
+    to_screen: Option<&Way>,
 ) -> (Vec<Color32>, [usize; 2]) {
     let n = (TILE >> lod) as usize;
     let (cw, ch) = ((cx1 - cx0).max(0) as usize, (cy1 - cy0).max(0) as usize);
@@ -426,8 +426,13 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
 mod tests {
     use super::*;
     use crate::color::Rgba;
+    use crate::colorspace::ColorSpace;
     use crate::document::Document;
     use crate::tiles::IRect;
+
+    fn way(d: &Document, screen: &ColorSpace) -> Option<Way> {
+        Way::find(&d.state.space, screen, None)
+    }
 
     fn doc() -> Document {
         Document::new(1, "t", 100, 80, Some(Rgba::WHITE))
@@ -460,7 +465,7 @@ mod tests {
         let top = d.state.active;
         d.state.layers[top].pixels.fill_rect(IRect::new(10, 10, 90, 30), Rgba::rgb(1.0, 0.0, 0.0).to_px());
         d.state.layers[top].blend = BlendMode::Multiply;
-        let (px, [w, h]) = render_cells(d.source(), 0, 0, 2, 2, 0, d.state.space.to_srgb());
+        let (px, [w, h]) = render_cells(d.source(), 0, 0, 2, 2, 0, way(&d, &ColorSpace::srgb()).as_ref());
         assert_eq!([w, h], [128, 128]);
         for (x, y) in [(0, 0), (20, 20), (89, 29), (90, 29), (99, 79)] {
             let want = to_color32(sample_merged(d.source(), x, y));
@@ -479,7 +484,7 @@ mod tests {
             let d = Document::new_in(1, "t", 64, 64, Some(orange), ColorSpace::standard(standard));
             assert_ne!(d.state.layers[0].pixels.get(0, 0), orange.to_px(), "{standard:?}");
             for lod in [0, 3] {
-                let (px, _) = render_cells(d.source(), 0, 0, 1, 1, lod, d.state.space.to_srgb());
+                let (px, _) = render_cells(d.source(), 0, 0, 1, 1, lod, way(&d, &ColorSpace::srgb()).as_ref());
                 let [r, g, b, a] = px[0].to_array();
                 assert!(r >= 254 && (127..=129).contains(&g) && b <= 1 && a == 255, "{standard:?} at {lod}: {:?}", px[0]);
             }
@@ -487,7 +492,7 @@ mod tests {
         // A colour outside sRGB is shown as the nearest one inside.
         let mut d = Document::new_in(1, "t", 64, 64, None, ColorSpace::standard(Standard::DisplayP3));
         d.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 32, 64), Rgba { r: 0.0, g: 1.0, b: 0.0, a: 0.5 }.to_px());
-        let (px, _) = render_cells(d.source(), 0, 0, 1, 1, 0, d.state.space.to_srgb());
+        let (px, _) = render_cells(d.source(), 0, 0, 1, 1, 0, way(&d, &ColorSpace::srgb()).as_ref());
         assert_eq!(px[0].to_array(), [0, 128, 0, 128], "premultiplied, clipped to sRGB green");
         assert_eq!(px[40], Color32::TRANSPARENT);
     }
@@ -498,7 +503,7 @@ mod tests {
         let p3 = ColorSpace::standard(Standard::DisplayP3);
         let red = Rgba::rgb(1.0, 0.0, 0.0);
         let shown = |d: &Document, screen: &ColorSpace| {
-            let (px, _) = render_cells(d.source(), 0, 0, 1, 1, 0, d.state.space.converter_to(screen).as_ref());
+            let (px, _) = render_cells(d.source(), 0, 0, 1, 1, 0, way(d, screen).as_ref());
             px[0].to_array()
         };
         // sRGB's red is not the reddest such a screen has: it gets less.
@@ -523,10 +528,10 @@ mod tests {
         let top = d.state.active;
         // Left half opaque black, right half transparent.
         d.state.layers[top].pixels.fill_rect(IRect::new(0, 0, 32, 64), Rgba::BLACK.to_px());
-        let (px, size) = render_cells(d.source(), 0, 0, 1, 1, MAX_LOD, d.state.space.to_srgb());
+        let (px, size) = render_cells(d.source(), 0, 0, 1, 1, MAX_LOD, way(&d, &ColorSpace::srgb()).as_ref());
         assert_eq!(size, [1, 1]);
         assert_eq!(px[0].a(), 128);
-        let (px, size) = render_cells(d.source(), 0, 0, 1, 1, 1, d.state.space.to_srgb());
+        let (px, size) = render_cells(d.source(), 0, 0, 1, 1, 1, way(&d, &ColorSpace::srgb()).as_ref());
         assert_eq!(size, [32, 32]);
         assert_eq!(px[0].a(), 255);
         assert_eq!(px[31].a(), 0);

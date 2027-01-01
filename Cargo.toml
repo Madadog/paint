@@ -72,16 +72,21 @@ raw-window-handle = "0.6"
 [target.'cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm")))))'.dependencies]
 octotablet = "0.1"
 
-# XInput2 pen input for X11 sessions.
+# XInput2 pen input for X11 sessions, and the profile of the screen.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))'.dependencies]
-x11rb = { version = "0.14", features = ["xinput"] }
+x11rb = { version = "0.14", features = ["xinput", "randr"] }
 
-# Pen input on macOS, read from AppKit's events: the bindings winit uses.
+# The profile of the screen on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_ColorSystem"] }
+
+# Pen input on macOS, read from AppKit's events, and the profile of the
+# screen: the bindings winit uses.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"
 block2 = "0.5"
-objc2-app-kit = { version = "0.2", default-features = false, features = ["std", "block2", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.2", default-features = false, features = ["std", "NSGeometry", "NSThread"] }
+objc2-app-kit = { version = "0.2", default-features = false, features = ["std", "block2", "NSColorSpace", "NSEvent", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.2", default-features = false, features = ["std", "NSData", "NSGeometry", "NSThread"] }
 
 # The Wayland pen tests (src/tablet/wayland_tests.rs) stand up a small mock compositor.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_family = "wasm"))))'.dev-dependencies]

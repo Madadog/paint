@@ -3594,6 +3594,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols 0.32.13",
  "wayland-server",
+ "windows-sys 0.61.2",
  "winresource",
  "x11rb 0.14.0",
  "zip",

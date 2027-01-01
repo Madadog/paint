@@ -11,6 +11,7 @@
 
 use crate::color::{PX_ZERO, Px, hsl_to_rgb, rgb_to_hsl};
 use crate::colorspace::ColorSpace;
+use crate::mixing::{Balance, Inks, Mixer};
 use crate::resample::Dense;
 use crate::selection::{MaskTile, Selection};
 use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
@@ -37,6 +38,9 @@ pub enum EffectKind {
     Threshold,
     Curves,
     GradientMap,
+    Balance,
+    Inks,
+    Mixer,
     Blur,
     Sharpen,
     Pixelate,
@@ -44,11 +48,14 @@ pub enum EffectKind {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 13] = [
+    pub const ALL: [EffectKind; 16] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
         EffectKind::Curves,
+        EffectKind::Balance,
+        EffectKind::Inks,
+        EffectKind::Mixer,
         EffectKind::Invert,
         EffectKind::Desaturate,
         EffectKind::Posterize,
@@ -71,6 +78,9 @@ impl EffectKind {
             EffectKind::Threshold => "Threshold",
             EffectKind::Curves => "Curves",
             EffectKind::GradientMap => "Gradient map",
+            EffectKind::Balance => "Colour balance",
+            EffectKind::Inks => "Selective colour",
+            EffectKind::Mixer => "Channel mixer",
             EffectKind::Blur => "Gaussian blur",
             EffectKind::Sharpen => "Sharpen",
             EffectKind::Pixelate => "Pixelate",
@@ -80,11 +90,14 @@ impl EffectKind {
 
     /// The kinds that go colour by colour, and so can be a layer that
     /// adjusts what is below it.
-    pub const ADJUSTMENTS: [EffectKind; 9] = [
+    pub const ADJUSTMENTS: [EffectKind; 12] = [
         EffectKind::BrightnessContrast,
         EffectKind::HueSaturation,
         EffectKind::Levels,
         EffectKind::Curves,
+        EffectKind::Balance,
+        EffectKind::Inks,
+        EffectKind::Mixer,
         EffectKind::Invert,
         EffectKind::Desaturate,
         EffectKind::Posterize,
@@ -109,6 +122,9 @@ impl EffectKind {
             EffectKind::Threshold => Effect::Threshold { level: 0.5 },
             EffectKind::Curves => Effect::Curves(Curves::default()),
             EffectKind::GradientMap => Effect::GradientMap(GradientMap::default()),
+            EffectKind::Balance => Effect::Balance(Balance::default()),
+            EffectKind::Inks => Effect::Inks(Inks::default()),
+            EffectKind::Mixer => Effect::Mixer(Mixer::default()),
             EffectKind::Blur => Effect::Blur { radius: 4.0 },
             EffectKind::Sharpen => Effect::Sharpen { amount: 0.6, radius: 1.5 },
             EffectKind::Pixelate => Effect::Pixelate { size: 8 },
@@ -154,6 +170,12 @@ pub enum Effect {
     Curves(Curves),
     /// A gradient's colours, by brightness.
     GradientMap(GradientMap),
+    /// Red against cyan and so on, for dark and light by themselves.
+    Balance(Balance),
+    /// Ink for some colours and not for others.
+    Inks(Inks),
+    /// Channels made of one another.
+    Mixer(Mixer),
     /// A Gaussian blur of this standard deviation, in pixels.
     Blur {
         radius: f32,
@@ -191,6 +213,9 @@ impl Effect {
             Effect::Threshold { .. } => EffectKind::Threshold,
             Effect::Curves(_) => EffectKind::Curves,
             Effect::GradientMap(_) => EffectKind::GradientMap,
+            Effect::Balance(_) => EffectKind::Balance,
+            Effect::Inks(_) => EffectKind::Inks,
+            Effect::Mixer(_) => EffectKind::Mixer,
             Effect::Blur { .. } => EffectKind::Blur,
             Effect::Sharpen { .. } => EffectKind::Sharpen,
             Effect::Pixelate { .. } => EffectKind::Pixelate,
@@ -236,6 +261,9 @@ impl Effect {
             Effect::Threshold { level } => Box::new(move |rgb| [if luma(rgb) >= level { 1.0 } else { 0.0 }; 3]),
             Effect::Curves(ref curves) => Box::new(curves.recolour()),
             Effect::GradientMap(ref map) => Box::new(map.recolour(space)),
+            Effect::Balance(balance) => Box::new(move |rgb| balance.of(rgb)),
+            Effect::Inks(inks) => Box::new(move |rgb| inks.of(rgb)),
+            Effect::Mixer(mixer) => Box::new(move |rgb| mixer.of(rgb)),
             _ => return None,
         })
     }

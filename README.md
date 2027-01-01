@@ -24,8 +24,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Gradients** — linear, radial, conical or mirrored, of any number of
   colours you can edit and keep, or just into the background colour or into
   nothing, mixed perceptually, and shown as you drag.
-- **Filters and adjustments** — brightness, hue, levels, curves, gradient
-  maps, blur, sharpen and more, shown on the image while you move the sliders.
+- **Filters and adjustments** — brightness, hue, levels, curves, colour
+  balance, selective colour, a channel mixer, gradient maps, blur, sharpen and
+  more, shown on the image while you move the sliders.
 - **Transform, warp and scale** — a frame with handles moves, scales, turns and
   flips the selection or a whole layer, pulls it into perspective by its
   corners, or bends it by a mesh, shown live; brushes push, swell, shrink and
@@ -57,7 +58,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   ProPhoto RGB, linear light, or whatever ICC profile its file came with; it
   can be converted to another, and the profile goes back out with the file.
   The pickers reach every colour the image can hold, and a wide-gamut screen
-  can be sent them as they are.
+  can be sent them as they are. **View ▸ Proof Colours** shows the image as a
+  printer would print it.
 - **Yours to set up** — every keyboard shortcut can be changed, and shortcuts,
   saved brushes, colours, tool options and the tablet curve are remembered.
 - Layers with 26 blend modes, opacity and alpha lock, in **groups** that fade,
@@ -93,7 +95,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 427 tests
+cargo test                       # 436 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -298,7 +300,7 @@ a small arrow marks their rows.
 
 **Adjustment layers.** **Adjust** under the list, or **Layer ▸ New Adjustment
 Layer**, adds a row that has no paint but changes the colours of all that is
-below it: brightness, hue, levels, curves and the other colour adjustments of
+below it: brightness, hue, levels, curves, colour balance and the other colour adjustments of
 the Filter menu. Pick the row and its settings show under the list, to be set
 differently at any time. It has an opacity and a mask like any other (with
 something selected, a new one works only there), it can be clipped to change
@@ -429,6 +431,18 @@ does the last one again with the same settings.
   image should be lighter, down where darker. Click the line for a point, drag
   it, double-click it to take it out. **All** works on red, green and blue
   alike, after what each of them has of its own.
+- **Colour balance** — pushes the darks, the middle tones and the lights, each
+  on their own, from cyan to red, from magenta to green and from yellow to
+  blue. **Keep how light it is** lets only the colour change.
+- **Selective colour** — more or less cyan, magenta, yellow or black ink in the
+  reds only, or the yellows, the greens and so on, or in the whites, the greys
+  or the blacks: redder lips with everything else left alone. **Of what is
+  there** changes the ink a colour has by that part of it, **Of all** by that
+  much whatever it has.
+- **Channel mixer** — makes the red of the result from any mixture of the
+  image's red, green and blue, and likewise its green and its blue. **In
+  greys** makes one mixture of them for a black and white picture, such as
+  mostly red for dark skies.
 - **Gradient map** — gives each colour the one a gradient has at its
   brightness: the gradient's start for the darks, its end for the lights. Pick
   a saved gradient or make one there, as in the gradient editor. Where the
@@ -1092,22 +1106,45 @@ What to know about it:
 
 ### The screen
 
-Specks does not ask the system what the screen can show. It takes the screen
-to be sRGB until told otherwise in **View ▸ Screen Colours…**, which offers
-sRGB, Display P3, Adobe RGB and Rec. 2020, or reads the screen's own ICC
-profile from a file (the system's display settings say which one is in use).
-The choice is remembered.
+On Windows, macOS and X11 Specks asks the system for the colour profile of the
+screen that its window is on, and asks again when the window is moved or comes
+to the front. Without an answer it takes the screen to be sRGB; so it does on
+Wayland, where the desktop itself converts from sRGB to what the screen shows.
+**View ▸ Screen Colours…** shows what the system said, and can be told
+otherwise: sRGB, Display P3, Adobe RGB, Rec. 2020, or an ICC profile from a
+file. The choice is remembered.
 
 Images, the pickers, the foreground and background colours and the swatches
 are then converted to the screen's space instead of to sRGB, so on a
 wide-gamut screen a Display P3 image shows its own reds rather than sRGB's.
 Colours the screen has not got are still shown as the nearest it has. The
 rest of the window is left alone, including gradient strips and brush
-previews. This is right for a system that passes a window's numbers to the
-screen untouched, as a desktop with no colour management of its own does;
-where the system converts a window's colours for the screen itself, leave it
-on sRGB. Set to a space the screen does not have, everything looks too dull
-or too vivid, but nothing in an image or a file changes.
+previews. If something else converts the window's colours for the screen as
+well, they come out too dull, and sRGB is the choice to make. Set to a space
+the screen does not have, everything looks too dull or too vivid, but nothing
+in an image or a file changes.
+
+### Proofs
+
+**View ▸ Proof Colours** shows images as a printer or another screen would
+show them, before anything is printed. What to imitate is set in **View ▸
+Proof Setup…**: one of the screens there, or a printer by its ICC profile, in
+CMYK, RGB or grey, picked from those installed or read from a file. Print
+shops give out the profile of their paper and ink.
+
+- Colours the printer has not got either **become the nearest it has**, with
+  all others left as they are, or **push the others closer together**, which
+  keeps them apart from each other; the latter is up to the profile. (They are
+  the relative colorimetric intent with black point compensation, and the
+  perceptual one.)
+- **Show them in grey, to find them** marks those colours instead.
+- **Show the paper's white and the ink's black** is for holding the print next
+  to the screen: the image turns paler, as the paper is not as white as the
+  screen nor the ink as black.
+
+Only what is seen of the images changes, not the images, the pickers or what
+is saved; the status bar says so for as long as it is on. It is off again
+after a restart, with the setup kept.
 
 ## Files
 
@@ -1164,7 +1201,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold; nearly, and it says so, for exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects, colour balance, selective colour, photo filters and channel mixers are left out. Not CMYK, Lab or 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects and photo filters are left out. Not CMYK, Lab or 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains of one kind, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
@@ -1180,6 +1217,8 @@ src/
   main.rs          command line, window set-up
   color.rs         pixel formats, colour models (HSV, HSL, OKLCH, CMYK), RNG
   colorspace.rs    document colour spaces: ICC profiles and conversions (via moxcms)
+  proof.rs         showing images as a printer or another screen would
+  monitor.rs       the screen's colour profile, as the system has it
   tiles.rs         sparse copy-on-write tile layers (64×64, 16-bit premultiplied)
   blend.rs         blend modes
   composite.rs     layer stack → display pixels at any level of detail
@@ -1208,6 +1247,7 @@ src/
                    patterns, dashes and brushes; the rasteriser; adding, cutting and joining; several at once
   filters.rs       filters and colour adjustments
   tones.rs         curves and gradient maps
+  mixing.rs        colour balance, selective colour, the channel mixer
   resample.rs      scaling layers; placing pixels at another size and angle
   mesh.rs          bending a block of pixels by a mesh of points
   tools.rs         tools, shape construction, selection areas
@@ -1250,11 +1290,8 @@ the format.
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
 - Text in Photoshop files as text.
-- Colour balance, selective colour and a mixer of channels among the
-  adjustments.
-- Finding out the screen's colour profile by itself, or telling the system
-  what a window's colours are: the screen's space is set by hand (see Colour
-  spaces). No HDR, no soft-proofing, and no CMYK images.
+- CMYK images, HDR, and telling a Wayland desktop that a window's colours go
+  beyond sRGB.
 - More for pixel art: terrains that go over into each other, such as grass into
   sand.
 

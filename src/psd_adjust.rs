@@ -10,6 +10,7 @@ use crate::colorspace::ColorSpace;
 use crate::curve::Curve;
 use crate::filters::Effect;
 use crate::gradient::{Mix, Stop, Stops};
+use crate::mixing::{Balance, Inks, Mixer};
 use crate::tones::{Curves, GradientMap};
 
 /// The names of the settings of all its adjustments.
@@ -141,9 +142,8 @@ pub fn read(name: &[u8; 4], mut b: Bytes, space: &ColorSpace) -> Result<Option<F
                 b.take(8)?;
                 single_hues |= b.take(6)?.iter().any(|v| *v != 0);
             }
-            let share = |v: f32| (v / 100.0).clamp(-1.0, 1.0);
-            let effect =
-                Effect::HueSaturation { hue: hue.clamp(-180.0, 180.0), saturation: share(saturation), lightness: share(lightness) };
+            let part = |v: f32| (v / 100.0).clamp(-1.0, 1.0);
+            let effect = Effect::HueSaturation { hue: hue.clamp(-180.0, 180.0), saturation: part(saturation), lightness: part(lightness) };
             Ok(Some(Found { effect, near: single_hues }))
         }
         b"blwh" => {
@@ -155,8 +155,46 @@ pub fn read(name: &[u8; 4], mut b: Bytes, space: &ColorSpace) -> Result<Option<F
             Ok(Some(Found { effect: Effect::Desaturate, near: !same }))
         }
         b"grdm" => gradient_map(b, space),
+        b"blnc" => {
+            let mut three = || -> Result<[f32; 3], String> { Ok([b.u16()?, b.u16()?, b.u16()?].map(share)) };
+            let (darks, middles, lights) = (three()?, three()?, three()?);
+            near(Effect::Balance(Balance { darks, middles, lights, keep_light: b.u8()? != 0 }))
+        }
+        b"selc" => {
+            b.u16()?;
+            let absolute = b.u16()? != 0;
+            // The first of its ten colours is for nothing.
+            b.take(8)?;
+            let mut inks = [[0.0; 4]; 9];
+            for ink in inks.iter_mut().flatten() {
+                *ink = share(b.u16()?);
+            }
+            exact(Effect::Inks(Inks { inks, absolute }))
+        }
+        b"mixr" => {
+            b.u16()?;
+            let in_greys = b.u16()? != 0;
+            let part = |v: u16| (v as i16 as f32 / 100.0).clamp(-2.0, 2.0);
+            let mut row = || -> Result<[f32; 4], String> {
+                let [red, green, blue, _, always] = [b.u16()?, b.u16()?, b.u16()?, b.u16()?, b.u16()?].map(part);
+                Ok([red, green, blue, always])
+            };
+            let first = row()?;
+            if in_greys {
+                return exact(Effect::Mixer(Mixer { grey: first, in_greys, ..Mixer::default() }));
+            }
+            let channels = [first, row()?, row()?];
+            // What its greys would be made of is there as well, if all is.
+            let grey = row().ok().filter(|r| *r != [0.0; 4]).unwrap_or(Mixer::default().grey);
+            exact(Effect::Mixer(Mixer { channels, grey, in_greys }))
+        }
         _ => Ok(None),
     }
+}
+
+/// A share of −100 to 100 per cent.
+fn share(v: u16) -> f32 {
+    (v as i16 as f32 / 100.0).clamp(-1.0, 1.0)
 }
 
 /// A gradient map from dark over a colour to light. The colours are those
@@ -277,6 +315,10 @@ fn as_curve(effect: &Effect, space: &ColorSpace) -> Curve {
     }
 }
 
+fn per_cent(v: f32) -> u16 {
+    (v * 100.0).round() as i16 as u16
+}
+
 fn put(out: &mut Vec<u8>, numbers: &[u16]) {
     numbers.iter().for_each(|v| out.extend(v.to_be_bytes()));
 }
@@ -366,6 +408,25 @@ pub fn write(effect: &Effect, space: &ColorSpace) -> Option<(&'static [u8; 4], V
             put(&mut out, &[2, 0, 32, 0, 0, 0, 0, 0, 0, 0x1000, 3, 0, 0, 0, 0, 0x8000, 0x8000, 0x8000, 0x8000, 0, 0]);
             (b"grdm", out, stops.iter().all(|s| s.colour.a >= 1.0))
         }
+        Effect::Balance(Balance { darks, middles, lights, keep_light }) => {
+            put(&mut out, &[*darks, *middles, *lights].concat().into_iter().map(per_cent).collect::<Vec<_>>());
+            out.extend([*keep_light as u8, 0]);
+            (b"blnc", out, false)
+        }
+        Effect::Inks(Inks { inks, absolute }) => {
+            put(&mut out, &[1, *absolute as u16, 0, 0, 0, 0]);
+            put(&mut out, &inks.concat().into_iter().map(per_cent).collect::<Vec<_>>());
+            (b"selc", out, true)
+        }
+        Effect::Mixer(Mixer { channels: [r, g, b], grey, in_greys }) => {
+            put(&mut out, &[1, *in_greys as u16]);
+            let none = [0.0; 4];
+            let rows = if *in_greys { [grey, &none, &none, &none] } else { [r, g, b, grey] };
+            for [r, g, b, always] in rows {
+                put(&mut out, &[*r, *g, *b, 0.0, *always].map(per_cent));
+            }
+            (b"mixr", out, true)
+        }
         Effect::Blur { .. } | Effect::Sharpen { .. } | Effect::Pixelate { .. } | Effect::Noise { .. } => return None,
     })
 }
@@ -453,6 +514,12 @@ mod tests {
             Effect::BrightnessContrast { brightness: 0.0, contrast: 1.0 },
             Effect::Curves(curves),
             Effect::Curves(many),
+            Effect::Inks(Inks {
+                inks: std::array::from_fn(|i| std::array::from_fn(|k| ((i * 4 + k) as f32 / 18.0 - 1.0) * 0.5)),
+                absolute: true,
+            }),
+            Effect::Mixer(Mixer { channels: [[0.5, 0.3, -0.2, 0.1], [0.0, 2.0, 0.0, -1.0], [0.0, 0.0, 1.0, 0.0]], ..Mixer::default() }),
+            Effect::Mixer(Mixer { grey: [0.2, 0.7, 0.1, 0.0], in_greys: true, ..Mixer::default() }),
             Effect::GradientMap(GradientMap::new(Stops::builtin().remove(0), Mix::Plain)),
             Effect::GradientMap(GradientMap::new(Stops::builtin().remove(1), Mix::Perceptual)),
         ];
@@ -463,6 +530,11 @@ mod tests {
             let off = apart(effect, &back.effect, &space);
             assert!(steep || off < 0.02, "{effect:?}, off by {off}: {:?}", back.effect);
         }
+        // A balance comes near only, here and there, but comes back whole.
+        let balance =
+            Effect::Balance(Balance { darks: [0.2, -1.0, 0.0], middles: [0.5, 0.1, -0.3], lights: [1.0, 0.0, -0.07], keep_light: false });
+        let back = there_and_back(&balance, &wide);
+        assert!(back.near && apart(&balance, &back.effect, &wide) < 1e-3);
         // Nothing is left out but what is no adjustment.
         assert!(EffectKind::ALL.iter().all(|k| write(&k.start(), &wide).is_some() == EffectKind::ADJUSTMENTS.contains(k)));
     }
@@ -501,6 +573,6 @@ mod tests {
         let f = found.effect.recolour(&srgb).unwrap();
         let [r, _, b] = f([0.5; 3]);
         assert!(found.near && b > r + 0.3 && f([0.0; 3])[2] < 0.01 && f([1.0; 3])[0] > 0.99);
-        assert_eq!(read(b"selc", Bytes(&data), &srgb), Ok(None));
+        assert_eq!(read(b"phfl", Bytes(&data), &srgb), Ok(None));
     }
 }

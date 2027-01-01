@@ -8,6 +8,7 @@ mod dialogs;
 mod indexed;
 mod panels;
 mod pixel;
+mod proofing;
 mod reference;
 mod saving;
 mod sound;
@@ -340,6 +341,11 @@ pub struct App {
     /// The colours the screen shows, and how that was chosen.
     screen: ColorSpace,
     screen_choice: settings::ScreenSettings,
+    /// What the system says the screen shows.
+    system_screen: proofing::SystemScreen,
+    /// What images are shown as, if not as they are, and the choice of it.
+    proof: Option<crate::proof::Proof>,
+    proof_choice: crate::proof::ProofSettings,
     references: Vec<reference::Reference>,
     writer: saving::Writer,
     copies: saving::Copies,
@@ -536,6 +542,9 @@ impl App {
             transform: None,
             screen: ColorSpace::srgb(),
             screen_choice: settings::ScreenSettings::default(),
+            system_screen: proofing::SystemScreen::default(),
+            proof: None,
+            proof_choice: Default::default(),
             references: Vec::new(),
             writer: saving::Writer::new(cc.egui_ctx.clone()),
             copies: saving::Copies::default(),
@@ -609,6 +618,7 @@ impl App {
             }
         }
         app.start_recovery();
+        app.watch_screen(&cc.egui_ctx, cc);
         app
     }
 
@@ -701,12 +711,6 @@ impl App {
         }
     }
 
-    /// Take the screen to show the colours of `choice`.
-    pub(super) fn set_screen(&mut self, choice: settings::ScreenSettings) {
-        self.screen = choice.space();
-        self.screen_choice = choice;
-    }
-
     // ----- settings ------------------------------------------------------
 
     /// Everything that is kept between sessions, as it stands now.
@@ -752,6 +756,7 @@ impl App {
                 pixel_grid: self.ui.pixel_grid,
                 tile_grid: self.ui.tile_grid,
                 screen: self.screen_choice.clone(),
+                proof: self.proof_choice.clone(),
                 onion: self.ui.onion,
                 references: self.reference_files(),
             },
@@ -831,6 +836,7 @@ impl App {
         self.ui.tile_grid = s.view.tile_grid;
         self.ui.onion = s.view.onion;
         self.set_screen(s.view.screen.clone());
+        self.set_proof(s.view.proof.clone());
         self.ui.deep_new = s.files.sixteen_bits;
         self.name_pattern = s.files.name_pattern.clone();
         self.copies.every = s.files.recovery_minutes;
@@ -1090,6 +1096,8 @@ impl App {
                 if let Some(d) = &mut self.dialogs.color_space {
                     d.load(&path);
                 } else if let Some(d) = &mut self.dialogs.screen {
+                    d.load(&path);
+                } else if let Some(d) = &mut self.dialogs.proof {
                     d.load(&path);
                 }
             }
@@ -2325,8 +2333,17 @@ impl App {
                 self.ui.pixel_grid = !self.ui.pixel_grid;
                 return;
             }
+            Action::ProofColors => {
+                self.toggle_proof();
+                return;
+            }
+            Action::ProofSetup => {
+                self.open_proof();
+                return;
+            }
             Action::ScreenColors => {
-                self.dialogs.screen = Some(dialogs::ScreenDialog::new(&self.screen_choice, &self.screen));
+                self.dialogs.screen =
+                    Some(dialogs::ScreenDialog::new(&self.screen_choice, &self.screen, self.system_screen.space.as_ref()));
                 return;
             }
             Action::TogglePanels => {
@@ -2409,11 +2426,12 @@ impl eframe::App for App {
         self.tablet.pump(ctx, raw_input);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // egui may lay a frame out twice; input belongs to the first pass only.
         if ctx.current_pass_index() == 0 {
             self.frame += 1;
+            self.watch_screen(&ctx, frame);
         }
         self.tablet.keep_polling(&ctx);
         self.now = ctx.input(|i| i.time);

@@ -558,6 +558,18 @@ impl App {
                     {
                         ui.close();
                     }
+                    let mut proofing = self.proof.is_some();
+                    if ui
+                        .checkbox(&mut proofing, "Proof Colours")
+                        .on_hover_text("Show images as a printer or another screen would")
+                        .clicked()
+                    {
+                        self.act(Action::ProofColors);
+                        ui.close();
+                    }
+                    if item(ui, true, "Proof Setup…", key(Action::ProofSetup)) {
+                        self.act(Action::ProofSetup);
+                    }
                     if item(ui, true, "Screen Colours…", key(Action::ScreenColors)) {
                         self.act(Action::ScreenColors);
                     }
@@ -844,11 +856,14 @@ impl App {
                         if space.clicked() {
                             self.cmds.push(Cmd::ColorSpaceDialog);
                         }
-                        if d.saves_deep() {
+                        let deep = d.saves_deep();
+                        let memory = d.memory_bytes();
+                        self.proof_note(ui);
+                        if deep {
                             ui.label("16-bit").on_hover_text("PNG, TIFF and OpenRaster files of this image keep 16 bits per channel");
                         }
                         ui.separator();
-                        ui.label(format!("{:.0} MB", d.memory_bytes() as f64 / (1024.0 * 1024.0)))
+                        ui.label(format!("{:.0} MB", memory as f64 / (1024.0 * 1024.0)))
                             .on_hover_text("Memory used by this image's layers");
                     }
                 }
@@ -1205,8 +1220,8 @@ impl App {
             // back: each of these remembers a height of its own.
             let kind = self.active_doc().and_then(|d| d.active_layer().adjust.as_ref()).map(|e| e.kind());
             let (name, least) = match kind {
-                Some(EffectKind::Curves) => ("specks-layers-tall", 430.0),
-                Some(EffectKind::Levels | EffectKind::GradientMap) => ("specks-layers-adjust", 310.0),
+                Some(EffectKind::Curves | EffectKind::Inks | EffectKind::Mixer) => ("specks-layers-tall", 430.0),
+                Some(EffectKind::Levels | EffectKind::GradientMap | EffectKind::Balance) => ("specks-layers-adjust", 340.0),
                 _ => ("specks-layers", 150.0),
             };
             let layers = egui::Panel::bottom(name).resizable(true).default_size(wanted.max(least)).min_size(least).show(ui, |ui| {
@@ -1405,7 +1420,7 @@ impl App {
             egui::Panel::bottom("specks-adjust").show_separator_line(true).resizable(false).show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.add_enabled_ui(!busy, |ui| {
-                    ui.spacing_mut().slider_width = 110.0;
+                    ui.spacing_mut().slider_width = 98.0;
                     super::dialogs::effect_controls(ui, &mut effect, aids);
                 });
                 ui.add_space(2.0);

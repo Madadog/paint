@@ -14,6 +14,7 @@ use crate::colorspace::{ColorSpace, Standard};
 use crate::fill::FillOptions;
 use crate::gradient::{GradientOptions, Stop, Stops};
 use crate::pixel::PixelOptions;
+use crate::proof::ProofSettings;
 use crate::resample::Filter;
 use crate::tablet::{PenButtonAction, PressureCurve};
 use crate::text::TextOptions;
@@ -179,6 +180,7 @@ pub struct ViewSettings {
     /// Lines between the tiles of a tilemap layer.
     pub tile_grid: bool,
     pub screen: ScreenSettings,
+    pub proof: ProofSettings,
     pub onion: Onion,
     /// Pictures kept in view while painting.
     pub references: Vec<PathBuf>,
@@ -186,7 +188,14 @@ pub struct ViewSettings {
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        Self { pixel_grid: true, tile_grid: true, screen: ScreenSettings::default(), onion: Onion::default(), references: Vec::new() }
+        Self {
+            pixel_grid: true,
+            tile_grid: true,
+            screen: ScreenSettings::default(),
+            proof: ProofSettings::default(),
+            onion: Onion::default(),
+            references: Vec::new(),
+        }
     }
 }
 
@@ -220,17 +229,29 @@ pub struct ScreenSettings {
     pub space: Standard,
     /// Used instead of `space` as long as the file can be read.
     pub profile: Option<PathBuf>,
+    /// Used instead of plain sRGB: what the system says of the screen, if
+    /// it says anything.
+    pub by_system: bool,
 }
 
 impl Default for ScreenSettings {
     fn default() -> Self {
-        Self { space: Standard::Srgb, profile: None }
+        Self { space: Standard::Srgb, profile: None, by_system: true }
     }
 }
 
 impl ScreenSettings {
-    /// The space these settings name: sRGB if the profile's file has gone.
-    pub fn space(&self) -> ColorSpace {
+    /// Whether it is left to the system to say.
+    pub fn asks(&self) -> bool {
+        self.by_system && self.space == Standard::Srgb && self.profile.is_none()
+    }
+
+    /// The space these settings name, with what the system says of the
+    /// screen: sRGB if the profile's file has gone.
+    pub fn space(&self, system: Option<&ColorSpace>) -> ColorSpace {
+        if let (true, Some(system)) = (self.asks(), system) {
+            return system.clone();
+        }
         let read = |path: &PathBuf| std::fs::read(path).ok().and_then(|bytes| ColorSpace::from_icc(&bytes).ok());
         self.profile.as_ref().and_then(read).unwrap_or_else(|| ColorSpace::standard(self.space))
     }
@@ -441,7 +462,7 @@ mod tests {
         s.tablet.curve.gamma = 0.7;
         s.tablet.buttons = [PenButtonAction::Nothing, PenButtonAction::Pan];
         s.view.pixel_grid = false;
-        s.view.screen = ScreenSettings { space: Standard::DisplayP3, profile: Some(PathBuf::from("/no/such/screen.icc")) };
+        s.view.screen = ScreenSettings { space: Standard::DisplayP3, profile: Some(PathBuf::from("/no/such/screen.icc")), by_system: true };
         s.files.sixteen_bits = true;
         s.tools.text.family = "Hack".to_owned();
         s.window = WindowSettings {
@@ -462,14 +483,19 @@ mod tests {
     #[test]
     fn the_screen_is_what_the_settings_say_or_else_plain() {
         // A profile whose file has gone leaves the space named beside it.
-        let gone = ScreenSettings { space: Standard::DisplayP3, profile: Some(PathBuf::from("/no/such/screen.icc")) };
-        assert_eq!(gone.space(), ColorSpace::standard(Standard::DisplayP3));
-        assert!(ScreenSettings::default().space().is_srgb());
+        let gone = ScreenSettings { space: Standard::DisplayP3, profile: Some(PathBuf::from("/no/such/screen.icc")), by_system: true };
+        assert_eq!(gone.space(None), ColorSpace::standard(Standard::DisplayP3));
+        assert!(ScreenSettings::default().space(None).is_srgb());
+        // Left to the system, it is what that says, but not against a choice.
+        let wide = ColorSpace::standard(Standard::Rec2020);
+        assert_eq!(ScreenSettings::default().space(Some(&wide)), wide);
+        assert!(ScreenSettings { by_system: false, ..ScreenSettings::default() }.space(Some(&wide)).is_srgb());
+        assert_eq!(gone.space(Some(&wide)), ColorSpace::standard(Standard::DisplayP3));
         // One that can be read is the screen, whatever is named beside it.
         let path = std::env::temp_dir().join(format!("specks-screen-{}.icc", std::process::id()));
         std::fs::write(&path, ColorSpace::standard(Standard::AdobeRgb).icc()).unwrap();
-        let read = ScreenSettings { space: Standard::Srgb, profile: Some(path.clone()) };
-        assert_eq!(read.space(), ColorSpace::standard(Standard::AdobeRgb));
+        let read = ScreenSettings { space: Standard::Srgb, profile: Some(path.clone()), by_system: true };
+        assert_eq!(read.space(None), ColorSpace::standard(Standard::AdobeRgb));
         std::fs::remove_file(path).ok();
     }
 
