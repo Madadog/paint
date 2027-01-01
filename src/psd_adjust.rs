@@ -4,7 +4,8 @@
 //! What has no counterpart but works on each channel by itself becomes
 //! curves, which can be made to do the same.
 
-use crate::adobe::{Bytes, Object, Value, made};
+use crate::adobe::made::{self, obj};
+use crate::adobe::{Bytes, Object, Value};
 use crate::color::{Rgba, hsl_to_rgb, hsv_to_rgb};
 use crate::colorspace::ColorSpace;
 use crate::curve::Curve;
@@ -204,6 +205,13 @@ fn tinted(dark: Rgba, middle: Rgba, light: Rgba, space: &ColorSpace) -> Effect {
     let at = crate::filters::luma([middle.r, middle.g, middle.b]).clamp(0.05, 0.95);
     let stops = [(0.0, dark), (at, middle), (1.0, light)].map(|(at, c)| Stop { at, colour: space.color_to_srgb(c) });
     Effect::GradientMap(GradientMap::new(Stops { name: "Tint".to_owned(), stops: stops.to_vec() }, Mix::Plain))
+}
+
+/// A colour as it is written, from one in sRGB.
+pub fn put_colour(c: Rgba, space: &ColorSpace) -> Value {
+    let own = space.color_from_srgb(c);
+    let part = |v: f32| Value::Number(v.clamp(0.0, 1.0) as f64 * 255.0);
+    Value::Object(obj("RGBC", [("Rd", part(own.r)), ("Grn", part(own.g)), ("Bl", part(own.b))]))
 }
 
 /// A colour in a descriptor, as the image's numbers.

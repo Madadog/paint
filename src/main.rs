@@ -51,6 +51,7 @@ mod psd_text;
 mod quickmask;
 mod range;
 mod recovery;
+mod relief;
 mod resample;
 mod rulers;
 mod selection;
@@ -67,6 +68,7 @@ mod tiles;
 mod tones;
 mod tools;
 mod vector;
+mod veil;
 mod view;
 
 use eframe::egui;

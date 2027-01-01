@@ -97,7 +97,10 @@ impl App {
             }
             Ask::PatternCopied => self.pattern_from_copied(),
             Ask::PatternSelected => self.pattern_from_selection(),
-            Ask::PatternFile => self.cmds.push(Cmd::PatternFile),
+            Ask::PatternFile => {
+                self.dialogs.effects.awaits = None;
+                self.cmds.push(Cmd::PatternFile);
+            }
             Ask::Group => {
                 d.edit_vector(p.layer, "Group shapes", |v| v.group(&picks));
             }

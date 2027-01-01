@@ -1418,7 +1418,10 @@ impl App {
                         "A new layer that changes the colours of everything below it, and can be set differently at any time",
                     );
                     if !adjust
-                        && ui.button("fx").on_hover_text("Effects: shadows, glows and outlines that follow what is on the layer").clicked()
+                        && ui
+                            .button("fx")
+                            .on_hover_text("Effects that follow what is on the layer: shadows, glows, outlines, bevels, gradients…")
+                            .clicked()
                     {
                         self.dialogs.effects.open = !self.dialogs.effects.open;
                     }

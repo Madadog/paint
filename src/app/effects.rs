@@ -1,11 +1,17 @@
 //! The window where a layer's effects are set.
 
-use super::App;
-use super::dialogs::ABOVE_IMAGES;
-use super::panels::{blend_combo, percent};
+use super::dialogs::{ABOVE_IMAGES, ramp_controls};
+use super::panels::{blend_combo, paint_gradient, percent};
+use super::{App, Cmd};
+use crate::brush::own::Picture;
 use crate::color::Rgba;
+use crate::gradient::{Shape, Stops};
 use crate::looks::{FURTHEST, LARGEST, Look, LookKind, MOST, Place, Style};
-use eframe::egui::{self, RichText, Slider, vec2};
+use crate::relief::{DEEPEST, Relief, SOFTEST, Slope};
+use crate::vector::{SMALL, Swatch};
+use crate::veil::{SCALES, Veil, Weave};
+use eframe::egui::{self, Color32, Rect, RichText, Slider, Vec2, vec2};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct EffectsWindow {
@@ -14,6 +20,24 @@ pub struct EffectsWindow {
     at: usize,
     /// Those copied from a layer.
     copied: Option<Style>,
+    /// The layer, and which of its effects, that a picture is being looked
+    /// for to repeat on.
+    pub awaits: Option<(u64, usize)>,
+}
+
+/// Where a picture that repeats is to come from.
+#[derive(Clone, Copy)]
+enum From {
+    Copied,
+    Selected,
+    File,
+}
+
+/// What the controls of an effect need to know.
+struct Aids<'a> {
+    gradients: &'a [Stops],
+    copied: bool,
+    selected: bool,
 }
 
 impl App {
@@ -46,7 +70,9 @@ impl App {
             ui.weak("No image is open.");
             return None;
         };
+        let copied = self.clipboard.is_some();
         let doc = &mut self.docs[di].doc;
+        let aids = Aids { gradients: &self.ui.gradients, copied, selected: doc.selection().is_some() };
         let layer = doc.active_layer();
         if layer.adjust.is_some() {
             ui.weak("An adjustment has nothing on it that could have effects. Pick another layer, or a group.");
@@ -64,10 +90,11 @@ impl App {
         list(ui, &mut style, &mut window.at);
         ui.separator();
         ui.spacing_mut().slider_width = 130.0;
+        let mut from = None;
         match style.looks.get_mut(window.at) {
-            Some(look) => controls(ui, look),
+            Some(look) => from = controls(ui, look, &aids),
             None => {
-                ui.weak("Shadows, glows and outlines follow the paint as it changes. Add one to begin.");
+                ui.weak("Shadows, glows, outlines, bevels and the like follow the paint as it changes. Add one to begin.");
             }
         }
         ui.separator();
@@ -102,7 +129,40 @@ impl App {
         if bake && doc.bake_style() {
             note = Some("The effects are paint now");
         }
+        let awaits = (doc.active_layer().id, window.at);
+        let picture = match from {
+            Some(From::File) => {
+                window.awaits = Some(awaits);
+                self.cmds.push(Cmd::PatternFile);
+                None
+            }
+            Some(From::Copied) => self.picture_copied(),
+            Some(From::Selected) => self.picture_selected(),
+            None => None,
+        };
+        if let Some(picture) = picture {
+            note = self.lay_pattern(awaits, &picture).or(note);
+        }
         note
+    }
+
+    /// Give the effect that is waiting for one a picture to repeat.
+    pub(super) fn effect_pattern(&mut self, picture: Picture) {
+        let note = self.dialogs.effects.awaits.take().and_then(|to| self.lay_pattern(to, &picture));
+        if let Some(note) = note {
+            self.notify(note);
+        }
+    }
+
+    fn lay_pattern(&mut self, (layer, at): (u64, usize), picture: &Picture) -> Option<&'static str> {
+        let Ok(swatch) = Swatch::of(picture) else { return Some("There is nothing in that picture to repeat") };
+        let gone = Some("The effect that the picture was for is no longer there");
+        let Some(doc) = self.active_doc_mut().filter(|d| d.active_layer().id == layer) else { return gone };
+        let Some(mut style) = doc.active_layer().style.as_deref().cloned() else { return gone };
+        let Some(weave) = style.looks.get_mut(at).and_then(|l| l.weave.as_mut()) else { return gone };
+        weave.picture = Arc::new(swatch);
+        doc.set_style(style);
+        None
     }
 }
 
@@ -117,11 +177,12 @@ fn list(ui: &mut egui::Ui, style: &mut Style, at: &mut usize) {
                     if ui.button(kind.name()).on_hover_text(kind.hint()).clicked() {
                         let mut look = Look::new(kind);
                         // There is one light, until it is said that there are more.
-                        if let Some(other) = style.looks.iter().find(|l| l.kind.has_direction()) {
+                        if let Some(other) = style.looks.iter().find(|l| l.kind.is_lit() && kind.is_lit()) {
                             look.angle = other.angle;
                         }
-                        // Among those of its kind the new one is on top.
-                        let to = style.looks.iter().position(|l| l.kind == kind).unwrap_or(style.looks.len());
+                        // The list is as they lie on one another, and among
+                        // those of its kind the new one is on top.
+                        let to = style.looks.iter().position(|l| l.kind <= kind).unwrap_or(style.looks.len());
                         style.looks.insert(to, look);
                         *at = to;
                         ui.close();
@@ -143,8 +204,29 @@ fn list(ui: &mut egui::Ui, style: &mut Style, at: &mut usize) {
             if ui.add(egui::Button::selectable(i == *at, look.kind.name()).min_size(vec2(130.0, 0.0))).clicked() {
                 *at = i;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| colour(ui, &mut look.colour));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(veil) = &look.veil {
+                    let (rect, _) = ui.allocate_exact_size(vec2(40.0, 18.0), egui::Sense::hover());
+                    paint_gradient(ui.painter(), rect, &veil.stops(), veil.mix);
+                } else if let Some(weave) = &look.weave {
+                    chip(ui, &weave.picture);
+                } else {
+                    colour(ui, &mut look.colour);
+                }
+            });
         });
+    }
+}
+
+/// A little square of a picture.
+fn chip(ui: &mut egui::Ui, picture: &Swatch) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+    let side = rect.width() / SMALL as f32;
+    for (i, [r, g, b, a]) in picture.small.iter().enumerate() {
+        let at = rect.min + vec2((i % SMALL) as f32, (i / SMALL) as f32) * side;
+        let all = Rect::from_min_size(at, Vec2::splat(side));
+        ui.painter().rect_filled(all, 0.0, Color32::from_gray(200));
+        ui.painter().rect_filled(all, 0.0, Color32::from_rgba_unmultiplied(*r, *g, *b, *a));
     }
 }
 
@@ -157,7 +239,8 @@ fn colour(ui: &mut egui::Ui, c: &mut Rgba) {
     }
 }
 
-fn controls(ui: &mut egui::Ui, look: &mut Look) {
+/// The settings of one effect. Gives where a picture is wanted from.
+fn controls(ui: &mut egui::Ui, look: &mut Look, aids: &Aids) -> Option<From> {
     ui.horizontal(|ui| {
         blend_combo(ui, "effect-blend", &mut look.blend);
         if look.kind == LookKind::Outline {
@@ -166,10 +249,26 @@ fn controls(ui: &mut egui::Ui, look: &mut Look) {
             }
         }
     });
-    percent(ui, &mut look.opacity, "Opacity");
+    let name = if look.kind == LookKind::Bevel { "Light side" } else { "Opacity" };
+    percent(ui, &mut look.opacity, name);
+    let mut from = None;
+    if let Some(veil) = &mut look.veil {
+        veil_controls(ui, veil, &mut look.turned, aids.gradients);
+    }
+    if let Some(weave) = &mut look.weave {
+        from = weave_controls(ui, weave, aids);
+    }
+    if look.kind.covers() && look.kind != LookKind::Colour {
+        angle(ui, &mut look.angle, "Angle", "Which way it runs: 0° is to the right, 90° upwards");
+    }
+    if let Some(relief) = &mut look.relief {
+        relief_controls(ui, relief, &mut look.turned);
+    }
     if look.kind.has_size() {
         let (name, hint) = match look.kind {
             LookKind::Outline => ("Width", "How wide the line is"),
+            LookKind::Bevel => ("Width", "How far the slope goes"),
+            LookKind::Satin => ("Size", "How soft the folds are"),
             _ => ("Size", "How softly it fades, and how far it goes"),
         };
         ui.add(Slider::new(&mut look.size, 0.0..=LARGEST).logarithmic(true).max_decimals(1).suffix(" px").text(name)).on_hover_text(hint);
@@ -177,10 +276,107 @@ fn controls(ui: &mut egui::Ui, look: &mut Look) {
     if look.kind.has_spread() {
         percent(ui, &mut look.spread, "Solid").on_hover_text("How much of its size is solid before it fades");
     }
-    if look.kind.has_direction() {
+    if look.kind.has_distance() {
+        let hint = match look.kind {
+            LookKind::Satin => "How far apart the folds are",
+            _ => "How far the layer is above what the shadow falls on",
+        };
         ui.add(Slider::new(&mut look.distance, 0.0..=FURTHEST).logarithmic(true).max_decimals(0).suffix(" px").text("Distance"))
-            .on_hover_text("How far the layer is above what the shadow falls on");
-        ui.add(Slider::new(&mut look.angle, -180.0..=180.0).max_decimals(0).suffix("°").text("Light from"))
-            .on_hover_text("0° is the right, 90° above");
+            .on_hover_text(hint);
     }
+    if look.kind.is_lit() {
+        angle(ui, &mut look.angle, "Light from", "0° is the right, 90° above");
+    }
+    if let Some(relief) = &mut look.relief {
+        ui.add(Slider::new(&mut relief.height, 0.0..=90.0).max_decimals(0).suffix("°").text("Height"))
+            .on_hover_text("How high the light stands: 90° is straight above, where nothing is lighter than what lies flat");
+    }
+    if look.kind == LookKind::Satin {
+        angle(ui, &mut look.angle, "Angle", "Which way the folds are apart");
+        ui.checkbox(&mut look.turned, "Inverted").on_hover_text("Shade what lies between the folds");
+    }
+    from
+}
+
+fn angle(ui: &mut egui::Ui, angle: &mut f32, name: &str, hint: &str) {
+    ui.add(Slider::new(angle, -180.0..=180.0).max_decimals(0).suffix("°").text(name)).on_hover_text(hint);
+}
+
+/// How large something is laid over a layer, and what it goes by.
+fn laid(ui: &mut egui::Ui, scale: &mut f32, fitted: &mut bool, hint: &str) {
+    let mut size = *scale * 100.0;
+    let range = SCALES.start() * 100.0..=SCALES.end() * 100.0;
+    if ui.add(Slider::new(&mut size, range).logarithmic(true).max_decimals(0).suffix("%").text("Scale")).changed() {
+        *scale = size / 100.0;
+    }
+    ui.checkbox(fitted, "Goes by the layer").on_hover_text(hint);
+}
+
+fn veil_controls(ui: &mut egui::Ui, veil: &mut Veil, turned: &mut bool, saved: &[Stops]) {
+    let mut gradient = Stops { name: String::new(), stops: veil.stops() };
+    let before = gradient.clone();
+    ramp_controls(
+        ui,
+        &mut gradient,
+        &mut veil.mix,
+        saved,
+        ["How far along the gradient this colour is", "Put the colours in the opposite order"],
+    );
+    if gradient.stops != before.stops {
+        veil.set_stops(&gradient.stops);
+    }
+    ui.horizontal(|ui| {
+        for shape in Shape::ALL {
+            ui.selectable_value(&mut veil.shape, shape, shape.name());
+        }
+    });
+    ui.checkbox(turned, "Reversed").on_hover_text("Run it from its end to its start");
+    laid(ui, &mut veil.scale, &mut veil.fitted, "Run it from edge to edge of what is on the layer, and not of the canvas");
+}
+
+fn weave_controls(ui: &mut egui::Ui, weave: &mut Weave, aids: &Aids) -> Option<From> {
+    let mut from = None;
+    ui.horizontal(|ui| {
+        chip(ui, &weave.picture);
+        ui.menu_button("Picture", |ui| {
+            let choices = [
+                (From::Copied, aids.copied, "What was copied", "Copy part of an image first, here or in another one"),
+                (From::Selected, aids.selected, "What is selected", "Select the part of the image that is to repeat first"),
+                (From::File, true, "A picture…", "From a file. GIMP's patterns (.pat) will do too."),
+            ];
+            for (choice, can, text, hint) in choices {
+                if ui.add_enabled(can, egui::Button::new(text)).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+                    from = Some(choice);
+                    ui.close();
+                }
+            }
+        });
+        ui.label("from");
+        for v in &mut weave.at {
+            ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(1)).on_hover_text("Where its corner is, in pixels");
+        }
+    });
+    laid(ui, &mut weave.scale, &mut weave.fitted, "Count from the corner of what is on the layer, and not from that of the canvas");
+    from
+}
+
+fn relief_controls(ui: &mut egui::Ui, relief: &mut Relief, sunk: &mut bool) {
+    percent(ui, &mut relief.dark_opacity, "Dark side");
+    ui.horizontal(|ui| {
+        blend_combo(ui, "effect-dark", &mut relief.dark_blend);
+        colour(ui, &mut relief.dark);
+    });
+    ui.horizontal(|ui| {
+        for slope in Slope::ALL {
+            ui.selectable_value(&mut relief.slope, slope, slope.name()).on_hover_text(slope.hint());
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut relief.cut, "Cut").on_hover_text("A flat slope with a sharp edge, and not a rounded one");
+        ui.checkbox(sunk, "Sunk").on_hover_text("As if it lay lower, and not higher, than what is round it");
+    });
+    ui.add(Slider::new(&mut relief.depth, 0.0..=DEEPEST).logarithmic(true).max_decimals(2).text("Depth"))
+        .on_hover_text("How steep the slope looks");
+    ui.add(Slider::new(&mut relief.soften, 0.0..=SOFTEST).logarithmic(true).max_decimals(1).suffix(" px").text("Soften"))
+        .on_hover_text("How far the light and the shade are smoothed");
 }

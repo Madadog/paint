@@ -24,7 +24,7 @@ pub use edges::Edges;
 pub use line::{Corners, Dash, Ends, Line};
 pub use paint::{LineBrush, Paint, Style, Wash, numbers, rgba};
 pub use several::Align;
-pub use swatch::{Pattern, SMALL, Swatch};
+pub use swatch::{Laid, Pattern, SMALL, Swatch, read_swatch, write_swatch};
 
 use crate::colorspace::ColorSpace;
 use crate::text::{Letter, Setting, TextOptions, Words, with_fonts};

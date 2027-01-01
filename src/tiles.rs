@@ -476,28 +476,27 @@ impl TileLayer {
 
     /// Bounding box of all pixels with coverage, if any.
     pub fn content_bounds(&self) -> IRect {
-        let mut out = IRect::EMPTY;
-        for ty in 0..self.th {
-            for tx in 0..self.tw {
-                let Some(t) = self.tile(tx, ty) else { continue };
-                let (mut x0, mut y0, mut x1, mut y1) = (TILE, TILE, -1, -1);
-                for y in 0..TILE {
-                    for x in 0..TILE {
-                        if t[(y * TILE + x) as usize][3] != 0 {
-                            x0 = x0.min(x);
-                            y0 = y0.min(y);
-                            x1 = x1.max(x);
-                            y1 = y1.max(y);
-                        }
-                    }
-                }
-                if x1 >= 0 {
-                    let (ox, oy) = (tx << TILE_SHIFT, ty << TILE_SHIFT);
-                    out.add(IRect::new(ox + x0, oy + y0, ox + x1 + 1, oy + y1 + 1));
-                }
-            }
-        }
-        out
+        // From each side in, as far as the first tiles with something in
+        // them: what lies between them need not be looked at.
+        let first = |mut lines: Box<dyn Iterator<Item = i32>>, upright: bool, back: bool| {
+            lines.find_map(|line| {
+                let along = if upright { 0..self.th } else { 0..self.tw };
+                let tiles = along.filter_map(|i| if upright { self.tile(line, i) } else { self.tile(i, line) });
+                let edge = |t: &TileData| {
+                    (0..TILE).find(|i| {
+                        let i = if back { TILE_MASK - i } else { *i };
+                        (0..TILE).any(|j| t[if upright { j * TILE + i } else { i * TILE + j } as usize][3] != 0)
+                    })
+                };
+                let near = tiles.filter_map(edge).min()?;
+                Some((line << TILE_SHIFT) + if back { TILE - near } else { near })
+            })
+        };
+        let Some(y0) = first(Box::new(0..self.th), false, false) else { return IRect::EMPTY };
+        let y1 = first(Box::new((0..self.th).rev()), false, true).unwrap_or(y0);
+        let x0 = first(Box::new(0..self.tw), true, false).unwrap_or(0);
+        let x1 = first(Box::new((0..self.tw).rev()), true, true).unwrap_or(x0);
+        IRect::new(x0, y0, x1, y1)
     }
 
     /// A new layer of size `nw`×`nh` whose pixel `(x, y)` is this layer's

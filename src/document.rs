@@ -14,7 +14,7 @@ use crate::composite::{self, Source, merge_stroke_tile};
 use crate::filters::Effect;
 use crate::indexed::Indexed;
 use crate::layers::Picks;
-use crate::looks::Style;
+use crate::looks::{self, Style};
 use crate::resample::{self, Filter};
 use crate::rulers::Ruler;
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
@@ -446,6 +446,8 @@ pub struct Document {
     withdrawn: Vec<UndoEntry>,
     pub undo_limit: usize,
     damage: IRect,
+    /// Those that layer effects went by when it was last shown.
+    boxes: Vec<(u64, IRect)>,
     resized: bool,
     /// Which state the image is in. Every step leads to a state never
     /// numbered before, and undo goes back to the number along with the
@@ -522,6 +524,7 @@ impl Document {
             withdrawn: Vec::new(),
             undo_limit: 100,
             damage: IRect::EMPTY,
+            boxes: Vec::new(),
             resized: true,
             version: 0,
             next_version: 1,
@@ -675,6 +678,13 @@ impl Document {
         let mut rect = self.damage;
         // A stroke changes one layer, and other things may change any.
         let reach = self.overlay.as_ref().map_or_else(|| self.state.reach(), |ov| self.state.reach_of(ov.layer));
+        if !rect.is_empty() {
+            let boxes = looks::boxes(&self.state, self.overlay.as_ref());
+            if boxes != self.boxes {
+                rect = self.bounds();
+                self.boxes = boxes;
+            }
+        }
         if reach > 0 && !rect.is_empty() {
             rect = IRect::new(rect.x0 - reach, rect.y0 - reach, rect.x1 + reach, rect.y1 + reach).intersect(self.bounds());
         }
@@ -1874,6 +1884,9 @@ impl Document {
             }
             if let Some(mask) = &mut layer.mask {
                 mask.pixels = f(&mask.pixels);
+            }
+            if let (Reframe::Shift(dx, dy), Some(style)) = (&how, &mut layer.style) {
+                *style = Arc::new(style.moved(*dx as f32, *dy as f32));
             }
         }
         self.state.selection = self.state.selection.take().map(|s| g(&s)).filter(|s| !s.is_empty()).map(Arc::new);

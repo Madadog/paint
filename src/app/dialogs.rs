@@ -377,11 +377,27 @@ fn curves_controls(ui: &mut egui::Ui, curves: &mut Curves, aids: Aids) {
 
 /// The gradient whose colours go to the dark and the light.
 fn map_controls(ui: &mut egui::Ui, map: &mut GradientMap, aids: Aids) {
+    let (mut gradient, mut mix) = (map.gradient().clone(), map.mix());
+    ramp_controls(
+        ui,
+        &mut gradient,
+        &mut mix,
+        aids.gradients,
+        ["The brightness that gets this colour", "Swap what goes to the dark and to the light"],
+    );
+    if gradient != *map.gradient() || mix != map.mix() {
+        *map = GradientMap::new(gradient, mix);
+    }
+}
+
+/// The colours of a gradient, to be changed or taken from one that was
+/// saved. The `hints` are to what the place of a colour is, and to what
+/// turning them round does.
+pub(super) fn ramp_controls(ui: &mut egui::Ui, gradient: &mut Stops, mix: &mut Mix, saved: &[Stops], hints: [&str; 2]) {
     let id = ui.scope_id().with("map-stop");
     let mut picked = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-    let (mut gradient, mut mix) = (map.gradient().clone(), map.mix());
     let wide = ui.available_width().min(256.0) - 14.0;
-    stops_bar(ui, &mut gradient, &mut picked, mix, wide);
+    stops_bar(ui, gradient, &mut picked, *mix, wide);
     picked = picked.min(gradient.stops.len().saturating_sub(1));
     ui.horizontal(|ui| {
         let count = gradient.stops.len();
@@ -389,7 +405,7 @@ fn map_controls(ui: &mut egui::Ui, map: &mut GradientMap, aids: Aids) {
             stop_colour(ui, stop);
             let mut percent = stop.at * 100.0;
             let place = egui::DragValue::new(&mut percent).range(0.0..=100.0).suffix(" %").max_decimals(1).speed(0.2);
-            if ui.add(place).on_hover_text("The brightness that gets this colour").changed() {
+            if ui.add(place).on_hover_text(hints[0]).changed() {
                 stop.at = percent / 100.0;
             }
         }
@@ -397,32 +413,29 @@ fn map_controls(ui: &mut egui::Ui, map: &mut GradientMap, aids: Aids) {
             gradient.stops.remove(picked);
             picked = picked.saturating_sub(1);
         }
-        if ui.button("Turn round").on_hover_text("Swap what goes to the dark and to the light").clicked() {
+        if ui.button("Turn round").on_hover_text(hints[1]).clicked() {
             gradient.stops.iter_mut().for_each(|s| s.at = 1.0 - s.at);
         }
     });
     ui.data_mut(|d| d.insert_temp(id, picked));
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt("map-gradients").selected_text("Saved gradients").width(130.0).show_ui(ui, |ui| {
-            for saved in aids.gradients {
+            for saved in saved {
                 ui.horizontal(|ui| {
                     let (rect, bar) = ui.allocate_exact_size(vec2(70.0, 16.0), Sense::click());
-                    super::panels::paint_gradient(ui.painter(), rect, &saved.in_order(), mix);
+                    super::panels::paint_gradient(ui.painter(), rect, &saved.in_order(), *mix);
                     if ui.selectable_label(gradient.stops == saved.stops, &saved.name).clicked() || bar.clicked() {
-                        gradient = saved.clone();
+                        *gradient = saved.clone();
                         ui.close();
                     }
                 });
             }
         });
-        let mut even = mix == Mix::Perceptual;
+        let mut even = *mix == Mix::Perceptual;
         if ui.checkbox(&mut even, "Even").on_hover_text(Mix::Perceptual.description()).changed() {
-            mix = if even { Mix::Perceptual } else { Mix::Plain };
+            *mix = if even { Mix::Perceptual } else { Mix::Plain };
         }
     });
-    if gradient != *map.gradient() || mix != map.mix() {
-        *map = GradientMap::new(gradient, mix);
-    }
 }
 
 fn stop_colour(ui: &mut egui::Ui, stop: &mut Stop) {

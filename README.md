@@ -40,8 +40,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   there lighter, darker, more or less colourful.
 - **Adjustment layers and clipping** — change the colours of everything below a
   layer, and change your mind later; keep a layer inside the one under it.
-- **Layer effects** — shadows, glows, outlines and a colour over a layer or
-  group, that follow the paint under the pen.
+- **Layer effects** — shadows, glows, outlines, bevels, satin, and colours,
+  gradients and patterns over a layer or group, that follow the paint under
+  the pen.
 - **Reference images** — pictures to look at while painting, in windows that
   stay in front; a click takes a colour from them.
 - **Shapes that stay shapes** — a **Vector** tab in the toolbox, apart from
@@ -104,7 +105,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 500 tests
+cargo test                       # 504 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -333,8 +334,12 @@ group.
 
 **Effects.** **fx** under the list, or **Layer ▸ Layer Effects**, opens a window
 that shows the effects of the layer or group that is picked: a shadow, a glow,
-a colour all over it, a glow or a shadow along the inside of its edges, and an
-outline outside, inside or across the edge. They are made from what the layer
+a colour, a gradient or a picture that repeats all over it, folds of light and
+shade as on satin, a glow or a shadow along the inside of its edges, an outline
+outside, inside or across the edge, and a bevel: edges raised or sunk with a
+light on them, rounded or cut. The list is as they lie on one another. A
+gradient runs from edge to edge of what is on the layer, or of the canvas, and
+the picture can be what was copied, what is selected, or a file. They are made from what the layer
 shows, its mask included, each time it changes, so they follow a stroke as it
 is drawn. There can be several of each, each with a colour, an opacity, a blend
 mode and a size. **Paint** fades the paint and leaves the effects: at 0% only
@@ -1337,7 +1342,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Layer effects: shadows, glows, colour and outlines; bevels, satin, and gradients and patterns over a layer are left out. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint; photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, black and white, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer; outlines of a gradient or pattern are left out, and where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint; photo filters are left out. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains and grounds of several kinds, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
@@ -1365,6 +1370,8 @@ src/
   range.rs         selecting by colour
   composite.rs     layer stack → display pixels at any level of detail
   looks.rs         layer effects: shadows, glows, outlines
+  veil.rs          gradients and pictures laid over a layer
+  relief.rs        bevels: a slope and the light on it
   document.rs      layers, undo history, damage tracking, image operations
   selection.rs     selection masks: shapes, combining, feathering, outlines
   brush/           brush model, tips, what moves them, stroke path smoothing, the
@@ -1434,7 +1441,6 @@ the format.
 
 - Moving or resizing the window with the pen on Wayland desktops where Specks
   draws its own title bar.
-- Gradients and patterns laid over a layer, bevels and satin.
 - Painting in inks as such, HDR, and telling a Wayland desktop that a window's
   colours go beyond sRGB.
 

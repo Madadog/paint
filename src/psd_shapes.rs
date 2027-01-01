@@ -10,6 +10,7 @@ use crate::looks::{Look, LookKind, Place};
 use crate::psd_adjust;
 use crate::svg::make_holes;
 use crate::vector::{Affine, Combine, Corners, Dash, Ends, Kind, Node, Paint, Path, Style, Vector, Wash, rgba};
+use crate::veil::course;
 use eframe::egui::{Vec2, vec2};
 
 /// A shape taken from a file.
@@ -193,13 +194,8 @@ fn put_together(pieces: Vec<Piece>, near: &mut bool) -> Option<Vector> {
     Some(out)
 }
 
-/// A colour or a gradient, for a shape in a box.
-fn paint_of(o: &Object, of: [f32; 4], size: Vec2, space: &ColorSpace, near: &mut bool) -> Option<Paint> {
-    if let Some(c) = o.object("Clr") {
-        return Some(space.color_to_srgb(psd_adjust::colour(c, space)?).into());
-    }
-    let stops = stops_of(o.object("Grad")?, o.is("Rvrs"), space, near)?;
-    let shape = match o.text("Type")? {
+pub fn shape_of(name: &str, near: &mut bool) -> Shape {
+    match name {
         "Lnr" => Shape::Linear,
         "Rflc" => Shape::Reflected,
         "Angl" => Shape::Conical,
@@ -207,7 +203,16 @@ fn paint_of(o: &Object, of: [f32; 4], size: Vec2, space: &ColorSpace, near: &mut
             *near |= other != "Rdl";
             Shape::Radial
         }
-    };
+    }
+}
+
+/// A colour or a gradient, for a shape in a box.
+fn paint_of(o: &Object, of: [f32; 4], size: Vec2, space: &ColorSpace, near: &mut bool) -> Option<Paint> {
+    if let Some(c) = o.object("Clr") {
+        return Some(space.color_to_srgb(psd_adjust::colour(c, space)?).into());
+    }
+    let stops = stops_of(o.object("Grad")?, o.is("Rvrs"), space, near)?;
+    let shape = shape_of(o.text("Type")?, near);
     let box_of = if o.get("Algn") == Some(&Value::Bool(false)) { [0.0, 0.0, size.x, size.y] } else { of };
     let share = |o: &Object, name: &str| o.number(name).unwrap_or(0.0) / 100.0;
     let offset = o.object("Ofst").map_or(Vec2::ZERO, |o| vec2(share(o, "Hrzn"), share(o, "Vrtc")));
@@ -221,16 +226,8 @@ fn paint_of(o: &Object, of: [f32; 4], size: Vec2, space: &ColorSpace, near: &mut
     Some(Paint::Wash(Wash::new(shape, Repeat::Once, mix, &stops, from, centre + half)))
 }
 
-/// The middle of a box, and the way from there to its edge at an angle.
-fn course(of: [f32; 4], angle: f32) -> (Vec2, Vec2) {
-    let size = vec2((of[2] - of[0]).max(1e-3), (of[3] - of[1]).max(1e-3));
-    let way = vec2(angle.cos(), -angle.sin());
-    let far = (size.x / way.x.abs().max(1e-6)).min(size.y / way.y.abs().max(1e-6));
-    (vec2(of[0], of[1]) + size / 2.0, way * far / 2.0)
-}
-
 /// Colours and how much shows through them are two rows in the file.
-fn stops_of(o: &Object, turned: bool, space: &ColorSpace, near: &mut bool) -> Option<Vec<Stop>> {
+pub fn stops_of(o: &Object, turned: bool, space: &ColorSpace, near: &mut bool) -> Option<Vec<Stop>> {
     if o.text("GrdF") == Some("ClNs") {
         return None;
     }
@@ -393,15 +390,47 @@ pub fn write(vector: &Vector, size: Vec2, space: &ColorSpace) -> Option<Vec<Part
     Some(vec![(b"vscg", [fill_name.as_slice(), &said].concat()), (b"vsms", path), (b"vstk", line)])
 }
 
+/// How a gradient spreads, in the words of the file.
+pub fn shape_name(shape: Shape) -> Value {
+    let kind = match shape {
+        Shape::Linear => "Lnr",
+        Shape::Radial => "Rdl",
+        Shape::Conical => "Angl",
+        Shape::Reflected => "Rflc",
+    };
+    Value::Of("GrdT", kind)
+}
+
+/// How its colours are mixed.
+pub fn mix_name(mix: Mix) -> Value {
+    Value::Of("gradientInterpolationMethodType", if mix == Mix::Perceptual { "Perc" } else { "Gcls" })
+}
+
+/// The colours of a gradient.
+pub fn gradient_of(stops: &[Stop], space: &ColorSpace) -> Value {
+    let percent = |v: f32| Value::Unit(b"#Prc", v as f64 * 100.0);
+    let at = |s: &Stop| Value::Number((s.at * 4096.0).round() as f64);
+    let middle = || ("Mdpn", Value::Number(50.0));
+    let colour = |s: &Stop| ("Clr", psd_adjust::put_colour(s.colour, space));
+    let colours =
+        stops.iter().map(|s| Value::Object(obj("Clrt", [colour(s), ("Type", Value::Of("Clry", "UsrS")), ("Lctn", at(s)), middle()])));
+    let shown = stops.iter().map(|s| Value::Object(obj("TrnS", [("Opct", percent(s.colour.a)), ("Lctn", at(s)), middle()])));
+    Value::Object(obj(
+        "Grdn",
+        [
+            ("Nm", Value::Text("Custom".to_owned())),
+            ("GrdF", Value::Of("GrdF", "CstS")),
+            ("Intr", Value::Real(0.0)),
+            ("Clrs", Value::List(colours.collect())),
+            ("Trns", Value::List(shown.collect())),
+        ],
+    ))
+}
+
 /// What something is painted with, and the name of that kind of paint.
 fn content(p: &Paint, matrix: &Affine, of: [f32; 4], space: &ColorSpace) -> Option<(&'static [u8; 4], Object)> {
-    let colour = |c: Rgba| {
-        let own = space.color_from_srgb(c);
-        let part = |v: f32| Value::Number(v.clamp(0.0, 1.0) as f64 * 255.0);
-        Value::Object(obj("RGBC", [("Rd", part(own.r)), ("Grn", part(own.g)), ("Bl", part(own.b))]))
-    };
     let wash = match p {
-        Paint::Flat(c) if c[3] > 0.999 => return Some((b"SoCo", obj("null", [("Clr", colour(rgba(*c)))]))),
+        Paint::Flat(c) if c[3] > 0.999 => return Some((b"SoCo", obj("null", [("Clr", psd_adjust::put_colour(rgba(*c), space))]))),
         Paint::Wash(wash) if wash.repeat == Repeat::Once => wash,
         _ => return None,
     };
@@ -428,37 +457,13 @@ fn content(p: &Paint, matrix: &Affine, of: [f32; 4], space: &ColorSpace) -> Opti
     }
     let offset = (centre - middle) / vec2((of[2] - of[0]).max(1e-3), (of[3] - of[1]).max(1e-3));
     let percent = |v: f32| Value::Unit(b"#Prc", v as f64 * 100.0);
-    let stops = wash.stops();
-    let at = |s: &Stop| Value::Number((s.at * 4096.0).round() as f64);
-    let middle = || ("Mdpn", Value::Number(50.0));
-    let colours = stops
-        .iter()
-        .map(|s| Value::Object(obj("Clrt", [("Clr", colour(s.colour)), ("Type", Value::Of("Clry", "UsrS")), ("Lctn", at(s)), middle()])));
-    let shown = stops.iter().map(|s| Value::Object(obj("TrnS", [("Opct", percent(s.colour.a)), ("Lctn", at(s)), middle()])));
-    let gradient = obj(
-        "Grdn",
-        [
-            ("Nm", Value::Text("Custom".to_owned())),
-            ("GrdF", Value::Of("GrdF", "CstS")),
-            ("Intr", Value::Real(0.0)),
-            ("Clrs", Value::List(colours.collect())),
-            ("Trns", Value::List(shown.collect())),
-        ],
-    );
-    let kind = match wash.shape {
-        Shape::Linear => "Lnr",
-        Shape::Radial => "Rdl",
-        Shape::Conical => "Angl",
-        Shape::Reflected => "Rflc",
-    };
-    let mix = if wash.mix == Mix::Perceptual { "Perc" } else { "Gcls" };
     let items = [
-        ("gradientsInterpolationMethod", Value::Of("gradientInterpolationMethodType", mix)),
+        ("gradientsInterpolationMethod", mix_name(wash.mix)),
         ("Angl", Value::Unit(b"#Ang", angle.to_degrees() as f64)),
-        ("Type", Value::Of("GrdT", kind)),
+        ("Type", shape_name(wash.shape)),
         ("Scl", percent(scale)),
         ("Ofst", Value::Object(obj("Pnt", [("Hrzn", percent(offset.x)), ("Vrtc", percent(offset.y))]))),
-        ("Grad", Value::Object(gradient)),
+        ("Grad", gradient_of(&wash.stops(), space)),
     ];
     Some((b"GdFl", obj("null", items)))
 }

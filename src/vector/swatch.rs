@@ -38,6 +38,8 @@ impl PartialEq for Swatch {
     }
 }
 
+impl Eq for Swatch {}
+
 impl std::fmt::Debug for Swatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Swatch({} × {})", self.w, self.h)
@@ -143,11 +145,11 @@ fn whole() -> f32 {
     1.0
 }
 
-fn write_swatch<S: serde::Serializer>(swatch: &Arc<Swatch>, s: S) -> Result<S::Ok, S::Error> {
+pub fn write_swatch<S: serde::Serializer>(swatch: &Arc<Swatch>, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&crate::base64::encode(&swatch.png))
 }
 
-fn read_swatch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Arc<Swatch>, D::Error> {
+pub fn read_swatch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Arc<Swatch>, D::Error> {
     use serde::de::Error;
     let text = String::deserialize(d)?;
     let png = crate::base64::decode(&text).ok_or_else(|| D::Error::custom("a picture that repeats is damaged"))?;

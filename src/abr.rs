@@ -208,7 +208,7 @@ fn plain_name(name: &str) -> String {
 }
 
 /// A pattern: its id, its name and its picture.
-fn pattern(b: &mut Bytes) -> Result<(String, String, Picture), String> {
+pub fn pattern(b: &mut Bytes) -> Result<(String, String, Picture), String> {
     let other = || "a pattern is of a kind that is not known".to_owned();
     if b.u32()? != 1 {
         return Err(other());
@@ -239,9 +239,14 @@ fn pattern(b: &mut Bytes) -> Result<(String, String, Picture), String> {
         3 => 3,
         _ => return Err(other()),
     };
-    b.take(4)?;
+    // The places there are for channels, and two more: what shows through is
+    // in the first after the colours that is used.
+    let places = b.u32()?.min(64) + 2;
     let mut planes: Vec<Vec<u8>> = Vec::new();
-    while planes.len() < parts && !b.is_empty() {
+    for _ in 0..places {
+        if planes.len() > parts || b.0.len() < 4 {
+            break;
+        }
         if b.u32()? == 0 {
             continue;
         }
@@ -260,11 +265,50 @@ fn pattern(b: &mut Bytes) -> Result<(String, String, Picture), String> {
     if planes.len() < parts {
         return Err(other());
     }
+    let solid = |i: usize| planes.get(parts).map_or(255, |p| p[i]);
     let px = (0..w * h).map(|i| match palette {
-        Some(p) => [0, 1, 2, 3].map(|c| if c == 3 { 255 } else { p[planes[0][i] as usize * 3 + c] }),
-        None => [0, 1, 2, 3].map(|c| if c == 3 { 255 } else { planes[c.min(parts - 1)][i] }),
+        Some(p) => [0, 1, 2, 3].map(|c| if c == 3 { solid(i) } else { p[planes[0][i] as usize * 3 + c] }),
+        None => [0, 1, 2, 3].map(|c| if c == 3 { solid(i) } else { planes[c.min(parts - 1)][i] }),
     });
     Ok((id, name, Picture { w, h, px: px.collect() }))
+}
+
+/// A pattern as files hold it, its length first.
+pub fn write_pattern(out: &mut Vec<u8>, id: &str, name: &str, picture: &Picture) {
+    let (w, h) = (picture.w as u32, picture.h as u32);
+    let mut one = Vec::new();
+    for v in [1u32, 3] {
+        one.extend(v.to_be_bytes());
+    }
+    one.extend([h as u16, w as u16].map(u16::to_be_bytes).concat());
+    crate::adobe::made::text(&mut one, name);
+    one.push(id.len().min(255) as u8);
+    one.extend(id.bytes().take(255));
+    let rect = [0, 0, h, w].map(u32::to_be_bytes).concat();
+    let mut all = rect.clone();
+    all.extend(24u32.to_be_bytes());
+    let plane = |all: &mut Vec<u8>, c: usize| {
+        all.extend(1u32.to_be_bytes());
+        all.extend((23 + w * h).to_be_bytes());
+        all.extend(8u32.to_be_bytes());
+        all.extend(&rect);
+        all.extend([0, 8, 0]);
+        all.extend(picture.px.iter().map(|p| p[c]));
+    };
+    (0..3).for_each(|c| plane(&mut all, c));
+    // The channels there could be, and one for a mask.
+    all.extend([0; 4 * (24 - 3 + 1)]);
+    if picture.px.iter().any(|p| p[3] < 255) {
+        plane(&mut all, 3);
+    } else {
+        all.extend([0; 4]);
+    }
+    one.extend(3u32.to_be_bytes());
+    one.extend((all.len() as u32).to_be_bytes());
+    one.extend(all);
+    out.extend((one.len() as u32).to_be_bytes());
+    out.extend(one);
+    out.resize(out.len().next_multiple_of(4), 0);
 }
 
 // ------------------------------------------------------------ settings

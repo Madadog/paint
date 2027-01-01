@@ -195,7 +195,7 @@ impl App {
             Hold::Pull(at) => {
                 let to = start.point(at) + g.at - g.from;
                 let to = if start.angle == 0.0 { self.joined(di, to, g.zoom) } else { to };
-                start.pulled(at, to, modifiers.alt, shape.or(modifiers.shift.then(|| start.size.x / start.size.y)), within)
+                start.pulled(at, to, modifiers.alt, shape.or(modifiers.shift.then_some(start.size.x / start.size.y)), within)
             }
             Hold::Level => return,
         };

@@ -130,6 +130,7 @@ impl App {
     // ------------------------------------------------- repeating pictures
 
     fn use_pattern(&mut self, picture: Result<Picture, String>) {
+        self.dialogs.effects.awaits = None;
         let made = picture.and_then(|p| Swatch::of(&p));
         let swatch = match made {
             Ok(swatch) => Arc::new(swatch),
@@ -152,21 +153,34 @@ impl App {
         });
     }
 
-    pub(super) fn pattern_from_copied(&mut self) {
-        let Some(clip) = &self.clipboard else { return };
+    /// What was copied, as a picture to repeat.
+    pub(in crate::app) fn picture_copied(&self) -> Option<Picture> {
+        let clip = self.clipboard.as_ref()?;
         let (w, h) = (clip.pixels.width(), clip.pixels.height());
         let rgba = match clip.space.to_srgb() {
             Some(convert) => convert.layer(&clip.pixels).to_rgba8(),
             None => clip.pixels.to_rgba8(),
         };
         let px = rgba.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect();
-        self.use_pattern(Ok(Picture { w: w as usize, h: h as usize, px }));
+        Some(Picture { w: w as usize, h: h as usize, px })
+    }
+
+    pub(in crate::app) fn picture_selected(&self) -> Option<Picture> {
+        let d = self.active_doc()?;
+        let area = d.selection().map(|s| s.bounds()).filter(|b: &IRect| !b.is_empty())?;
+        Some(Picture::part_of(d, area))
+    }
+
+    pub(super) fn pattern_from_copied(&mut self) {
+        if let Some(picture) = self.picture_copied() {
+            self.use_pattern(Ok(picture));
+        }
     }
 
     pub(super) fn pattern_from_selection(&mut self) {
-        let Some(d) = self.active_doc() else { return };
-        let Some(area) = d.selection().map(|s| s.bounds()).filter(|b: &IRect| !b.is_empty()) else { return };
-        self.use_pattern(Ok(Picture::part_of(d, area)));
+        if let Some(picture) = self.picture_selected() {
+            self.use_pattern(Ok(picture));
+        }
     }
 
     pub(in crate::app) fn pattern_from_file(&mut self, path: &FilePath) {
@@ -176,6 +190,7 @@ impl App {
             crate::io::load_noted(path, 0).map(|(d, _)| Picture::of(&d))
         };
         match picture {
+            Ok(picture) if self.dialogs.effects.awaits.is_some() => self.effect_pattern(picture),
             Ok(picture) => self.use_pattern(Ok(picture)),
             Err(e) => self.dialogs.error = Some(format!("Could not make a pattern of {}:\n{e}.", path.display())),
         }

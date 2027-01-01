@@ -4,12 +4,14 @@
 //! The format is described at
 //! <https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>. What one
 //! program has and the other has not goes as paint (tiles, bent text) or stays
-//! behind (bevels), and both ways the person is told so. Adjustments are in
+//! behind (outlines of a gradient), and both ways the person is told so. Adjustments are in
 //! [`crate::psd_adjust`], effects in [`crate::psd_looks`], text in
 //! [`crate::psd_text`] and shapes in [`crate::psd_shapes`].
 
+use crate::abr;
 use crate::adobe::{Bytes, Object, unpack_bits};
 use crate::blend::BlendMode;
+use crate::brush::own::Picture;
 use crate::color::Px;
 use crate::colorspace::{ColorSpace, Standard};
 use crate::composite::flatten_to_layer;
@@ -17,18 +19,22 @@ use crate::device::{self, Device, Press, Taking, Which};
 use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
 use crate::looks::Style;
 use crate::psd_adjust;
-use crate::psd_looks;
+use crate::psd_looks::{self, Patterns};
 use crate::psd_shapes;
 use crate::psd_text;
 use crate::rulers::{self, Ruler, RulerKind};
 use crate::tiles::{IRect, TileLayer};
-use crate::vector::Vector;
+use crate::vector::{Swatch, Vector};
 use eframe::egui::{Vec2, vec2};
 use std::io::Read;
 use std::sync::Arc;
 
 /// The longest side the format has room for.
 const LONGEST: i32 = 30_000;
+
+/// The parts that have a longer length in the format for large files.
+const LONG: [&[u8; 4]; 13] =
+    [b"LMsk", b"Lr16", b"Lr32", b"Layr", b"Mt16", b"Mt32", b"Mtrn", b"Alph", b"FMsk", b"lnk2", b"FEid", b"FXid", b"PxSD"];
 
 // ------------------------------------------------------------- blend modes
 
@@ -294,9 +300,7 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
             break;
         }
         let what: [u8; 4] = extra.take(4)?.try_into().unwrap();
-        let long = large
-            && [b"LMsk", b"Lr16", b"Lr32", b"Layr", b"Mt16", b"Mt32", b"Mtrn", b"Alph", b"FMsk", b"lnk2", b"FEid", b"FXid", b"PxSD"]
-                .contains(&&what);
+        let long = large && LONG.contains(&&what);
         let mut data = extra.part(long)?;
         match &what {
             b"luni" => {
@@ -456,6 +460,7 @@ pub fn read(
 
     let mut all = b.part(large)?;
     let mut layers = if all.0.is_empty() { Bytes(&[]) } else { all.part(large)? };
+    let patterns = patterns_in(all, large);
     if layers.0.len() < 2 && all.0.len() >= 4 {
         // Files of 16 bits have their layers further on, under a name.
         all.part(false)?;
@@ -476,7 +481,7 @@ pub fn read(
     // Indexed images have no layers, though some programs write one.
     if layers.0.len() >= 2
         && colours != 2
-        && let Err(e) = take_layers(layers, &mut doc, kind, &meaning, light.unwrap_or(30) as f32, &mut lost)
+        && let Err(e) = take_layers(layers, &mut doc, kind, &meaning, light.unwrap_or(30) as f32, &patterns, &mut lost)
     {
         // The picture at the end is there still.
         log::warn!("cannot read the layers of {name}: {e}");
@@ -503,6 +508,43 @@ pub fn read(
     Ok((doc, (!notes.is_empty()).then(|| notes.join(" "))))
 }
 
+/// The pictures that repeat in what comes after the layers.
+fn patterns_in(mut all: Bytes, large: bool) -> Patterns {
+    let mut out = Patterns::new();
+    let mut take = || -> Result<(), String> {
+        all.part(false)?;
+        while all.0.len() >= 12 {
+            if !matches!(all.take(4)?, b"8BIM" | b"8B64") {
+                break;
+            }
+            let what: [u8; 4] = all.take(4)?.try_into().unwrap();
+            let mut data = all.part(large && LONG.contains(&&what))?;
+            all.take(((4 - data.0.len() % 4) % 4).min(all.0.len()))?;
+            if !matches!(&what, b"Patt" | b"Pat2" | b"Pat3") {
+                continue;
+            }
+            while let Ok(size) = data.u32() {
+                let size = (size as usize).next_multiple_of(4).min(data.0.len());
+                let (id, _, picture) = match abr::pattern(&mut Bytes(data.take(size)?)) {
+                    Ok(one) => one,
+                    Err(e) => {
+                        log::warn!("a pattern cannot be read: {e}");
+                        continue;
+                    }
+                };
+                if let Ok(swatch) = Swatch::of(&picture) {
+                    out.insert(id, Arc::new(swatch));
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = take() {
+        log::warn!("the patterns end too soon: {e}");
+    }
+    out
+}
+
 /// What could not be taken over.
 #[derive(Default)]
 struct Lost {
@@ -513,7 +555,15 @@ struct Lost {
 
 /// Make layers of those in the file.
 /// The `light` is where it comes from for all effects that share one.
-fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, meaning: &Meaning, light: f32, lost: &mut Lost) -> Result<(), String> {
+fn take_layers(
+    mut layers: Bytes,
+    doc: &mut Document,
+    kind: Kind,
+    meaning: &Meaning,
+    light: f32,
+    patterns: &Patterns,
+    lost: &mut Lost,
+) -> Result<(), String> {
     let (w, h) = (doc.width(), doc.height());
     let count = (layers.u16()? as i16).unsigned_abs();
     let mut records = Vec::new();
@@ -632,11 +682,13 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, meaning: &Mean
             lost.what.push("a layer is blended in a way there is not here, and is normal now");
         }
         let mut style = match r.looks {
-            Some(data) if adjust.is_none() => psd_looks::read(data, light, &doc.state.space, &mut lost.what).unwrap_or_else(|e| {
-                log::warn!("the effects of “{}” cannot be read: {e}", r.name);
-                lost.what.push("layer effects that cannot be read were left out");
-                Style::default()
-            }),
+            Some(data) if adjust.is_none() => {
+                psd_looks::read(data, light, patterns, &doc.state.space, &mut lost.what).unwrap_or_else(|e| {
+                    log::warn!("the effects of “{}” cannot be read: {e}", r.name);
+                    lost.what.push("layer effects that cannot be read were left out");
+                    Style::default()
+                })
+            }
             _ => Style::default(),
         };
         if adjust.is_none() {
@@ -651,7 +703,7 @@ fn take_layers(mut layers: Bytes, doc: &mut Document, kind: Kind, meaning: &Mean
                 style.looks.iter_mut().for_each(|l| l.on = false);
                 style.on = true;
             }
-            style.looks.extend(shape.outline);
+            style.looks.extend(shape.outline.clone());
             if shape.unpainted {
                 style.fill = 0.0;
             }
@@ -945,7 +997,7 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
             lost.push("tiles went as paint");
         }
         if layer.style.as_ref().is_some_and(|s| psd_looks::more_than_fit(s)) {
-            lost.push("only one glow of each kind was kept on a layer");
+            lost.push("only one pattern, satin, bevel and glow of each kind was kept on a layer");
         }
         // The bottom end of each group comes before what is in it.
         let depth = layer.depth + layer.group.is_some() as u8;
@@ -1009,6 +1061,20 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
         section.extend((layers.len() as u32).to_be_bytes());
         section.extend(layers);
         section.extend([0; 4]);
+    }
+    let mut patterns: Vec<&Arc<Swatch>> = Vec::new();
+    for weave in st.layers.iter().filter_map(|l| l.style.as_ref()).flat_map(|s| &s.looks).filter_map(|l| l.weave.as_ref()) {
+        if !patterns.contains(&&weave.picture) {
+            patterns.push(&weave.picture);
+        }
+    }
+    if !patterns.is_empty() {
+        let mut data = Vec::new();
+        for one in patterns {
+            let picture = Picture::read(one.png())?;
+            abr::write_pattern(&mut data, &psd_looks::id_of(one), "Pattern", &picture);
+        }
+        block(&mut section, b"Patt", &data);
     }
     out.extend(u32::try_from(section.len()).map_err(|_| "the image is too large for a .psd file")?.to_be_bytes());
     out.extend(section);
