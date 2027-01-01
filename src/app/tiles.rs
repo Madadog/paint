@@ -183,7 +183,7 @@ impl App {
         self.make_tile_sheets(&ui.ctx().clone(), di);
         let d = &self.docs[di].doc;
         let on_map = d.active_map().is_some();
-        let can_cut = d.active_layer().group.is_none() && !on_map;
+        let can_cut = d.active_layer().has_paint() && !on_map;
         let Some(set) = self.shown_tileset(d).cloned() else {
             ui.label("A tilemap layer is built from tiles: small pictures laid on a grid, each used as often as you like. Change a tile and it changes wherever it is used.");
             ui.add_space(6.0);
@@ -451,7 +451,7 @@ impl App {
     /// up into.
     pub(super) fn ask_tile_size(&mut self, active_layer: bool) {
         let Some(d) = self.active_doc() else { return };
-        if active_layer && (d.active_layer().map.is_some() || d.active_layer().group.is_some()) {
+        if active_layer && (d.active_layer().map.is_some() || !d.active_layer().has_paint()) {
             self.notify("Pick a layer of paint to make a tilemap of");
             return;
         }

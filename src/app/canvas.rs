@@ -7,7 +7,7 @@ use super::{App, Cmd};
 use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams, lay_paths};
 use crate::color::Rgba;
 use crate::composite::sample_merged;
-use crate::document::{DocId, StrokeMode, Target};
+use crate::document::{DocId, Document, Layer, StrokeMode, Target};
 use crate::fill::bucket_fill;
 use crate::gradient::{Gradient, GradientOptions, Ramp};
 use crate::selection::{self, SelectOp, Selection};
@@ -126,6 +126,13 @@ struct Lifted {
     selection: Arc<Selection>,
 }
 
+/// Whether the Move tool takes whole layers: when several are picked, or one
+/// that has no paint, or whose paint is that of its shapes.
+fn moves_rows(d: &Document) -> bool {
+    let layer = d.active_layer();
+    d.selection().is_none() && !(d.editing_mask() && d.edit_mask) && (d.several() || layer.group.is_some() || layer.vector.is_some())
+}
+
 pub struct MoveDrag {
     view: ViewId,
     doc: DocId,
@@ -137,6 +144,9 @@ pub struct MoveDrag {
     lifted: Option<Lifted>,
     /// The tiles of a tilemap that is moved whole.
     map: Option<Arc<Tilemap>>,
+    /// Several layers, or a group, that are moved together: all of them as
+    /// they were.
+    rows: Vec<(usize, Layer)>,
 }
 
 /// What the pointer is doing on a canvas between press and release.
@@ -806,7 +816,9 @@ impl App {
                 self.notify("The active layer is hidden. Show it or pick another layer to work on.");
                 return;
             }
-            if !self.can_edit() {
+            // Layers can be moved whatever they are made of.
+            let whole = tool == Tool::Move && moves_rows(&self.docs[di].doc);
+            if !whole && !self.can_edit() {
                 return;
             }
         }
@@ -923,6 +935,14 @@ impl App {
             }
             Tool::Move => {
                 let d = &mut self.docs[di].doc;
+                if moves_rows(d) {
+                    let rows = d.picked_layers();
+                    d.checkpoint(if d.several() { "Move layers" } else { "Move layer" });
+                    let original = TileLayer::new(1, 1);
+                    let drag = MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted: None, map: None, rows };
+                    self.drag = Drag::Move(Box::new(drag));
+                    return;
+                }
                 let selection = d.selection().cloned();
                 d.checkpoint(if selection.is_some() { "Move selection" } else { "Move layer" });
                 let original = d.target().clone();
@@ -932,7 +952,17 @@ impl App {
                     selection::erase(&mut rest, &selection);
                     Lifted { pixels: selection::extract(&original, &selection), rest, selection }
                 });
-                self.drag = Drag::Move(Box::new(MoveDrag { view, doc, button, start: at, original, offset: [0, 0], lifted, map }));
+                self.drag = Drag::Move(Box::new(MoveDrag {
+                    view,
+                    doc,
+                    button,
+                    start: at,
+                    original,
+                    offset: [0, 0],
+                    lifted,
+                    map,
+                    rows: Vec::new(),
+                }));
             }
             Tool::Transform => {
                 if self.transform_press(vi, di, rect, pos) {
@@ -1062,6 +1092,7 @@ impl App {
                     let doc = &mut self.docs[di].doc;
                     let (w, h) = (doc.width(), doc.height());
                     match &m.lifted {
+                        _ if !m.rows.is_empty() => doc.shift_layers(&m.rows, new[0], new[1], false),
                         Some(lifted) => {
                             let mut pixels = lifted.rest.clone();
                             selection::compose_over(&mut pixels, &lifted.pixels.shifted(w, h, new[0], new[1]));
@@ -1135,7 +1166,9 @@ impl App {
             Drag::Move(m) => {
                 let d = &mut self.docs[di].doc;
                 if m.offset == [0, 0] {
-                    d.discard_checkpoint();
+                    d.revert_checkpoint();
+                } else if !m.rows.is_empty() {
+                    d.shift_layers(&m.rows, m.offset[0], m.offset[1], true);
                 } else if let Some(lifted) = &m.lifted {
                     // The selection travels with its pixels.
                     let moved = lifted.selection.shifted(d.width(), d.height(), m.offset[0], m.offset[1]);
@@ -1322,7 +1355,7 @@ impl App {
             Drag::Move(m) => {
                 if let Some(di) = self.doc_index(m.doc) {
                     let d = &mut self.docs[di].doc;
-                    if m.map.is_some() {
+                    if m.map.is_some() || !m.rows.is_empty() {
                         d.revert_checkpoint();
                         return;
                     }

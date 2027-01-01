@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// What a colour-by-colour effect makes of one straight (not premultiplied) colour.
-type Recolour = Box<dyn Fn([f32; 3]) -> [f32; 3] + Sync>;
+pub type Recolour = Box<dyn Fn([f32; 3]) -> [f32; 3] + Sync>;
 /// A tile's column and row.
 type Place = (i32, i32);
 
@@ -69,6 +69,18 @@ impl EffectKind {
             EffectKind::Noise => "Add noise",
         }
     }
+
+    /// The kinds that go colour by colour, and so can be a layer that
+    /// adjusts what is below it.
+    pub const ADJUSTMENTS: [EffectKind; 7] = [
+        EffectKind::BrightnessContrast,
+        EffectKind::HueSaturation,
+        EffectKind::Levels,
+        EffectKind::Invert,
+        EffectKind::Desaturate,
+        EffectKind::Posterize,
+        EffectKind::Threshold,
+    ];
 
     /// True if there is anything to set before it is applied.
     pub fn has_options(self) -> bool {
@@ -173,7 +185,7 @@ impl Effect {
     }
 
     /// What the effect makes of one colour, for those that go colour by colour.
-    fn recolour(&self) -> Option<Recolour> {
+    pub fn recolour(&self) -> Option<Recolour> {
         Some(match *self {
             Effect::BrightnessContrast { brightness, contrast } => {
                 let slant = ((contrast.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4).tan().min(1e4);

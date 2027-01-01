@@ -293,8 +293,7 @@ fn level(ui: &mut egui::Ui, value: &mut f32, label: &str) {
 }
 
 /// The sliders for an effect.
-fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, histogram: Option<&[f32]>) {
-    ui.spacing_mut().slider_width = 150.0;
+pub(super) fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect, histogram: Option<&[f32]>) {
     match effect {
         Effect::BrightnessContrast { brightness, contrast } => {
             swing(ui, brightness, "Brightness");
@@ -399,6 +398,7 @@ pub enum PathPurpose {
     /// A sheet to cut tiles from.
     ImportTiles(DocId),
     ImportFrames(DocId),
+    Reference,
 }
 
 impl PathPurpose {
@@ -417,6 +417,7 @@ impl PathPurpose {
             PathPurpose::Export(_, ExportKind::Tiled) => "Export Tilemap for Tiled",
             PathPurpose::ImportTiles(_) => "Import Tileset",
             PathPurpose::ImportFrames(_) => "Add Images as Frames",
+            PathPurpose::Reference => "Open Reference Image",
         }
     }
 }
@@ -503,7 +504,7 @@ pub struct Dialogs {
 
 /// Where the program's own windows go, so that clicking on an image does
 /// not bury them under it.
-const ABOVE_IMAGES: egui::Order = egui::Order::Foreground;
+pub(super) const ABOVE_IMAGES: egui::Order = egui::Order::Foreground;
 
 /// The window that gradients are made and changed in.
 #[derive(Default)]
@@ -880,6 +881,7 @@ impl App {
                 ui.set_width(276.0);
                 ui.heading(d.effect.name());
                 ui.add_space(4.0);
+                ui.spacing_mut().slider_width = 150.0;
                 effect_controls(ui, &mut d.effect, d.histogram.as_deref());
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1277,6 +1279,7 @@ impl App {
                 PathPurpose::Export(..) => "",
                 PathPurpose::ImportTiles(_) => "A picture with tiles of one size side by side.",
                 PathPurpose::ImportFrames(_) => "An image, or an animated GIF for all of its frames.",
+                PathPurpose::Reference => "A picture to keep in view while painting.",
             };
             if !hint.is_empty() {
                 ui.label(RichText::new(hint).weak().small());
@@ -1300,6 +1303,7 @@ impl App {
                     PathPurpose::Export(doc, what) => super::FileResult::Export(doc, what, path),
                     PathPurpose::ImportTiles(doc) => super::FileResult::Tiles(doc, path),
                     PathPurpose::ImportFrames(doc) => super::FileResult::Frames(doc, vec![path]),
+                    PathPurpose::Reference => super::FileResult::References(vec![path]),
                 };
                 self.file_result(message);
             }

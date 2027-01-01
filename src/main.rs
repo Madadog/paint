@@ -19,6 +19,7 @@ mod filters;
 mod gradient;
 mod io;
 mod keymap;
+mod layers;
 mod palette;
 mod pixel;
 mod projection;

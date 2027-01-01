@@ -13,6 +13,7 @@ use crate::document::{Document, LayerMask, mask_cover};
 use crate::filters::EffectKind;
 use crate::gradient::{self, Fade, Mix, Ramp, Stop};
 use crate::keymap::Action;
+use crate::layers::Place;
 use crate::palette::Palette;
 use crate::selection::SelectOp;
 use crate::symmetry::{MAX_COUNT, SymmetryKind};
@@ -144,6 +145,10 @@ struct LayerRow {
     can_apply_mask: bool,
     /// It holds shapes rather than paint.
     shapes: bool,
+    /// More than one row is picked.
+    several: bool,
+    clip: bool,
+    can_clip: bool,
 }
 
 impl LayerRow {
@@ -161,6 +166,28 @@ impl LayerRow {
             editing_mask: doc.editing_mask(),
             can_apply_mask: doc.can_apply_mask(),
             shapes: layer.vector.is_some(),
+            several: doc.several(),
+            clip: layer.clip,
+            can_clip: doc.can_clip(),
+        }
+    }
+}
+
+impl LayerRow {
+    fn merge_text(self) -> &'static str {
+        match (self.several, self.group) {
+            (true, _) => "Merge Picked Layers",
+            (_, true) => "Merge Group",
+            _ => "Merge Down",
+        }
+    }
+}
+
+/// The kinds of adjustment there can be a layer of.
+fn adjustment_items(ui: &mut egui::Ui, has_doc: bool, cmds: &mut Vec<Cmd>) {
+    for kind in EffectKind::ADJUSTMENTS {
+        if item(ui, has_doc, kind.name(), "") {
+            cmds.push(Cmd::LayerAdjust(kind));
         }
     }
 }
@@ -417,6 +444,7 @@ impl App {
                     if item(ui, has_doc, "New Tilemap Layer…", key(Action::TilemapNew)) {
                         self.act(Action::TilemapNew);
                     }
+                    ui.menu_button("New Adjustment Layer", |ui| adjustment_items(ui, has_doc, &mut cmds));
                     if item(ui, has_doc, "Duplicate Layer", key(Action::LayerDuplicate)) {
                         cmds.push(Cmd::LayerDuplicate);
                     }
@@ -431,7 +459,7 @@ impl App {
                         cmds.push(Cmd::LayerUngroup);
                     }
                     ui.separator();
-                    if item(ui, row.can_merge, if row.group { "Merge Group" } else { "Merge Down" }, key(Action::LayerMergeDown)) {
+                    if item(ui, row.can_merge, row.merge_text(), key(Action::LayerMergeDown)) {
                         cmds.push(Cmd::LayerMergeDown);
                     }
                     if item(ui, row.can_up, "Move Up", key(Action::LayerUp)) {
@@ -442,6 +470,10 @@ impl App {
                     }
                     if item(ui, row.shapes, "Rasterise Layer", key(Action::LayerRasterise)) {
                         cmds.push(Cmd::LayerRasterise);
+                    }
+                    let clip = if row.clip { "Release From Layer Below" } else { "Clip to Layer Below" };
+                    if item(ui, row.clip || row.can_clip, clip, key(Action::LayerClip)) {
+                        cmds.push(Cmd::LayerClip);
                     }
                     ui.separator();
                     mask_items(ui, row, has_doc, &key, &mut cmds);
@@ -492,6 +524,8 @@ impl App {
                     }
                 });
                 ui.menu_button("View", |ui| {
+                    self.reference_menu(ui);
+                    ui.separator();
                     if item(ui, has_doc, "Zoom In", key(Action::ZoomIn)) {
                         cmds.push(Cmd::ZoomIn);
                     }
@@ -1549,7 +1583,11 @@ impl App {
                     if ui.button("Dup").on_hover_text("Duplicate the layer  (Ctrl+J)").clicked() {
                         cmds.push(Cmd::LayerDuplicate);
                     }
-                    if ui.button("Group").on_hover_text("Put the layer in a group of its own  (Ctrl+G)").clicked() {
+                    if row.group && !row.several {
+                        if ui.button("Ungroup").on_hover_text("Take the group apart, leaving its layers  (Ctrl+Shift+G)").clicked() {
+                            cmds.push(Cmd::LayerUngroup);
+                        }
+                    } else if ui.button("Group").on_hover_text("Put the picked layers in a group  (Ctrl+G)").clicked() {
                         cmds.push(Cmd::LayerGroup);
                     }
                     if ui.button("New").on_hover_text("New layer above this one  (Ctrl+Shift+N)").clicked() {
@@ -1565,17 +1603,18 @@ impl App {
             ui.spacing_mut().slider_width = 120.0;
             let layer = doc.active_layer();
             let (mut blend, mut opacity, mut lock, group) = (layer.blend, layer.opacity, layer.alpha_lock, layer.group);
+            let adjust = layer.adjust;
             ui.horizontal(|ui| {
                 if blend_combo(ui, "layer-blend", &mut blend) {
                     doc.checkpoint("Layer blend mode");
-                    doc.active_layer_mut().blend = blend;
-                    doc.damage_all();
+                    doc.for_picked(|l| l.blend = blend);
                 }
                 match group {
+                    None if adjust.is_some() => {}
                     None => {
                         if ui.checkbox(&mut lock, "Lock alpha").on_hover_text("Paint only where the layer already has paint").clicked() {
                             doc.checkpoint("Lock alpha");
-                            doc.active_layer_mut().alpha_lock = lock;
+                            doc.for_picked(|l| l.alpha_lock = lock);
                         }
                     }
                     Some(mut g) => {
@@ -1588,11 +1627,15 @@ impl App {
                         }
                     }
                 }
+                let mut clip = row.clip;
+                let hint = "Show the layer only where the one below it has paint; several in a row can share one below them";
+                if ui.add_enabled(row.clip || row.can_clip, egui::Checkbox::new(&mut clip, "Clip")).on_hover_text(hint).clicked() {
+                    cmds.push(Cmd::LayerClip);
+                }
             });
             if percent(ui, &mut opacity, "Opacity").changed() {
                 doc.checkpoint_coalesced("Layer opacity", key);
-                doc.active_layer_mut().opacity = opacity;
-                doc.damage_all();
+                doc.for_picked(|l| l.opacity = opacity);
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1602,16 +1645,20 @@ impl App {
                 if ui.add_enabled(row.can_down, egui::Button::new("▼")).on_hover_text("Move down, into and out of groups").clicked() {
                     cmds.push(Cmd::LayerMove(-1));
                 }
-                let merge = if row.group { "Make the group one layer  (Ctrl+E)" } else { "Merge into the layer below  (Ctrl+E)" };
+                let merge = match (row.several, row.group) {
+                    (true, _) => "Make the picked layers one  (Ctrl+E)",
+                    (_, true) => "Make the group one layer  (Ctrl+E)",
+                    _ => "Merge into the layer below  (Ctrl+E)",
+                };
                 if ui.add_enabled(row.can_merge, egui::Button::new("Merge")).on_hover_text(merge).clicked() {
                     cmds.push(Cmd::LayerMergeDown);
-                }
-                if row.grouped && ui.button("Ungroup").on_hover_text("Take the group apart, leaving its layers  (Ctrl+Shift+G)").clicked() {
-                    cmds.push(Cmd::LayerUngroup);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("Mask", |ui| mask_items(ui, row, true, &shortcut, &mut cmds)).response.on_hover_text(
                         "A mask hides part of a layer without removing it: paint on the mask in black to hide, in white to show",
+                    );
+                    ui.menu_button("Adjust", |ui| adjustment_items(ui, true, &mut cmds)).response.on_hover_text(
+                        "A new layer that changes the colours of everything below it, and can be set differently at any time",
                     );
                 });
             });
@@ -1620,7 +1667,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label("Paint on");
                     // A group has no paint: its mask is all there is to paint on.
-                    if !row.group && ui.selectable_label(!row.editing_mask, "Layer").clicked() {
+                    if !row.group && adjust.is_none() && ui.selectable_label(!row.editing_mask, "Layer").clicked() {
                         cmds.push(Cmd::MaskEdit(false));
                     }
                     if ui
@@ -1638,14 +1685,37 @@ impl App {
         });
         ui.separator();
 
+        // Below the list, which so stays where it is as rows are picked.
+        if let Some(mut effect) = doc.active_layer().adjust.filter(|e| e.kind().has_options() && !row.several) {
+            egui::Panel::bottom("specks-adjust").show_separator_line(true).resizable(false).show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.spacing_mut().slider_width = 110.0;
+                    super::dialogs::effect_controls(ui, &mut effect, None);
+                });
+                ui.add_space(2.0);
+            });
+            doc.set_adjustment(effect);
+        }
+
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             // Rows inside a folded group are left out: this is how deep
             // the folded group is while its rows go by.
             let mut folded: Option<u8> = None;
+            let modifiers = ui.input(|i| i.modifiers);
+            // A click on a row picks it; with Ctrl or Shift, others stay picked.
+            let click = |doc: &mut Document, index: usize| match (modifiers.command, modifiers.shift) {
+                (true, _) => doc.pick_toggle(index),
+                (_, true) => doc.pick_range(index),
+                _ => doc.pick(index),
+            };
+            // Where each row is, to tell where one dragged would go.
+            let mut places: Vec<(usize, Rect)> = Vec::new();
             // Top of the stack first, as it appears in the image.
             for index in (0..doc.state.layers.len()).rev() {
                 let active = index == doc.state.active;
+                let picked = doc.is_picked(index);
                 let (id, visible, lock, opacity, blend, depth, group) = {
                     let l = &doc.state.layers[index];
                     (l.id, l.visible, l.alpha_lock, l.opacity, l.blend, l.depth, l.group)
@@ -1655,18 +1725,31 @@ impl App {
                 }
                 folded = group.filter(|g| g.folded).map(|_| depth);
                 let shown = doc.state.shown(index);
-                let fill = if active { ui.visuals().selection.bg_fill.gamma_multiply(0.55) } else { Color32::TRANSPARENT };
-                egui::Frame::NONE.fill(fill).corner_radius(3.0).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
+                let fill = match (active, picked) {
+                    (true, _) => ui.visuals().selection.bg_fill.gamma_multiply(0.55),
+                    (_, true) => ui.visuals().selection.bg_fill.gamma_multiply(0.3),
+                    _ => Color32::TRANSPARENT,
+                };
+                let mut taken_hold = false;
+                let frame = egui::Frame::NONE.fill(fill).corner_radius(3.0).inner_margin(egui::Margin::symmetric(4, 2));
+                let whole = frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let eye = egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(24.0, 20.0)).frame(false);
                         if ui.add_enabled(!busy, eye).on_hover_text("Show or hide the layer").clicked() {
                             doc.checkpoint("Layer visibility");
-                            doc.state.layers[index].visible = !visible;
-                            doc.damage_all();
+                            if picked && row.several {
+                                doc.for_picked(|l| l.visible = !visible);
+                            } else {
+                                doc.state.layers[index].visible = !visible;
+                                doc.damage_all();
+                            }
                         }
                         ui.add_space(depth as f32 * 14.0);
+                        if doc.state.clip_base(index).is_some() {
+                            ui.label(RichText::new("↳").weak()).on_hover_text("Clipped: shows only where the layer below has paint");
+                        }
                         if let Some(g) = group {
                             let fold = egui::Button::new(if g.folded { "▶" } else { "▼" }).small().frame(false);
                             if ui.add(fold).on_hover_text("Show or hide what is in the group").clicked() {
@@ -1706,19 +1789,25 @@ impl App {
                             if !shown {
                                 text = text.weak();
                             }
-                            let resp = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click()));
+                            let resp = ui.add(egui::Label::new(text).truncate().selectable(false).sense(Sense::click_and_drag()));
+                            taken_hold |= resp.drag_started();
                             if resp.double_clicked() && !busy {
                                 self.ui.rename = Some((id, name, true));
                             } else if resp.clicked() && !busy {
-                                doc.state.active = index;
-                                doc.edit_mask = false;
+                                click(doc, index);
                             }
-                            resp.on_hover_text("Click to select, double-click to rename");
+                            resp.on_hover_text(
+                                "Click to select, double-click to rename, drag to put it elsewhere. Ctrl+click and Shift+click select several.",
+                            );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if doc.state.layers[index].vector.is_some() {
                                 ui.label(RichText::new("shapes").small().weak())
                                     .on_hover_text("A layer of shapes: the Vector tab's tools draw and change them");
+                            }
+                            if let Some(effect) = &doc.state.layers[index].adjust {
+                                ui.label(RichText::new("adjusts").small().weak())
+                                    .on_hover_text(format!("{}: changes the colours of what is below it", effect.name()));
                             }
                             if doc.state.layers[index].map.is_some() {
                                 ui.label(RichText::new("tiles").small().weak())
@@ -1759,19 +1848,84 @@ impl App {
                             // Clicking the empty part of the row selects it too.
                             let rest = ui.available_size();
                             if rest.x > 4.0 {
-                                let (_, resp) = ui.allocate_exact_size(rest, Sense::click());
+                                let (_, resp) = ui.allocate_exact_size(rest, Sense::click_and_drag());
+                                taken_hold |= resp.drag_started();
                                 if resp.clicked() && !busy {
-                                    doc.state.active = index;
-                                    doc.edit_mask = false;
+                                    click(doc, index);
                                 }
                             }
                         });
                     });
                 });
+                places.push((index, whole.response.rect));
+                if taken_hold && !busy {
+                    if !doc.is_picked(index) {
+                        doc.pick(index);
+                    }
+                    self.ui.layer_drag = true;
+                }
+            }
+            if self.ui.layer_drag {
+                self.ui.layer_drag = drag_rows(ui, doc, &places) && !busy;
             }
         });
         self.cmds.extend(cmds);
     }
+}
+
+/// Show where the rows being dragged would go, and put them there when the
+/// button comes up. False once it has.
+fn drag_rows(ui: &mut egui::Ui, doc: &mut Document, places: &[(usize, Rect)]) -> bool {
+    let Some(at) = ui.input(|i| i.pointer.latest_pos()) else { return false };
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return false;
+    }
+    let (Some((_, first)), Some((_, last))) = (places.first(), places.last()) else { return false };
+    let line = |y: f32, depth: u8| {
+        let x = first.left() + 28.0 + depth as f32 * 14.0;
+        Rect::from_min_max(egui::pos2(x, y - 1.0), egui::pos2(first.right(), y + 1.0))
+    };
+    let (place, mark) = if at.y < first.top() {
+        (Place { at: doc.state.layers.len(), depth: 0 }, line(first.top(), 0))
+    } else if at.y > last.bottom() {
+        (Place { at: 0, depth: 0 }, line(last.bottom() + 3.0, 0))
+    } else {
+        // Rows are a little apart: the gap belongs to the one above it.
+        let &(index, rect) = places.iter().rev().find(|(_, r)| at.y >= r.top()).unwrap_or(&places[0]);
+        let layer = &doc.state.layers[index];
+        let down = (at.y - rect.top()) / rect.height();
+        match layer.group {
+            // Onto a group, or right under one that is open: into it.
+            Some(g) if down > 0.3 && (down < 0.7 || !g.folded) => (Place { at: index, depth: layer.depth + 1 }, rect),
+            _ if down < 0.5 => (Place { at: index + 1, depth: layer.depth }, line(rect.top() - 1.0, layer.depth)),
+            _ => (Place { at: doc.state.unit_start(index), depth: layer.depth }, line(rect.bottom() + 1.0, layer.depth)),
+        }
+    };
+    let colour = ui.visuals().selection.stroke.color;
+    if mark.height() > 4.0 {
+        ui.painter().rect_stroke(mark, 3.0, Stroke::new(2.0, colour), egui::StrokeKind::Inside);
+    } else {
+        ui.painter().rect_filled(mark, 1.0, colour);
+    }
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    // Near the edge of what shows of a long list, the rest comes past.
+    let view = ui.clip_rect();
+    let pull = if at.y < view.top() + 16.0 {
+        4.0
+    } else if at.y > view.bottom() - 16.0 {
+        -4.0
+    } else {
+        0.0
+    };
+    if pull != 0.0 {
+        ui.scroll_with_delta(vec2(0.0, pull));
+        ui.ctx().request_repaint();
+    }
+    if ui.input(|i| i.pointer.any_down()) {
+        return true;
+    }
+    doc.move_rows(place);
+    false
 }
 
 /// A small picture of a layer's mask, for its row of the layer list:

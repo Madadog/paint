@@ -4,7 +4,8 @@
 use crate::blend::{BlendMode, blend};
 use crate::color::{PF_ZERO, PX_ZERO, Pf, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::Converter;
-use crate::document::{DocState, StrokeMode, StrokeOverlay, mask_cover};
+use crate::document::{DocState, Layer, StrokeMode, StrokeOverlay, mask_cover};
+use crate::filters::Recolour;
 use crate::selection::MaskTile;
 use crate::tiles::{TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer};
 use eframe::egui::Color32;
@@ -51,7 +52,8 @@ pub fn merge_stroke_tile(
 /// Lay one picture's tile onto what has been flattened so far, at an
 /// opacity, through a mask's tile if there is one. `source` gives the
 /// pixels, or nothing where the picture is clear; `first` says that
-/// nothing has been laid down yet.
+/// nothing has been laid down yet, and `atop` that the picture shows only
+/// on what has.
 #[inline(always)]
 fn lay(
     acc: &mut [Pf; TILE_AREA],
@@ -59,16 +61,17 @@ fn lay(
     opacity: f32,
     mode: BlendMode,
     cover: Option<&TileData>,
+    atop: bool,
     source: impl Fn(usize) -> Option<Pf>,
 ) {
     let through = |i: usize| match cover {
         Some(mask) => opacity * mask_cover(mask[i]),
         None => opacity,
     };
-    if mode != BlendMode::Normal {
+    if mode != BlendMode::Normal || atop {
         for (i, a) in acc.iter_mut().enumerate() {
             if let Some(p) = source(i) {
-                *a = blend(*a, scale_pf(p, through(i)), mode, false);
+                *a = blend(*a, scale_pf(p, through(i)), mode, atop);
             }
         }
     } else if first && opacity >= 1.0 && cover.is_none() {
@@ -94,10 +97,47 @@ fn next_row(state: &DocState, at: usize, to: usize, depth: u8) -> usize {
     (at..to).find(|&i| state.layers[i].depth <= depth).unwrap_or(to - 1)
 }
 
+/// What an adjustment makes of a colour, as far as it goes `through`, in a
+/// blend mode. Clear stays clear.
+#[inline]
+pub fn adjust(p: Pf, recolour: &Recolour, through: f32, mode: BlendMode) -> Pf {
+    if p[3] <= 0.0 {
+        return p;
+    }
+    let [r, g, b] = recolour([p[0] / p[3], p[1] / p[3], p[2] / p[3]]).map(|v| v.clamp(0.0, 1.0));
+    blend(p, scale_pf([r, g, b, 1.0], through), mode, true)
+}
+
+/// The end of the run of rows, from `at` on, that are clipped to the row at
+/// `index` just below them.
+fn clipped_end(state: &DocState, index: usize, mut at: usize, to: usize, depth: u8) -> usize {
+    if state.layers[index].can_be_clip_base() {
+        while at < to {
+            let next = next_row(state, at, to, depth);
+            if !state.layers[next].clip {
+                break;
+            }
+            at = next + 1;
+        }
+    }
+    at
+}
+
 /// Flatten the rows `from..to` of one 64×64 cell onto `acc`. `any` says
-/// whether anything is there already; returns whether anything is now.
+/// whether anything is there already; returns whether anything is now. With
+/// `atop` the rows are ones clipped to what is there.
 #[allow(clippy::too_many_arguments)]
-fn composite_rows(src: Source<'_>, from: usize, to: usize, depth: u8, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA], mut any: bool) -> bool {
+fn composite_rows(
+    src: Source<'_>,
+    from: usize,
+    to: usize,
+    depth: u8,
+    tx: i32,
+    ty: i32,
+    acc: &mut [Pf; TILE_AREA],
+    mut any: bool,
+    atop: bool,
+) -> bool {
     let mut merged: Box<TileData>;
     let mut merged_mask: Box<TileData>;
     let mut at = from;
@@ -106,6 +146,9 @@ fn composite_rows(src: Source<'_>, from: usize, to: usize, depth: u8, tx: i32, t
         let held = at..index;
         at = index + 1;
         let layer = &src.state.layers[index];
+        // The rows clipped to this one come and go with it.
+        let clipped = at..if atop { at } else { clipped_end(src.state, index, at, to, depth) };
+        at = clipped.end;
         if !layer.visible || layer.opacity <= 0.0 {
             continue;
         }
@@ -125,17 +168,25 @@ fn composite_rows(src: Source<'_>, from: usize, to: usize, depth: u8, tx: i32, t
             cover = Some(&*merged_mask);
         }
         let op = layer.opacity.min(1.0);
+        if let Some(effect) = &layer.adjust {
+            if any && let Some(recolour) = effect.recolour() {
+                for (i, a) in acc.iter_mut().enumerate() {
+                    let through = cover.map_or(op, |m| op * mask_cover(m[i]));
+                    *a = adjust(*a, &recolour, through, layer.blend);
+                }
+            }
+            continue;
+        }
         if layer.group.is_some() {
-            if !layer.isolated() {
-                any = composite_rows(src, held.start, held.end, depth + 1, tx, ty, acc, any);
+            if !layer.isolated() && !atop && clipped.is_empty() {
+                any = composite_rows(src, held.start, held.end, depth + 1, tx, ty, acc, any, false);
                 continue;
             }
             let mut inner = Box::new([PF_ZERO; TILE_AREA]);
-            if !composite_rows(src, held.start, held.end, depth + 1, tx, ty, &mut inner, false) {
+            if !composite_rows(src, held.start, held.end, depth + 1, tx, ty, &mut inner, false, false) {
                 continue;
             }
-            lay(acc, !any, op, layer.blend, cover, |i| (inner[i][3] != 0.0).then_some(inner[i]));
-            any = true;
+            lay_with(src, acc, &mut any, layer, op, cover, atop, clipped, tx, ty, |i| (inner[i][3] != 0.0).then_some(inner[i]));
             continue;
         }
         let mut tile = layer.pixels.tile(tx, ty);
@@ -147,16 +198,44 @@ fn composite_rows(src: Source<'_>, from: usize, to: usize, depth: u8, tx: i32, t
             tile = Some(&*merged);
         }
         let Some(tile) = tile else { continue };
-        lay(acc, !any, op, layer.blend, cover, |i| (tile[i][3] != 0).then(|| px_to_f(tile[i])));
-        any = true;
+        lay_with(src, acc, &mut any, layer, op, cover, atop, clipped, tx, ty, |i| (tile[i][3] != 0).then(|| px_to_f(tile[i])));
     }
     any
+}
+
+/// Lay a row's picture onto `acc`, with the rows `clipped` to it on it.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn lay_with(
+    src: Source<'_>,
+    acc: &mut [Pf; TILE_AREA],
+    any: &mut bool,
+    layer: &Layer,
+    opacity: f32,
+    cover: Option<&TileData>,
+    atop: bool,
+    clipped: std::ops::Range<usize>,
+    tx: i32,
+    ty: i32,
+    source: impl Fn(usize) -> Option<Pf>,
+) {
+    if clipped.is_empty() {
+        lay(acc, !*any, opacity, layer.blend, cover, atop, source);
+    } else {
+        // The layer and what is clipped to it make one picture, and its
+        // opacity and way of blending are that picture's.
+        let mut own = Box::new([PF_ZERO; TILE_AREA]);
+        lay(&mut own, true, 1.0, BlendMode::Normal, cover, false, source);
+        composite_rows(src, clipped.start, clipped.end, layer.depth, tx, ty, &mut own, true, true);
+        lay(acc, !*any, opacity, layer.blend, None, atop, |i| (own[i][3] != 0.0).then_some(own[i]));
+    }
+    *any = true;
 }
 
 /// Flatten one 64×64 cell of the document. Returns false if it is empty.
 pub fn composite_cell(src: Source<'_>, tx: i32, ty: i32, acc: &mut [Pf; TILE_AREA]) -> bool {
     acc.fill(PF_ZERO);
-    composite_rows(src, 0, src.state.layers.len(), 0, tx, ty, acc, false)
+    composite_rows(src, 0, src.state.layers.len(), 0, tx, ty, acc, false, false)
 }
 
 #[inline(always)]
@@ -258,7 +337,7 @@ pub fn flatten_rows(src: Source<'_>, from: usize, to: usize) -> TileLayer {
         .par_iter()
         .map(|&(tx, ty)| {
             let mut acc = Box::new([PF_ZERO; TILE_AREA]);
-            if !composite_rows(src, from, to, depth, tx, ty, &mut acc, false) {
+            if !composite_rows(src, from, to, depth, tx, ty, &mut acc, false, false) {
                 return None;
             }
             let mut t = Box::new([PX_ZERO; TILE_AREA]);
@@ -289,17 +368,21 @@ pub fn sample_merged(src: Source<'_>, x: i32, y: i32) -> Pf {
     if x < 0 || y < 0 || x >= st.width || y >= st.height {
         return PF_ZERO;
     }
-    sample_rows(src, 0, st.layers.len(), 0, x, y, PF_ZERO)
+    sample_rows(src, 0, st.layers.len(), 0, x, y, PF_ZERO, false)
 }
 
-/// One pixel of the rows `from..to`, laid onto `acc`.
-fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i32, mut acc: Pf) -> Pf {
+/// One pixel of the rows `from..to`, laid onto `acc`, or only on what it
+/// has if `atop`.
+#[allow(clippy::too_many_arguments)]
+fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i32, mut acc: Pf, atop: bool) -> Pf {
     let mut at = from;
     while at < to {
         let index = next_row(src.state, at, to, depth);
         let held = at..index;
         at = index + 1;
         let layer = &src.state.layers[index];
+        let clipped = at..if atop { at } else { clipped_end(src.state, index, at, to, depth) };
+        at = clipped.end;
         if !layer.visible || layer.opacity <= 0.0 {
             continue;
         }
@@ -317,16 +400,24 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
             }
         };
         let cover = layer.mask_on().map_or(1.0, |m| mask_cover(f_to_px(stroked(m.get_f(x, y), true))));
+        let op = layer.opacity.min(1.0);
+        if let Some(effect) = &layer.adjust {
+            if let Some(recolour) = effect.recolour() {
+                acc = adjust(acc, &recolour, op * cover, layer.blend);
+            }
+            continue;
+        }
         let p = if layer.group.is_some() {
-            if !layer.isolated() {
-                acc = sample_rows(src, held.start, held.end, depth + 1, x, y, acc);
+            if !layer.isolated() && !atop && clipped.is_empty() {
+                acc = sample_rows(src, held.start, held.end, depth + 1, x, y, acc, false);
                 continue;
             }
-            sample_rows(src, held.start, held.end, depth + 1, x, y, PF_ZERO)
+            sample_rows(src, held.start, held.end, depth + 1, x, y, PF_ZERO, false)
         } else {
             stroked(layer.pixels.get_f(x, y), false)
         };
-        acc = blend(acc, scale_pf(p, layer.opacity.min(1.0) * cover), layer.blend, false);
+        let own = sample_rows(src, clipped.start, clipped.end, depth, x, y, scale_pf(p, cover), true);
+        acc = blend(acc, scale_pf(own, op), layer.blend, atop);
     }
     acc
 }

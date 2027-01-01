@@ -5,6 +5,7 @@ pub mod colors;
 mod dialogs;
 mod panels;
 mod pixel;
+mod reference;
 mod saving;
 mod text;
 mod tiles;
@@ -81,6 +82,8 @@ pub enum Cmd {
     NewDialog,
     Open,
     OpenPaths(Vec<PathBuf>),
+    /// Open pictures to look at while painting.
+    References(Vec<PathBuf>),
     Save,
     SaveAs,
     CloseView(ViewId),
@@ -112,6 +115,10 @@ pub enum Cmd {
     LayerUngroup,
     /// A new layer for shapes.
     LayerAddVector,
+    /// A new layer that changes the colours of what is below it.
+    LayerAdjust(EffectKind),
+    /// Have the active layer show only on the one below it, or not any more.
+    LayerClip,
     /// Make plain paint of the active layer's shapes.
     LayerRasterise,
     /// Give the active layer a mask, or take it away for good.
@@ -182,6 +189,7 @@ enum FileResult {
     Export(DocId, dialogs::ExportKind, PathBuf),
     Tiles(DocId, PathBuf),
     Frames(DocId, Vec<PathBuf>),
+    References(Vec<PathBuf>),
     Cancelled,
 }
 
@@ -208,6 +216,8 @@ struct UiState {
     hex: String,
     /// Layer being renamed: its id and the text so far.
     rename: Option<(u64, String, bool)>,
+    /// The picked layers are being dragged to another place in the list.
+    layer_drag: bool,
     /// The user's own palettes, the one in use (0 is the built-in one,
     /// then these counting from 1), and the swatch last clicked in it.
     palettes: Vec<Palette>,
@@ -277,6 +287,7 @@ pub struct App {
     /// The colours the screen shows, and how that was chosen.
     screen: ColorSpace,
     screen_choice: settings::ScreenSettings,
+    references: Vec<reference::Reference>,
     writer: saving::Writer,
     copies: saving::Copies,
     /// An animation that is playing.
@@ -404,6 +415,7 @@ impl App {
                 edit_bg: false,
                 hex: tools.fg.hex(),
                 rename: None,
+                layer_drag: false,
                 palettes: Vec::new(),
                 palette: 0,
                 palette_pick: None,
@@ -442,6 +454,7 @@ impl App {
             transform: None,
             screen: ColorSpace::srgb(),
             screen_choice: settings::ScreenSettings::default(),
+            references: Vec::new(),
             writer: saving::Writer::new(cc.egui_ctx.clone()),
             copies: saving::Copies::default(),
             playing: None,
@@ -494,6 +507,7 @@ impl App {
             app.apply_settings(&options.saved);
             // What was read is not necessarily what would be written (a
             // damaged part, a brush out of range): compare with the latter.
+            app.open_references(&cc.egui_ctx, options.saved.view.references.clone(), true);
             app.saved = app.settings();
         }
         if options.files.is_empty() {
@@ -649,6 +663,7 @@ impl App {
                 tile_grid: self.ui.tile_grid,
                 screen: self.screen_choice.clone(),
                 onion: self.ui.onion,
+                references: self.reference_files(),
             },
             files: settings::FileSettings {
                 sixteen_bits: self.ui.deep_new,
@@ -974,6 +989,7 @@ impl App {
             FileResult::Export(doc, what, path) => self.export(doc, what, &path),
             FileResult::Tiles(doc, path) => self.import_tiles(doc, &path),
             FileResult::Frames(doc, paths) => self.import_frames(doc, paths),
+            FileResult::References(paths) => self.cmds.push(Cmd::References(paths)),
             FileResult::Cancelled => {}
         }
     }
@@ -1021,15 +1037,15 @@ impl App {
     fn ask_file(&mut self, ctx: &egui::Context, purpose: dialogs::PathPurpose) {
         use dialogs::{ExportKind, PathPurpose};
         let doc = match purpose {
-            PathPurpose::Export(doc, _) | PathPurpose::ImportTiles(doc) | PathPurpose::ImportFrames(doc) => doc,
-            _ => return,
+            PathPurpose::Export(doc, _) | PathPurpose::ImportTiles(doc) | PathPurpose::ImportFrames(doc) => Some(doc),
+            _ => self.active_doc().map(|d| d.id),
         };
-        let Some(d) = self.doc_index(doc).map(|di| &self.docs[di].doc) else { return };
-        let folder = d.path.as_ref().and_then(|p| p.parent()).map(PathBuf::from);
+        let d = doc.and_then(|doc| self.doc_index(doc)).map(|di| &self.docs[di].doc);
+        let folder = d.and_then(|d| d.path.as_ref()?.parent()).map(PathBuf::from);
         // Only a saved image's name has an extension to leave off.
-        let stem = d.path.as_ref().and_then(|p| p.file_stem()?.to_str()).unwrap_or(&d.name).to_owned();
-        let stem = match purpose {
-            PathPurpose::Export(_, ExportKind::Tileset(id)) => d.state.tileset(id).map_or(stem, |t| t.name.clone()),
+        let stem = d.map_or_else(String::new, |d| d.path.as_ref().and_then(|p| p.file_stem()?.to_str()).unwrap_or(&d.name).to_owned());
+        let stem = match (purpose, d) {
+            (PathPurpose::Export(_, ExportKind::Tileset(id)), Some(d)) => d.state.tileset(id).map_or(stem, |t| t.name.clone()),
             _ => stem,
         };
         let extension = if let PathPurpose::Export(_, what) = purpose { what.extension() } else { "" };
@@ -1068,7 +1084,10 @@ impl App {
                     pollster::block_on(dialog.save_file()).map(|f| FileResult::Export(doc, what, one(f)))
                 }
                 PathPurpose::ImportTiles(doc) => pollster::block_on(dialog.pick_file()).map(|f| FileResult::Tiles(doc, one(f))),
-                _ => pollster::block_on(dialog.pick_files()).map(|f| FileResult::Frames(doc, f.into_iter().map(one).collect())),
+                PathPurpose::ImportFrames(doc) => {
+                    pollster::block_on(dialog.pick_files()).map(|f| FileResult::Frames(doc, f.into_iter().map(one).collect()))
+                }
+                _ => pollster::block_on(dialog.pick_files()).map(|f| FileResult::References(f.into_iter().map(one).collect())),
             };
             let _ = tx.send(result.unwrap_or(FileResult::Cancelled));
             ctx.request_repaint();
@@ -1368,6 +1387,7 @@ impl App {
         match cmd {
             Cmd::NewDialog => self.dialogs.new_image = Some(dialogs::NewImage::new(self.ui.deep_new, self.pixel_mode())),
             Cmd::Open => self.ask_open(ctx),
+            Cmd::References(paths) => self.open_references(ctx, paths, false),
             Cmd::OpenPaths(paths) => self.open_paths(&paths),
             Cmd::Save | Cmd::SaveAs => {
                 if let Some(doc) = self.active_doc().map(|d| d.id) {
@@ -1493,6 +1513,21 @@ impl App {
             Cmd::LayerAddVector => {
                 self.edit_doc(|d| d.add_vector_layer());
                 self.notify("A layer for shapes. The Vector tab's tools draw on it.");
+            }
+            Cmd::LayerAdjust(kind) => {
+                self.edit_doc(|d| d.add_adjustment(kind.start()));
+                self.notify(if kind.has_options() {
+                    "An adjustment of everything below it: set it in the Layers panel. Give it a mask to say where it works."
+                } else {
+                    "An adjustment of everything below it. Give it a mask to say where it works."
+                });
+            }
+            Cmd::LayerClip => {
+                let mut done = true;
+                self.edit_doc(|d| done = d.toggle_clip());
+                if !done {
+                    self.notify("There is no layer below this one to clip it to");
+                }
             }
             Cmd::LayerRasterise => {
                 let mut done = false;
@@ -1681,7 +1716,9 @@ impl App {
         if d.paintable() {
             return true;
         }
-        self.notify(if d.active_layer().vector.is_some() {
+        self.notify(if d.active_layer().adjust.is_some() {
+            "An adjustment has no paint of its own. Pick another layer, or give it a mask and paint on that to say where it works."
+        } else if d.active_layer().vector.is_some() {
             "A layer of shapes: use the Vector tab's tools, or Layer ▸ Rasterise Layer to paint on it."
         } else {
             "A group has no paint of its own. Pick one of its layers, or give the group a mask and work on that."
@@ -1947,6 +1984,7 @@ impl App {
             Action::LayerUngroup => Cmd::LayerUngroup,
             Action::LayerNewVector => Cmd::LayerAddVector,
             Action::LayerRasterise => Cmd::LayerRasterise,
+            Action::LayerClip => Cmd::LayerClip,
             Action::MaskAdd => Cmd::MaskAdd,
             Action::MaskToggle => Cmd::MaskToggle,
             Action::MaskEdit => Cmd::MaskEdit(!self.active_doc().is_some_and(|d| d.editing_mask())),
@@ -2208,6 +2246,7 @@ impl eframe::App for App {
             entry.doc.tile_editing = self.tools.tile_editing;
         }
         self.show_views(&ctx, area);
+        self.reference_windows(&ctx);
         self.text_window(&ctx);
         self.show_dialogs(&ctx);
         self.run_commands(&ctx);

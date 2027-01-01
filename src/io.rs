@@ -15,6 +15,7 @@ use crate::color::Px;
 use crate::colorspace::{self, ColorSpace, Converter};
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document, Group, LayerMask, MAX_DEPTH};
+use crate::filters::Effect;
 use crate::tilemap::{Cell, TILE_SIDES, Tilemap, Tileset};
 use crate::tiles::{IRect, TileLayer, px_to_rgba8, tile_index};
 use crate::vector::Vector;
@@ -286,6 +287,9 @@ struct OraLayer {
     vector: Option<String>,
     /// The layer is the same in every frame.
     still: bool,
+    /// What the row does to the colours below it, in place of a picture.
+    adjust: Option<Effect>,
+    clip: bool,
 }
 
 /// What Specks keeps in an OpenRaster file beside what the format has a place
@@ -419,6 +423,11 @@ fn collect_layers(node: roxmltree::Node<'_, '_>, depth: u8, out: &mut Vec<OraLay
             }),
             vector: own("vector-src").filter(|_| !stack).map(str::to_owned),
             still: own("still") == Some("true"),
+            adjust: own("adjust").filter(|_| !stack).and_then(|text| {
+                let effect = serde_json::from_str::<Effect>(text);
+                effect.map_err(|e| log::warn!("an adjustment cannot be read ({e})")).ok().filter(|e| e.recolour().is_some())
+            }),
+            clip: own("clip") == Some("true"),
         });
         if stack {
             collect_layers(child, depth + 1, out);
@@ -525,6 +534,11 @@ fn load_ora(path: &Path, id: DocId) -> Result<(Document, Option<String>), String
         layer.depth = l.depth;
         layer.mask = mask;
         layer.still = l.still;
+        layer.clip = l.clip;
+        if l.adjust.is_some() {
+            (layer.adjust, layer.vector) = (l.adjust, None);
+            layer.pixels.clear();
+        }
         if l.selected {
             active = Some(index);
         }
@@ -579,7 +593,7 @@ fn load_extras(
     }
     let frame = doc.state.frame;
     for (layer, saved) in doc.state.layers.iter_mut().zip(extras.layers) {
-        if layer.group.is_some() {
+        if !layer.has_paint() {
             continue;
         }
         if let Some((map, set)) = saved.map.as_ref().and_then(|m| m.map(&sets, w, h)) {
@@ -862,6 +876,15 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         if layer.still {
             attrs.push_str(" specks-still=\"true\"");
         }
+        // Nor has it adjustments or clipping: what has no paint is there as
+        // a layer with nothing on it.
+        if let Some(effect) = &layer.adjust {
+            let text = serde_json::to_string(effect).map_err(|e| e.to_string())?;
+            attrs.push_str(&format!(" specks-adjust=\"{}\"", xml_escape(&text)));
+        }
+        if layer.clip {
+            attrs.push_str(" specks-clip=\"true\"");
+        }
         if index == st.active {
             attrs.push_str(" selected=\"true\"");
         }
@@ -943,6 +966,26 @@ mod tests {
         doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 150, 100), Rgba::BLACK.to_px());
         doc.state.active = 1;
         doc
+    }
+
+    #[test]
+    fn openraster_keeps_adjustments_and_clipping() {
+        let mut doc = Document::new(1, "t", 40, 30, Some(Rgba::WHITE));
+        doc.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 20, 30), Rgba::rgb(0.2, 0.4, 0.6).to_px());
+        let effect = Effect::HueSaturation { hue: 40.0, saturation: -0.5, lightness: 0.125 };
+        doc.add_adjustment(effect);
+        doc.toggle_clip();
+        doc.add_adjustment(Effect::Invert);
+        doc.add_mask();
+        let path = std::env::temp_dir().join(format!("specks-adjust-{}.ora", std::process::id()));
+        save(&doc, &path).unwrap();
+        let back = load(&path, 2).unwrap();
+        let rows: Vec<_> = back.state.layers.iter().map(|l| (l.adjust, l.clip, l.mask.is_some())).collect();
+        assert_eq!(rows, [(None, false, false), (None, false, false), (Some(effect), true, false), (Some(Effect::Invert), false, true)]);
+        for x in [5, 30] {
+            assert_eq!(flatten_to_layer(back.source()).get(x, 5), flatten_to_layer(doc.source()).get(x, 5));
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

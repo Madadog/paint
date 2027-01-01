@@ -195,7 +195,7 @@ impl DocState {
 
     /// Whether a layer has paint of its own in every frame.
     fn wants_cels(&self, layer: &Layer) -> bool {
-        self.animated() && !layer.still && layer.group.is_none()
+        self.animated() && !layer.still && layer.has_paint()
     }
 
     /// Give every layer the cels it should have. A layer that had none is
@@ -380,7 +380,7 @@ impl Document {
     /// it if the layer is empty there. Says how many found room.
     pub fn add_pictures(&mut self, mut pictures: Vec<(TileLayer, u32)>) -> usize {
         let layer = self.active_layer();
-        if layer.group.is_some() || layer.still || layer.vector.is_some() || layer.map.is_some() {
+        if !layer.has_paint() || layer.still || layer.vector.is_some() || layer.map.is_some() {
             return 0;
         }
         let here = layer.pixels.is_blank();
@@ -487,7 +487,7 @@ impl Document {
     /// Have a layer show one picture in every frame, that of the current
     /// one; or give each frame a copy of its own.
     pub fn set_still(&mut self, index: usize, still: bool) -> bool {
-        if self.state.layers.get(index).is_none_or(|l| l.still == still || l.group.is_some()) {
+        if self.state.layers.get(index).is_none_or(|l| l.still == still || !l.has_paint()) {
             return false;
         }
         self.checkpoint(if still { "Same in every frame" } else { "Different in each frame" });
@@ -599,7 +599,7 @@ impl Document {
             // Shapes and tiles are drawn over the whole sheet: what is cut
             // up is their paint.
             (layer.vector, layer.map, layer.still) = (None, None, false);
-            if layer.group.is_some() {
+            if !layer.has_paint() {
                 layer.pixels = TileLayer::new(w, h);
                 continue;
             }

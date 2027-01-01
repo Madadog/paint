@@ -290,7 +290,7 @@ impl App {
         let picture = |frame: usize| {
             let mut state = d.state.at_frame(frame);
             // What is the same in every frame would only be laid over itself.
-            for layer in state.layers.iter_mut().filter(|l| l.group.is_none() && l.cels.is_empty()) {
+            for layer in state.layers.iter_mut().filter(|l| l.has_paint() && l.cels.is_empty()) {
                 layer.visible = false;
             }
             let flat = flatten_to_layer(Source { state: &state, overlay: None });
@@ -492,7 +492,7 @@ impl App {
                     };
                     painter.rect_filled(cell, 0.0, fill);
                     painter.rect_stroke(cell, 0.0, Stroke::new(0.5, weak.gamma_multiply(0.4)), egui::StrokeKind::Inside);
-                    if layer.group.is_some() {
+                    if !layer.has_paint() {
                         continue;
                     }
                     let centre = cell.center();
@@ -900,7 +900,7 @@ fn cel_items(ui: &mut egui::Ui, d: &mut Document, picked: &RangeInclusive<usize>
     let several = picked.start() != picked.end();
     let many = d.state.animated();
     let layer = d.active_layer();
-    let (still, group) = (layer.still, layer.group.is_some());
+    let (still, group) = (layer.still, !layer.has_paint());
     ui.separator();
     for (enabled, text, cmd) in [
         (many, if several { "Turn Frames Back to Front" } else { "Turn All Back to Front" }, FrameCmd::Reverse),

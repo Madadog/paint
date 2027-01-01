@@ -180,11 +180,13 @@ pub struct ViewSettings {
     pub tile_grid: bool,
     pub screen: ScreenSettings,
     pub onion: Onion,
+    /// Pictures kept in view while painting.
+    pub references: Vec<PathBuf>,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        Self { pixel_grid: true, tile_grid: true, screen: ScreenSettings::default(), onion: Onion::default() }
+        Self { pixel_grid: true, tile_grid: true, screen: ScreenSettings::default(), onion: Onion::default(), references: Vec::new() }
     }
 }
 

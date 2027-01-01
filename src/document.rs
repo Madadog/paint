@@ -11,6 +11,7 @@ use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
 use crate::filters::Effect;
+use crate::layers::Picks;
 use crate::resample::{self, Filter};
 use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
 use crate::symmetry::{Arm, Symmetry};
@@ -69,6 +70,12 @@ pub struct Layer {
     /// paint is theirs: it is painted afresh whenever they change, and
     /// nothing else may paint on it.
     pub vector: Option<Arc<Vector>>,
+    /// What the row does to the colours of all that is below it. Such a row
+    /// has no paint, and no more than a mask to say where it works.
+    pub adjust: Option<Effect>,
+    /// The layer shows only where the layer it is clipped to has paint: see
+    /// [`DocState::clip_base`].
+    pub clip: bool,
     /// Tiles the layer's paint is put together from. They can be painted
     /// on: see [`Document::absorb_tiles`].
     pub map: Option<Arc<Tilemap>>,
@@ -80,6 +87,17 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Whether the row has paint of its own: a group and an adjustment
+    /// have none.
+    pub fn has_paint(&self) -> bool {
+        self.group.is_none() && self.adjust.is_none()
+    }
+
+    /// Whether layers above the row can be clipped to it.
+    pub fn can_be_clip_base(&self) -> bool {
+        !self.clip && self.adjust.is_none()
+    }
+
     /// The mask, if it is there and switched on.
     pub fn mask_on(&self) -> Option<&TileLayer> {
         self.mask.as_ref().filter(|m| m.on).map(|m| &m.pixels)
@@ -94,14 +112,14 @@ impl Layer {
     pub fn picture(&self, mask: bool) -> Option<&TileLayer> {
         match mask {
             true => self.mask.as_ref().map(|m| &m.pixels),
-            false => self.group.is_none().then_some(&self.pixels),
+            false => self.has_paint().then_some(&self.pixels),
         }
     }
 
     pub fn picture_mut(&mut self, mask: bool) -> Option<&mut TileLayer> {
         match mask {
             true => self.mask.as_mut().map(|m| &mut m.pixels),
-            false => self.group.is_none().then_some(&mut self.pixels),
+            false => self.has_paint().then_some(&mut self.pixels),
         }
     }
 }
@@ -174,9 +192,32 @@ impl DocState {
         (index + 1..self.layers.len()).find(|&i| self.layers[i].depth < depth).filter(|_| depth > 0)
     }
 
-    /// Whether a row shows in the image: it and every group round it.
+    /// The next row below at the same depth in the same group, if any.
+    pub fn sibling_below(&self, index: usize) -> Option<usize> {
+        let depth = self.layers[index].depth;
+        self.unit_start(index).checked_sub(1).filter(|&i| self.layers[i].depth == depth)
+    }
+
+    /// The row that this one is clipped to: the nearest below it in its
+    /// group that is not clipped itself. A row marked as clipped that has
+    /// none shows as if it were not.
+    pub fn clip_base(&self, index: usize) -> Option<usize> {
+        if !self.layers[index].clip {
+            return None;
+        }
+        let mut at = self.sibling_below(index)?;
+        while self.layers[at].clip {
+            at = self.sibling_below(at)?;
+        }
+        self.layers[at].can_be_clip_base().then_some(at)
+    }
+
+    /// Whether a row shows in the image: it, what it is clipped to, and
+    /// every group round it.
     pub fn shown(&self, index: usize) -> bool {
-        self.layers[index].visible && self.parent(index).is_none_or(|p| self.shown(p))
+        self.layers[index].visible
+            && self.clip_base(index).is_none_or(|b| self.layers[b].visible)
+            && self.parent(index).is_none_or(|p| self.shown(p))
     }
 
     /// Make the depths ones a tree of groups can have: a row is at most
@@ -246,21 +287,45 @@ fn masked(pixels: &TileLayer, mask: &TileLayer) -> TileLayer {
 }
 
 /// The paint of two layers as one: each as its mask lets it show, the
-/// upper laid on the lower.
+/// upper laid on the lower, or its adjustment worked on it.
 fn merged(upper: &Layer, lower: &Layer) -> TileLayer {
     let seen = |layer: &Layer| match layer.mask_on() {
         Some(mask) => masked(&layer.pixels, mask),
         None => layer.pixels.clone(),
     };
-    let (mut out, from) = (seen(lower), seen(upper));
+    let mut out = seen(lower);
     let op = upper.opacity.min(1.0);
+    if let Some(recolour) = upper.adjust.and_then(|e| e.recolour()) {
+        for ty in 0..out.tiles_high() {
+            for tx in 0..out.tiles_wide() {
+                if out.tile(tx, ty).is_none() {
+                    continue;
+                }
+                let cover = upper.mask_on().and_then(|m| m.tile(tx, ty));
+                for (i, p) in out.tile_mut(tx, ty).iter_mut().enumerate() {
+                    if p[3] != 0 {
+                        let through = op * cover.map_or(1.0, |m| mask_cover(m[i]));
+                        *p = f_to_px(composite::adjust(px_to_f(*p), &recolour, through, upper.blend));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    let from = seen(upper);
     for ty in 0..from.tiles_high() {
         for tx in 0..from.tiles_wide() {
             let Some(src) = from.tile(tx, ty) else { continue };
+            // Clipped to the lower layer, the upper one adds nothing to
+            // where that has paint.
+            let atop = upper.clip && !lower.clip;
+            if atop && out.tile(tx, ty).is_none() {
+                continue;
+            }
             let dst = out.tile_mut(tx, ty);
             for (d, s) in dst.iter_mut().zip(src.iter()) {
                 if s[3] != 0 {
-                    *d = f_to_px(blend(px_to_f(*d), scale_pf(px_to_f(*s), op), upper.blend, false));
+                    *d = f_to_px(blend(px_to_f(*d), scale_pf(px_to_f(*s), op), upper.blend, atop));
                 }
             }
         }
@@ -369,6 +434,8 @@ pub struct Document {
     /// Steps dropped off the far end of the undo history.
     forgotten: usize,
     pub(crate) next_layer_id: u64,
+    /// The rows of the layer list picked beside the active one.
+    pub(crate) picks: Picks,
     next_stroke: u64,
     coalesce: Option<(u64, Instant)>,
 }
@@ -433,6 +500,7 @@ impl Document {
             revision: 0,
             forgotten: 0,
             next_layer_id: 1,
+            picks: Picks::default(),
             next_stroke: 1,
             coalesce: None,
         }
@@ -455,6 +523,8 @@ impl Document {
             group: None,
             depth: 0,
             vector: None,
+            adjust: None,
+            clip: false,
             map: None,
             still: false,
             cels: Vec::new(),
@@ -492,23 +562,23 @@ impl Document {
     // ----- what edits go to ---------------------------------------------
 
     /// Edits are going to the active layer's mask: because that is what
-    /// was asked for, or because the layer is a group, which has nothing
-    /// else to edit.
+    /// was asked for, or because the layer is a group or an adjustment,
+    /// which has nothing else to edit.
     pub fn editing_mask(&self) -> bool {
         let layer = self.active_layer();
-        layer.mask.is_some() && (self.edit_mask || layer.group.is_some())
+        layer.mask.is_some() && (self.edit_mask || !layer.has_paint())
     }
 
     /// Whether there is a picture to paint on: a group has only its
     /// mask, and so has a layer of shapes, whose paint is theirs.
     pub fn paintable(&self) -> bool {
         let layer = self.active_layer();
-        (layer.group.is_none() && layer.vector.is_none()) || self.editing_mask()
+        (layer.has_paint() && layer.vector.is_none()) || self.editing_mask()
     }
 
     /// Whether there is a picture to read from: a group has only its mask.
     pub fn has_picture(&self) -> bool {
-        self.active_layer().group.is_none() || self.editing_mask()
+        self.active_layer().has_paint() || self.editing_mask()
     }
 
     /// The shapes of the active layer, if it is one of shapes and they
@@ -760,6 +830,8 @@ impl Document {
                 || a.opacity != b.opacity
                 || a.blend != b.blend
                 || a.depth != b.depth
+                || a.clip != b.clip
+                || a.adjust != b.adjust
                 || !same_mask
                 || !same_group
             {
@@ -929,6 +1001,8 @@ impl Document {
             group: None,
             depth: 0,
             vector: None,
+            adjust: None,
+            clip: false,
             map: None,
             still: false,
             cels: Vec::new(),
@@ -984,6 +1058,58 @@ impl Document {
     pub fn add_vector_layer(&mut self) {
         self.checkpoint("Add vector layer");
         self.add_vector_layer_in_step("Shapes");
+    }
+
+    /// Add a row that adjusts the colours of everything below it: only where
+    /// something is selected, if anything is.
+    pub fn add_adjustment(&mut self, effect: Effect) {
+        self.checkpoint("Add adjustment");
+        let name = effect.name();
+        let taken = self.state.layers.iter().any(|l| l.name == name);
+        let mut layer = self.fresh_layer(if taken { self.free_name(name) } else { name.to_owned() });
+        layer.adjust = Some(effect);
+        if let Some(sel) = &self.state.selection {
+            let mut pixels = TileLayer::new(self.state.width, self.state.height);
+            pixels.fill(Rgba::BLACK.to_px());
+            selection::fill(&mut pixels, sel, Rgba::WHITE, false);
+            layer.mask = Some(LayerMask { pixels, on: true });
+        }
+        self.insert_layer(layer);
+        self.damage_all();
+    }
+
+    /// Set the active adjustment differently. Calls in quick succession are
+    /// one undo step.
+    pub fn set_adjustment(&mut self, effect: Effect) {
+        if self.active_layer().adjust.is_none_or(|e| e == effect) {
+            return;
+        }
+        let key = self.active_layer().id ^ 0xAD_0000_0000;
+        self.checkpoint_coalesced("Adjustment settings", key);
+        self.active_layer_mut().adjust = Some(effect);
+        self.damage_all();
+    }
+
+    /// Whether clipping the active layer would have anything to clip it to.
+    pub fn can_clip(&self) -> bool {
+        let state = &self.state;
+        let mut at = state.sibling_below(state.active.min(state.layers.len() - 1));
+        while let Some(i) = at.filter(|&i| state.layers[i].clip) {
+            at = state.sibling_below(i);
+        }
+        at.is_some_and(|i| state.layers[i].can_be_clip_base())
+    }
+
+    /// Clip the active layer to the one below it, or stop doing so.
+    pub fn toggle_clip(&mut self) -> bool {
+        let on = self.active_layer().clip;
+        if !on && !self.can_clip() {
+            return false;
+        }
+        self.checkpoint(if on { "Release from layer below" } else { "Clip to layer below" });
+        self.active_layer_mut().clip = !on;
+        self.damage_all();
+        true
     }
 
     /// The shapes of a layer, if it has any to its name.
@@ -1045,6 +1171,9 @@ impl Document {
 
     /// Put the active layer, or group, in a new group of its own.
     pub fn group_layer(&mut self) -> bool {
+        if self.several() {
+            return self.group_rows();
+        }
         let top = self.state.active.min(self.state.layers.len() - 1);
         let start = self.state.unit_start(top);
         if self.state.layers[start..=top].iter().any(|l| l.depth >= MAX_DEPTH) {
@@ -1093,6 +1222,9 @@ impl Document {
 
     /// Copy the active layer, or the active group with all that is in it.
     pub fn duplicate_layer(&mut self) {
+        if self.several() {
+            return self.duplicate_rows();
+        }
         self.checkpoint("Duplicate layer");
         let top = self.state.active.min(self.state.layers.len() - 1);
         let start = self.state.unit_start(top);
@@ -1110,14 +1242,16 @@ impl Document {
 
     /// Whether the active row can go without taking every row with it.
     pub fn can_delete_layer(&self) -> bool {
-        let top = self.state.active.min(self.state.layers.len() - 1);
-        top - self.state.unit_start(top) + 1 < self.state.layers.len()
+        self.can_delete_rows()
     }
 
     /// Remove the active layer, or the active group and all that is in it.
     pub fn delete_layer(&mut self) {
         if !self.can_delete_layer() {
             return;
+        }
+        if self.several() {
+            return self.delete_rows();
         }
         self.checkpoint("Delete layer");
         let top = self.state.active.min(self.state.layers.len() - 1);
@@ -1132,6 +1266,10 @@ impl Document {
     /// comes to. Rows move with all they hold, and go into and out of
     /// groups on the way.
     fn layer_move(&self, delta: i32) -> Option<LayerMove> {
+        // Several have no one place to step from: they are dragged.
+        if self.several() {
+            return None;
+        }
         let layers = &self.state.layers;
         let top = self.state.active.min(layers.len() - 1);
         let start = self.state.unit_start(top);
@@ -1191,11 +1329,20 @@ impl Document {
     }
 
     /// What Merge Down would do with the active row, if anything: make
-    /// one layer of a group, or put a layer into the one below it.
+    /// one layer of a group, or of all that is picked, or put a layer into
+    /// the one below it.
     pub fn can_merge_down(&self) -> bool {
+        if self.several() {
+            return true;
+        }
         let layers = &self.state.layers;
         let top = self.state.active.min(layers.len() - 1);
-        layers[top].group.is_some() || (top > 0 && layers[top - 1].group.is_none() && layers[top - 1].depth == layers[top].depth)
+        layers[top].group.is_some()
+            || (top > 0
+                && layers[top - 1].has_paint()
+                && layers[top - 1].depth == layers[top].depth
+                // What shows everywhere cannot become part of what does not.
+                && (layers[top].clip || self.state.clip_base(top - 1).is_none()))
     }
 
     /// Whether the layer that takes the place of some rows is still: if
@@ -1208,6 +1355,9 @@ impl Document {
     pub fn merge_down(&mut self) {
         if !self.can_merge_down() {
             return;
+        }
+        if self.several() {
+            return self.merge_rows();
         }
         let top = self.state.active.min(self.state.layers.len() - 1);
         self.edit_mask = false;
@@ -1281,7 +1431,7 @@ impl Document {
     /// Whether the active layer's mask can be worked into its paint: a
     /// group has no paint of its own.
     pub fn can_apply_mask(&self) -> bool {
-        self.active_layer().mask.is_some() && self.active_layer().group.is_none()
+        self.active_layer().mask.is_some() && self.active_layer().has_paint()
     }
 
     /// Remove from the active layer what its mask hides, and the mask.
@@ -1816,6 +1966,105 @@ mod tests {
 
     fn red() -> Rgba {
         Rgba::rgb(1.0, 0.0, 0.0)
+    }
+
+    #[test]
+    fn adjustments_work_on_what_is_below_them() {
+        let grey = Rgba::rgb(0.25, 0.25, 0.25);
+        let mut d = Document::new(1, "t", 100, 80, Some(grey));
+        d.add_adjustment(Effect::Invert);
+        let shade = |d: &Document, x: i32| composite::sample_merged(d.source(), x, 5)[0];
+        let near = |a: f32, b: f32| (a - b).abs() < 2e-3;
+        assert!(near(shade(&d, 5), 0.75));
+        assert!(!d.paintable() && !d.has_picture() && !d.editing_mask());
+        // Half as much of it, and only on the left.
+        d.active_layer_mut().opacity = 0.5;
+        assert!(near(shade(&d, 5), 0.5));
+        d.set_selection(Some(Selection::from_rect(100, 80, IRect::new(0, 0, 50, 80))), "select");
+        d.add_mask();
+        assert!(d.editing_mask() && d.paintable());
+        assert!(near(shade(&d, 5), 0.5) && near(shade(&d, 80), 0.25), "{} {}", shade(&d, 5), shade(&d, 80));
+        // A flat image, cell by cell, is the same as pixel by pixel.
+        let flat = composite::flatten_to_layer(d.source());
+        for x in [5, 49, 50, 80] {
+            assert!(near(flat.get_f(x, 5)[0], shade(&d, x)));
+        }
+        // What is above is left alone; merged down it looks the same.
+        d.state.active = 1;
+        assert!(d.can_merge_down());
+        let before = flat;
+        d.state.active = 2;
+        d.move_layer(-1);
+        d.merge_down();
+        assert_eq!(d.state.layers.len(), 2);
+        assert!(d.state.layers[0].adjust.is_none());
+        let after = composite::flatten_to_layer(d.source());
+        for x in [5, 49, 50, 80] {
+            assert!(near(after.get_f(x, 5)[0], before.get_f(x, 5)[0]));
+        }
+        d.undo();
+        d.undo();
+        d.set_adjustment(Effect::Threshold { level: 0.5 });
+        d.set_adjustment(Effect::Threshold { level: 0.1 });
+        assert_eq!(d.undo_label(), Some("Adjustment settings"));
+        d.undo();
+        assert_eq!(d.active_layer().adjust, Some(Effect::Invert));
+    }
+
+    #[test]
+    fn clipped_layers_show_only_on_their_base() {
+        let red = Rgba::rgb(1.0, 0.0, 0.0);
+        let mut d = Document::new(1, "t", 64, 64, Some(Rgba::WHITE));
+        // A half clear black box, with red and then an adjustment clipped to it.
+        d.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 32, 64), Rgba::BLACK.to_px());
+        d.active_layer_mut().opacity = 0.5;
+        d.add_layer();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(16, 0, 64, 64), red.to_px());
+        assert!(d.toggle_clip());
+        let at = |d: &Document, x: i32| composite::sample_merged(d.source(), x, 5).map(|v| (v * 100.0).round() as i32);
+        assert_eq!((at(&d, 5), at(&d, 20), at(&d, 50)), ([50, 50, 50, 100], [100, 50, 50, 100], [100, 100, 100, 100]));
+        let flat = |d: &Document, x: i32| composite::flatten_to_layer(d.source()).get_f(x, 5).map(|v| (v * 100.0).round() as i32);
+        assert_eq!((flat(&d, 5), flat(&d, 20), flat(&d, 50)), (at(&d, 5), at(&d, 20), at(&d, 50)));
+        // An adjustment clipped as well changes the box and not the paper.
+        d.add_adjustment(Effect::Invert);
+        assert!(d.can_clip() && d.toggle_clip());
+        assert_eq!(d.state.clip_base(3), Some(1));
+        assert_eq!((at(&d, 5), at(&d, 20), at(&d, 50)), ([100, 100, 100, 100], [50, 100, 100, 100], [100, 100, 100, 100]));
+        assert_eq!((flat(&d, 5), flat(&d, 20), flat(&d, 50)), (at(&d, 5), at(&d, 20), at(&d, 50)));
+        // What is clipped goes with its base.
+        d.state.layers[1].visible = false;
+        assert!(!d.state.shown(2));
+        assert_eq!((at(&d, 20), flat(&d, 20)), ([100; 4], [100; 4]));
+        d.state.layers[1].visible = true;
+        // Merged, all three look as they did.
+        let before = (at(&d, 5), at(&d, 20), at(&d, 50));
+        d.pick(1);
+        d.pick_range(3);
+        d.merge_down();
+        assert_eq!(d.state.layers.len(), 2);
+        assert_eq!((at(&d, 5), at(&d, 20), at(&d, 50)), before);
+        // Nothing can be clipped to what is not there, or to an adjustment.
+        d.state.active = 0;
+        assert!(!d.can_clip() && !d.toggle_clip());
+    }
+
+    #[test]
+    fn a_group_holds_what_is_clipped_to_it() {
+        let mut d = Document::new(1, "t", 64, 64, Some(Rgba::WHITE));
+        d.active_layer_mut().pixels.fill_rect(IRect::new(0, 0, 32, 64), Rgba::BLACK.to_px());
+        d.group_layer();
+        d.state.active = 2;
+        // Above the group, not in it.
+        let mut layer = d.fresh_layer("Glaze".to_owned());
+        layer.pixels.fill(Rgba::rgb(0.0, 1.0, 0.0).to_px());
+        layer.clip = true;
+        d.state.layers.push(layer);
+        assert_eq!(d.state.clip_base(3), Some(2));
+        let flat = composite::flatten_to_layer(d.source());
+        for (x, want) in [(5, [0.0, 1.0, 0.0, 1.0]), (50, [1.0; 4])] {
+            assert_eq!(composite::sample_merged(d.source(), x, 5), want);
+            assert_eq!(flat.get_f(x, 5), want);
+        }
     }
 
     #[test]

@@ -642,7 +642,7 @@ impl Document {
     /// looks stay as they are.
     pub fn tiles_from_layer(&mut self, w: i32, h: i32) -> bool {
         let layer = self.active_layer();
-        if layer.group.is_some() || layer.map.is_some() {
+        if !layer.has_paint() || layer.map.is_some() {
             return false;
         }
         self.checkpoint("Make tilemap from layer");

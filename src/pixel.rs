@@ -970,7 +970,7 @@ impl Document {
         self.checkpoint("Reduce colours");
         let mut changed = self.change_tiles(|t| reduce(t, None, &space, colours, how));
         let frame = self.state.frame;
-        for layer in self.state.layers.iter_mut().filter(|l| l.group.is_none() && l.vector.is_none() && l.map.is_none()) {
+        for layer in self.state.layers.iter_mut().filter(|l| l.has_paint() && l.vector.is_none() && l.map.is_none()) {
             layer.each_cel(frame, |cel| {
                 let out = reduce(&cel.pixels, sel.as_deref(), &space, colours, how);
                 changed |= !out.diff_rect(&cel.pixels).is_empty();
