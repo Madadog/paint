@@ -522,6 +522,15 @@ impl Session {
         let (from, to, leftward) = (line.from, line.to, line.leftward);
         let on = |s: &Session| if word { s.words.next_word(s.caret) } else { s.words.next(s.caret) };
         let back = |s: &Session| if word { s.words.word_before(s.caret) } else { s.words.before(s.caret) };
+        // In lines that run down, down is on and left is the next one.
+        let key = match key {
+            _ if !self.setting.is_vertical() => key,
+            Key::ArrowDown => Key::ArrowRight,
+            Key::ArrowUp => Key::ArrowLeft,
+            Key::ArrowLeft => Key::ArrowDown,
+            Key::ArrowRight => Key::ArrowUp,
+            other => other,
+        };
         match key {
             Key::ArrowLeft | Key::ArrowRight => {
                 let forward = (key == Key::ArrowRight) != leftward;
@@ -569,7 +578,10 @@ impl Session {
             Key::B | Key::I if command => {
                 let look = self.look();
                 let face = with_fonts(|library| library.other_face(&look.family, &look.face, key == Key::B));
-                self.restyle(|l| l.face = face.clone());
+                self.restyle(|l| {
+                    l.face = face.clone();
+                    l.axes.clear();
+                });
             }
             _ => return false,
         }
@@ -612,6 +624,16 @@ impl Session {
         let (was, now) = (self.seen.look(), tool.look());
         if now != was {
             self.restyle(|l| {
+                if (&now.family, &now.face) != (&was.family, &was.face) {
+                    l.axes = now.axes.clone();
+                } else {
+                    // Each axis by itself: letters may differ in the others.
+                    let of = |look: &Look, tag: &str| look.axes.iter().find(|a| a.0 == tag).map(|a| a.1);
+                    for (tag, _) in was.axes.iter().chain(&now.axes).filter(|(tag, _)| of(&now, tag) != of(&was, tag)) {
+                        l.axes.retain(|a| a.0 != *tag);
+                        l.axes.extend(of(&now, tag).map(|v| (tag.clone(), v)));
+                    }
+                }
                 if now.family != was.family {
                     // The same weight and slope in the new family, if it has them.
                     l.face = with_fonts(|library| library.nearest_face(&now.family, &l.face));
@@ -635,16 +657,28 @@ impl Session {
             self.fg = fg;
             self.restyle(|l| l.color = Some(numbers(fg)));
         }
-        let whole = |o: &TextOptions| (o.align, o.line_height, o.antialias);
+        let whole = |o: &TextOptions| (o.align, o.line_height, o.antialias, o.vertical, o.hyphens.clone());
         if whole(tool) != whole(&self.seen) {
             self.note(Edit::Look);
-            let wide = self.setting.frame();
-            (self.options.align, self.options.line_height, self.options.antialias) = whole(tool);
-            if self.place.width.is_none() && self.place.along.is_none() {
+            let turned = tool.vertical != self.options.vertical;
+            let (wide, before) = (self.setting.frame(), self.turn());
+            (self.options.align, self.options.line_height, self.options.antialias, self.options.vertical, self.options.hyphens) =
+                whole(tool);
+            if turned && self.place.along.is_none() {
+                // What was the top left of the lines is their top right, or
+                // the other way round.
+                self.set();
+                let corner = |[x0, y0, x1, y1]: [f32; 4], turn: &Affine| {
+                    let all = [vec2(x0, y0), vec2(x1, y0), vec2(x1, y1), vec2(x0, y1)].map(|p| turn.apply(p));
+                    all.into_iter().fold(Vec2::splat(f32::INFINITY), |a, b| a.min(b))
+                };
+                let wide = [wide[0], wide[1], self.place.width.unwrap_or(wide[2]), wide[3]];
+                let by = corner(wide, &before) - corner(self.frame(), &self.turn());
+                self.place.matrix = Affine::translate(by.round()).then(&self.place.matrix);
+            } else if self.place.width.is_none() && self.place.along.is_none() {
                 // The lines stay where they are; where they hang from moves.
                 self.set();
-                let by = wide[0] - self.setting.frame()[0];
-                self.place.matrix = Affine::translate(vec2(by, 0.0)).then(&self.place.matrix);
+                self.slide(vec2(wide[0] - self.setting.frame()[0], 0.0));
             }
             self.set();
         }
@@ -654,7 +688,8 @@ impl Session {
     /// Show in the tool's settings how the text looks at the caret.
     pub fn lead(&mut self, tool: &mut TextOptions) {
         tool.set_look(&self.look());
-        (tool.align, tool.line_height, tool.antialias) = (self.options.align, self.options.line_height, self.options.antialias);
+        let TextOptions { align, line_height, antialias, vertical, hyphens, .. } = self.options.clone();
+        (tool.align, tool.line_height, tool.antialias, tool.vertical, tool.hyphens) = (align, line_height, antialias, vertical, hyphens);
         self.seen = tool.clone();
     }
 
@@ -667,16 +702,37 @@ impl Session {
         Some((rail, matrix, along.offset))
     }
 
+    /// From places among the lines to those they are seen at: a quarter turn
+    /// for lines that run down.
+    fn turn(&self) -> Affine {
+        if self.setting.is_vertical() { Affine([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]) } else { Affine::IDENTITY }
+    }
+
+    /// The same, all the way to the image.
+    fn matrix(&self) -> Affine {
+        self.turn().then(&self.place.matrix)
+    }
+
+    /// Move the text so far along its lines and across them.
+    fn slide(&mut self, by: Vec2) {
+        self.place.matrix = Affine::translate(self.turn().apply(by)).then(&self.place.matrix);
+    }
+
+    /// The lines run down.
+    pub fn is_vertical(&self) -> bool {
+        self.setting.is_vertical()
+    }
+
     /// A point among the lines of text, on the image.
     pub fn on_image(&self, d: &Document, own: Vec2) -> Option<Vec2> {
-        let Some((rail, matrix, offset)) = self.rail(d) else { return Some(self.place.matrix.apply(own)) };
+        let Some((rail, matrix, offset)) = self.rail(d) else { return Some(self.matrix().apply(own)) };
         let (at, dir) = rail.at(offset + own.x)?;
         Some(matrix.apply(at + vec2(-dir.y, dir.x) * own.y))
     }
 
     /// A point of the image, among the lines of text.
     fn among_lines(&self, d: &Document, at: Vec2) -> Option<Vec2> {
-        let Some((rail, matrix, offset)) = self.rail(d) else { return Some(self.place.matrix.inverse()?.apply(at)) };
+        let Some((rail, matrix, offset)) = self.rail(d) else { return Some(self.matrix().inverse()?.apply(at)) };
         let at = matrix.inverse()?.apply(at);
         let (along, _) = rail.nearest(at)?;
         let (on, dir) = rail.at(along)?;
@@ -705,7 +761,8 @@ impl Session {
         }
         let ([x0, y0, x1, y1], pad) = (self.frame(), pad / self.stretch(d));
         let corners = [vec2(x0 - pad, y0 - pad), vec2(x1 + pad, y0 - pad), vec2(x1 + pad, y1 + pad), vec2(x0 - pad, y1 + pad)];
-        Some(corners.map(|c| self.place.matrix.apply(c)))
+        let matrix = self.matrix();
+        Some(corners.map(|c| matrix.apply(c)))
     }
 
     /// What of the text is at a point, where a screen point is `point`
@@ -820,14 +877,18 @@ impl Session {
     /// A box for the text is drawn from one corner to another. It is as
     /// tall as the text makes it; one too narrow for anything is no box.
     pub fn drawn(&mut self, from: Vec2, to: Vec2, start: Place, point: f32) {
-        let width = (to.x - from.x).abs().round();
+        let down = self.options.vertical;
+        let width = if down { (to.y - from.y).abs().round() } else { (to.x - from.x).abs().round() };
         self.place = start;
         if width > 12.0 * point {
-            self.place = Place { width: Some(width), ..Place::at(vec2(from.x.min(to.x), from.y.min(to.y)).round()) };
+            self.place = Place {
+                width: Some(width),
+                ..Place::at(vec2(if down { from.x.max(to.x) } else { from.x.min(to.x) }, from.y.min(to.y)).round())
+            };
             self.set();
-            // The tops of the letters are at the top of the box.
-            let down = -self.setting.frame()[1].round();
-            self.place.matrix = Affine::translate(vec2(0.0, down)).then(&self.place.matrix);
+            // The tops of the letters are at the top of the box; lines that
+            // run down begin at its right.
+            self.slide(vec2(0.0, -self.setting.frame()[1].round()));
         }
         self.set();
     }
@@ -836,11 +897,12 @@ impl Session {
     /// were not wrapped are from now on.
     pub fn widened(&mut self, right: bool, from: Vec2, to: Vec2, start: (Place, [f32; 4])) {
         let (place, [x0, _, x1, _]) = start;
-        let Some(back) = place.matrix.inverse() else { return };
+        let turn = self.turn();
+        let Some(back) = turn.then(&place.matrix).inverse() else { return };
         let by = back.apply(to).x - back.apply(from).x;
         let least = self.options.size * 0.5;
         let (left, width) = if right { (x0, x1 - x0 + by) } else { (x0 + (by.min(x1 - x0 - least)), x1 - x0 - by) };
-        let matrix = Affine::translate(vec2(left.round(), 0.0)).then(&place.matrix);
+        let matrix = Affine::translate(turn.apply(vec2(left.round(), 0.0))).then(&place.matrix);
         self.place = Place { matrix, along: None, width: Some(width.round().max(least)) };
         self.set();
     }
@@ -856,7 +918,7 @@ impl Session {
             self.set();
             x0 - self.setting.frame()[0]
         };
-        self.place.matrix = Affine::translate(vec2(shift, 0.0)).then(&self.place.matrix);
+        self.slide(vec2(shift, 0.0));
         self.set();
     }
 

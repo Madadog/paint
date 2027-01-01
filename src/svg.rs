@@ -439,6 +439,8 @@ struct Look {
     underline: bool,
     strike: bool,
     align: Align,
+    /// Its text runs down.
+    down: bool,
 }
 
 /// Part of a text that says where it goes.
@@ -471,6 +473,7 @@ impl Default for Look {
             underline: false,
             strike: false,
             align: Align::Left,
+            down: false,
         }
     }
 }
@@ -865,6 +868,7 @@ impl<'a, 'i> Reader<'a, 'i> {
                         _ => Align::Left,
                     }
                 }
+                "writing-mode" => out.down = v.starts_with("vertical") || v.starts_with("tb"),
                 "filter" if v != "none" => {
                     self.lost.insert("filters were left out");
                 }
@@ -1229,7 +1233,8 @@ impl<'a, 'i> Reader<'a, 'i> {
             let (family, face) = self.font(&look);
             let Look { underline, strike, align, .. } = look;
             let spacing = look.spacing / k;
-            let options = TextOptions { family, face, size, align, spacing, underline, strike, ..TextOptions::default() };
+            let vertical = look.down;
+            let options = TextOptions { family, face, size, align, spacing, underline, strike, vertical, ..TextOptions::default() };
             let (base, whole) = (options.look(), look.clone());
             let mut words = Words::default();
             for (look, text) in pieces {
@@ -1238,7 +1243,16 @@ impl<'a, 'i> Reader<'a, 'i> {
                 let same = look.fill == whole.fill && look.fill_opacity * look.opacity == whole.fill_opacity * whole.opacity;
                 let color = self.style(&look, &Affine::IDENTITY, || None).filter(|_| !same).and_then(|s| Some(numbers(s.fill?.colour())));
                 let Look { underline, strike, .. } = look;
-                let own = letters::Look { family, face, size: look.size / k, spacing: look.spacing / k, underline, strike, color };
+                let own = letters::Look {
+                    family,
+                    face,
+                    axes: Vec::new(),
+                    size: look.size / k,
+                    spacing: look.spacing / k,
+                    underline,
+                    strike,
+                    color,
+                };
                 let from = words.text.len();
                 words.text.push_str(&text);
                 words.looks.push(letters::Stretch { from, to: words.text.len(), look: own });
@@ -1519,12 +1533,12 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
                 let drawn = |lines: &[(Vec<Vec2>, bool)]| {
                     lines.iter().map(|(line, closed)| path_data(&Path::polygon(line, *closed))).collect::<String>()
                 };
-                coloured = parts.iter().map(|(color, lines)| (*color, drawn(lines))).filter(|p| !p.1.is_empty()).collect();
-                d = coloured.iter().map(|p| p.1.as_str()).collect();
+                coloured = parts.into_iter().map(|(own, lines)| (own, drawn(&lines))).filter(|p| !p.1.is_empty()).collect();
+                d = coloured.iter().filter(|p| !matches!(p.0, Some(Paint::Pattern(_)))).map(|p| p.1.as_str()).collect();
                 m = matrix;
             }
         }
-        if d.is_empty() {
+        if d.is_empty() && coloured.is_empty() {
             continue;
         }
         let m = if m == Affine::IDENTITY {
@@ -1534,19 +1548,23 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
             let [a, b, c, e, x, y] = m.0;
             format!(" transform=\"matrix({a} {b} {c} {e} {} {})\"", short(x), short(y))
         };
-        if object.style.fill.is_none() || coloured.iter().all(|p| p.0.is_none()) {
+        let pictures = coloured.iter().any(|p| matches!(p.0, Some(Paint::Pattern(_))));
+        if (object.style.fill.is_none() && !pictures) || coloured.iter().all(|p| p.0.is_none()) {
             let paint = paint_attributes(&object.style, out, lost);
             _ = writeln!(out, "<path{label}{paint} d=\"{d}\"{m}/>");
             continue;
         }
         _ = writeln!(out, "<g{label}{m}>");
-        for (color, d) in &coloured {
-            let style = Style { fill: color.map(Paint::Flat).or_else(|| object.style.fill.clone()), stroke: None, ..object.style.clone() };
+        for (own, d) in &coloured {
+            let style = Style { fill: own.clone().or_else(|| object.style.fill.clone()), stroke: None, ..object.style.clone() };
+            if object.style.fill.is_none() && !matches!(own, Some(Paint::Pattern(_))) {
+                continue;
+            }
             let paint = paint_attributes(&style, out, lost);
             _ = writeln!(out, "<path{paint} d=\"{d}\"/>");
         }
         // The outlines go over all of them.
-        if object.style.stroke().is_some() {
+        if object.style.stroke().is_some() && !d.is_empty() {
             let paint = paint_attributes(&Style { fill: None, ..object.style.clone() }, out, lost);
             _ = writeln!(out, "<path{paint} d=\"{d}\"/>");
         }
@@ -1768,6 +1786,19 @@ mod tests {
         let seen = |s: &letters::Stretch| (&text.words.text[s.from..s.to], s.look.size, s.look.underline, s.look.color);
         let looks: Vec<_> = text.words.looks.iter().map(seen).collect();
         assert_eq!(looks, [("there", 18.0, true, Some([1.0, 0.0, 0.0, 1.0])), ("!", 18.0, true, Some([0.0, 0.0, 1.0, 1.0]))]);
+    }
+
+    #[test]
+    fn text_that_runs_down() {
+        let (d, _) = open(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="200">
+            <text x="50" y="20" font-size="20" style="writing-mode: vertical-rl">downwards</text></svg>"##,
+        );
+        assert!(d.state.layers[0].vector.as_ref().unwrap().objects[0].text().unwrap().options.vertical);
+        // It begins at the place and has its middle over it.
+        let b = d.state.layers[0].pixels.content_bounds();
+        assert!((19..23).contains(&b.y0) && b.height() > 70 && b.width() <= 24, "{b:?}");
+        assert!((b.x0 + b.x1 - 100).abs() <= 8, "{b:?}");
     }
 
     #[test]

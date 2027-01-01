@@ -30,16 +30,20 @@ image = { version = "0.25", default-features = false, features = [
     "qoi",
 ] }
 rayon = "1.10"
-# Text: finding the system's fonts, and turning their outlines into pixels.
+# Text: finding the system's fonts.
 fontique = "0.13"
-ab_glyph = "0.2"
-# Which shapes stand for which letters (egui uses the same one), which way
-# text runs, where it may be broken, and what a letter and a word are.
+# Which shapes stand for which letters (egui uses the same one) and what those
+# look like, which way text runs, where it may be broken, what a letter and a
+# word are, which letters stand upright in lines that run down, and where a
+# word may be hyphenated.
 harfrust = "0.15"
+read-fonts = "0.46"
 unicode-bidi = "0.3"
 unicode-linebreak = "0.1"
 unicode-script = "0.5"
 unicode-segmentation = "1"
+unicode-vo = "0.1"
+hypher = "0.1"
 epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 # Colour management: ICC profiles and conversions between colour spaces.
 moxcms = "0.8"

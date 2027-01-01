@@ -11,6 +11,10 @@ pub struct Look {
     /// The font's family, and which of its fonts.
     pub family: String,
     pub face: String,
+    /// What of a font that slides is set otherwise than its face has it: the
+    /// four letters that stand for it in the font, and how far.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub axes: Vec<(String, f32)>,
     /// The height of the font's em square, in pixels.
     pub size: f32,
     /// Extra room after every letter, in pixels.

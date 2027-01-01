@@ -7,21 +7,33 @@
 //! be wrapped, and each line put in the order it is read in.
 
 use super::words::{Look, Words};
-use super::{Align, Face, Library, SIZES, TextOptions};
-use ab_glyph::{Font, Glyph, GlyphId, OutlineCurve, PxScale, ScaleFont, point};
+use super::{Align, Face, Library, SIZES, TextOptions, glyphs, hyphens};
+use crate::vector::{Affine, Pattern};
 use eframe::egui::{Vec2, vec2};
-use harfrust::{Buffer, Direction, Feature, ShapeOptions, ShaperFont, Tag};
+use harfrust::{Buffer, Direction, Feature, GlyphId, ShapeOptions, ShaperFont, Tag};
 use std::ops::Range;
 use std::sync::Arc;
 use unicode_linebreak::BreakOpportunity;
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_vo::{Orientation, char_orientation};
 
-/// The scale at which a font's em square is `size` pixels high.
-fn scale(font: &Face, size: f32) -> PxScale {
-    let font = &font.outlines;
-    let em = font.units_per_em().filter(|em| *em > 0.0).unwrap_or_else(|| font.height_unscaled());
-    PxScale::from(size * font.height_unscaled() / em)
+/// Lines that run down are set as if they ran across, and turned a quarter
+/// to the right. This is where a place among them comes to lie.
+pub fn turned(p: Vec2) -> Vec2 {
+    vec2(-p.y, p.x)
+}
+
+/// One of a font's shapes, and where it goes from the start of its piece.
+#[derive(Clone, Copy)]
+struct Glyph {
+    id: GlyphId,
+    at: Vec2,
+}
+
+/// How large one of a font's units is at a size.
+fn unit(font: &Face, size: f32) -> f32 {
+    size.clamp(*SIZES.start(), *SIZES.end()) / font.font.units_per_em().max(1) as f32
 }
 
 /// One letter of set text as an outline, or as many of them as are one
@@ -36,6 +48,9 @@ pub struct Letter {
     pub contours: Vec<Vec<Vec2>>,
     /// Its own colour, if it has one.
     pub color: Option<[f32; 4]>,
+    /// The pictures it is, if its font has it in colours of its own: each
+    /// fills an outline, and lies as far from `at`.
+    pub pictures: Vec<(Vec<Vec2>, Pattern)>,
 }
 
 /// The letters that cannot be told apart once they are set: mostly one.
@@ -56,6 +71,9 @@ struct Piece {
     /// The room after it that only counts if something follows.
     gap: f32,
     blank: bool,
+    /// It stands upright in a line that runs down. Its shapes' places are
+    /// then as they are seen, from the middle of the line.
+    upright: bool,
 }
 
 /// One line of set text.
@@ -83,6 +101,7 @@ pub struct Setting {
     looks: Vec<Look>,
     pub lines: Vec<Line>,
     smooth: bool,
+    vertical: bool,
 }
 
 /// Where the caret stands: how far along, and the line.
@@ -102,13 +121,24 @@ struct Measure {
 }
 
 fn measure(library: &mut Library, look: &Look, line_height: f32) -> Measure {
-    let font = library.font(&look.family, &look.face);
-    let font = font.outlines.as_scaled(scale(&font, look.size.clamp(*SIZES.start(), *SIZES.end())));
+    let face = library.font(look);
+    let (font, unit) = (&face.font, unit(&face, look.size));
+    let line = font.metrics().h_line().unwrap_or_default();
+    let [up, down, gap] = [line.ascender, line.descender, line.line_gap].map(|v| v.to_f32() * unit);
+    let blank = font.charmap().map_unicode(' ').unwrap_or_default();
     Measure {
-        ascent: font.ascent(),
-        descent: -font.descent(),
-        advance: (font.height() + font.line_gap()) * line_height,
-        tab: 4.0 * (font.h_advance(font.glyph_id(' ')) + look.spacing),
+        ascent: up,
+        descent: -down,
+        advance: (up - down + gap) * line_height,
+        tab: 4.0 * (font.glyph_metrics().h_advance(blank) * unit + look.spacing),
+    }
+}
+
+impl Piece {
+    /// One with nothing to be seen.
+    fn blank(from: usize, to: usize, look: usize, level: u8) -> Piece {
+        let (font, glyphs) = (None, Vec::new());
+        Piece { from, to, font, glyphs, look, level, x: 0.0, advance: 0.0, gap: 0.0, blank: true, upright: false }
     }
 }
 
@@ -132,23 +162,66 @@ fn joins(script: Script) -> bool {
     )
 }
 
+/// What a stretch of text has in common that is shaped at one go.
+#[derive(Clone)]
+struct Run {
+    range: Range<usize>,
+    font: Arc<Face>,
+    look: usize,
+    script: Script,
+    level: u8,
+    upright: bool,
+}
+
+impl Run {
+    fn goes_on(&self, next: &Run) -> bool {
+        let same = (self.look, self.script, self.level, self.upright) == (next.look, next.script, next.level, next.upright);
+        same && Arc::ptr_eq(&self.font, &next.font)
+    }
+}
+
+/// Whether a letter stands upright in a line that runs down.
+fn stands(letter: &str, font: &Face) -> bool {
+    let Some(c) = letter.chars().next() else { return false };
+    match char_orientation(c) {
+        Orientation::Upright | Orientation::TransformedOrUpright => true,
+        Orientation::Rotated => false,
+        // Brackets and the like do if the font has others for such lines;
+        // else they are turned with the line.
+        Orientation::TransformedOrRotated => {
+            let mut buffer = Buffer::new();
+            buffer.push_str(letter);
+            buffer.set_direction(Direction::TopToBottom);
+            buffer.guess_segment_properties();
+            harfrust::shape(&ShaperFont::new(&font.font), &mut buffer, ShapeOptions::new()).is_ok()
+                && buffer
+                    .glyph_infos()
+                    .first()
+                    .is_some_and(|g| font.font.charmap().map_unicode(c).is_none_or(|own| own.to_u32() != g.glyph_id))
+        }
+    }
+}
+
 /// Work out the shapes for one stretch of text of a single look, script,
 /// direction and font.
-fn shape(text: &str, range: Range<usize>, font: &Arc<Face>, look: (usize, &Look), script: Script, level: u8, out: &mut Vec<Piece>) {
-    let run = &text[range.clone()];
+fn shape(text: &str, run: &Run, look: &Look, out: &mut Vec<Piece>) {
+    let Run { range, font, script, level, upright, .. } = run.clone();
     let mut buffer = Buffer::new();
     buffer.set_pre_context(&text[..range.start]);
-    buffer.push_str(run);
+    buffer.push_str(&text[range.clone()]);
     buffer.set_post_context(&text[range.end..]);
-    buffer.set_direction(if level % 2 == 1 { Direction::RightToLeft } else { Direction::LeftToRight });
+    buffer.set_direction(match level % 2 {
+        _ if upright => Direction::TopToBottom,
+        1 => Direction::RightToLeft,
+        _ => Direction::LeftToRight,
+    });
     buffer.set_script(script.short_name().parse().ok());
     buffer.guess_segment_properties();
     // Letters drawn as one could not be set apart.
-    let apart = look.1.spacing != 0.0 && !joins(script);
+    let apart = look.spacing != 0.0 && !joins(script);
     let features = if apart { [b"liga", b"clig"].map(|t| Feature::new(Tag::new(t), 0, ..)).to_vec() } else { Vec::new() };
-    let size = look.1.size.clamp(*SIZES.start(), *SIZES.end());
-    let (px, unit) = (scale(font, size), size / font.shapes.units_per_em().max(1) as f32);
-    let shaper = ShaperFont::new(&font.shapes);
+    let unit = unit(&font, look.size);
+    let shaper = ShaperFont::new(&font.font);
     if let Err(e) = harfrust::shape(&shaper, &mut buffer, ShapeOptions::new().features(&features)) {
         log::warn!("a text cannot be set: {e:?}");
         return;
@@ -158,15 +231,24 @@ fn shape(text: &str, range: Range<usize>, font: &Arc<Face>, look: (usize, &Look)
     for (info, at) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
         let from = range.start + info.cluster as usize;
         if out.len() == first || out.last().is_some_and(|p| p.from != from) {
-            let gap = if apart { look.1.spacing } else { 0.0 };
-            let font = Some(font.clone());
-            out.push(Piece { from, to: 0, font, glyphs: Vec::new(), look: look.0, level, x: 0.0, advance: 0.0, gap, blank: false });
+            let gap = if apart { look.spacing } else { 0.0 };
+            out.push(Piece { font: Some(font.clone()), gap, upright, ..Piece::blank(from, 0, run.look, level) });
             x = 0.0;
         }
         let Some(piece) = out.last_mut() else { return };
-        let place = point(x + at.x_offset as f32 * unit, -at.y_offset as f32 * unit);
-        piece.glyphs.push(GlyphId(info.glyph_id as u16).with_scale_and_position(px, place));
-        x += at.x_advance as f32 * unit;
+        let mut by = vec2(at.x_offset as f32, -at.y_offset as f32) * unit;
+        let id = GlyphId::new(info.glyph_id);
+        let mut down = -at.y_advance as f32 * unit;
+        // Some fonts have tables for such lines that say letters take no
+        // room in them, or hang far below where they start. Those get a
+        // square, as they have across.
+        let across = font.font.glyph_metrics().h_advance(id) * unit;
+        let odd = down <= 0.0 || !(0.6..=1.2).contains(&(by.y / look.size));
+        if upright && odd && across > look.size * 0.5 {
+            (by, down) = (vec2(-across * 0.5, look.size * 0.88), look.size);
+        }
+        piece.glyphs.push(Glyph { id, at: by + if upright { vec2(0.0, x) } else { vec2(x, 0.0) } });
+        x += if upright { down } else { at.x_advance as f32 * unit };
         piece.advance = x;
     }
     // They come as they stand, left to right; here they go as they are read.
@@ -188,12 +270,12 @@ fn shape_part(
     looks: &[(Range<usize>, usize)],
     all: &[Look],
     tabs: &[f32],
+    way: Way,
 ) -> (Vec<Piece>, u8) {
     let bidi = unicode_bidi::BidiInfo::new(text, None);
     let base = bidi.paragraphs.first().map_or(0, |p| p.level.number());
     let mut pieces = Vec::new();
     // What is gathered so far to be shaped at one go.
-    type Run = (Range<usize>, Arc<Face>, usize, Script, u8);
     let mut open: Option<Run> = None;
     let mut script = Script::Common;
     // Blanks and signs before the first letter go with that one.
@@ -208,56 +290,84 @@ fn shape_part(
         let end = i + letter.len();
         let silent = letter.chars().all(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
         if silent {
-            if let Some((range, font, look, script, level)) = open.take() {
-                shape(text, range, &font, (look, &all[look]), script, level, &mut pieces);
+            if let Some(run) = open.take() {
+                shape(text, &run, &all[run.look], &mut pieces);
             }
             let (advance, level) = if letter == "\t" { (tabs[look], base) } else { (0.0, level) };
-            pieces.push(Piece { from: i, to: end, font: None, glyphs: Vec::new(), look, level, x: 0.0, advance, gap: 0.0, blank: true });
+            pieces.push(Piece { advance, ..Piece::blank(i, end, look, level) });
             continue;
         }
-        let font = library.font_for(&all[look].family, &all[look].face, letter, script);
+        let like = if script == Script::Han && way.japanese { Script::Hiragana } else { script };
+        let font = library.font_for(&all[look], letter, like);
+        let upright = way.vertical && level.is_multiple_of(2) && stands(letter, &font);
+        let run = Run { range: i..end, font, look, script, level, upright };
         match &mut open {
-            Some((range, f, l, s, v)) if Arc::ptr_eq(f, &font) && (*l, *s, *v) == (look, script, level) => range.end = end,
+            Some(before) if before.goes_on(&run) => before.range.end = end,
             _ => {
-                if let Some((range, font, look, script, level)) = open.replace((i..end, font, look, script, level)) {
-                    shape(text, range, &font, (look, &all[look]), script, level, &mut pieces);
+                if let Some(run) = open.replace(run) {
+                    shape(text, &run, &all[run.look], &mut pieces);
                 }
             }
         }
     }
-    if let Some((range, font, look, script, level)) = open {
-        shape(text, range, &font, (look, &all[look]), script, level, &mut pieces);
+    if let Some(run) = open {
+        shape(text, &run, &all[run.look], &mut pieces);
     }
     (pieces, base)
 }
 
+/// How all of a text is set.
+#[derive(Clone, Copy)]
+struct Way {
+    /// Its lines run down.
+    vertical: bool,
+    /// It has Japanese letters, so the Chinese ones are Japanese too.
+    japanese: bool,
+}
+
+/// Where a line may end with a hyphen: the places in the text, and how
+/// wide the hyphen is after a letter of each look.
+struct Hyphens {
+    places: Vec<usize>,
+    widths: Vec<f32>,
+}
+
 /// Where to cut a part into lines no wider than `width`: the piece each
-/// starts with.
-fn cuts(text: &str, pieces: &[Piece], width: Option<f32>) -> Vec<usize> {
+/// starts with, and whether there is a hyphen before it.
+fn cuts(text: &str, pieces: &[Piece], width: Option<f32>, hyphens: &Hyphens) -> Vec<(usize, bool)> {
     let mut breaks = unicode_linebreak::linebreaks(text).filter(|b| b.0 < text.len()).peekable();
-    let mut out = vec![0];
+    let mut out = vec![(0, false)];
     let (mut x, mut may) = (0.0, 0);
     let mut i = 0;
     while i < pieces.len() {
-        let (piece, line) = (&pieces[i], out[out.len() - 1]);
-        while let Some((_, how)) = breaks.next_if(|b| b.0 <= piece.from) {
-            may = i;
+        let (piece, line) = (&pieces[i], out[out.len() - 1].0);
+        while let Some((at, how)) = breaks.next_if(|b| b.0 <= piece.from) {
+            // After a soft hyphen there has to be room for a real one.
+            if !text[..at].ends_with(hyphens::SOFT) {
+                may = i;
+            }
             if how == BreakOpportunity::Mandatory && i > line {
-                out.push(i);
+                out.push((i, false));
                 x = 0.0;
             }
         }
-        let line = line.max(out[out.len() - 1]);
+        let line = line.max(out[out.len() - 1].0);
         // Blanks may hang over the edge.
-        if width.is_some_and(|w| x + piece.advance > w + 0.01) && !piece.blank && i > line {
-            let cut = if may > line { may } else { i };
-            out.push(cut);
-            x = pieces[cut..i].iter().map(|p| p.advance + p.gap).sum();
-            // A word too long for a line by itself is cut where it must be.
-            if cut < i && width.is_some_and(|w| x + piece.advance > w + 0.01) {
-                out.push(i);
-                x = 0.0;
-            }
+        if let Some(width) = width.map(|w| w + 0.01).filter(|w| x + piece.advance > *w)
+            && !piece.blank
+            && i > line
+        {
+            let room = |from: usize, to: usize| -> f32 { pieces[from..to].iter().map(|p| p.advance + p.gap).sum() };
+            // As much of the word as there is room for with a hyphen after it.
+            let divided = (line.max(may) + 1..=i).rev().find(|k| {
+                hyphens.places.binary_search(&pieces[*k].from).is_ok() && room(line, *k) + hyphens.widths[pieces[*k - 1].look] <= width
+            });
+            let cut = divided.unwrap_or(if may > line { may } else { i });
+            out.push((cut, divided.is_some()));
+            // What goes on in the new line is looked at again: of a long
+            // word it may still be too much.
+            (i, x, may) = (cut, 0.0, cut);
+            continue;
         }
         x += piece.advance + piece.gap;
         i += 1;
@@ -301,9 +411,22 @@ fn arrange(pieces: &mut [Piece], base: u8, wrapped: bool, justify: Option<f32>) 
     if left > right { (0.0, 0.0) } else { (left, right) }
 }
 
+/// A hyphen in each of the looks.
+fn hyphen_signs(library: &mut Library, looks: &[Look]) -> Vec<Piece> {
+    let sign = |(i, look): (usize, &Look)| {
+        let font = library.font(look);
+        let text = if font.has('\u{2010}') { "\u{2010}" } else { "-" };
+        let mut out = Vec::new();
+        shape(text, &Run { range: 0..text.len(), font, look: i, script: Script::Latin, level: 0, upright: false }, look, &mut out);
+        out.pop().unwrap_or(Piece::blank(0, 0, i, 0))
+    };
+    looks.iter().enumerate().map(sign).collect()
+}
+
 /// Set text in lines from `origin`, which is where the first line's
 /// baseline starts, has its middle, or ends, as the alignment has it. In a
-/// box so and so wide, whose lines are wrapped, it is the left end.
+/// box so and so wide, whose lines are wrapped, it is the left end. Lines
+/// that run down are set as if they ran across, to be [`turned`].
 pub fn set(library: &mut Library, words: &Words, options: &TextOptions, origin: Vec2, width: Option<f32>) -> Setting {
     let base_look = options.look();
     let stretches = words.stretches(&base_look);
@@ -313,14 +436,34 @@ pub fn set(library: &mut Library, words: &Words, options: &TextOptions, origin: 
     let measures: Vec<Measure> = looks.iter().map(|l| measure(library, l, options.line_height)).collect();
     let tabs: Vec<f32> = measures.iter().map(|m| m.tab).collect();
     let width = width.map(|w| w.max(1.0));
-    let mut setting = Setting { pieces: Vec::new(), looks, lines: Vec::new(), smooth: options.antialias };
+    let mut setting = Setting { pieces: Vec::new(), looks, lines: Vec::new(), smooth: options.antialias, vertical: options.vertical };
     let mut baseline = origin.y;
+    let japanese = words.text.chars().any(|c| matches!(c.script(), Script::Hiragana | Script::Katakana));
+    let way = Way { vertical: options.vertical, japanese };
     let mut start = 0;
     for part in words.text.split('\n') {
-        let (mut pieces, base) = shape_part(library, part, start, &ranges, &setting.looks, &tabs);
-        let cuts = cuts(part, &pieces, width);
-        for (n, from) in cuts.iter().copied().enumerate() {
-            let to = cuts.get(n + 1).copied().unwrap_or(pieces.len());
+        let (mut pieces, base) = shape_part(library, part, start, &ranges, &setting.looks, &tabs, way);
+        let places = if width.is_some() { hyphens::places(part, options.hyphens.as_deref()) } else { Vec::new() };
+        let signs = if places.is_empty() { Vec::new() } else { hyphen_signs(library, &setting.looks) };
+        let widths = signs.iter().map(|s| s.advance).collect();
+        let mut cuts = cuts(part, &pieces, width, &Hyphens { places, widths });
+        // The hyphens go in where there are to be some: they stand for
+        // nothing in the text.
+        let mut more = 0;
+        for (cut, divided) in &mut cuts {
+            *cut += more;
+            if *divided {
+                let Piece { to, look, level, .. } = pieces[*cut - 1];
+                let sign = &signs[look];
+                let piece =
+                    Piece { font: sign.font.clone(), glyphs: sign.glyphs.clone(), blank: false, ..Piece::blank(to, to, look, level) };
+                pieces.insert(*cut, Piece { advance: sign.advance, ..piece });
+                more += 1;
+                *cut += 1;
+            }
+        }
+        for (n, (from, _)) in cuts.iter().copied().enumerate() {
+            let to = cuts.get(n + 1).map_or(pieces.len(), |c| c.0);
             let wrapped = n + 1 < cuts.len();
             let line = &mut pieces[from..to];
             let justify = width.filter(|_| wrapped && options.align == Align::Justified);
@@ -355,6 +498,9 @@ pub fn set(library: &mut Library, words: &Words, options: &TextOptions, origin: 
             }
             if !setting.lines.is_empty() {
                 baseline += advance;
+            } else if options.vertical {
+                // A line that runs down has its middle where it was begun.
+                baseline += (ascent - descent) * 0.5;
             }
             setting.lines.push(Line {
                 left: by + left,
@@ -379,6 +525,11 @@ pub fn set(library: &mut Library, words: &Words, options: &TextOptions, origin: 
 }
 
 impl Setting {
+    /// The lines run down: what is said of places here is to be [`turned`].
+    pub fn is_vertical(&self) -> bool {
+        self.vertical
+    }
+
     /// The box round the lines, from the top of the tallest letters to
     /// the bottom of the longest tails.
     pub fn frame(&self) -> [f32; 4] {
@@ -466,24 +617,40 @@ impl Setting {
     }
 
     /// The letters as outlines made of straight pieces, none further than
-    /// `tolerance` from the curve it stands for.
+    /// `tolerance` from the curve it stands for. They are where they are
+    /// seen: lines that run down are turned.
     pub fn letters(&self, tolerance: f32) -> Vec<Letter> {
         let tolerance = tolerance.max(1e-3);
         let mut letters = Vec::with_capacity(self.pieces.len());
         for line in &self.lines {
             for piece in &self.pieces[line.pieces.clone()] {
                 let look = &self.looks[piece.look];
+                let seen = |p: Vec2| if self.vertical { turned(p) } else { p };
+                // Letters that stand upright in such a line have their
+                // middle in its middle.
+                let middle = line.baseline - (line.ascent - line.descent) * 0.5;
+                let at = vec2(piece.x, if piece.upright { middle } else { line.baseline });
                 let mut letter =
-                    Letter { at: vec2(piece.x, line.baseline), advance: piece.advance, contours: Vec::new(), color: look.color };
+                    Letter { at: seen(at), advance: piece.advance, contours: Vec::new(), color: look.color, pictures: Vec::new() };
+                // Whole pixels keep hard-edged letters evenly spaced.
+                let whole = |p: Vec2| if self.smooth { p } else { (letter.at + p).round() - letter.at };
+                // From what the letter is set in to what is seen.
+                let turn = |p: Vec2| if piece.upright { p } else { seen(p) };
                 for glyph in piece.font.iter().flat_map(|_| &piece.glyphs) {
                     let Some(font) = &piece.font else { continue };
-                    let mut by = vec2(glyph.position.x, glyph.position.y);
-                    if !self.smooth {
-                        // Whole pixels keep hard-edged letters evenly spaced.
-                        by = (letter.at + by).round() - letter.at;
+                    let by = whole(turn(glyph.at));
+                    let size = look.size.clamp(*SIZES.start(), *SIZES.end());
+                    // A tenth of a pixel of the image is what is usually asked for.
+                    if let Some(own) = font.picture(glyph.id, size * 0.1 / tolerance) {
+                        let (right, down) = (turn(vec2(size, 0.0)), turn(vec2(0.0, size)));
+                        let map = own.map.then(&Affine([right.x, right.y, down.x, down.y, by.x, by.y]));
+                        let (w, h) = (own.picture.w as f32, own.picture.h as f32);
+                        let corners = [vec2(0.0, 0.0), vec2(w, 0.0), vec2(w, h), vec2(0.0, h)].map(|p| map.apply(p));
+                        letter.pictures.push((corners.to_vec(), Pattern::new(own.picture.clone(), map)));
+                        continue;
                     }
-                    let mut contours = outline(font, glyph, tolerance);
-                    contours.iter_mut().flatten().for_each(|p| *p += by);
+                    let mut contours = glyphs::outline(&font.font, glyph.id, unit(font, look.size), tolerance);
+                    contours.iter_mut().flatten().for_each(|p| *p = turn(*p) + by);
                     letter.contours.append(&mut contours);
                 }
                 // A hanging blank has no line under it.
@@ -491,15 +658,17 @@ impl Setting {
                 for (on, place) in [(look.underline, 0.13), (look.strike, -0.27)] {
                     if on && shown {
                         let mut half = look.size * 0.03;
-                        let mut y = look.size * place;
-                        let mut ends = [0.0, piece.advance + if piece.x + piece.advance < line.right - 0.5 { piece.gap } else { 0.0 }];
+                        let mut y = line.baseline + look.size * place;
+                        let end = piece.x + piece.advance;
+                        let mut ends = [piece.x, end + if end < line.right - 0.5 { piece.gap } else { 0.0 }];
                         if !self.smooth {
                             half = half.round().max(1.0) / 2.0;
-                            y = (letter.at.y + y - half).round() + half - letter.at.y;
-                            ends = ends.map(|x| (letter.at.x + x).round() - letter.at.x);
+                            y = (y - half).round() + half;
+                            ends = ends.map(f32::round);
                         }
                         let [a, b] = ends;
-                        letter.contours.push(vec![vec2(a, y - half), vec2(b, y - half), vec2(b, y + half), vec2(a, y + half)]);
+                        let bar = [vec2(a, y - half), vec2(b, y - half), vec2(b, y + half), vec2(a, y + half)];
+                        letter.contours.push(bar.map(|p| seen(p) - letter.at).to_vec());
                     }
                 }
                 letters.push(letter);
@@ -507,61 +676,6 @@ impl Setting {
         }
         letters
     }
-}
-
-/// The outlines of one of a font's shapes, from where it starts.
-fn outline(face: &Face, glyph: &Glyph, tolerance: f32) -> Vec<Vec<Vec2>> {
-    let font = face.outlines.as_scaled(glyph.scale);
-    // Fonts measure upwards from the baseline, images downwards.
-    let (h, v) = (font.h_scale_factor(), font.v_scale_factor());
-    let place = |p: ab_glyph::Point| vec2(p.x * h, -p.y * v);
-    let mut contours: Vec<Vec<Vec2>> = Vec::new();
-    let mut contour: Vec<Vec2> = Vec::new();
-    for curve in face.outlines.outline(glyph.id).map(|o| o.curves).unwrap_or_default() {
-        let (from, bend, control, to) = match curve {
-            OutlineCurve::Line(a, b) => (place(a), 0.0, [place(a); 2], place(b)),
-            OutlineCurve::Quad(a, b, c) => {
-                let (a, b, c) = (place(a), place(b), place(c));
-                // The same curve with two control points.
-                ((a), (a - b * 2.0 + c).length() * 2.0 / 3.0, [a + (b - a) * (2.0 / 3.0), c + (b - c) * (2.0 / 3.0)], c)
-            }
-            OutlineCurve::Cubic(a, b, c, d) => {
-                let (a, b, c, d) = (place(a), place(b), place(c), place(d));
-                (a, (a - b * 2.0 + c).length().max((b - c * 2.0 + d).length()), [b, c], d)
-            }
-        };
-        // A curve that does not start where the last ended starts a new outline.
-        if contour.last().is_none_or(|last| (*last - from).length_sq() > 1e-6) {
-            contours.extend((contour.len() > 2).then(|| std::mem::take(&mut contour)));
-            contour.clear();
-            contour.push(from);
-        }
-        let steps = ((0.75 * bend / tolerance).sqrt().ceil() as usize).clamp(1, 64);
-        for k in 1..=steps {
-            let t = k as f32 / steps as f32;
-            let u = 1.0 - t;
-            contour.push(if k == steps {
-                to
-            } else {
-                from * (u * u * u) + control[0] * (3.0 * u * u * t) + control[1] * (3.0 * u * t * t) + to * (t * t * t)
-            });
-        }
-    }
-    contours.extend((contour.len() > 2).then_some(contour));
-    for contour in &mut contours {
-        // An outline ends where it began: once is enough.
-        if contour.len() > 1 && (contour[0] - contour[contour.len() - 1]).length_sq() <= 1e-6 {
-            contour.pop();
-        }
-    }
-    // Fonts of one kind draw their letters clockwise and of another
-    // anticlockwise. Turned all one way, letters that overlap add
-    // up instead of cutting holes in each other.
-    let area = |c: &Vec<Vec2>| (0..c.len()).map(|i| c[i].x * c[(i + 1) % c.len()].y - c[(i + 1) % c.len()].x * c[i].y).sum::<f32>();
-    if contours.iter().map(area).sum::<f32>() < 0.0 {
-        contours.iter_mut().for_each(|c| c.reverse());
-    }
-    contours
 }
 
 #[cfg(test)]
@@ -672,16 +786,15 @@ mod tests {
         assert_eq!((letters[0].contours.len(), letters[1].contours.len()), (2, 3));
         assert_eq!(letters[0].at, vec2(20.0, 150.0));
         assert!((letters[0].advance - (letters[1].at.x - 20.0)).abs() < 2.0, "one follows the other");
-        // The area they enclose, holes taken off, is the ink the font's own
-        // painter lays.
+        // The area they enclose, holes taken off, is the ink that is laid.
         let area =
             |c: &Vec<Vec2>| (0..c.len()).map(|i| c[i].x * c[(i + 1) % c.len()].y - c[(i + 1) % c.len()].x * c[i].y).sum::<f32>() / 2.0;
         let enclosed: f32 = letters.iter().flat_map(|l| &l.contours).map(area).sum::<f32>();
-        let font = Library::own().font(BUILT_IN[0], "Regular");
         let mut inked = 0.0;
-        for c in ['o', 'B'] {
-            let glyph = font.outlines.glyph_id(c).with_scale(scale(&font, 120.0));
-            font.outlines.outline_glyph(glyph).unwrap().draw(|_, _, cover| inked += cover);
+        for letter in &letters {
+            let mut edges = crate::vector::Edges::default();
+            letter.contours.iter().for_each(|c| edges.polygon(&c.iter().map(|p| letter.at + *p).collect::<Vec<_>>()));
+            edges.cover(crate::tiles::IRect::new(0, 0, 200, 200), |_, row| inked += row.iter().sum::<f32>());
         }
         assert!((enclosed - inked).abs() < inked * 0.01, "outlines enclose {enclosed}, the painter inks {inked}");
         // Letters rise above the baseline: upwards is the smaller y.
@@ -716,6 +829,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn words_are_hyphenated_where_lines_are_wrapped() {
+        let letter = put("a", &hack(20.0), None).lines[0].right;
+        let text = "an extensive test";
+        let english = TextOptions { hyphens: Some("en".to_owned()), ..hack(20.0) };
+        let wide = |n: f32| Some(letter * n);
+        assert_eq!(said(text, &put(text, &hack(20.0), wide(9.5))), ["an ", "extensive ", "test"]);
+        let s = put(text, &english, wide(9.5));
+        assert_eq!(said(text, &s), ["an exten", "sive test"]);
+        // The hyphen is seen, and counts for the width, but stands for
+        // nothing: there is no place for the caret in it.
+        assert!((s.lines[0].right - 9.0 * letter).abs() < 0.01);
+        assert_eq!(s.letters(0.1).iter().filter(|l| !l.contours.is_empty()).count(), 16);
+        assert_eq!(s.nearest(text, vec2(letter * 9.0, 0.0)), 7, "the last place that is in this line");
+        assert_eq!(s.stops(text, &s.lines[0]).count(), 8);
+        // With less room the word is divided sooner.
+        assert_eq!(said(text, &put(text, &english, wide(6.5))), ["an ex", "ten", "sive ", "test"]);
+        // Soft hyphens are seen only at the end of a line.
+        let text = "ab\u{ad}cd";
+        assert_eq!(put(text, &hack(20.0), None).lines[0].right, 4.0 * letter);
+        let s = put(text, &hack(20.0), wide(3.5));
+        assert_eq!((said(text, &s), s.lines[0].right), (vec!["ab\u{ad}", "cd"], 3.0 * letter));
+        // What is too long stays cut anywhere where there is no hyphenation.
+        assert_eq!(said("xxxxxxx", &put("xxxxxxx", &english, wide(3.5))), ["xxx", "xxx", "x"]);
+    }
+
+    #[test]
+    fn lines_run_down() {
+        let down = |text: &str| put(text, &TextOptions { vertical: true, ..hack(40.0) }, None);
+        // Latin letters lie on their side: what was their right is below.
+        let s = down("il\nx");
+        assert!(s.is_vertical() && (s.lines[0].baseline - (s.lines[0].ascent - s.lines[0].descent) * 0.5).abs() < 0.01);
+        let (flat, letters) = (put("il\nx", &hack(40.0), None).letters(0.1), s.letters(0.1));
+        assert!(letters[1].at.y > letters[0].at.y && letters[1].at.x == letters[0].at.x);
+        assert!(letters.last().unwrap().at.x < letters[0].at.x, "the next line is at the left");
+        for (a, b) in flat[0].contours[0].iter().zip(&letters[0].contours[0]) {
+            assert!((turned(*a) - *b).length() < 1e-3);
+        }
+        // Signs that stand upright are as they were, about the middle.
+        let box_of = |l: &Letter| {
+            let all = l.contours.iter().flatten().map(|p| l.at + *p);
+            all.fold([f32::INFINITY, f32::INFINITY, -f32::INFINITY, -f32::INFINITY], |b, p| {
+                [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)]
+            })
+        };
+        let (flat, s) = (put("☺☺", &hack(40.0), None).letters(0.1), down("☺☺"));
+        let letters = s.letters(0.1);
+        let ([a, b, c, d], [e, f, g, h]) = (box_of(&flat[0]), box_of(&letters[0]));
+        assert!((c - a - (g - e)).abs() < 0.1 && (d - b - (h - f)).abs() < 0.1, "neither turned nor stretched");
+        assert!((e + g).abs() < 8.0 && f >= -4.0, "{:?}", [e, f, g, h]);
+        assert!(box_of(&letters[1])[1] >= h - 0.1, "one below the other");
+    }
+
     /// Scripts whose letters join need a font that knows how: where this
     /// computer has one.
     #[test]
@@ -723,8 +889,8 @@ mod tests {
         let options = hack(40.0);
         let shapes = |text: &str| {
             let s = with_fonts(|library| set(library, &text.into(), &options, Vec2::ZERO, None));
-            let has = s.pieces.iter().all(|p| p.glyphs.iter().all(|g| g.id.0 != 0));
-            has.then(|| s.pieces.iter().map(|p| p.glyphs.iter().map(|g| g.id.0).collect::<Vec<_>>()).collect::<Vec<_>>())
+            let has = s.pieces.iter().all(|p| p.glyphs.iter().all(|g| g.id.to_u32() != 0));
+            has.then(|| s.pieces.iter().map(|p| p.glyphs.iter().map(|g| g.id.to_u32()).collect::<Vec<_>>()).collect::<Vec<_>>())
         };
         // The same letter alone, at the start and in the middle.
         if let Some(joined) = shapes("ببب") {

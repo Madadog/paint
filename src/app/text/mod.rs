@@ -11,7 +11,7 @@ use super::vector::{ACCENT, Picked, activate, dot, guides, line, outline, path_a
 use super::{App, ViewId};
 use crate::document::{DocId, Document};
 use crate::keymap::{Action, Shortcut};
-use crate::text::{Align, SIZES, Words, with_fonts};
+use crate::text::{Align, Axis, SIZES, Words, hyphens, with_fonts};
 use crate::tools::Tool;
 use crate::vector::Along;
 use crate::view::ViewTransform;
@@ -413,13 +413,14 @@ impl App {
     pub(super) fn text_cursor(&self, di: usize, at: Vec2, zoom: f32, modifiers: Modifiers) -> CursorIcon {
         let Some(s) = self.text.as_ref().filter(|s| s.doc == self.docs[di].doc.id) else { return CursorIcon::Text };
         let moving = modifiers.command || modifiers.ctrl;
+        let side = if s.is_vertical() { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal };
         match &self.drag {
             Drag::Text { hold: Hold::Move, .. } => CursorIcon::Grabbing,
-            Drag::Text { hold: Hold::Side(..), .. } => CursorIcon::ResizeHorizontal,
+            Drag::Text { hold: Hold::Side(..), .. } => side,
             Drag::Text { .. } => CursorIcon::Text,
             _ => match s.zone(&self.docs[di].doc, at, 1.0 / zoom) {
                 _ if moving => CursorIcon::Grab,
-                Zone::Side(_) => CursorIcon::ResizeHorizontal,
+                Zone::Side(_) => side,
                 Zone::Edge => CursorIcon::Grab,
                 Zone::Inside => CursorIcon::Text,
                 // A click here keeps the text, or takes up another.
@@ -475,6 +476,7 @@ impl App {
             options.face = library.nearest_face(&options.family, &options.face);
             library.faces(&options.family)
         });
+        let before = (self.tools.text.family.clone(), self.tools.text.face.clone());
         ui.add_enabled_ui(faces.len() > 1, |ui| {
             egui::ComboBox::from_id_salt("specks-text-face").selected_text(&options.face).width(110.0).show_ui(ui, |ui| {
                 for face in &faces {
@@ -482,6 +484,14 @@ impl App {
                 }
             });
         });
+        // What was set of one font means nothing in another.
+        if before != (options.family.clone(), options.face.clone()) {
+            options.axes.clear();
+        }
+        let axes = with_fonts(|library| library.axes(&options.family, &options.face));
+        if !axes.is_empty() {
+            axes_menu(ui, &axes, &mut options.axes);
+        }
         ui.add(egui::DragValue::new(&mut options.size).range(SIZES).speed(0.5).max_decimals(0).suffix(" px"))
             .on_hover_text("The size of the letters: the height of the font's em square");
         ui.separator();
@@ -509,6 +519,23 @@ impl App {
         if wrap && let Some(s) = self.text.as_mut() {
             s.set_box(boxed);
         }
+        let on_path = self.text.as_ref().is_some_and(|s| s.place.along.is_some());
+        ui.add_enabled(!on_path, egui::Checkbox::new(&mut options.vertical, "Down"))
+            .on_hover_text("The lines run from top to bottom and follow one another from right to left, as in Chinese and Japanese")
+            .on_disabled_hover_text("Along a path the lines go as the path goes");
+        let hyphens = options.hyphens.as_deref().and_then(hyphens::name);
+        egui::ComboBox::from_id_salt("specks-text-hyphens")
+            .selected_text(hyphens.unwrap_or("No hyphens"))
+            .width(92.0)
+            .height(360.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut options.hyphens, None, "No hyphens");
+                for (code, name) in hyphens::LANGUAGES {
+                    ui.selectable_value(&mut options.hyphens, Some(code.to_owned()), name);
+                }
+            })
+            .response
+            .on_hover_text("Divide words at the ends of lines that are wrapped, as this language does");
         ui.separator();
         ui.label("Lines");
         ui.add(egui::DragValue::new(&mut options.line_height).range(0.5..=4.0).speed(0.01).max_decimals(2).suffix("×"))
@@ -636,6 +663,36 @@ impl App {
             });
         });
     }
+}
+
+/// The sliders of a font that has some, such as for its weight. What is as
+/// the face has it is not among `set`.
+fn axes_menu(ui: &mut egui::Ui, axes: &[Axis], set: &mut Vec<(String, f32)>) {
+    let menu = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let text = if set.is_empty() { "Weight… ⏷" } else { "Own weight… ⏷" };
+    egui::containers::menu::MenuButton::new(text)
+        .config(menu)
+        .ui(ui, |ui| {
+            egui::Grid::new("specks-text-axes").show(ui, |ui| {
+                for axis in axes {
+                    let now = set.iter().find(|a| a.0 == axis.tag).map_or(axis.usual, |a| a.1);
+                    let mut value = now;
+                    ui.label(&axis.name);
+                    let digits = if axis.most - axis.least > 20.0 { 0 } else { 2 };
+                    ui.add(egui::Slider::new(&mut value, axis.least..=axis.most).max_decimals(digits));
+                    ui.end_row();
+                    if value != now {
+                        set.retain(|a| a.0 != axis.tag);
+                        set.push((axis.tag.clone(), value));
+                    }
+                }
+            });
+            if ui.add_enabled(!set.is_empty(), egui::Button::new("As the font has it")).clicked() {
+                set.clear();
+            }
+        })
+        .0
+        .on_hover_text("This font slides: its weight, and whatever else it has, can be anything in between");
 }
 
 /// Mark a text that is on the image.
@@ -980,6 +1037,46 @@ mod tests {
         assert_eq!(says(&s), "<1 two>\n你");
         s.delete_around(1, 0);
         assert_eq!(says(&s), "<1 two>\n");
+    }
+
+    #[test]
+    fn a_text_is_written_downwards() {
+        let options = TextOptions { family: BUILT_IN[1].to_owned(), size: 20.0, vertical: true, ..TextOptions::default() };
+        let mut d = Document::new(1, "x", 400, 300, None);
+        let mut s = written(&mut d, &options, Place::at(vec2(200.0, 50.0)), "one two\nthree");
+        let ink = d.active_layer().pixels.content_bounds();
+        assert!(ink.height() > ink.width() && ink.y0 >= 50 && ink.x1 <= 212, "{ink:?}");
+        // The frame it is drawn with is where it is.
+        let v = d.active_vector().unwrap();
+        let frame = v.frame(&v.objects[0]).unwrap().corners();
+        let least = frame.iter().fold(Vec2::splat(f32::INFINITY), |a, b| a.min(*b));
+        let most = frame.iter().fold(Vec2::splat(f32::NEG_INFINITY), |a, b| a.max(*b));
+        assert!(least.x <= ink.x0 as f32 && least.y <= ink.y0 as f32 && most.x >= ink.x1 as f32 && most.y >= ink.y1 as f32, "{frame:?}");
+        // Right is the line before, down the letter after.
+        s.key(Key::ArrowRight, Modifiers::NONE);
+        s.key(Key::ArrowUp, Modifiers::NONE);
+        s.insert("-");
+        assert_eq!(s.words.text, "one -two\nthree");
+        s.key(Key::ArrowDown, Modifiers::NONE);
+        s.key(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(s.picked(), 14..14);
+        // A click finds the letter that is there: the second of the left line.
+        s.now = 50.0;
+        let wide = 20.0 * 0.602;
+        let left = s.corners(&d, 0.0).unwrap().iter().map(|c| c.x).fold(f32::INFINITY, f32::min);
+        s.press(&d, vec2(left + 4.0, 50.0 + wide * 1.1), false, 1.0);
+        assert_eq!(s.picked(), 10..10);
+        // Its ends are above and below.
+        let corners = s.corners(&d, PAD).unwrap();
+        let foot = vec2((corners[1].x + corners[2].x) * 0.5, corners[1].y.max(corners[2].y));
+        assert_eq!(s.zone(&d, foot, 1.0), Zone::Side(true));
+        // Set across, its top left stays where it is.
+        let least = |s: &Session| s.corners(&d, 0.0).unwrap().iter().fold(Vec2::splat(f32::INFINITY), |a, b| a.min(*b));
+        let before = least(&s);
+        set(&mut s, Rgba::BLACK, |o| o.vertical = false);
+        assert!(!s.is_vertical() && (least(&s) - before).length() <= 1.0, "{before:?} {:?}", least(&s));
+        set(&mut s, Rgba::BLACK, |o| o.vertical = true);
+        assert!(s.is_vertical() && (least(&s) - before).length() <= 1.5, "{before:?} {:?}", least(&s));
     }
 
     #[test]

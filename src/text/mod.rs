@@ -1,16 +1,22 @@
 //! Type: what a text says ([`words`]), finding the fonts on the system,
 //! and setting lines of text ([`layout`]).
 
+mod glyphs;
+pub mod hyphens;
 pub mod layout;
 pub mod words;
 
 pub use layout::{Letter, Setting, set};
 pub use words::{Look, Words};
 
-use ab_glyph::{Font, FontArc, FontRef, FontVec};
+use crate::vector::{Affine, Swatch};
+use harfrust::font::glyph::bitmap::BitmapSource;
+use harfrust::font::name::Name;
+use harfrust::{Font, GlyphId, Tag};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use unicode_script::Script;
 
 thread_local! {
     /// The fonts there are. Looking them up takes a moment, so it waits
@@ -63,6 +69,9 @@ pub struct TextOptions {
     pub family: String,
     /// Which of the family's fonts: "Regular", "Bold Italic"…
     pub face: String,
+    /// What of a font that slides is set otherwise than its face has it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub axes: Vec<(String, f32)>,
     /// The height of the font's em square, in pixels.
     pub size: f32,
     pub align: Align,
@@ -75,6 +84,13 @@ pub struct TextOptions {
     pub strike: bool,
     /// Smooth edges. Off, every pixel is either inked or not.
     pub antialias: bool,
+    /// The lines run down, the first at the right. Text along a path keeps
+    /// to the path.
+    pub vertical: bool,
+    /// The language by whose rules words are divided where lines are
+    /// wrapped, if they are: see [`hyphens::LANGUAGES`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyphens: Option<String>,
     /// The text stays text, on a layer of shapes, instead of being
     /// painted onto the active layer.
     #[serde(alias = "new_layer")]
@@ -86,6 +102,7 @@ impl Default for TextOptions {
         Self {
             family: BUILT_IN[0].to_owned(),
             face: REGULAR.to_owned(),
+            axes: Vec::new(),
             size: 48.0,
             align: Align::Left,
             line_height: 1.0,
@@ -93,6 +110,8 @@ impl Default for TextOptions {
             underline: false,
             strike: false,
             antialias: true,
+            vertical: false,
+            hyphens: None,
             editable: true,
         }
     }
@@ -102,45 +121,89 @@ impl TextOptions {
     /// What of these goes for each letter by itself.
     pub fn look(&self) -> Look {
         let Self { size, spacing, underline, strike, .. } = *self;
-        Look { family: self.family.clone(), face: self.face.clone(), size, spacing, underline, strike, color: None }
+        let (family, face, axes) = (self.family.clone(), self.face.clone(), self.axes.clone());
+        Look { family, face, axes, size, spacing, underline, strike, color: None }
     }
 
     pub fn set_look(&mut self, look: &Look) {
-        (self.family, self.face) = (look.family.clone(), look.face.clone());
+        (self.family, self.face, self.axes) = (look.family.clone(), look.face.clone(), look.axes.clone());
         (self.size, self.spacing, self.underline, self.strike) = (look.size, look.spacing, look.underline, look.strike);
     }
 }
 
 const REGULAR: &str = "Regular";
 
-/// A font to set text in: for its outlines, and for how its letters go
-/// together.
+type Pictures = HashMap<(u32, u32), Option<Arc<Pictured>>>;
+
+/// A font to set text in.
 pub struct Face {
-    pub outlines: FontArc,
-    pub shapes: harfrust::Font,
+    pub font: Font,
+    /// It has letters in colours of their own.
+    pub colour: bool,
+    /// Those that were wanted lately, by the shape and how large it was.
+    pictures: Mutex<Pictures>,
+}
+
+/// A letter in colours of its own, and where its pixels belong about the
+/// start of the letter, as parts of its size.
+pub struct Pictured {
+    pub picture: Arc<Swatch>,
+    pub map: Affine,
 }
 
 impl Face {
-    fn built_in(data: &'static [u8]) -> Self {
-        let outlines = FontArc::new(FontRef::try_from_slice(data).expect("the fonts Specks is built with are sound"));
-        Self { outlines, shapes: harfrust::Font::new(data, 0).expect("the fonts Specks is built with are sound") }
+    fn new(font: Font) -> Self {
+        let kept = font.bitmap_strikes().source().is_some_and(|s| matches!(s, BitmapSource::Sbix | BitmapSource::Cbdt));
+        let colour = kept || !font.color_glyphs().is_empty();
+        Self { font, colour, pictures: Mutex::default() }
     }
 
-    fn read(info: &fontique::FontInfo) -> Option<Self> {
-        let blob = info.load(None)?;
-        let outlines = FontVec::try_from_vec_and_index(blob.data().to_vec(), info.index()).ok()?;
-        Some(Self { outlines: FontArc::new(outlines), shapes: harfrust::Font::new(blob.data().to_vec(), info.index())? })
+    fn built_in(data: &'static [u8]) -> Self {
+        Self::new(Font::new(data, 0).expect("the fonts Specks is built with are sound"))
     }
 
     pub fn has(&self, c: char) -> bool {
-        self.outlines.glyph_id(c).0 != 0
+        self.font.charmap().map_unicode(c).is_some_and(|g| g.to_u32() != 0)
     }
+
+    /// The picture a letter has in this font, if it has one, good for
+    /// letters so and so many pixels high.
+    fn picture(&self, glyph: GlyphId, size: f32) -> Option<Arc<Pictured>> {
+        if !self.colour {
+            return None;
+        }
+        let size = (size.clamp(32.0, 1024.0) as u32).next_power_of_two();
+        let mut known = self.pictures.lock().unwrap_or_else(|e| e.into_inner());
+        known
+            .entry((glyph.to_u32(), size))
+            .or_insert_with(|| {
+                let (picture, map) = glyphs::picture(&self.font, glyph, size as f32)?;
+                Some(Arc::new(Pictured { picture: Arc::new(Swatch::of(&picture).ok()?), map }))
+            })
+            .clone()
+    }
+}
+
+/// Something of a font that slides, such as its weight: what it is called,
+/// how far it goes, and where a face has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Axis {
+    pub tag: String,
+    pub name: String,
+    pub least: f32,
+    pub most: f32,
+    pub usual: f32,
 }
 
 /// One font of a family and where it is kept.
 struct FaceEntry {
     label: String,
     info: fontique::FontInfo,
+    /// Where it is among those that one file holds all of.
+    at: Vec<(Tag, f32)>,
+    weight: f32,
+    width: f32,
+    sloped: bool,
 }
 
 /// The fonts there are to set text in: the system's, and Specks' own.
@@ -148,16 +211,71 @@ pub struct Library {
     collection: fontique::Collection,
     families: Vec<String>,
     faces: HashMap<String, Vec<FaceEntry>>,
-    loaded: HashMap<(String, String), Option<Arc<Face>>>,
+    /// By the family, the face, and what is set otherwise.
+    loaded: HashMap<(String, String, String), Option<Arc<Face>>>,
     /// What the system has for scripts the other fonts lack.
-    others: HashMap<unicode_script::Script, Vec<Arc<Face>>>,
+    others: HashMap<Script, Vec<Arc<Face>>>,
+    /// The system's fonts of emoji in colour, once they were asked for.
+    emoji: Option<Vec<Arc<Face>>>,
     /// Specks' own fonts, which stand in for letters a font lacks.
     own: [Arc<Face>; 3],
 }
 
+fn read(info: &fontique::FontInfo) -> Option<Font> {
+    Font::new(info.load(None)?.data().to_vec(), info.index())
+}
+
+fn words_of(name: Option<Name<'_>>) -> Option<String> {
+    let text: String = name?.english_or_first()?.name().chars().collect();
+    Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
+/// What a letter wants to be shown as: a picture, for emoji that are not
+/// followed by a sign that asks for a plain one.
+fn wants_colour(letter: &str) -> bool {
+    let plain = [
+        0x231a..=0x231b_u32,
+        0x23e9..=0x23ec,
+        0x23f0..=0x23f0,
+        0x23f3..=0x23f3,
+        0x25fd..=0x25fe,
+        0x2614..=0x2615,
+        0x2648..=0x2653,
+        0x267f..=0x267f,
+        0x2693..=0x2693,
+        0x26a1..=0x26a1,
+        0x26aa..=0x26ab,
+        0x26bd..=0x26be,
+        0x26c4..=0x26c5,
+        0x26ce..=0x26ce,
+        0x26d4..=0x26d4,
+        0x26ea..=0x26ea,
+        0x26f2..=0x26f3,
+        0x26f5..=0x26f5,
+        0x26fa..=0x26fa,
+        0x26fd..=0x26fd,
+        0x2705..=0x2705,
+        0x270a..=0x270b,
+        0x2728..=0x2728,
+        0x274c..=0x274c,
+        0x274e..=0x274e,
+        0x2753..=0x2755,
+        0x2757..=0x2757,
+        0x2795..=0x2797,
+        0x27b0..=0x27b0,
+        0x27bf..=0x27bf,
+        0x2b1b..=0x2b1c,
+        0x2b50..=0x2b50,
+        0x2b55..=0x2b55,
+        0x1f000..=0x1faff,
+    ];
+    !letter.contains('\u{fe0e}')
+        && (letter.contains('\u{fe0f}') || letter.chars().next().is_some_and(|c| plain.iter().any(|r| r.contains(&(c as u32)))))
+}
+
 /// What a font of a family is called, from its weight, width and slope.
-fn face_label(info: &fontique::FontInfo) -> String {
-    let weight = match info.weight().value().round() as i32 {
+fn face_label(info: &fontique::FontInfo, weight: f32) -> String {
+    let weight = match weight.round() as i32 {
         ..=150 => "Thin",
         151..=250 => "Extra Light",
         251..=325 => "Light",
@@ -186,6 +304,42 @@ fn face_label(info: &fontique::FontInfo) -> String {
     if label.is_empty() { REGULAR.to_owned() } else { label }
 }
 
+const WEIGHT: Tag = Tag::new(b"wght");
+const WIDTH: Tag = Tag::new(b"wdth");
+const WEIGHT_OR_SLOPE: [Tag; 4] = [WEIGHT, Tag::new(b"slnt"), Tag::new(b"ital"), Tag::new(b"CRSV")];
+
+/// The faces one font of the system is. One that slides is all those its
+/// maker gave names to, or else the usual weights.
+fn entries_of(info: &fontique::FontInfo) -> Vec<FaceEntry> {
+    let (weight, width, sloped) = (info.weight().value(), info.width().ratio(), info.style() != fontique::FontStyle::Normal);
+    let plain =
+        |weight: f32, at: Vec<(Tag, f32)>| FaceEntry { label: face_label(info, weight), info: info.clone(), at, weight, width, sloped };
+    if info.axes().is_empty() {
+        return vec![plain(weight, Vec::new())];
+    }
+    let Some(font) = read(info) else { return vec![plain(weight, Vec::new())] };
+    let names = font.names();
+    let mut out: Vec<FaceEntry> = Vec::new();
+    for named in font.named_instances().iter() {
+        let at: Vec<(Tag, f32)> = named.variations().map(|v| (v.tag, v.value)).collect();
+        let Some(label) = words_of(names.get(named.subfamily_name())) else { continue };
+        let of = |tag: Tag| at.iter().find(|(t, _)| *t == tag).map(|p| p.1);
+        let leans = of(WEIGHT_OR_SLOPE[1]).is_some_and(|v| v != 0.0) || of(WEIGHT_OR_SLOPE[2]).is_some_and(|v| v > 0.0);
+        let (weight, width) = (of(WEIGHT).unwrap_or(weight), of(WIDTH).map_or(width, |w| w / 100.0));
+        out.push(FaceEntry { label, info: info.clone(), at, weight, width, sloped: sloped || leans });
+    }
+    if out.is_empty()
+        && let Some(axis) = font.axes().get_by_tag(WEIGHT)
+    {
+        let usual = (1..=9).map(|w| w as f32 * 100.0).filter(|w| (axis.min_value()..=axis.max_value()).contains(w));
+        out.extend(usual.map(|w| plain(w, vec![(WEIGHT, w)])));
+    }
+    if out.is_empty() {
+        out.push(plain(weight, Vec::new()));
+    }
+    out
+}
+
 impl Library {
     /// Specks' own fonts only: the same on every machine.
     #[cfg(test)]
@@ -204,7 +358,7 @@ impl Library {
         families.splice(0..0, BUILT_IN.map(str::to_owned));
         let own = [epaint_default_fonts::UBUNTU_LIGHT, epaint_default_fonts::HACK_REGULAR, epaint_default_fonts::NOTO_EMOJI_REGULAR]
             .map(|data| Arc::new(Face::built_in(data)));
-        Self { collection, families, faces: HashMap::new(), loaded: HashMap::new(), others: HashMap::new(), own }
+        Self { collection, families, faces: HashMap::new(), loaded: HashMap::new(), others: HashMap::new(), emoji: None, own }
     }
 
     /// Family names: Specks' own first, then the system's in order.
@@ -224,14 +378,26 @@ impl Library {
                     let key = |f: &fontique::FontInfo| (f.width().ratio(), f.style() != fontique::FontStyle::Normal, f.weight().value());
                     key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
                 });
+                let mut seen = Vec::new();
                 for font in fonts {
-                    let mut label = face_label(font);
-                    // Two fonts the same by these measures are told apart by number.
-                    let same = entries.iter().filter(|e| e.label == label || e.label.starts_with(&format!("{label} ("))).count();
-                    if same > 0 {
-                        label = format!("{label} ({})", same + 1);
+                    // All that one file holds are told of once.
+                    let file = match &font.source().kind {
+                        fontique::SourceKind::Path(path) => Some((path.to_path_buf(), font.index())),
+                        _ => None,
+                    };
+                    if !font.axes().is_empty() && file.is_some() && seen.contains(&file) {
+                        continue;
                     }
-                    entries.push(FaceEntry { label, info: font.clone() });
+                    seen.push(file);
+                    for mut entry in entries_of(font) {
+                        // Two fonts the same by these measures are told apart by number.
+                        let label = &entry.label;
+                        let same = entries.iter().filter(|e| e.label == *label || e.label.starts_with(&format!("{label} ("))).count();
+                        if same > 0 {
+                            entry.label = format!("{label} ({})", same + 1);
+                        }
+                        entries.push(entry);
+                    }
                 }
             }
             self.faces.insert(family.to_owned(), entries);
@@ -259,37 +425,72 @@ impl Library {
     pub fn other_face(&mut self, family: &str, face: &str, bold: bool) -> String {
         let entries = self.entries(family);
         let Some(now) = entries.iter().find(|e| e.label == face) else { return face.to_owned() };
-        let heavy = |e: &FaceEntry| e.info.weight().value() >= 600.0;
-        let sloped = |e: &FaceEntry| e.info.style() != fontique::FontStyle::Normal;
-        let fits = |e: &&FaceEntry| (heavy(e) != heavy(now)) == bold && (sloped(e) != sloped(now)) != bold;
+        let heavy = |e: &FaceEntry| e.weight >= 600.0;
+        let fits = |e: &&FaceEntry| (heavy(e) != heavy(now)) == bold && (e.sloped != now.sloped) != bold;
         let want = if !bold {
-            now.info.weight().value()
+            now.weight
         } else if heavy(now) {
             400.0
         } else {
             700.0
         };
-        let far = |e: &&FaceEntry| {
-            ((e.info.width().ratio() - now.info.width().ratio()).abs() * 1000.0 + (e.info.weight().value() - want).abs()) as i32
+        // And most like it in all else that slides.
+        let unlike = |e: &FaceEntry| {
+            let moved = |(tag, v): &(Tag, f32)| !WEIGHT_OR_SLOPE.contains(tag) && now.at.iter().any(|(t, w)| t == tag && w != v);
+            e.at.iter().filter(|a| moved(a)).count() as f32
         };
+        let far = |e: &&FaceEntry| ((e.width - now.width).abs() * 1000.0 + (e.weight - want).abs() + unlike(e) * 2000.0) as i32;
         entries.iter().filter(fits).min_by_key(far).map_or(face, |e| e.label.as_str()).to_owned()
+    }
+
+    /// What of a face slides. Nothing, for most.
+    pub fn axes(&mut self, family: &str, face: &str) -> Vec<Axis> {
+        let at = match self.entries(family) {
+            [] => return Vec::new(),
+            entries => entries.iter().find(|e| e.label == face).unwrap_or(&entries[0]),
+        };
+        if at.info.axes().is_empty() {
+            return Vec::new();
+        }
+        let at = at.at.clone();
+        let whole = self.font(&Look { family: family.to_owned(), face: face.to_owned(), ..Look::default() });
+        let names = whole.font.names();
+        let told = |a: harfrust::font::variation::Axis| {
+            let tag = a.tag().to_string();
+            let name = words_of(names.get(a.name())).unwrap_or_else(|| tag.clone());
+            let usual = at.iter().find(|(t, _)| *t == a.tag()).map_or(a.default_value(), |p| p.1);
+            Axis { tag, name, least: a.min_value(), most: a.max_value(), usual }
+        };
+        whole.font.axes().iter().filter(|a| !a.is_hidden() && a.min_value() < a.max_value()).map(told).collect()
     }
 
     /// The font to draw with. One that cannot be found or read is stood
     /// in for by Specks' own.
-    pub fn font(&mut self, family: &str, face: &str) -> Arc<Face> {
-        if let Some(at) = BUILT_IN.iter().position(|name| *name == family) {
+    pub fn font(&mut self, look: &Look) -> Arc<Face> {
+        let Look { family, face, axes, .. } = look;
+        if let Some(at) = BUILT_IN.iter().position(|name| name == family) {
             return self.own[at].clone();
         }
-        let key = (family.to_owned(), face.to_owned());
+        let set: String = axes.iter().map(|(tag, v)| format!("{tag}={v} ")).collect();
+        let key = (family.clone(), face.clone(), set);
         if !self.loaded.contains_key(&key) {
             let entries = self.entries(family);
-            let info = entries.iter().find(|e| e.label == face).or(entries.first()).map(|e| e.info.clone());
-            let font = info.and_then(|info| Some(Arc::new(Face::read(&info)?)));
+            let entry = entries.iter().find(|e| e.label == *face).or(entries.first());
+            let font = entry.and_then(|entry| {
+                let font = read(&entry.info)?;
+                let own = axes.iter().filter_map(|(tag, v)| Some((tag.parse::<Tag>().ok()?, *v)));
+                let at: Vec<(Tag, f32)> = entry.at.iter().copied().chain(own).collect();
+                // The last that is said of an axis counts.
+                Some(if at.is_empty() { font } else { font.instance_builder().variations(at).build() })
+            });
             if font.is_none() {
                 log::warn!("cannot read the font {family} {face}");
             }
-            self.loaded.insert(key.clone(), font);
+            // Not every place a slider passed through is worth keeping.
+            if self.loaded.len() > 100 {
+                self.loaded.clear();
+            }
+            self.loaded.insert(key.clone(), font.map(|f| Arc::new(Face::new(f))));
         }
         self.loaded[&key].clone().unwrap_or_else(|| self.own[0].clone())
     }
@@ -297,14 +498,31 @@ impl Library {
     /// A font that has all the letters of a piece of text: the one asked
     /// for, else one of Specks' own, else what the system has for the
     /// script. If none has them it is the one asked for, with its blank.
-    pub fn font_for(&mut self, family: &str, face: &str, letters: &str, script: unicode_script::Script) -> Arc<Face> {
-        let first = self.font(family, face);
+    /// Emoji come from a font that has them in colour, if there is one.
+    pub fn font_for(&mut self, look: &Look, letters: &str, script: Script) -> Arc<Face> {
+        let first = self.font(look);
         // What only says how others join is never missed.
         let seen = |c: &char| {
             !c.is_control()
-                && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}')
+                && !matches!(
+                    *c,
+                    '\u{ad}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{e0020}'..='\u{e007f}'
+                )
         };
         let has_all = |f: &Arc<Face>| letters.chars().filter(seen).all(|c| f.has(c));
+        if wants_colour(letters) && !(first.colour && has_all(&first)) {
+            if self.emoji.is_none() {
+                self.emoji = Some(self.emoji_fonts());
+            }
+            if let Some(font) = self.emoji.iter().flatten().find(|f| has_all(f)) {
+                return font.clone();
+            }
+        }
         if has_all(&first) {
             return first;
         }
@@ -315,10 +533,32 @@ impl Library {
             let fonts = self.others_for(script);
             self.others.insert(script, fonts);
         }
-        self.others[&script].iter().find(|f| has_all(f)).cloned().unwrap_or(first)
+        match self.others[&script].iter().find(|f| has_all(f)).cloned() {
+            Some(font) => font,
+            // Of the Chinese letters a Japanese font has only the usual ones.
+            None if script == Script::Hiragana => self.font_for(look, letters, Script::Han),
+            None => first,
+        }
     }
 
-    fn others_for(&mut self, script: unicode_script::Script) -> Vec<Arc<Face>> {
+    fn emoji_fonts(&mut self) -> Vec<Arc<Face>> {
+        let families: Vec<_> = self.collection.generic_families(fontique::GenericFamily::Emoji).take(4).collect();
+        let mut named: Vec<String> = Vec::new();
+        for family in families {
+            named.extend(self.collection.family(family).map(|f| f.name().to_owned()));
+        }
+        // Those that systems come with, if nothing is said of them.
+        named.extend(["Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", "Twemoji Mozilla"].map(str::to_owned));
+        let mut out = Vec::new();
+        for name in named {
+            let Some(family) = self.collection.family_by_name(&name) else { continue };
+            let face = family.fonts().first().and_then(read).map(|f| Arc::new(Face::new(f)));
+            out.extend(face.filter(|f| f.colour));
+        }
+        out
+    }
+
+    fn others_for(&mut self, script: Script) -> Vec<Arc<Face>> {
         let Ok(script) = fontique::Script::parse(script.short_name()) else { return Vec::new() };
         // The system's usual font first: what it names for a script alone
         // can be a last resort, drawn in squares.
@@ -329,7 +569,7 @@ impl Library {
         let mut out = Vec::new();
         for family in families.into_iter().take(usual.min(6) + 6) {
             let Some(family) = self.collection.family(family) else { continue };
-            out.extend(family.fonts().iter().min_by_key(|f| plain(f)).and_then(Face::read).map(Arc::new));
+            out.extend(family.fonts().iter().min_by_key(|f| plain(f)).and_then(read).map(|f| Arc::new(Face::new(f))));
         }
         out
     }
@@ -346,9 +586,10 @@ mod tests {
         assert_eq!(library.faces("Hack"), ["Regular"]);
         assert_eq!(library.faces("No Such Font"), ["Regular"]);
         assert_eq!(library.nearest_face("No Such Font", "Bold"), "Regular");
-        assert!(library.font("No Such Font", "Bold").has('a'));
+        let look = |family: &str| Look { family: family.to_owned(), ..Look::default() };
+        assert!(library.font(&look("No Such Font")).has('a') && library.axes("No Such Font", "Bold").is_empty());
         // A letter the font lacks comes from one that has it.
-        let light = library.font(BUILT_IN[0], "Regular");
-        assert!(!light.has('☺') && library.font_for(BUILT_IN[0], "Regular", "☺", unicode_script::Script::Common).has('☺'));
+        let light = library.font(&look(BUILT_IN[0]));
+        assert!(!light.has('☺') && library.font_for(&look(BUILT_IN[0]), "☺", Script::Common).has('☺'));
     }
 }

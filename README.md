@@ -93,7 +93,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 419 tests
+cargo test                       # 427 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -666,6 +666,10 @@ another foreground colour and what is picked takes it.
   Ubuntu Light and Hack, come with Specks, and the rest are the fonts on the
   computer — and which of the family's faces (Bold, Italic…; Ctrl+B and
   Ctrl+I go there and back);
+- its **weight**: fonts that slide (called variable fonts) have sliders for it,
+  and for whatever else of them can be anything in between: their width, their
+  slant. **As the font has it** puts them back. The faces that the font's maker
+  named are in the list of faces like any others;
 - the **size**, in pixels: the height of the font's em square, as in other
   programs;
 - **U**nderlined (Ctrl+U) and **S**truck through;
@@ -673,6 +677,12 @@ another foreground colour and what is picked takes it.
   you clicked, or which side of the box they keep to; **Justified** makes both
   sides straight;
 - **Wrap**: whether the lines are wrapped in a box;
+- **Down**: the lines run from top to bottom, and follow one another from
+  right to left (see Scripts, below);
+- **hyphens**: pick a language, and words are divided by its rules where that
+  fills the lines of a box better. Without one, words are divided only at the
+  soft hyphens (U+00AD) in them, which show where a line ends with one and
+  nowhere else;
 - the room between **lines**, as a multiple of what the font asks for, and
   extra room between **letters**;
 - **Smooth** edges, or — unticked — every pixel either inked or not, which
@@ -726,6 +736,17 @@ line from right to left the arrow keys go the way they point. Letters a font
 does not have come from Specks' own fonts, which have plain symbols and emoji
 in outline, or else from a font of the system's that has them. Room between
 letters is not put into words whose letters join.
+
+In lines that run **down**, Chinese, Japanese and Korean letters stand
+upright, one below the other, with the brackets and dots their font has for
+such lines; Latin letters and numbers lie on their side. Down is then the way
+the arrow keys go on, and left is the next line. Text along a path goes as the
+path goes.
+
+**Emoji** are in colour where the computer has a font of them, whatever font
+is chosen; a letter of any other font that has colours of its own keeps those
+too. They go as transparent as the text's colour is, and have no outline.
+They are left out where a text is combined with other shapes.
 
 ## Pixel mode
 
@@ -1144,7 +1165,7 @@ opens, and when one is saved.
 | | Opened | Saved |
 |---|---|---|
 | **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold; nearly, and it says so, for exposure, vibrance, black and white, brightness and contrast. Text and shapes come as paint; effects, colour balance, selective colour, photo filters and channel mixers are left out. Not CMYK, Lab or 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same |
-| **SVG** | Paths, boxes, ovals, lines, text, pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
+| **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains of one kind, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
 
@@ -1228,8 +1249,7 @@ the format.
   the interface by themselves, so Specks looks for them about eight times a
   second while idle (and every frame once a pen is near), redrawing each time.
   On X11 the pen is read on a thread of its own and an idle window does nothing.
-- More for text: lines that run from top to bottom, fonts whose weight slides,
-  emoji in colour, hyphens, and text in Photoshop files as text.
+- Text in Photoshop files as text.
 - Colour balance, selective colour and a mixer of channels among the
   adjustments.
 - Finding out the screen's colour profile by itself, or telling the system

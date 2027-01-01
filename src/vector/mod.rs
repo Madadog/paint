@@ -405,16 +405,20 @@ impl TextObject {
     /// The letters, set in lines from the origin.
     pub fn setting(&self) -> Setting {
         let width = self.width.filter(|_| self.along.is_none());
-        with_fonts(|library| crate::text::set(library, &self.words, &self.options, Vec2::ZERO, width))
+        // Along a path the lines go as the path goes.
+        let along = TextOptions { vertical: false, ..self.options.clone() };
+        let options = if self.along.is_some() { &along } else { &self.options };
+        with_fonts(|library| crate::text::set(library, &self.words, options, Vec2::ZERO, width))
     }
 
     /// The box round the lines: left, top, right, bottom.
     fn bounds(&self) -> [f32; 4] {
-        let [left, top, right, bottom] = self.setting().frame();
-        match self.width.filter(|_| self.along.is_none()) {
-            Some(width) => [0.0, top, width.max(1.0), bottom],
-            None => [left, top, right, bottom],
+        let setting = self.setting();
+        let [mut left, top, mut right, bottom] = setting.frame();
+        if let Some(width) = self.width.filter(|_| self.along.is_none()) {
+            (left, right) = (0.0, width.max(1.0));
         }
+        if setting.is_vertical() { [-bottom, left, -top, right] } else { [left, top, right, bottom] }
     }
 }
 
@@ -482,21 +486,21 @@ impl Rail {
     }
 }
 
-/// A letter set along a line: it stands where its middle falls, turned to
-/// the way the line runs there. Further lines of text run alongside,
-/// below the first. Letters that fall off the end of an open line are
-/// left out.
-fn bent(letter: &Letter, rail: &Rail, offset: f32) -> Lines {
+/// Where a letter set along a line goes: it stands where its middle falls,
+/// turned to the way the line runs there. Further lines of text run
+/// alongside, below the first. Letters that fall off the end of an open
+/// line are left out.
+fn bent(letter: &Letter, rail: &Rail, offset: f32) -> Option<Affine> {
     let half = letter.advance * 0.5;
-    let Some((at, dir)) = rail.at(offset + letter.at.x + half) else { return Lines::new() };
+    let (at, dir) = rail.at(offset + letter.at.x + half)?;
     let down = vec2(-dir.y, dir.x);
-    let bent = |c: &Vec<Vec2>| (c.iter().map(|q| at + dir * (q.x - half) + down * (q.y + letter.at.y)).collect(), true);
-    letter.contours.iter().map(bent).collect()
+    let from = at - dir * half + down * letter.at.y;
+    Some(Affine([dir.x, dir.y, down.x, down.y, from.x, from.y]))
 }
 
-/// A letter where it is set.
-fn upright(letter: &Letter) -> Lines {
-    letter.contours.iter().map(|c| (c.iter().map(|q| letter.at + *q).collect(), true)).collect()
+/// A letter's outlines where it goes.
+fn put(contours: &[Vec<Vec2>], map: &Affine) -> Lines {
+    contours.iter().map(|c| (c.iter().map(|q| map.apply(*q)).collect(), true)).collect()
 }
 
 // ----------------------------------------------------------------- objects
@@ -523,8 +527,8 @@ pub struct Object {
     pub groups: Vec<u64>,
 }
 
-/// Lines that are filled with one colour: the object's, or their own.
-type Part = (Option<[f32; 4]>, Lines);
+/// Lines that are filled with one paint: the object's, or their own.
+type Part = (Option<Paint>, Lines);
 
 /// Lines in the image's coordinates, each closed or open.
 pub type Lines = Vec<(Vec<Vec2>, bool)>;
@@ -640,7 +644,7 @@ impl Object {
             Kind::Joined(paths) => paths.iter().map(|path| (path.flatten(tolerance), path.closed)).collect(),
             Kind::Text(text) => {
                 let letters = text.setting().letters(tolerance);
-                letters.iter().flat_map(upright).collect()
+                letters.iter().flat_map(|l| put(&l.contours, &Affine::translate(l.at))).collect()
             }
         }
     }
@@ -777,29 +781,41 @@ impl Vector {
             && let Some(text) = object.text()
         {
             let letters = text.setting().letters(tolerance / matrix.stretch().max(1e-3));
-            return (letters.iter().flat_map(|l| bent(l, &rail, offset)).collect(), matrix);
+            return (letters.iter().filter_map(|l| Some(put(&l.contours, &bent(l, &rail, offset)?))).flatten().collect(), matrix);
         }
         (object.own_lines(tolerance / object.matrix.stretch().max(1e-3)), object.matrix)
     }
 
-    /// The same in parts, each with the colour it is filled with if that
-    /// is not the object's: a text's letters may have their own.
+    /// The same in parts, each with the paint it is filled with if that
+    /// is not the object's: a text's letters may have their own colours, and
+    /// emoji are pictures. Those are not among its outlines.
     pub fn parts(&self, object: &Object, tolerance: f32) -> (Vec<Part>, Affine) {
-        let Some(text) = object.text().filter(|t| t.words.looks.iter().any(|s| s.look.color.is_some())) else {
+        let Some(text) = object.text() else {
             let (lines, matrix) = self.outlines(object, tolerance);
             return (vec![(None, lines)], matrix);
         };
         let rail = self.rail(object);
         let matrix = rail.as_ref().map_or(object.matrix, |r| r.1);
-        let mut parts: Vec<Part> = Vec::new();
+        let solid = object.style.fill.as_ref().map_or(1.0, |f| f.colour().a);
+        let mut parts: Vec<Part> = vec![(None, Vec::new())];
         for letter in text.setting().letters(tolerance / matrix.stretch().max(1e-3)) {
-            let mut lines = match &rail {
+            let map = match &rail {
                 Some((rail, _, offset)) => bent(&letter, rail, *offset),
-                None => upright(&letter),
+                None => Some(Affine::translate(letter.at)),
             };
-            match parts.iter_mut().find(|p| p.0 == letter.color) {
-                Some(part) => part.1.append(&mut lines),
-                None => parts.push((letter.color, lines)),
+            let Some(map) = map else { continue };
+            let mut lines = put(&letter.contours, &map);
+            if !lines.is_empty() {
+                let own = letter.color.map(Paint::Flat);
+                match parts.iter_mut().find(|p| p.0 == own) {
+                    Some(part) => part.1.append(&mut lines),
+                    None => parts.push((own, lines)),
+                }
+            }
+            for (corners, picture) in letter.pictures {
+                let opacity = letter.color.map_or(solid, |c| c[3]);
+                let own = Paint::Pattern(Pattern { map: picture.map.then(&map), opacity, ..picture });
+                parts.push((Some(own), put(&[corners], &map)));
             }
         }
         (parts, matrix)
@@ -892,20 +908,25 @@ impl Vector {
             // Text can ask for hard edges: every pixel inked or not.
             let hard = object.text().is_some_and(|text| !text.options.antialias);
             let style = &object.style;
-            if let Some(fill) = &style.fill {
-                let all = fill.ink(&matrix, space);
-                for (color, lines) in &parts {
-                    let mut edges = Edges::default();
-                    for (line, _) in lines {
-                        let mapped: Vec<Vec2> = line.iter().map(|p| matrix.apply(*p)).collect();
-                        edges.polygon(&mapped);
-                    }
-                    let own = color.map(|c| Paint::Flat(c).ink(&matrix, space));
-                    edges.paint(&mut out, own.as_ref().unwrap_or(&all), hard);
+            let all = style.fill.as_ref().map(|fill| fill.ink(&matrix, space));
+            for (own, lines) in &parts {
+                // Without a fill there are still the emoji of a text.
+                if all.is_none() && !matches!(own, Some(Paint::Pattern(_))) {
+                    continue;
+                }
+                let mut edges = Edges::default();
+                for (line, _) in lines {
+                    let mapped: Vec<Vec2> = line.iter().map(|p| matrix.apply(*p)).collect();
+                    edges.polygon(&mapped);
+                }
+                let own = own.as_ref().map(|paint| paint.ink(&matrix, space));
+                if let Some(ink) = own.as_ref().or(all.as_ref()) {
+                    edges.paint(&mut out, ink, hard);
                 }
             }
             if let Some(ink) = style.stroke() {
-                let lines = style.line.dashed(parts.into_iter().flat_map(|p| p.1).collect(), style.width);
+                let drawn = parts.into_iter().filter(|p| !matches!(p.0, Some(Paint::Pattern(_)))).flat_map(|p| p.1).collect();
+                let lines = style.line.dashed(drawn, style.width);
                 if let Some(brush) = &style.brush {
                     paint::brushed(&mut out, &lines, &matrix, style.width, brush, ink, space, object.id);
                 } else {

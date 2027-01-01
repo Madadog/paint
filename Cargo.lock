@@ -1676,6 +1676,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hypher"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45f2b4f6b5da34d400d4c112eadcc14512cc5d04307a8eee182586d9bebd7ce6"
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3551,7 +3557,6 @@ dependencies = [
 name = "specks"
 version = "0.1.0"
 dependencies = [
- "ab_glyph",
  "block2 0.5.1",
  "cpal",
  "eframe",
@@ -3560,6 +3565,7 @@ dependencies = [
  "flate2",
  "fontique",
  "harfrust",
+ "hypher",
  "image",
  "jiff",
  "log",
@@ -3572,6 +3578,7 @@ dependencies = [
  "pollster",
  "raw-window-handle",
  "rayon",
+ "read-fonts",
  "rfd",
  "roxmltree",
  "ruzstd",
@@ -3582,6 +3589,7 @@ dependencies = [
  "unicode-linebreak",
  "unicode-script",
  "unicode-segmentation",
+ "unicode-vo",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols 0.32.13",
@@ -4129,6 +4137,12 @@ name = "unicode-segmentation"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+
+[[package]]
+name = "unicode-vo"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1d386ff53b415b7fe27b50bb44679e2cc4660272694b7b6f3326d8480823a94"
 
 [[package]]
 name = "unicode-width"

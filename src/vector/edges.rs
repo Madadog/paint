@@ -217,7 +217,12 @@ impl Edges {
             let rect = IRect::new(area.x0 + first as i32, y, area.x0 + last as i32 + 1, y + 1);
             out.read_rect(rect, &mut pixels);
             for ((p, c), x) in pixels.iter_mut().zip(&cover[first..=last]).zip(rect.x0..) {
-                let color = ink.at(x, y);
+                let mut color = ink.at(x, y);
+                // So is a picture, where it is clear in part.
+                if hard && matches!(ink, Ink::Pattern(_)) {
+                    let whole = if color[3] >= 0.5 { 1.0 / color[3] } else { 0.0 };
+                    color = color.map(|v| v * whole);
+                }
                 let c = if hard { (*c >= 0.5) as u8 as f32 } else { *c };
                 let keep = 1.0 - color[3] * c;
                 *p = [color[0] * c + p[0] * keep, color[1] * c + p[1] * keep, color[2] * c + p[2] * keep, color[3] * c + p[3] * keep];
