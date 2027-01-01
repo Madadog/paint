@@ -76,6 +76,7 @@ fn also(what: &What) -> &'static str {
             Action::ScaleImage => "resize image size resolution",
             Action::CanvasSize => "resize",
             Action::SaveForPrint => "cmyk pdf",
+            Action::ExportCopy => "web jpeg png webp quality compress save as",
             Action::ColorSpace => "profile icc convert",
             Action::LayerEffects => "layer style shadow glow stroke outline bevel",
             Action::LayerClip => "clipping mask",

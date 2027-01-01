@@ -140,6 +140,7 @@ impl App {
         let Some(di) = self.doc_index(doc) else { return };
         let (copy, path) = (self.docs[di].doc.snapshot(), path.to_owned());
         let print = self.print_choice.clone();
+        let bytes = std::mem::take(&mut self.copy_bytes);
         self.notify("Exporting…");
         let to = path.clone();
         self.writer.give(
@@ -149,6 +150,9 @@ impl App {
                     dialogs::ExportKind::Frames(what) => crate::export::animation(&copy, &what, &to),
                     dialogs::ExportKind::Tileset(id) => crate::export::tileset(&copy, id, &to),
                     dialogs::ExportKind::Tiled => crate::tiled::write(&copy, &to),
+                    dialogs::ExportKind::Copy(_) => {
+                        crate::files::replace_with(&to, &bytes).map(|()| format!("Exported a copy to {}", to.display()))
+                    }
                     dialogs::ExportKind::Print(_) => crate::print::write(&copy, &print, &to),
                     dialogs::ExportKind::Timelapse(cut) => match &copy.recording {
                         Some(recording) => crate::timelapse::save(recording, cut, &to),

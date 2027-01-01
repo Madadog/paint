@@ -3,6 +3,7 @@
 mod brushes;
 mod canvas;
 pub mod colors;
+mod copy;
 mod crop;
 mod curves;
 mod dialogs;
@@ -378,6 +379,9 @@ pub struct App {
     proof_choice: crate::proof::ProofSettings,
     /// How the last image was saved for print.
     print_choice: crate::print::PrintSettings,
+    /// How a copy was last exported, and the one that is being written.
+    copy_choice: crate::copy::CopySettings,
+    copy_bytes: Arc<Vec<u8>>,
     references: Vec<reference::Reference>,
     writer: saving::Writer,
     recorder: crate::timelapse::Recorder,
@@ -592,6 +596,8 @@ impl App {
             proof: None,
             proof_choice: Default::default(),
             print_choice: Default::default(),
+            copy_choice: Default::default(),
+            copy_bytes: Default::default(),
             references: Vec::new(),
             writer: saving::Writer::new(cc.egui_ctx.clone()),
             recorder: crate::timelapse::Recorder::new(cc.egui_ctx.clone()),
@@ -816,6 +822,7 @@ impl App {
                 screen: self.screen_choice.clone(),
                 proof: self.proof_choice.clone(),
                 print: self.print_choice.clone(),
+                copy: self.copy_choice.clone(),
                 onion: self.ui.onion,
                 references: self.reference_files(),
             },
@@ -902,6 +909,7 @@ impl App {
         self.set_screen(s.view.screen.clone());
         self.set_proof(s.view.proof.clone());
         self.print_choice = s.view.print.clone();
+        self.copy_choice = s.view.copy.clone();
         self.ui.deep_new = s.files.sixteen_bits;
         self.name_pattern = s.files.name_pattern.clone();
         self.copies.every = s.files.recovery_minutes;
@@ -2343,6 +2351,7 @@ impl App {
             Action::Open => Cmd::Open,
             Action::Save => Cmd::Save,
             Action::SaveAs => Cmd::SaveAs,
+            Action::ExportCopy => return self.open_copy(),
             Action::SaveForPrint => {
                 self.open_print();
                 return;

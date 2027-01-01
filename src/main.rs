@@ -15,6 +15,7 @@ mod brush;
 mod color;
 mod colorspace;
 mod composite;
+mod copy;
 mod crop;
 mod curve;
 mod device;

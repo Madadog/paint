@@ -77,6 +77,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   can be sent them as they are. **View ▸ Proof Colours** shows the image as a
   printer would print it, **File ▸ Save for Print…** writes it in the inks of a
   press as PDF, TIFF or PSD, and CMYK files open.
+- **Copies to send** — a flattened JPEG, PNG or WebP in any size, with how it
+  looks and how many bytes it takes shown before it is written.
 - **Recorded steps** — what was done to one image, done to another or to a
   folder of files, with every step open to change.
 - **Everything by name** — Ctrl+K finds any command, tool, filter or brush.
@@ -115,7 +117,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 536 tests
+cargo test                       # 539 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -621,6 +623,23 @@ Colour adjustments leave transparency alone. Blurs, sharpening and the like move
 paint about, and so can carry it into the clear pixels round it — unless the
 layer has **Lock alpha** on, when the colours change and the shape stays. On
 a very large layer the slower filters wait until you let go of the slider.
+
+## Copies to send
+
+**File ▸ Export a Copy…** (Ctrl+Shift+E) writes the flattened image to send or
+to put on a page, and shows it beforehand pixel for pixel, with the size of the
+file; tick **As it was** to compare.
+
+- **JPEG** — by quality, or the best quality that stays within so many
+  kilobytes. What is clear gets a colour behind it. **Sharp colour edges** keeps
+  colour at its full size, for red lettering and the like.
+- **PNG** and **WebP** — exactly as the image is, clear parts too.
+- **PNG of few colours** — 2 to 255 of them, chosen to suit the image, dithered
+  or not.
+
+The copy can be scaled, by a share or to so many pixels, and goes in sRGB unless
+its colour profile is to go along. It is never put over the image's own file
+unasked, and the image itself stays as it is.
 
 ## Recorded steps
 
@@ -1500,6 +1519,7 @@ src/
   mixing.rs        colour balance, selective colour, the channel mixer
   photo.rs         exposure, vibrance, black and white, photo filters
   resample.rs      scaling layers; placing pixels at another size and angle
+  copy.rs          flattened copies to send, and how they look
   routine.rs       recorded steps, and doing them to images and files
   mend.rs          filling a hole from what is around it
   even.rs          evening out steps in tone between its pieces

@@ -625,40 +625,7 @@ fn settings(ui: &mut egui::Ui, step: &mut Step, aids: Aids) {
                 ui.label("rows up, or down if negative");
             });
         }
-        Step::Scale { to, by } => {
-            ui.horizontal(|ui| {
-                let (kind, value) = match *to {
-                    Size::Percent(v) => (0, v),
-                    Size::Longest(n) => (1, n as f32),
-                    Size::Width(n) => (2, n as f32),
-                    Size::Height(n) => (3, n as f32),
-                    Size::Exactly(w, _) => (4, w as f32),
-                };
-                const NAMES: [&str; 5] = ["Percent", "The longer side", "The width", "The height", "Exactly"];
-                egui::ComboBox::from_id_salt("step-size").selected_text(NAMES[kind]).show_ui(ui, |ui| {
-                    for (i, name) in NAMES.into_iter().enumerate() {
-                        if ui.selectable_label(i == kind, name).clicked() && i != kind {
-                            let px = if kind == 0 { 1000 } else { value as i32 };
-                            *to = [Size::Percent(100.0), Size::Longest(px), Size::Width(px), Size::Height(px), Size::Exactly(px, px)][i];
-                        }
-                    }
-                });
-                match to {
-                    Size::Percent(v) => drop(ui.add(DragValue::new(v).range(1.0..=1000.0).suffix("%").max_decimals(1))),
-                    Size::Longest(n) | Size::Width(n) | Size::Height(n) => drop(ui.add(DragValue::new(n).range(1..=30_000).suffix(" px"))),
-                    Size::Exactly(w, h) => {
-                        ui.add(DragValue::new(w).range(1..=30_000));
-                        ui.label("×");
-                        ui.add(DragValue::new(h).range(1..=30_000).suffix(" px"));
-                    }
-                }
-            });
-            egui::ComboBox::from_id_salt("step-filter").selected_text(by.name()).show_ui(ui, |ui| {
-                for f in Filter::ALL {
-                    ui.selectable_value(by, f, f.name()).on_hover_text(f.description());
-                }
-            });
-        }
+        Step::Scale { to, by } => size_settings(ui, to, by),
         Step::Margins(sides) => {
             ui.horizontal(|ui| {
                 for (v, name) in sides.iter_mut().zip(["Left", "Top", "Right", "Bottom"]) {
@@ -686,6 +653,42 @@ fn settings(ui: &mut egui::Ui, step: &mut Step, aids: Aids) {
         }
         Step::Plain(_) | Step::Style(_) | Step::Convert(_) | Step::Deep(_) => {}
     }
+}
+
+/// What size to bring an image to, and how.
+pub(super) fn size_settings(ui: &mut egui::Ui, to: &mut Size, by: &mut Filter) {
+    ui.horizontal(|ui| {
+        let (kind, value) = match *to {
+            Size::Percent(v) => (0, v),
+            Size::Longest(n) => (1, n as f32),
+            Size::Width(n) => (2, n as f32),
+            Size::Height(n) => (3, n as f32),
+            Size::Exactly(w, _) => (4, w as f32),
+        };
+        const NAMES: [&str; 5] = ["Percent", "The longer side", "The width", "The height", "Exactly"];
+        egui::ComboBox::from_id_salt("step-size").selected_text(NAMES[kind]).show_ui(ui, |ui| {
+            for (i, name) in NAMES.into_iter().enumerate() {
+                if ui.selectable_label(i == kind, name).clicked() && i != kind {
+                    let px = if kind == 0 { 1000 } else { value as i32 };
+                    *to = [Size::Percent(100.0), Size::Longest(px), Size::Width(px), Size::Height(px), Size::Exactly(px, px)][i];
+                }
+            }
+        });
+        match to {
+            Size::Percent(v) => drop(ui.add(DragValue::new(v).range(1.0..=1000.0).suffix("%").max_decimals(1))),
+            Size::Longest(n) | Size::Width(n) | Size::Height(n) => drop(ui.add(DragValue::new(n).range(1..=30_000).suffix(" px"))),
+            Size::Exactly(w, h) => {
+                ui.add(DragValue::new(w).range(1..=30_000));
+                ui.label("×");
+                ui.add(DragValue::new(h).range(1..=30_000).suffix(" px"));
+            }
+        }
+    });
+    egui::ComboBox::from_id_salt("step-filter").selected_text(by.name()).show_ui(ui, |ui| {
+        for f in Filter::ALL {
+            ui.selectable_value(by, f, f.name()).on_hover_text(f.description());
+        }
+    });
 }
 
 #[cfg(test)]

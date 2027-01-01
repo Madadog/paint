@@ -320,6 +320,9 @@ impl App {
                     if item(ui, has_doc, "Save As…", key(Action::SaveAs)) {
                         cmds.push(Cmd::SaveAs);
                     }
+                    if item(ui, has_doc, "Export a Copy…", key(Action::ExportCopy)) {
+                        self.open_copy();
+                    }
                     if item(ui, has_doc, "Save for Print…", key(Action::SaveForPrint)) {
                         self.open_print();
                     }

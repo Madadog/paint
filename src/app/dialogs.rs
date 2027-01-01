@@ -740,6 +740,8 @@ pub enum ExportKind {
     Tiled,
     /// The picture in inks.
     Print(crate::print::PrintFile),
+    /// A flattened copy, which is made already.
+    Copy(crate::copy::Format),
     /// How the image came to be.
     Timelapse(crate::timelapse::Cut),
 }
@@ -751,6 +753,7 @@ impl ExportKind {
             ExportKind::Tileset(_) => "png",
             ExportKind::Tiled => "tmj",
             ExportKind::Print(file) => file.extension(),
+            ExportKind::Copy(format) => format.extension(),
             ExportKind::Timelapse(cut) => cut.extension(),
         }
     }
@@ -799,6 +802,7 @@ impl PathPurpose {
             PathPurpose::Export(_, ExportKind::Tileset(_)) => "Export Tileset",
             PathPurpose::Export(_, ExportKind::Tiled) => "Export Tilemap for Tiled",
             PathPurpose::Export(_, ExportKind::Print(_)) => "Save for Print",
+            PathPurpose::Export(_, ExportKind::Copy(_)) => "Export a Copy",
             PathPurpose::Export(_, ExportKind::Timelapse(_)) => "Save Time-lapse",
             PathPurpose::ImportTiles(_) => "Import Tileset",
             PathPurpose::ImportFrames(_) => "Add Images as Frames",
@@ -895,6 +899,7 @@ pub struct Dialogs {
     pub screen: Option<ScreenDialog>,
     pub proof: Option<super::proofing::ProofDialog>,
     pub print: Option<super::proofing::PrintDialog>,
+    pub copy: Option<super::copy::CopyDialog>,
     pub reshape: Option<ReshapeDialog>,
     pub colours: Option<super::range::ColoursDialog>,
     pub effect: Option<EffectDialog>,
@@ -945,6 +950,7 @@ impl Dialogs {
             || self.screen.is_some()
             || self.proof.is_some()
             || self.print.is_some()
+            || self.copy.is_some()
             || self.reshape.is_some()
             || self.mend.is_some()
             || self.colours.is_some()
@@ -1061,6 +1067,7 @@ impl App {
         self.screen_dialog(ctx);
         self.proof_dialog(ctx);
         self.print_dialog(ctx);
+        self.copy_dialog(ctx);
         self.reshape_dialog(ctx);
         self.mend_dialog(ctx);
         self.colours_dialog(ctx);
@@ -2383,7 +2390,12 @@ impl App {
                  Layered images are saved as OpenRaster (.ora), which Krita, GIMP and MyPaint can open.",
                 );
                 ui.add_space(6.0);
-                ui.label(RichText::new("Built with Rust and egui.").weak());
+                ui.label(
+                    RichText::new(
+                        "Built with Rust and egui. Writing JPEG files is based in part on the work of the Independent JPEG Group.",
+                    )
+                    .weak(),
+                );
             });
         self.dialogs.about = open;
     }

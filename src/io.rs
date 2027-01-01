@@ -132,7 +132,7 @@ fn layer_from_image(img: DynamicImage, w: i32, h: i32, ox: i32, oy: i32) -> Tile
 }
 
 /// A rectangle of a layer as 8-bit straight-alpha RGBA.
-fn layer_rgba8(layer: &TileLayer, rect: IRect) -> Vec<u8> {
+pub(crate) fn layer_rgba8(layer: &TileLayer, rect: IRect) -> Vec<u8> {
     let w = rect.width();
     let mut out = vec![0u8; (w * rect.height()).max(0) as usize * 4];
     layer.for_each_tile(rect, |t, r| {

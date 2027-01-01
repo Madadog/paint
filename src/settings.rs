@@ -190,6 +190,7 @@ pub struct ViewSettings {
     pub screen: ScreenSettings,
     pub proof: ProofSettings,
     pub print: PrintSettings,
+    pub copy: crate::copy::CopySettings,
     pub onion: Onion,
     /// Pictures kept in view while painting.
     pub references: Vec<PathBuf>,
@@ -206,6 +207,7 @@ impl Default for ViewSettings {
             screen: ScreenSettings::default(),
             proof: ProofSettings::default(),
             print: PrintSettings::default(),
+            copy: Default::default(),
             onion: Onion::default(),
             references: Vec::new(),
         }
