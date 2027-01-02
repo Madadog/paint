@@ -522,6 +522,25 @@ impl ColorSpace {
         Self::from_icc(&conforming(profile.encode().ok()?)).ok()
     }
 
+    /// The space of the same colours whose numbers go by how light a colour
+    /// looks, for one whose numbers are amounts of light.
+    pub fn in_looks(&self) -> Option<ColorSpace> {
+        if !self.is_linear() {
+            return Some(self.clone());
+        }
+        if self.as_standard() == Some(Standard::LinearSrgb) {
+            return Some(Self::srgb());
+        }
+        let mut profile = self.0.profile.clone();
+        let usual = Standard::Srgb.profile();
+        (profile.red_trc, profile.green_trc, profile.blue_trc) = (usual.red_trc, usual.green_trc, usual.blue_trc);
+        profile.cicp = None;
+        let name = self.name().trim_end_matches(" (linear light)");
+        let name = LocalizableString::new("en".to_owned(), "US".to_owned(), name.to_owned());
+        profile.description = Some(ProfileText::Localizable(vec![name]));
+        Self::from_icc(&conforming(profile.encode().ok()?)).ok()
+    }
+
     /// The conversion for showing this space's pixels; none for sRGB itself.
     pub fn to_srgb(&self) -> Option<&Converter> {
         self.0.to_srgb.as_ref()

@@ -40,11 +40,15 @@ use std::sync::Arc;
 pub const FLAT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga", "tif", "tiff", "gif", "qoi"];
 pub const LAYERED_EXTENSION: &str = "ora";
 /// Files of other programs that are read whole but not written.
-pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb", "kra", "krz", "xcf", "xcfgz", "gz", "tmx", "tmj"];
+pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb", "kra", "krz", "xcfgz", "gz", "tmx", "tmj"];
 /// Photoshop's: holds layers, though not all that one can have here.
 pub const PHOTOSHOP_EXTENSION: &str = "psd";
 /// Drawings: layers of shapes stay shapes, and the others go as pictures.
 pub const DRAWING_EXTENSION: &str = "svg";
+/// GIMP's.
+pub const GIMP_EXTENSION: &str = "xcf";
+/// The files of other programs that layers can go to.
+pub const LAYERED_ELSEWHERE: [&str; 3] = [PHOTOSHOP_EXTENSION, GIMP_EXTENSION, DRAWING_EXTENSION];
 
 pub fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
@@ -52,7 +56,7 @@ pub fn extension(path: &Path) -> String {
 
 /// True for the files of other programs that layers can go to.
 fn is_foreign(path: &Path) -> bool {
-    [PHOTOSHOP_EXTENSION, DRAWING_EXTENSION].contains(&extension(path).as_str())
+    LAYERED_ELSEWHERE.contains(&extension(path).as_str())
 }
 
 /// Make a picture of the bytes of a file that holds one, with its size.
@@ -94,11 +98,7 @@ pub fn is_picture(path: &Path) -> bool {
 
 /// The endings of all files that can be opened.
 pub fn readable() -> impl Iterator<Item = &'static str> {
-    FLAT_EXTENSIONS
-        .iter()
-        .copied()
-        .chain([LAYERED_EXTENSION, PHOTOSHOP_EXTENSION, DRAWING_EXTENSION])
-        .chain(FOREIGN_EXTENSIONS.iter().copied())
+    FLAT_EXTENSIONS.iter().copied().chain([LAYERED_EXTENSION]).chain(LAYERED_ELSEWHERE).chain(FOREIGN_EXTENSIONS.iter().copied())
 }
 
 /// True if a file of this kind can be read but not written.
@@ -947,6 +947,11 @@ fn write_image(doc: &Document, path: &Path, file: &Path, quality: u8) -> Result<
     }
     if extension(path) == PHOTOSHOP_EXTENSION {
         let (bytes, note) = crate::psd::write(doc)?;
+        std::fs::write(file, bytes).map_err(|e| e.to_string())?;
+        return Ok(note);
+    }
+    if extension(path) == GIMP_EXTENSION {
+        let (bytes, note) = crate::xcf_write::write(doc)?;
         std::fs::write(file, bytes).map_err(|e| e.to_string())?;
         return Ok(note);
     }
@@ -2022,7 +2027,7 @@ mod tests {
 
     #[test]
     fn files_keep_how_large_an_image_is_on_paper() {
-        for name in ["paper.ora", "paper.png", "paper.jpg", "paper.tif", "paper.bmp", "paper.psd"] {
+        for name in ["paper.ora", "paper.png", "paper.jpg", "paper.tif", "paper.bmp", "paper.psd", "paper.xcf"] {
             let path = scratch(name);
             let mut doc = Document::new(1, "a", 40, 30, Some(Rgba::WHITE));
             save(&doc, &path).unwrap();

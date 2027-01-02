@@ -1233,6 +1233,7 @@ impl App {
                 .add_filter("OpenRaster, keeps layers and frames (*.ora)", &["ora"])
                 .add_filter("PNG (*.png)", &["png"])
                 .add_filter("Photoshop, keeps layers (*.psd)", &["psd"])
+                .add_filter("GIMP, keeps layers (*.xcf)", &["xcf"])
                 .add_filter("SVG, keeps shapes (*.svg)", &["svg"])
                 .add_filter("JPEG (*.jpg)", &["jpg", "jpeg"])
                 .add_filter("WebP (*.webp)", &["webp"])

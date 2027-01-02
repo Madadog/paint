@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub const HELP: &str = "\
 Without a window, to each of the files, or to those in a folder:
-      --to <FORMAT>           Write it as png, jpg, webp, bmp, tga, tiff, gif, qoi, ora, psd or svg
+      --to <FORMAT>           Write it as png, jpg, webp, bmp, tga, tiff, gif, qoi, ora, psd, xcf or svg
       --do <STEPS>            Do recorded steps: a .specksteps file, or the name they have in
                               Specks. Can be given several times
       --size <SIZE>           Scale it, after the steps: 50%, 800x600, 800x (as wide), x600 (as
@@ -155,7 +155,7 @@ impl Batch {
 /// The format that is called so, if it can be written.
 fn format(name: &str) -> Result<&'static str, String> {
     let name = name.trim_start_matches('.');
-    let all = || io::FLAT_EXTENSIONS.iter().chain([&io::LAYERED_EXTENSION, &io::PHOTOSHOP_EXTENSION, &io::DRAWING_EXTENSION]);
+    let all = || io::FLAT_EXTENSIONS.iter().chain([&io::LAYERED_EXTENSION]).chain(&io::LAYERED_ELSEWHERE);
     all().find(|e| **e == name).copied().ok_or_else(|| {
         let all: Vec<&str> = all().copied().collect();
         format!("“{name}” is no format that can be written: use one of {}", all.join(", "))

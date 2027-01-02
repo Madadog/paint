@@ -57,6 +57,7 @@ mod paper;
 mod photo;
 mod pigment;
 mod pixel;
+mod plainer;
 mod print;
 mod projection;
 mod proof;
@@ -98,6 +99,7 @@ mod veil;
 mod video;
 mod view;
 mod xcf;
+mod xcf_write;
 
 use eframe::egui;
 use std::path::PathBuf;

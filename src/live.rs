@@ -410,12 +410,17 @@ impl DocState {
     /// that know of none. Groups that have some become one layer. Whether there
     /// were any is told too.
     pub fn without_live(&self) -> (DocState, bool) {
+        self.without_live_but(|_| false)
+    }
+
+    /// The same, but the filters of some layers stay.
+    pub fn without_live_but(&self, stays: impl Fn(&Live) -> bool) -> (DocState, bool) {
         let mut out = self.clone();
         let mut any = false;
         let mut at = out.layers.len();
         while at > 0 {
             at -= 1;
-            if out.layers[at].group.is_none() || out.layers[at].live_on().is_none() {
+            if out.layers[at].group.is_none() || out.layers[at].live_on().is_none_or(&stays) {
                 continue;
             }
             let start = out.unit_start(at);
@@ -429,6 +434,9 @@ impl DocState {
             (at, any) = (start, true);
         }
         for layer in &mut out.layers {
+            if layer.live_on().is_some_and(&stays) {
+                continue;
+            }
             if layer.live_on().is_some() {
                 let pixels = layer.filtered(&self.space);
                 (layer.pixels, layer.vector, layer.map) = (pixels, None, None);

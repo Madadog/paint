@@ -935,7 +935,7 @@ fn planes(pixels: &TileLayer, rect: IRect, deep: bool, look: impl Fn(Px) -> [u16
     out
 }
 
-fn straight(p: Px) -> [u16; 4] {
+pub fn straight(p: Px) -> [u16; 4] {
     let a = p[3] as u32;
     if a == 0 {
         return [0; 4];

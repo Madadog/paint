@@ -110,6 +110,10 @@ struct Said {
     mode: u32,
     /// How it is laid over what is below it, if not as is usual.
     laid: i32,
+    /// By what its colours are blended, and laid over those below: 1 for
+    /// their light, 2 and 4 for their look.
+    blended: i32,
+    mixed: i32,
     locked: bool,
     alpha_lock: bool,
     label: u32,
@@ -152,6 +156,8 @@ struct Reader<'a> {
     fonts: BTreeSet<String>,
     /// Some of a picture was outside of the canvas.
     cut: AtomicBool,
+    /// A layer asks for colours to be mixed as light.
+    lit: bool,
 }
 
 fn text(b: &mut Bytes) -> Result<String, String> {
@@ -370,6 +376,13 @@ impl<'a> Reader<'a> {
                 33 => said.opacity = float(&mut b)?,
                 34 => said.label = b.u32()?,
                 35 => said.laid = b.i32()?,
+                36 => {
+                    let how = b.i32()?;
+                    // What is usual is written with a minus.
+                    self.lit |= how == 1;
+                    said.mixed = how.saturating_abs();
+                }
+                37 => said.blended = b.i32()?.saturating_abs(),
                 _ => {}
             }
         }
@@ -587,7 +600,14 @@ impl<'a> Reader<'a> {
             (out[0], out[1]) = (out[0] + look, out[1] + light);
             let Some((_, _, by)) = mode(row.said.mode) else { continue };
             // What is lowest is not blended with anything.
-            let (by, old) = if Some(i) == seen { (By::Either, true) } else { (by, row.said.mode < 23) };
+            let own = |by: i32| match by {
+                1 => Some(By::Light),
+                2 | 4 => Some(By::Look),
+                _ => None,
+            };
+            let by = if by == By::Either { by } else { own(row.said.blended).unwrap_or(by) };
+            let old = own(row.said.mixed).map_or(row.said.mode < 23, |by| by == By::Look);
+            let (by, old) = if Some(i) == seen { (By::Either, true) } else { (by, old) };
             let (mut thin, mut all) = (0.0, 0.0);
             let mask = row.layer.mask.as_ref().filter(|m| m.on);
             for pixels in row.pictures() {
@@ -1187,6 +1207,7 @@ pub fn read(bytes: &[u8], name: &str, id: DocId) -> Result<(Document, Option<Str
         lost: BTreeSet::new(),
         fonts: BTreeSet::new(),
         cut: AtomicBool::new(false),
+        lit: false,
     };
     let mut palette = Vec::new();
     for (kind, mut b) in properties(&mut b)? {
@@ -1269,7 +1290,7 @@ pub fn read(bytes: &[u8], name: &str, id: DocId) -> Result<(Document, Option<Str
     let mut active = None;
     let rows = rows(found, 0, None, &mut reader.lost, &mut active)?;
     let rows = clipped(rows, 0, &mut reader.doc);
-    let Reader { mut doc, mut lost, fonts, .. } = reader;
+    let Reader { mut doc, mut lost, fonts, lit: asked, .. } = reader;
     lay(&mut doc, rows, 0);
     if doc.state.layers.iter().all(|l| !l.has_paint()) {
         return Err("it has no layers that can be read".to_owned());
@@ -1278,7 +1299,7 @@ pub fn read(bytes: &[u8], name: &str, id: DocId) -> Result<(Document, Option<Str
     // GIMP lays colours over one another by their light. Where that is to be
     // seen the image has to do so as well.
     let mut about = None;
-    if let Some(lit) = space.in_light().filter(|_| doc.state.indexed.is_none() && by_light < look) {
+    if let Some(lit) = space.in_light().filter(|_| doc.state.indexed.is_none() && (by_light < look || light && asked && by_light == look)) {
         let before = flatten_to_layer(doc.source());
         let paint: Vec<TileLayer> = doc.state.layers.iter().map(|l| l.pixels.clone()).collect();
         if let (Some(there), Some(back)) = (space.converter_to(&lit), lit.converter_to(&space)) {
