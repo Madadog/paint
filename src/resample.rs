@@ -6,6 +6,7 @@ use crate::mesh::{Mesh, Sheet};
 use crate::selection::Selection;
 use crate::stairs;
 use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect, tiles_over};
+use crate::view::wrap_angle;
 use eframe::egui::{Vec2, vec2};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -547,7 +548,33 @@ impl Placement {
     }
 }
 
+/// A way to put a block that moves its pixels whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Turn {
+    /// Mirrored left to right.
+    Across,
+    /// Mirrored top to bottom.
+    Over,
+    /// A quarter turn clockwise.
+    Right,
+    /// A quarter turn anticlockwise.
+    Left,
+}
+
 impl Placement {
+    /// Flipped or turned where it is, as seen on the canvas, whichever way
+    /// the block is turned already.
+    pub fn turned(self, how: Turn) -> Placement {
+        let mut p = self;
+        match how {
+            Turn::Across => (p.angle, p.scale.x) = (-p.angle, -p.scale.x),
+            Turn::Over => (p.angle, p.scale.y) = (-p.angle, -p.scale.y),
+            Turn::Right => p.angle = wrap_angle(p.angle + std::f32::consts::FRAC_PI_2),
+            Turn::Left => p.angle = wrap_angle(p.angle - std::f32::consts::FRAC_PI_2),
+        }
+        p
+    }
+
     /// The same placement, described about another point of the block.
     pub fn about(self, pivot: Vec2) -> Placement {
         Placement { pivot, center: self.to_doc(pivot), ..self }

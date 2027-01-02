@@ -12,7 +12,7 @@ use super::canvas::Drag;
 use super::rulers::Moving;
 use crate::document::{DocId, Document, Layer, Target};
 use crate::mesh::{self, Mesh};
-use crate::resample::{Grain, Placement, Projection, Pyramid, Warp, proper_quad};
+use crate::resample::{Grain, Placement, Projection, Pyramid, Turn, Warp, proper_quad};
 use crate::selection::{self, Selection};
 use crate::tiles::{IRect, TileLayer};
 use crate::tools::{Reshape, Tool};
@@ -521,14 +521,20 @@ impl Session {
     /// layer, or of all that is picked. Nothing if there is nothing there to
     /// take.
     fn begin(d: &mut Document) -> Option<Session> {
+        Session::begin_to(d, "Transform")
+    }
+
+    /// The same, for the history to call it something else.
+    fn begin_to(d: &mut Document, verb: &str) -> Option<Session> {
         let (parts, rect) = lift(d)?;
         let mask = d.selection().cloned();
-        d.checkpoint(match (&mask, d.several()) {
-            (Some(_), _) => "Transform selection",
-            (None, true) => "Transform layers",
-            (None, false) if d.active_layer().group.is_some() => "Transform group",
-            (None, false) => "Transform layer",
-        });
+        let what = match (&mask, d.several()) {
+            (Some(_), _) => "selection",
+            (None, true) => "layers",
+            (None, false) if d.active_layer().group.is_some() => "group",
+            (None, false) => "layer",
+        };
+        d.checkpoint(format!("{verb} {what}"));
         Some(Session {
             doc: d.id,
             revision: d.revision(),
@@ -715,7 +721,42 @@ impl Session {
     }
 }
 
+/// Flip or turn what is selected on the active layer, or all that is picked,
+/// about its own middle. Every pixel stays what it is. Gives why not, if it
+/// cannot be done.
+pub fn turn_layers(d: &mut Document, how: Turn) -> Result<(), &'static str> {
+    if if takes_rows(d) { d.picks_locked() } else { d.locked() } {
+        return Err("the layer is locked");
+    }
+    let verb = if matches!(how, Turn::Across | Turn::Over) { "Flip" } else { "Turn" };
+    let mut s = Session::begin_to(d, verb).ok_or("there is nothing there to turn")?;
+    let rect = s.rect();
+    if verb == "Turn" && (rect.width() - rect.height()) % 2 != 0 {
+        // Its middle cannot stay quite where it is. What turning one way
+        // makes of it, turning the other way or round again undoes.
+        let wide = rect.width() > rect.height();
+        s.placement.center += Vec2::splat(if wide { 0.5 } else { -0.5 });
+    }
+    s.placement = s.placement.turned(how).snapped(rect);
+    s.apply(d, Whole::Nearest);
+    Ok(())
+}
+
 impl App {
+    /// Flip or turn what the tool has taken up, or else what it would take.
+    pub(super) fn turn_picked(&mut self, how: Turn) {
+        let Some(di) = self.active_doc_index() else { return };
+        if let Some(s) = self.transform.as_mut().filter(|s| s.doc == self.docs[di].doc.id) {
+            let (p, rect) = (s.placement.turned(how), s.rect());
+            s.placement = if s.quad.is_some() { p } else { p.snapped(rect) };
+            return;
+        }
+        self.apply_transform();
+        if let Err(why) = turn_layers(&mut self.docs[di].doc, how) {
+            self.notify(format!("That could not be done: {why}"));
+        }
+    }
+
     pub(super) fn transforming(&self, doc: DocId) -> bool {
         self.transform.as_ref().is_some_and(|s| s.doc == doc)
     }
@@ -1023,21 +1064,15 @@ impl App {
         if ui.add(field(&mut degrees, 0.5, "", "°")).changed() {
             p.angle = wrap_angle(degrees.to_radians());
         }
-        let quarter = std::f32::consts::FRAC_PI_2;
-        if ui.button("⟲").on_hover_text("A quarter turn anticlockwise").clicked() {
-            p.angle = wrap_angle(p.angle - quarter);
-        }
-        if ui.button("⟳").on_hover_text("A quarter turn clockwise").clicked() {
-            p.angle = wrap_angle(p.angle + quarter);
-        }
-        // Mirrored as seen on the canvas, whichever way the block is turned.
-        if ui.button("Flip ↔").on_hover_text("Mirror left to right").clicked() {
-            p.angle = -p.angle;
-            p.scale.x = -p.scale.x;
-        }
-        if ui.button("Flip ↕").on_hover_text("Mirror top to bottom").clicked() {
-            p.angle = -p.angle;
-            p.scale.y = -p.scale.y;
+        for (name, tip, how) in [
+            ("⟲", "A quarter turn anticlockwise", Turn::Left),
+            ("⟳", "A quarter turn clockwise", Turn::Right),
+            ("Flip ↔", "Mirror left to right", Turn::Across),
+            ("Flip ↕", "Mirror top to bottom", Turn::Over),
+        ] {
+            if ui.button(name).on_hover_text(tip).clicked() {
+                p = p.turned(how);
+            }
         }
         ui.separator();
         let kinds = [
@@ -1415,6 +1450,52 @@ mod tests {
         // An empty layer gives the tool nothing to hold.
         d.clear_layer();
         assert!(Session::begin(&mut d).is_none());
+    }
+
+    #[test]
+    fn layers_are_flipped_and_turned_where_they_are() {
+        // An odd size, with a different colour at each place.
+        let mut d = Document::new(1, "t", 120, 90, None);
+        let at = |x: i32, y: i32| [(x * 400) as u16, (y * 600) as u16, 77, 65535];
+        let size = IRect::new(20, 30, 41, 38);
+        for y in size.y0..size.y1 {
+            (size.x0..size.x1).for_each(|x| d.active_layer_mut().pixels.put(x, y, at(x, y)));
+        }
+        let was = d.active_layer().pixels.clone();
+        let same = |d: &Document| (0..90).all(|y| (0..120).all(|x| d.active_layer().pixels.get(x, y) == was.get(x, y)));
+        turn_layers(&mut d, Turn::Across).unwrap();
+        assert!((size.x0..size.x1).all(|x| d.active_layer().pixels.get(x, 31) == at(60 - x, 31)));
+        turn_layers(&mut d, Turn::Across).unwrap();
+        turn_layers(&mut d, Turn::Over).unwrap();
+        assert_eq!(d.active_layer().pixels.get(22, 30), at(22, 37));
+        turn_layers(&mut d, Turn::Over).unwrap();
+        assert!(same(&d));
+        // Round and round, it does not wander off, whichever way it goes.
+        for (how, back) in [(Turn::Right, Turn::Left), (Turn::Left, Turn::Right)] {
+            turn_layers(&mut d, how).unwrap();
+            let turned = d.active_layer().pixels.content_bounds();
+            assert_eq!((turned.width(), turned.height()), (8, 21));
+            // Its first corner is where a turn that way takes it.
+            let first = if how == Turn::Right { (turned.x1 - 1, turned.y0) } else { (turned.x0, turned.y1 - 1) };
+            assert_eq!(d.active_layer().pixels.get(first.0, first.1), at(20, 30));
+            (0..3).for_each(|_| turn_layers(&mut d, how).unwrap());
+            assert!(same(&d));
+            turn_layers(&mut d, how).unwrap();
+            turn_layers(&mut d, back).unwrap();
+            assert!(same(&d));
+        }
+        // One step to undo, and nothing done to what is locked or empty.
+        turn_layers(&mut d, Turn::Across).unwrap();
+        assert_eq!(d.undo_label(), Some("Flip layer"));
+        d.undo();
+        assert!(same(&d));
+        d.toggle_lock();
+        let steps = d.steps_taken();
+        assert!(turn_layers(&mut d, Turn::Across).is_err() && d.steps_taken() == steps);
+        d.toggle_lock();
+        d.add_layer();
+        let steps = d.steps_taken();
+        assert!(turn_layers(&mut d, Turn::Right).is_err() && d.steps_taken() == steps);
     }
 
     #[test]

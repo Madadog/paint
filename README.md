@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 710 tests
+cargo test                       # 711 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -983,6 +983,12 @@ everything back; undo while the frame is up also puts it back. Anything else
 that changes the image — another tool, a menu command, saving — keeps the
 result first, so a transform is never left half done, and it is always one
 step to undo. The selection ends up where its pixels went.
+
+**Layer ▸ Flip and Turn** does the plain ones without the frame: it mirrors what
+is selected, or the layers and groups that are picked, or turns them by a
+quarter, about their own middle. The commands can be given keys and recorded as
+steps; while the frame is up they work on what is in it. What lands beyond the
+edge of the image is cut off.
 
 - Moves, quarter turns and mirroring copy pixels exactly; nothing is blurred.
   The frame keeps to whole pixels while it is square to the image.

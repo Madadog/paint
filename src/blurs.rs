@@ -320,52 +320,64 @@ pub fn lens(block: &mut Dense, opening: Opening, glow: f32) {
 
 /// How many of each number there are in a window, and the one in the middle.
 struct Counts {
-    each: Vec<u16>,
+    each: Vec<u32>,
+    by_16: Vec<u32>,
     by_256: [u32; 256],
     all: u32,
+    /// The 256 numbers the middle one was last among, and how many lie below
+    /// them: it is seldom far from there the next time.
+    block: usize,
+    below: u32,
 }
 
 impl Counts {
     fn new() -> Counts {
-        Counts { each: vec![0; 65536], by_256: [0; 256], all: 0 }
-    }
-
-    fn clear(&mut self) {
-        self.each.fill(0);
-        self.by_256 = [0; 256];
-        self.all = 0;
+        Counts { each: vec![0; 65536], by_16: vec![0; 4096], by_256: [0; 256], all: 0, block: 0, below: 0 }
     }
 
     #[inline]
     fn add(&mut self, v: u16) {
         self.each[v as usize] += 1;
+        self.by_16[(v >> 4) as usize] += 1;
         self.by_256[(v >> 8) as usize] += 1;
         self.all += 1;
+        self.below += u32::from(((v >> 8) as usize) < self.block);
     }
 
     #[inline]
     fn drop(&mut self, v: u16) {
         self.each[v as usize] -= 1;
+        self.by_16[(v >> 4) as usize] -= 1;
         self.by_256[(v >> 8) as usize] -= 1;
         self.all -= 1;
+        self.below -= u32::from(((v >> 8) as usize) < self.block);
     }
 
     /// The middle one, or the lower of two.
-    fn middle(&self) -> u16 {
-        let mut left = self.all.saturating_sub(1) / 2;
-        let mut block = 0;
-        while block < 255 && left >= self.by_256[block] {
-            left -= self.by_256[block];
-            block += 1;
+    #[inline]
+    fn middle(&mut self) -> u16 {
+        if self.all == 0 {
+            return 0;
         }
-        let base = block << 8;
-        for (i, n) in self.each[base..base + 256].iter().enumerate() {
-            if left < *n as u32 {
-                return (base + i) as u16;
-            }
-            left -= *n as u32;
+        let left = (self.all - 1) / 2;
+        while self.below > left {
+            self.block -= 1;
+            self.below -= self.by_256[self.block];
         }
-        0
+        while self.below + self.by_256[self.block] <= left {
+            self.below += self.by_256[self.block];
+            self.block += 1;
+        }
+        let mut left = left - self.below;
+        let mut find = |counts: &[u32]| {
+            counts.iter().position(|n| {
+                let here = left < *n;
+                left -= if here { 0 } else { *n };
+                here
+            })
+        };
+        let fine = self.block * 16 + find(&self.by_16[self.block * 16..][..16]).unwrap_or(0);
+        (fine * 16 + find(&self.each[fine * 16..][..16]).unwrap_or(0)) as u16
     }
 }
 
@@ -377,45 +389,73 @@ pub fn median(block: &mut Dense, radius: i32) {
         return;
     }
     let from = std::mem::take(&mut block.px);
-    let straight: Vec<Px> = from
-        .par_iter()
-        .map(|p| match p[3] {
-            0 | 65535 => *p,
-            a => std::array::from_fn(|c| if c == 3 { a } else { ((p[c] as u32 * 65535 + a as u32 / 2) / a as u32).min(65535) as u16 }),
-        })
-        .collect();
+    // One channel after the other, each in a piece: that way the counts stay
+    // close at hand.
+    let plane = |c: usize| -> Vec<u16> {
+        let of = |p: &Px| match p[3] {
+            0 | 65535 => p[c],
+            a if c == 3 => a,
+            a => ((p[c] as u32 * 65535 + a as u32 / 2) / a as u32).min(65535) as u16,
+        };
+        from.par_iter().map(of).collect()
+    };
+    let (colours, alpha) = ([0, 1, 2].map(plane), plane(3));
+    // Where nothing is clear, every pixel has its say; where all is solid, it
+    // stays so.
+    let (any_clear, solid) = (alpha.par_iter().any(|a| *a == 0), alpha.par_iter().all(|a| *a == 65535));
     let spread = |dy: i32| (((radius as f32 + 0.5).powi(2) - (dy * dy) as f32).max(0.0).sqrt()) as i32;
     let spans: Vec<(i32, i32)> = (-radius..=radius).map(|dy| (dy, spread(dy))).collect();
-    let mut out = vec![PX_ZERO; from.len()];
-    let fresh = || [(); 4].map(|_| Counts::new());
-    out.par_chunks_mut(w as usize).enumerate().for_each_init(fresh, |counts, (y, row)| {
+    let mut out = from;
+    // What goes along one row of one channel. The pixels at the edges go on
+    // beyond them.
+    let along = |counts: &mut Counts, y: i32, of: &[u16], counted: Option<&[u16]>, made: &mut [u16]| {
+        let row = |of: &'_ [u16], dy: i32| -> std::ops::Range<usize> {
+            let from = ((y + dy).clamp(0, h - 1) * w) as usize;
+            debug_assert!(from + w as usize <= of.len());
+            from..from + w as usize
+        };
+        type Line<'a> = (&'a [u16], Option<&'a [u16]>, i32);
+        let lines: Vec<Line> = spans.iter().map(|(dy, wide)| (&of[row(of, *dy)], counted.map(|c| &c[row(c, *dy)]), *wide)).collect();
+        let at = |x: i32| x.clamp(0, w - 1) as usize;
+        let each = |counts: &mut Counts, line: &Line, x: i32, go: fn(&mut Counts, u16)| {
+            let x = at(x);
+            if line.1.is_none_or(|a| a[x] > 0) {
+                go(counts, line.0[x]);
+            }
+        };
+        for line in &lines {
+            (-line.2..=line.2).for_each(|x| each(counts, line, x, Counts::add));
+        }
+        for (x, o) in made.iter_mut().enumerate() {
+            *o = counts.middle();
+            for line in &lines {
+                each(counts, line, x as i32 - line.2, Counts::drop);
+                each(counts, line, x as i32 + line.2 + 1, Counts::add);
+            }
+        }
+        // Empty again for the next one.
+        for line in &lines {
+            (w - line.2..=w + line.2).for_each(|x| each(counts, line, x, Counts::drop));
+        }
+    };
+    let fresh = || (Counts::new(), [(); 4].map(|_| vec![0u16; w as usize]));
+    out.par_chunks_mut(w as usize).enumerate().for_each_init(fresh, |(counts, made), (y, row)| {
         if haste::unwanted() {
             return;
         }
-        counts.iter_mut().for_each(|c| c.clear());
-        let at = |x: i32, dy: i32| straight[((y as i32 + dy).clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
-        let add = |counts: &mut [Counts; 4], p: Px| {
-            counts[3].add(p[3]);
-            if p[3] > 0 {
-                (0..3).for_each(|c| counts[c].add(p[c]));
-            }
-        };
-        for (dy, wide) in &spans {
-            (-wide..=*wide).for_each(|x| add(counts, at(x, *dy)));
+        for (c, colour) in colours.iter().enumerate() {
+            along(counts, y as i32, colour, any_clear.then_some(&alpha), &mut made[c]);
+        }
+        if solid {
+            made[3].fill(65535);
+        } else {
+            along(counts, y as i32, &alpha, None, &mut made[3]);
         }
         for (x, o) in row.iter_mut().enumerate() {
-            let alpha = counts[3].middle();
-            if alpha > 0 {
-                *o = premultiplied([0, 1, 2].map(|c| counts[c].middle() as f32 / 65535.0), alpha);
-            }
-            for (dy, wide) in &spans {
-                let gone = at(x as i32 - wide, *dy);
-                counts[3].drop(gone[3]);
-                if gone[3] > 0 {
-                    (0..3).for_each(|c| counts[c].drop(gone[c]));
-                }
-                add(counts, at(x as i32 + wide + 1, *dy));
-            }
+            *o = match made[3][x] {
+                0 => PX_ZERO,
+                alpha => premultiplied([0, 1, 2].map(|c| made[c][x] as f32 / 65535.0), alpha),
+            };
         }
     });
     block.px = out;
@@ -435,13 +475,15 @@ pub fn high_pass(block: &mut Dense, radius: f32) {
 
 // --------------------------------------------------------------- clouds
 
-/// A number from 0 to 1 for each place: lumps of `size` pixels, and in them
-/// smaller ones, which count for the more the higher `detail` is.
-pub fn cloud(x: f32, y: f32, size: f32, detail: f32, seed: u32) -> f32 {
-    let (mut sum, mut most, mut weight) = (0.0, 0.0, 1.0);
+/// A number from 0 to 1 for each place of a row: lumps of `size` pixels, and in
+/// them smaller ones, which count for the more the higher `detail` is. `x` is
+/// where the row starts.
+pub fn clouds(x: i32, y: i32, size: f32, detail: f32, seed: u32, out: &mut [f32]) {
+    out.fill(0.0);
+    let (mut most, mut weight) = (0.0, 1.0);
     let mut size = size.max(1.0);
     for octave in 0..12 {
-        sum += weight * slopes(x / size, y / size, seed.wrapping_add(octave * 7919));
+        add_slopes((x, y), size, weight, seed.wrapping_add(octave * 7919), out);
         most += weight * weight;
         weight *= detail.clamp(0.0, 1.0);
         size /= 2.0;
@@ -449,26 +491,42 @@ pub fn cloud(x: f32, y: f32, size: f32, detail: f32, seed: u32) -> f32 {
             break;
         }
     }
-    (0.5 + sum / most.sqrt() * 0.95).clamp(0.0, 1.0)
+    let by = 0.95 / most.sqrt();
+    out.iter_mut().for_each(|v| *v = (0.5 + *v * by).clamp(0.0, 1.0));
 }
 
-/// Perlin's noise: a slope of its own at each whole place, and smooth between.
-fn slopes(x: f32, y: f32, seed: u32) -> f32 {
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    let at = |i: i32, j: i32| {
-        let mut n = (x0 as i32 + i) as u32;
-        n = n.wrapping_mul(0x9E37_79B1) ^ ((y0 as i32 + j) as u32).wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
+/// Add Perlin's noise, times `weight`, to each place of a row: a slope of its
+/// own every `size` pixels, and smooth between.
+fn add_slopes((x, y): (i32, i32), size: f32, weight: f32, seed: u32, out: &mut [f32]) {
+    let slope = |i: i32, j: i32| {
+        let mut n = (i as u32).wrapping_mul(0x9E37_79B1) ^ (j as u32).wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
         n = (n ^ n >> 15).wrapping_mul(0x2C1B_3C6D);
         n = (n ^ n >> 12).wrapping_mul(0x297A_2D39);
         let (s, c) = ((n ^ n >> 15) as f32 / u32::MAX as f32 * TAU).sin_cos();
-        c * (fx - i as f32) + s * (fy - j as f32)
+        [c, s]
     };
     let ease = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-    let (u, v) = (ease(fx), ease(fy));
-    let top = at(0, 0) * (1.0 - u) + at(1, 0) * u;
-    let low = at(0, 1) * (1.0 - u) + at(1, 1) * u;
-    top * (1.0 - v) + low * v
+    let down = y as f32 / size;
+    let (row, fy) = (down.floor() as i32, down - down.floor());
+    let v = ease(fy);
+    let mut i = 0;
+    while i < out.len() {
+        // As far as the next slope, the same four are about.
+        let cell = ((x + i as i32) as f32 / size).floor();
+        let mut end = i + 1;
+        while end < out.len() && ((x + end as i32) as f32 / size).floor() == cell {
+            end += 1;
+        }
+        let [a, b, c, d] = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| slope(cell as i32 + i, row + j));
+        for (k, o) in out[i..end].iter_mut().enumerate() {
+            let fx = (x + (i + k) as i32) as f32 / size - cell;
+            let u = ease(fx);
+            let top = (a[0] * fx + a[1] * fy) * (1.0 - u) + (b[0] * (fx - 1.0) + b[1] * fy) * u;
+            let low = (c[0] * fx + c[1] * (fy - 1.0)) * (1.0 - u) + (d[0] * (fx - 1.0) + d[1] * (fy - 1.0)) * u;
+            *o += weight * (top * (1.0 - v) + low * v);
+        }
+        i = end;
+    }
 }
 
 #[cfg(test)]
@@ -629,13 +687,22 @@ mod tests {
     #[test]
     fn clouds_reach_both_ends_and_change_slowly() {
         for (size, detail) in [(20.0, 0.5), (100.0, 0.7), (40.0, 0.0)] {
-            let all: Vec<f32> = (0..400 * 400).map(|i| cloud((i % 400) as f32, (i / 400) as f32, size, detail, 3)).collect();
+            let mut all = vec![0.0; 400 * 400];
+            all.chunks_mut(400).enumerate().for_each(|(y, row)| clouds(0, y as i32, size, detail, 3, row));
             let mean = all.iter().sum::<f32>() / all.len() as f32;
             let (low, high) = all.iter().fold((1f32, 0f32), |(a, b), v| (a.min(*v), b.max(*v)));
             assert!((mean - 0.5).abs() < 0.08 && low < 0.15 && high > 0.85, "{size} {detail}: {low} {mean} {high}");
             let most = all.windows(2).enumerate().filter(|(i, _)| i % 400 != 399).map(|(_, v)| (v[0] - v[1]).abs()).fold(0.0, f32::max);
             assert!(most < 0.25, "{size} {detail}: {most}");
         }
-        assert_ne!(cloud(5.5, 7.0, 30.0, 0.5, 1), cloud(5.5, 7.0, 30.0, 0.5, 2));
+        // Wherever a row starts, its places have what they have; and other
+        // seeds make other clouds.
+        let from = |x: i32, seed: u32| {
+            let mut row = [0.0; 64];
+            clouds(x, 7, 30.0, 0.5, seed, &mut row);
+            row
+        };
+        assert_eq!(from(-20, 1)[30..], from(10, 1)[..34]);
+        assert_ne!(from(0, 1), from(0, 2));
     }
 }

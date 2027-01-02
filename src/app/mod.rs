@@ -40,6 +40,7 @@ mod vector;
 mod wheel;
 pub use panels::RightTab;
 mod transform;
+pub use transform::turn_layers;
 
 use crate::brush::own::Picture;
 use crate::brush::sets::{self, Library};
@@ -56,6 +57,7 @@ use crate::keymap::{Action, Keymap, Shortcut};
 use crate::palette::Palette;
 use crate::projection::{Projection, Quad};
 use crate::ramps;
+use crate::resample::Turn;
 use crate::seen::Seen;
 use crate::settings::{self, Settings};
 use crate::swatches;
@@ -167,6 +169,8 @@ pub enum Cmd {
     ReferenceOpen,
     /// Have the active layer show only on the one below it, or not any more.
     LayerClip,
+    /// Flip or turn what is selected, or the layers picked.
+    LayerTurn(Turn),
     /// Make plain paint of the active layer's shapes.
     LayerRasterise,
     /// Give the active layer a mask, or take it away for good.
@@ -2022,6 +2026,7 @@ impl App {
                     self.notify("There is no layer below this one to clip it to");
                 }
             }
+            Cmd::LayerTurn(how) => self.turn_picked(how),
             Cmd::LayerRasterise => {
                 let mut done = false;
                 self.edit_doc(|d| done = d.rasterise_layer());
@@ -2601,6 +2606,10 @@ impl App {
             Action::LayerNewVector => Cmd::LayerAddVector,
             Action::LayerRasterise => Cmd::LayerRasterise,
             Action::LayerClip => Cmd::LayerClip,
+            Action::LayerFlipH => Cmd::LayerTurn(Turn::Across),
+            Action::LayerFlipV => Cmd::LayerTurn(Turn::Over),
+            Action::LayerTurnCw => Cmd::LayerTurn(Turn::Right),
+            Action::LayerTurnCcw => Cmd::LayerTurn(Turn::Left),
             Action::MaskAdd => Cmd::MaskAdd,
             Action::MaskToggle => Cmd::MaskToggle,
             Action::MaskEdit => Cmd::MaskEdit(!self.active_doc().is_some_and(|d| d.editing_mask())),

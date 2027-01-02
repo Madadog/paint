@@ -1,5 +1,6 @@
 //! Steps done to an image that are kept, to be done again on others.
 
+use crate::app::turn_layers;
 use crate::blend::BlendMode;
 use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
@@ -12,7 +13,7 @@ use crate::live::LiveFilter;
 use crate::looks::Style;
 use crate::mend::{self, Near};
 use crate::range::ColourRange;
-use crate::resample::Filter;
+use crate::resample::{Filter, Turn};
 use crate::selection::{Reshape, SelectOp};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ pub enum Plain {
     Group,
     Ungroup,
     Clip,
+    Turn(Turn),
     Rasterise,
     AddMask,
     DeleteMask,
@@ -64,6 +66,10 @@ impl Plain {
             Plain::Group => "Group the layer",
             Plain::Ungroup => "Ungroup",
             Plain::Clip => "Clip the layer to the one below, or no longer",
+            Plain::Turn(Turn::Across) => "Flip the layer horizontally",
+            Plain::Turn(Turn::Over) => "Flip the layer vertically",
+            Plain::Turn(Turn::Right) => "Turn the layer 90° clockwise",
+            Plain::Turn(Turn::Left) => "Turn the layer 90° anticlockwise",
             Plain::Rasterise => "Rasterise the layer",
             Plain::AddMask => "Add a mask",
             Plain::DeleteMask => "Delete the mask",
@@ -282,6 +288,7 @@ impl Step {
                     Plain::Group => return could(doc.group_layer(), "groups cannot go any deeper"),
                     Plain::Ungroup => return could(doc.ungroup(), "the layer is not in a group"),
                     Plain::Clip => return could(doc.toggle_clip(), "there is no layer below to clip it to"),
+                    Plain::Turn(how) => return turn_layers(doc, *how),
                     Plain::Rasterise => return could(doc.rasterise_layer(), "there are no shapes on the layer"),
                     Plain::AddMask => return could(doc.add_mask(), "the layer has a mask already"),
                     Plain::DeleteMask => return could(doc.delete_mask(), NO_MASK),

@@ -81,6 +81,8 @@ fn also(what: &What) -> &'static str {
             Action::LayerFilters => "smart filters live non-destructive blur sharpen",
             Action::LayerEffects => "layer style shadow glow stroke outline bevel",
             Action::LayerClip => "clipping mask",
+            Action::LayerFlipH | Action::LayerFlipV => "mirror selection reflect",
+            Action::LayerTurnCw | Action::LayerTurnCcw => "rotate selection quarter",
             Action::MaskAdd => "layer mask",
             Action::SelectPaint => "quick mask",
             Action::SelectColours => "colour range",

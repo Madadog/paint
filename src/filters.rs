@@ -612,12 +612,15 @@ impl Effect {
             Effect::Clouds { size, detail, seed, colours } => {
                 let [a, b] = colours.map(|[r, g, b, a]| crate::pixel::ink(space, Rgba { r, g, b, a }).map(f32::from));
                 let bounds = layer.bounds();
-                fill_tiles(layer, sel, |x, y| {
-                    if !bounds.contains(x, y) {
-                        return PX_ZERO;
+                fill_rows(layer, sel, |x, y, row| {
+                    if y >= bounds.y1 {
+                        return;
                     }
-                    let t = blurs::cloud(x as f32, y as f32, size, detail, seed);
-                    std::array::from_fn(|c| (a[c] + (b[c] - a[c]) * t + 0.5) as u16)
+                    let mut lumps = [0.0; TILE as usize];
+                    blurs::clouds(x, y, size, detail, seed, &mut lumps);
+                    for (o, t) in row.iter_mut().zip(lumps).take((bounds.x1 - x).max(0) as usize) {
+                        *o = std::array::from_fn(|c| (a[c] + (b[c] - a[c]) * t + 0.5) as u16);
+                    }
                 })
             }
             _ => layer.clone(),
@@ -717,6 +720,11 @@ fn map_tiles(layer: &TileLayer, sel: Option<&Selection>, share: bool, f: impl Fn
 /// The layer with every pixel made anew by `f`, where `sel` allows, whether
 /// there was anything or not.
 fn fill_tiles(layer: &TileLayer, sel: Option<&Selection>, f: impl Fn(i32, i32) -> Px + Sync) -> TileLayer {
+    fill_rows(layer, sel, |x, y, row| row.iter_mut().zip(x..).for_each(|(o, x)| *o = f(x, y)))
+}
+
+/// The same a tile's row at a time, each given with where it starts.
+fn fill_rows(layer: &TileLayer, sel: Option<&Selection>, f: impl Fn(i32, i32, &mut [Px]) + Sync) -> TileLayer {
     let places: Vec<Place> = (0..layer.tiles_high()).flat_map(|ty| (0..layer.tiles_wide()).map(move |tx| (tx, ty))).collect();
     let done: Vec<(Place, Box<TileData>)> = places
         .into_par_iter()
@@ -724,11 +732,11 @@ fn fill_tiles(layer: &TileLayer, sel: Option<&Selection>, f: impl Fn(i32, i32) -
         .map(|(tx, ty)| {
             let mut new = boxed_tile();
             let at = tile_rect(tx, ty);
-            for y in at.y0..at.y1 {
+            for (row, y) in new.chunks_exact_mut(TILE as usize).zip(at.y0..) {
                 if haste::unwanted() {
                     break;
                 }
-                (at.x0..at.x1).for_each(|x| new[tile_index(x, y)] = f(x, y));
+                f(at.x0, y, row);
             }
             if let Some(MaskTile::Partial(mask)) = sel.map(|s| s.tile(tx, ty)) {
                 blend_masked(layer.tile(tx, ty), &mut new, mask);

@@ -12,6 +12,7 @@ use crate::gradient::{self, Fade, Mix, Ramp, Stop};
 use crate::keymap::Action;
 use crate::layers::{LABELS, Place};
 use crate::palette::Palette;
+use crate::resample::Turn;
 use crate::seen::Seen;
 use crate::selection::SelectOp;
 use crate::symmetry::{MAX_COUNT, SymmetryKind};
@@ -509,6 +510,18 @@ impl App {
                     if item(ui, row.clip || row.can_clip, clip, key(Action::LayerClip)) {
                         cmds.push(Cmd::LayerClip);
                     }
+                    ui.menu_button("Flip and Turn", |ui| {
+                        for (how, name, action) in [
+                            (Turn::Across, "Flip Horizontally", Action::LayerFlipH),
+                            (Turn::Over, "Flip Vertically", Action::LayerFlipV),
+                            (Turn::Right, "Turn 90° Clockwise", Action::LayerTurnCw),
+                            (Turn::Left, "Turn 90° Anticlockwise", Action::LayerTurnCcw),
+                        ] {
+                            if item(ui, has_doc, name, key(action)) {
+                                cmds.push(Cmd::LayerTurn(how));
+                            }
+                        }
+                    });
                     if item(ui, has_doc, "Layer Effects…", key(Action::LayerEffects)) {
                         self.act(Action::LayerEffects);
                     }

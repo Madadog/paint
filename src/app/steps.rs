@@ -187,6 +187,7 @@ pub(super) fn step_of(cmd: &Cmd, fg: Rgba) -> Option<Step> {
         Cmd::LayerGroup => Plain::Group,
         Cmd::LayerUngroup => Plain::Ungroup,
         Cmd::LayerClip => Plain::Clip,
+        Cmd::LayerTurn(how) => Plain::Turn(*how),
         Cmd::LayerRasterise => Plain::Rasterise,
         Cmd::MaskAdd => Plain::AddMask,
         Cmd::MaskDelete => Plain::DeleteMask,
