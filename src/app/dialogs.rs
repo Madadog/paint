@@ -1010,6 +1010,8 @@ pub struct Dialogs {
     pub timelapse: super::timelapse::TimelapseWindow,
     pub recover: Option<super::saving::RecoverDialog>,
     pub reduce: Option<super::reduce::ReduceDialog>,
+    pub trace: Option<super::trace::TraceDialog>,
+    pub last_trace: super::trace::Last,
     pub sound: Option<SoundDialog>,
     pub tag: Option<TagDialog>,
     pub sheet: Option<SheetDialog>,
@@ -1047,7 +1049,9 @@ pub struct GradientEditor {
 impl Dialogs {
     /// Whether a dialog has an image look as it would afterwards.
     pub fn tries_out(&self, doc: DocId) -> bool {
-        self.effect.as_ref().is_some_and(|d| d.doc == doc) || self.reduce.as_ref().is_some_and(|d| d.doc == doc)
+        self.effect.as_ref().is_some_and(|d| d.doc == doc)
+            || self.trace.as_ref().is_some_and(|d| d.doc == doc)
+            || self.reduce.as_ref().is_some_and(|d| d.doc == doc)
     }
 
     /// True while a dialog that takes over the keyboard is up.
@@ -1069,6 +1073,7 @@ impl Dialogs {
             || self.names.is_some()
             || self.recover.is_some()
             || self.reduce.is_some()
+            || self.trace.is_some()
             || self.tag.is_some()
             || self.sound.is_some()
             || self.sheet.is_some()
@@ -1233,6 +1238,7 @@ impl App {
         self.effect_dialog(ctx);
         self.names_dialog(ctx);
         self.reduce_dialog(ctx);
+        self.trace_dialog(ctx);
         self.recover_dialog(ctx);
         self.timeline_dialogs(ctx);
         self.tile_size_dialog(ctx);

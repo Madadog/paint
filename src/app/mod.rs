@@ -39,6 +39,7 @@ mod timeline;
 mod vector;
 mod wheel;
 pub use panels::RightTab;
+mod trace;
 mod transform;
 pub use transform::turn_layers;
 
@@ -257,6 +258,9 @@ pub enum Cmd {
         export: bool,
     },
     /// Ask for the colours to bring the image to, and perhaps to keep it to.
+    /// Make shapes of the layer's pixels, or of the selection.
+    TraceDialog,
+    SelectToShape,
     ReduceDialog {
         keep: bool,
     },
@@ -1837,6 +1841,8 @@ impl App {
             | Cmd::SelectLayer
             | Cmd::TilemapDialog(_)
             | Cmd::ReduceDialog { .. }
+            | Cmd::TraceDialog
+            | Cmd::SelectToShape
             | Cmd::ReshapeDialog(_)
             | Cmd::Mend
             | Cmd::PlaySteps(_)
@@ -2233,6 +2239,8 @@ impl App {
                 self.ask_file(ctx, if export { dialogs::PathPurpose::ExportPalette } else { dialogs::PathPurpose::ImportPalette })
             }
             Cmd::PaletteFromImage => self.palette_from_image(),
+            Cmd::TraceDialog => self.open_trace(),
+            Cmd::SelectToShape => self.shape_of_selection(),
             Cmd::ReduceDialog { keep } => self.dialogs.reduce = self.active_doc().map(|d| reduce::ReduceDialog::new(d, keep)),
             Cmd::CancelDrag => {
                 // With nothing in hand, Esc lets go of the picked shape.
@@ -2673,6 +2681,8 @@ impl App {
             Action::OutlineInside => Cmd::Outline(true),
             Action::BrushFromSelection => Cmd::TakeStamp,
             Action::PaletteFromImage => Cmd::PaletteFromImage,
+            Action::LayerTrace => Cmd::TraceDialog,
+            Action::SelectToShape => Cmd::SelectToShape,
             Action::ReduceColours => Cmd::ReduceDialog { keep: false },
             Action::Timeline => {
                 self.ui.timeline = !self.ui.timeline;

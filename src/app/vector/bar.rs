@@ -419,6 +419,10 @@ impl App {
             if ui.button("Edit text").on_hover_text("Change what the text says and how it is set  (double-click it)").clicked() {
                 ask = Some(Ask::EditText);
             }
+            let tip = "Make shapes of the letters, to be worked on node by node. What they say can no longer be changed then.";
+            if ui.button("To shapes").on_hover_text(tip).clicked() {
+                ask = Some(Ask::Letters);
+            }
             if on_path && ui.button("Off the path").on_hover_text("Set the text in straight lines again").clicked() {
                 ask = Some(Ask::OffPath);
             }

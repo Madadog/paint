@@ -85,6 +85,8 @@ fn also(what: &What) -> &'static str {
             Action::LayerTurnCw | Action::LayerTurnCcw => "rotate selection quarter",
             Action::MaskAdd => "layer mask",
             Action::SelectPaint => "quick mask",
+            Action::LayerTrace => "vectorise vectorize image trace potrace bitmap svg outlines",
+            Action::SelectToShape => "path from selection vectorise vectorize trace",
             Action::SelectColours => "colour range",
             Action::SeeGreys => "values luminosity monochrome black white colour blind",
             Action::Harmony => "harmony scheme complementary triad analogous shades tints palette",

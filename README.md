@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 711 tests
+cargo test                       # 718 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1843,6 +1843,31 @@ A shape of several lines, such as a letter or a ring, comes from an SVG as one
 object that can be moved, scaled and recoloured. **Take apart** makes a shape of
 each of its lines, whose nodes can then be worked on.
 
+Text can be made shapes too: **To shapes**, while it is picked with *Arrange*,
+turns its letters, and the balloon round them, into paths with few nodes that
+lie where the letters lay. What they say can no longer be changed then.
+
+### Shapes from pixels
+
+**Layer ▸ Make Shapes of Layer…** follows what is painted and makes shapes of it,
+on a layer of their own above; the image shows what will come of it.
+
+- **Areas of colour** brings the picture down to a few colours and makes one shape
+  of each. The largest lies at the bottom and goes on beneath the others, so
+  that no gap shows between them.
+- **Dark lines** makes one shape, in the foreground colour, of everything darker
+  than a grey that you choose: ink on paper, or a scanned signature.
+
+Where an edge is soft, its colours say where it runs to a part of a pixel; where
+pixels are there wholly or not at all, the steps are smoothed out. **Smooth** is
+how much may be left out of an outline: more of it makes fewer nodes. **Corners**
+is how readily a bend is a corner, and areas smaller than **Leave out** go to
+what is round them. Drawings, logos and lettering come out best. A photograph
+becomes a great many nodes: take few colours, and leave out more.
+
+**Select ▸ Make a Shape of It** makes a shape of the selection, filled with the
+foreground colour, on the layer of shapes in hand or else on a new one.
+
 ## How the code is laid out
 
 ```
@@ -1922,6 +1947,7 @@ src/
   mend.rs          filling a hole from what is around it
   even.rs          evening out steps in tone between its pieces
   mesh.rs          bending a block of pixels by a mesh of points
+  trace.rs         shapes made of pixels: outlines followed and fitted with curves
   tools.rs         tools, shape construction, selection areas
   palette.rs       palettes, and those that are text
   swatches.rs      the palettes of other programs

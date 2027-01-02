@@ -21,6 +21,8 @@ pub(super) enum Ask {
     ToggleClosed,
     /// Run the picked path the other way.
     Reverse,
+    /// Make shapes of the picked texts.
+    Letters,
     /// Make a shape of each line of the picked one.
     TakeApart,
     /// Make one shape of several.
@@ -108,6 +110,15 @@ impl App {
                 d.edit_vector(p.layer, "Ungroup shapes", |v| v.ungroup(&picks));
             }
             Ask::Wash { line } => self.wash_picked(line),
+            Ask::Letters => {
+                let mut made = Vec::new();
+                d.edit_vector(p.layer, "Make shapes of text", |v| {
+                    let before: Vec<u64> = v.objects.iter().map(|o| o.id).collect();
+                    *v = v.with_letters_as_shapes(Some(&picks));
+                    made = v.objects.iter().map(|o| o.id).filter(|id| picks.contains(id) || !before.contains(id)).collect();
+                });
+                self.pick_all(p.doc, p.layer, made);
+            }
             Ask::TakeApart => {
                 let mut parts = Vec::new();
                 d.edit_vector(p.layer, "Take apart", |v| parts = v.take_apart(id));

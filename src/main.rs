@@ -97,6 +97,7 @@ mod tiles;
 mod timelapse;
 mod tones;
 mod tools;
+mod trace;
 mod vector;
 mod veil;
 mod video;

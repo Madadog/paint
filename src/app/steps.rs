@@ -720,7 +720,14 @@ fn start(routine: Routine, files: Vec<PathBuf>, output: Output, ctx: egui::Conte
 fn settable(step: &Step) -> bool {
     match step {
         Step::Effect(e) | Step::Adjust(e) | Step::SetAdjust(e) => e.kind().has_options(),
-        Step::Plain(_) | Step::Style(_) | Step::Filters(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => false,
+        Step::Plain(_)
+        | Step::Style(_)
+        | Step::Filters(_)
+        | Step::Convert(_)
+        | Step::Deep(_)
+        | Step::Panels(_)
+        | Step::Trace { .. }
+        | Step::Shape(_) => false,
         _ => true,
     }
 }
@@ -791,7 +798,14 @@ fn settings(ui: &mut egui::Ui, step: &mut Step, aids: Aids) {
             how_selected(ui, op);
         }
         Step::Ppi(ppi) => drop(ui.add(DragValue::new(ppi).range(crate::paper::RANGE).suffix(" to an inch"))),
-        Step::Plain(_) | Step::Style(_) | Step::Filters(_) | Step::Convert(_) | Step::Deep(_) | Step::Panels(_) => {}
+        Step::Plain(_)
+        | Step::Style(_)
+        | Step::Filters(_)
+        | Step::Convert(_)
+        | Step::Deep(_)
+        | Step::Panels(_)
+        | Step::Trace { .. }
+        | Step::Shape(_) => {}
     }
 }
 

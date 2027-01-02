@@ -394,7 +394,7 @@ impl Part {
                 moved.transform(&affine(p));
                 Some(moved)
             } else {
-                let plain = plain.get_or_insert_with(|| Box::new(shapes.with_letters_as_shapes()));
+                let plain = plain.get_or_insert_with(|| Box::new(shapes.with_letters_as_shapes(None)));
                 plain.bent(&|p| warp.to_doc(p), matches!(warp, Warp::Projected(_)))
             };
             // Where some of it would be beyond the horizon, it stays.

@@ -15,6 +15,7 @@ use crate::mend::{self, Near};
 use crate::range::ColourRange;
 use crate::resample::{Filter, Turn};
 use crate::selection::{Reshape, SelectOp};
+use crate::trace::{self, Of, Trace};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -177,6 +178,13 @@ pub enum Step {
     },
     /// Lay the page out in panels.
     Panels(Page),
+    /// Make shapes of the layer.
+    Trace {
+        how: Trace,
+        hide: bool,
+    },
+    /// Make a shape of what is selected, in this colour.
+    Shape([f32; 4]),
 }
 
 impl Step {
@@ -221,6 +229,11 @@ impl Step {
             Step::Colours { range, .. } => format!("Select by colour: {}", range.wanted.name()),
             Step::Keep(name) => format!("Keep the selection as “{name}”"),
             Step::Kept { name, .. } => format!("Select “{name}”"),
+            Step::Trace { how, .. } => match how.of {
+                Of::Colours(n) => format!("Make shapes of the layer, {n} colours"),
+                Of::Dark { .. } => "Make shapes of the layer's dark lines".to_owned(),
+            },
+            Step::Shape(_) => "Make a shape of the selection".to_owned(),
             Step::Panels(page) => format!("Comic panels in {} row{}", page.rows.len(), if page.rows.len() == 1 { "" } else { "s" }),
         }
     }
@@ -451,6 +464,18 @@ impl Step {
             Step::Kept { name, op } => {
                 let at = doc.state.kept.iter().position(|k| k.name == *name);
                 could(at.is_some_and(|at| doc.select_kept(at, *op)), "no selection is kept by that name")
+            }
+            Step::Trace { how, hide } => {
+                if !trace::can_trace(doc) {
+                    return Err(NO_PAINT);
+                }
+                could(doc.trace_layer(how, *hide), "nothing is large enough to make a shape of")
+            }
+            Step::Shape([r, g, b, a]) => {
+                if doc.selection().is_none() {
+                    return Err(NONE);
+                }
+                could(doc.shape_of_selection(Rgba { r: *r, g: *g, b: *b, a: *a }), "no shape could be made of the selection")
             }
             Step::Panels(page) => could(doc.add_panels(page), "there is no room for the panels"),
         }
@@ -749,6 +774,9 @@ mod tests {
         steps.extend([Step::Margins([1; 4]), Step::Opacity(1.0)]);
         steps.extend([Step::Reshape(Reshape::Grow(1)), Step::Reshape(Reshape::Feather(1.0)), Step::Reshape(Reshape::Border(1))]);
         steps.extend([Step::Pick(1), Step::MoveLayer(1), Step::Panels(Page::for_image(40, 30))]);
+        steps.extend([Step::Trace { how: Trace::default(), hide: true }, Step::Shape([0.5; 4])]);
+        let of = Of::Dark { than: 0.5, colour: [0.0, 0.0, 0.0, 1.0] };
+        steps.push(Step::Trace { how: Trace { of, ..Trace::default() }, hide: false });
         steps.extend(EffectKind::ADJUSTMENTS.iter().map(|k| Step::Adjust(k.start())));
         steps.extend(EffectKind::ALL.iter().map(|k| Step::Filters(vec![LiveFilter::new(k.start())])));
         steps.extend(LookKind::ALL.map(|k| Step::Style(Arc::new(Style { looks: vec![Look::new(k)], ..Style::default() }))));

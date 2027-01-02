@@ -506,6 +506,9 @@ impl App {
                     if item(ui, row.shapes, "Rasterise Layer", key(Action::LayerRasterise)) {
                         cmds.push(Cmd::LayerRasterise);
                     }
+                    if item(ui, has_doc && !row.shapes, "Make Shapes of Layer…", key(Action::LayerTrace)) {
+                        cmds.push(Cmd::TraceDialog);
+                    }
                     let clip = if row.clip { "Release From Layer Below" } else { "Clip to Layer Below" };
                     if item(ui, row.clip || row.can_clip, clip, key(Action::LayerClip)) {
                         cmds.push(Cmd::LayerClip);
@@ -583,6 +586,9 @@ impl App {
                         }
                     }
                     ui.separator();
+                    if item(ui, selected, "Make a Shape of It", key(Action::SelectToShape)) {
+                        cmds.push(Cmd::SelectToShape);
+                    }
                     if item(ui, selected, "Keep Selection…", key(Action::SelectKeep)) {
                         self.open_keep();
                     }

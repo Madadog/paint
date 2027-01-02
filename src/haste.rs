@@ -41,7 +41,7 @@ pub fn unwanted() -> bool {
 
 /// Do something in threads of its own, so that the screen and the brush never
 /// stand in line behind it.
-fn aside<T: Send>(stop: &Arc<AtomicBool>, draft: bool, f: impl FnOnce() -> T + Send) -> T {
+pub fn aside<T: Send>(stop: &Arc<AtomicBool>, draft: bool, f: impl FnOnce() -> T + Send) -> T {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get());
     // A draft is soon done. All of a picture leaves some for others.
     let threads = if draft { all } else { (all - 1).max(1) };

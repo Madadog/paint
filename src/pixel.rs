@@ -878,6 +878,12 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum()
 }
 
+/// Which of some colours looks most like one given in sRGB.
+pub fn nearest_of(among: &[Rgba]) -> impl Fn([f32; 3]) -> usize + use<> {
+    let labs: Vec<[f32; 3]> = among.iter().map(|c| lab([c.r, c.g, c.b])).collect();
+    move |c| nearest(lab(c), &labs)
+}
+
 fn nearest(to: [f32; 3], among: &[[f32; 3]]) -> usize {
     (0..among.len()).min_by(|&a, &b| apart(among[a], to).total_cmp(&apart(among[b], to))).unwrap_or(0)
 }

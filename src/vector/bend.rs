@@ -103,19 +103,21 @@ impl Vector {
     }
 
     /// The same with the letters of texts, and the balloons round them, as
-    /// shapes like any other. The parts of one text are a group.
-    pub fn with_letters_as_shapes(&self) -> Vector {
+    /// shapes like any other. The parts of one text are a group. Only those
+    /// that are in `which`, if that is given.
+    pub fn with_letters_as_shapes(&self, which: Option<&[u64]>) -> Vector {
         let mut out = Vector { objects: Vec::new(), next_id: self.next_id };
         let mut group = self.objects.iter().flat_map(|o| &o.groups).max().map_or(1, |g| g + 1);
         for object in &self.objects {
-            if object.text().is_none() {
+            if object.text().is_none() || which.is_some_and(|ids| !ids.contains(&object.id)) {
                 out.objects.push(object.clone());
                 continue;
             }
             let first = out.objects.len();
-            let mut put = |lines: super::Lines, style, matrix| {
+            let mut put = |lines: super::Lines, style, matrix: Affine| {
+                let near = super::TOLERANCE * 0.3 / matrix.stretch().max(1e-3);
                 let mut paths: Vec<Path> =
-                    lines.iter().filter(|l| l.0.len() > 1).map(|(line, closed)| Path::polygon(line, *closed)).collect();
+                    lines.iter().filter(|l| l.0.len() > 2).map(|(line, _)| crate::trace::curved(line, near)).collect();
                 let kind = match paths.len() {
                     0 => return,
                     1 => Kind::Path(paths.remove(0)),
@@ -251,12 +253,12 @@ mod tests {
         let text = TextObject::new("Specks", TextOptions { size: 48.0, ..Default::default() });
         let was = one(Kind::Text(text), Affine::translate(vec2(10.0, 60.0)));
         assert!(was.has_text());
-        let made = was.with_letters_as_shapes();
+        let made = was.with_letters_as_shapes(None);
         assert!(!made.has_text() && made.objects.len() == 1 && made.objects[0].id == was.objects[0].id);
         let (a, b) = (was.render(250, 90, &ColorSpace::srgb()), made.render(250, 90, &ColorSpace::srgb()));
         let off: i64 =
             (0..90).flat_map(|y| (0..250).map(move |x| (x, y))).map(|(x, y)| i64::from(a.get(x, y)[3].abs_diff(b.get(x, y)[3]))).sum();
         let all: i64 = (0..90).flat_map(|y| (0..250).map(move |x| (x, y))).map(|(x, y)| i64::from(a.get(x, y)[3])).sum();
-        assert!(all > 1_000_000 && off < all / 100, "{off} of {all}");
+        assert!(all > 1_000_000 && off < all / 70, "{off} of {all}");
     }
 }
