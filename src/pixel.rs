@@ -773,7 +773,7 @@ pub fn fill(doc: &mut Document, x: i32, y: i32, ink: &Ink, opt: &PixelOptions) -
     } else {
         doc.target()
     };
-    let reach = Reach { tolerance: opt.tolerance, contiguous: opt.contiguous, gap: opt.gap, grow: 0.0 };
+    let reach = Reach { tolerance: opt.tolerance, contiguous: opt.contiguous, gap: opt.gap, grow: 0.0, around: doc.wrap };
     let Some((rect, mask)) = fill_mask(reference, (x, y), &reach) else { return false };
     let Ink::Paint { front, back, pattern } = ink else { return false };
     let (w, selection) = (doc.width(), doc.selection().cloned());

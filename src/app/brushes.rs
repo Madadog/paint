@@ -534,7 +534,10 @@ impl App {
                     });
                 }
                 ui.checkbox(&mut brush.erase, "Erase").on_hover_text("Remove paint instead of adding it");
-                percent(ui, &mut brush.wet_edge, "Wet edges").on_hover_text("Paint runs to the edges of the stroke and thins within");
+                // Those that work out what paint does need no help with it.
+                if !matches!(engine, EngineKind::Stick | EngineKind::Hairs | EngineKind::Water | EngineKind::Nib) {
+                    percent(ui, &mut brush.wet_edge, "Wet edges").on_hover_text("Paint runs to the edges of the stroke and thins within");
+                }
             }
             if covers {
                 for (at, name) in ["Point at the start", "Point at the end"].into_iter().enumerate() {

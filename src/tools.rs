@@ -4,7 +4,7 @@ use crate::brush::{Brush, RawSample, presets};
 use crate::color::Rgba;
 use crate::composite::flatten_to_layer;
 use crate::document::{DocId, Document};
-use crate::fill::{FillOptions, Reach, fill_mask};
+use crate::fill::{FillOptions, Reach, fill_mask, round};
 use crate::gradient::GradientOptions;
 use crate::pixel::{Nib, PixelOptions, Stamp};
 use crate::resample::Filter;
@@ -766,6 +766,7 @@ pub fn select_area(tool: Tool, a: Vec2, b: Vec2, points: &[Vec2], opt: &SelectOp
 
 /// The magic wand: the area of colour like that at `(x, y)`.
 pub fn wand_area(doc: &Document, x: i32, y: i32, opt: &SelectOptions) -> Option<Selection> {
+    let (x, y) = round(x, y, [doc.width(), doc.height()], doc.wrap)?;
     let merged;
     let reference = if opt.sample_merged {
         merged = flatten_to_layer(doc.source());
@@ -773,8 +774,11 @@ pub fn wand_area(doc: &Document, x: i32, y: i32, opt: &SelectOptions) -> Option<
     } else {
         doc.target()
     };
-    let (rect, cover) =
-        fill_mask(reference, (x, y), &Reach { tolerance: opt.tolerance, contiguous: opt.contiguous, gap: opt.gap, grow: opt.grow })?;
+    let (rect, cover) = fill_mask(
+        reference,
+        (x, y),
+        &Reach { tolerance: opt.tolerance, contiguous: opt.contiguous, gap: opt.gap, grow: opt.grow, around: doc.wrap },
+    )?;
     let w = doc.width();
     let mut mask = Mask::new(rect);
     for (row, y) in mask.data.chunks_exact_mut(rect.width() as usize).zip(rect.y0..) {

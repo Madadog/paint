@@ -146,7 +146,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 683 tests
+cargo test                       # 684 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -688,7 +688,8 @@ Shortcuts…** can give turning it on and off a key.
 **View ▸ Repeat Canvas Across** and **Down** show the image beside itself, and
 what is painted over an edge comes in again on the other side, with every
 brush, the eraser, lines and shapes, smudging, warping and cloning. Blurs and the
-like look over the edges too. To make a picture join up with itself, paint along
+like look over the edges too, and filling and the magic wand go round them. To make
+a picture join up with itself, paint along
 its edges with **Spot heal**: they are gone in a stroke or two.
 
 ## Rulers
