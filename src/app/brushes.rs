@@ -71,7 +71,7 @@ fn links_ui(ui: &mut egui::Ui, links: &mut Vec<Link>) {
                 }
             });
             let color = ui.visuals().text_color();
-            let tip = "Click the line to put a point in, double-click a point to take it out";
+            let tip = "Click the line to put a point in, double-click a point to take it out, Ctrl+click it for a corner";
             curve_edit(ui, "curve", &mut link.curve, vec2(190.0, 84.0), color, |_, _| {}).on_hover_text(tip);
             percent(ui, &mut link.amount, "Amount");
             if let Some(unit) = link.from.unit() {

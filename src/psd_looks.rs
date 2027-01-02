@@ -6,6 +6,7 @@ use crate::adobe::{Bytes, Object, Value};
 use crate::blend::BlendMode;
 use crate::color::Rgba;
 use crate::colorspace::ColorSpace;
+use crate::curve::{Curve, MOST_POINTS};
 use crate::gradient::Mix;
 use crate::looks::{FURTHEST, LARGEST, Look, LookKind, Place, Style};
 use crate::psd_adjust;
@@ -124,7 +125,7 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
         }),
         _ => None,
     };
-    let relief_whole = relief.is_none_or(|r| r.depth <= DEEPEST && r.soften <= SOFTEST) && !o.is("useShape") && !o.is("useTexture");
+    let relief_whole = relief.is_none_or(|r| r.depth <= DEEPEST && r.soften <= SOFTEST) && !o.is("useTexture");
     let whole = |scale: Option<f32>| scale.is_none_or(|s| SCALES.contains(&s));
     let whole = relief_whole && whole(veil.as_ref().map(|v| v.scale)) && whole(weave.as_ref().map(|w| w.scale));
     let (colour, opacity, blend) = match kind {
@@ -132,6 +133,18 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
         _ if veil.is_some() || weave.is_some() => (new.colour, share("Opct", 1.0), way("Md")),
         _ => (of("Clr")?, share("Opct", 1.0), way("Md")),
     };
+    // The shape it fades by. A bevel has one for its slope, which can be
+    // off, and one for its light.
+    let mut shape = |name: &str| contour_of(o.object(name)?, &mut near);
+    let (contour, gloss) = match kind {
+        LookKind::Bevel => (if o.is("useShape") { shape("MpgS") } else { None }, shape("TrnS")),
+        LookKind::Satin => (shape("MpgS"), None),
+        _ if kind.has_contour() => (shape("TrnS"), None),
+        _ => (None, None),
+    };
+    // How much of a glow or a slope that is for is half of it if nobody
+    // says otherwise.
+    near |= contour.is_some() && o.number("Inpr").is_some_and(|v| (v - 50.0).abs() > 1.0);
     let look = Look {
         on: o.is("enab"),
         kind,
@@ -154,20 +167,36 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
         turned: match kind {
             _ if veil.is_some() => o.is("Rvrs"),
             LookKind::Satin => o.is("Invr"),
+            LookKind::InnerGlow => o.text("glwS") == Some("SrcC"),
             _ => o.text("bvlD") == Some("Out"),
         },
+        contour,
+        gloss,
         veil,
         weave,
         relief,
     };
-    // Noise, a shape of its own to fade by, and light from the middle.
-    let straight = ["TrnS", "MpgS"].iter().filter_map(|n| o.object(n)).all(|t| match t.get("Crv") {
-        Some(Value::List(all)) => all.iter().all(|p| if let Value::Object(p) = p { p.number("Hrzn") == p.number("Vrtc") } else { true }),
-        _ => true,
-    });
-    let whole = whole && !near && straight && o.number("Nose").is_none_or(|v| v < 1.0) && o.text("glwS") != Some("SrcC");
+    let whole = whole && !near && o.number("Nose").is_none_or(|v| v < 1.0);
     let whole = whole && look.size <= LARGEST && look.distance <= FURTHEST;
     Some((look, whole))
+}
+
+/// What an effect is to fade by, or none if that is a straight line.
+fn contour_of(o: &Object, near: &mut bool) -> Option<Curve> {
+    let Some(Value::List(all)) = o.get("Crv") else { return None };
+    let point = |v: &Value| match v {
+        // One that is not said to be smooth or not is.
+        Value::Object(p) => {
+            Some((["Hrzn", "Vrtc"].map(|n| p.number(n).unwrap_or(0.0) / 255.0), p.get("Cnty") == Some(&Value::Bool(false))))
+        }
+        _ => None,
+    };
+    let points: Vec<_> = all.iter().filter_map(point).collect();
+    *near |= points.len() > MOST_POINTS;
+    if points.iter().all(|(p, _)| (p[0] - p[1]).abs() < 1e-3) && points.first().is_none_or(|p| p.0[0] < 1e-3) {
+        return None;
+    }
+    Some(Curve::bent(points)).filter(|c| !c.is_plain())
 }
 
 fn space_colour(o: &Object, space: &ColorSpace) -> Option<Rgba> {
@@ -233,10 +262,16 @@ fn pixels(v: f32) -> Value {
 fn put(l: &Look, class: &str, space: &ColorSpace) -> Object {
     let colour = psd_adjust::put_colour(l.colour, space);
     let degrees = |v: f32| Value::Unit(b"#Ang", v as f64);
-    let straight = || {
-        let point = |v: f64| Value::Object(obj("CrPt", [("Hrzn", Value::Number(v)), ("Vrtc", Value::Number(v))]));
-        let curve = Value::List(vec![point(0.0), point(255.0)]);
-        Value::Object(obj("ShpC", [("Nm", Value::Text("Linear".to_owned())), ("Crv", curve)]))
+    let contour = |c: &Option<Curve>| {
+        let (name, c) = (if c.is_some() { "Custom" } else { "Linear" }, c.clone().unwrap_or_default());
+        let point = |(i, p): (usize, &[f32; 2])| {
+            let [x, y] = p.map(|v| Value::Number(f64::from(v) * 255.0));
+            let mut point = obj("CrPt", [("Hrzn", x), ("Vrtc", y)]);
+            point.items.extend(c.is_corner(i).then(|| ("Cnty".to_owned(), Value::Bool(false))));
+            Value::Object(point)
+        };
+        let curve = Value::List(c.points().iter().enumerate().map(point).collect());
+        Value::Object(obj("ShpC", [("Nm", Value::Text(name.to_owned())), ("Crv", curve)]))
     };
     let veil = |v: &Veil| {
         let at = obj("Pnt", [("Hrzn", percent(v.at[0])), ("Vrtc", percent(v.at[1]))]);
@@ -294,7 +329,12 @@ fn put(l: &Look, class: &str, space: &ColorSpace) -> Object {
         }
         LookKind::Satin => {
             items.extend([mode, ("Clr", colour), ("AntA", Value::Bool(false)), ("Invr", Value::Bool(l.turned)), much]);
-            items.extend([("lagl", degrees(l.angle)), ("Dstn", pixels(l.distance)), ("blur", pixels(l.size)), ("MpgS", straight())]);
+            items.extend([
+                ("lagl", degrees(l.angle)),
+                ("Dstn", pixels(l.distance)),
+                ("blur", pixels(l.size)),
+                ("MpgS", contour(&l.contour)),
+            ]);
         }
         LookKind::Bevel => {
             let r = l.relief.unwrap_or_default();
@@ -309,14 +349,18 @@ fn put(l: &Look, class: &str, space: &ColorSpace) -> Object {
             items.extend([("sdwO", percent(r.dark_opacity)), ("bvlT", Value::Of("bvlT", if r.cut { "PrBL" } else { "SfBL" }))]);
             items.extend([("bvlS", Value::Of("BESl", slope)), ("uglg", Value::Bool(false)), ("lagl", degrees(l.angle))]);
             items.extend([("Lald", degrees(r.height)), ("srgR", percent(r.depth)), ("blur", pixels(l.size))]);
-            items.extend([("bvlD", Value::Of("BESs", if l.turned { "Out" } else { "In" })), ("TrnS", straight())]);
+            items.extend([("bvlD", Value::Of("BESs", if l.turned { "Out" } else { "In" })), ("TrnS", contour(&l.gloss))]);
             items.extend([("antialiasGloss", Value::Bool(false)), ("Sftn", pixels(r.soften))]);
-            items.extend([("useShape", Value::Bool(false)), ("useTexture", Value::Bool(false))]);
+            items.push(("useShape", Value::Bool(l.contour.is_some())));
+            if l.contour.is_some() {
+                items.extend([("MpgS", contour(&l.contour)), ("AntA", Value::Bool(false)), ("Inpr", percent(0.5))]);
+            }
+            items.push(("useTexture", Value::Bool(false)));
         }
         LookKind::Shadow | LookKind::InnerShadow => {
             items.extend([mode, ("Clr", colour), much, ("uglg", Value::Bool(false)), ("lagl", degrees(l.angle))]);
             items.extend([("Dstn", pixels(l.distance)), ("Ckmt", pixels(l.spread * 100.0)), ("blur", pixels(l.size))]);
-            items.extend([("Nose", percent(0.0)), ("AntA", Value::Bool(false)), ("TrnS", straight())]);
+            items.extend([("Nose", percent(0.0)), ("AntA", Value::Bool(false)), ("TrnS", contour(&l.contour))]);
             if l.kind == LookKind::Shadow {
                 items.push(("layerConceals", Value::Bool(true)));
             }
@@ -326,9 +370,9 @@ fn put(l: &Look, class: &str, space: &ColorSpace) -> Object {
             items.extend([("Ckmt", pixels(l.spread * 100.0)), ("blur", pixels(l.size)), ("Nose", percent(0.0))]);
             items.extend([("ShdN", percent(0.0)), ("AntA", Value::Bool(false))]);
             if l.kind == LookKind::InnerGlow {
-                items.push(("glwS", Value::Of("IGSr", "SrcE")));
+                items.push(("glwS", Value::Of("IGSr", if l.turned { "SrcC" } else { "SrcE" })));
             }
-            items.extend([("TrnS", straight()), ("Inpr", percent(0.5))]);
+            items.extend([("TrnS", contour(&l.contour)), ("Inpr", percent(0.5))]);
         }
     }
     Object { class: class.to_owned(), items: items.into_iter().map(|(n, v)| (n.to_owned(), v)).collect() }
@@ -382,6 +426,12 @@ mod tests {
         looks[6].veil =
             Some(Veil { at: [0.25, -0.5], scale: 1.5, fitted: false, shape: crate::gradient::Shape::Conical, ..Veil::default() });
         looks[7].weave = Some(Weave { at: [3.0, 7.5], scale: 2.0, ..Weave::default() });
+        // Each that can has a contour, corners and all.
+        for (l, name) in looks.iter_mut().filter(|l| l.kind.has_contour()).zip(["Roof", "Ring", "Steps", "Valley", "Dome", "Bowl"]) {
+            l.contour = Curve::contour(name);
+        }
+        looks[9].gloss = Curve::contour("Two rings");
+        looks[3].turned = true;
         looks[9].relief = Some(Relief { slope: Slope::Pressed, cut: true, soften: 2.0, depth: 2.5, ..Relief::default() });
         let patterns = Patterns::from([(id_of(&Weave::default().picture), Weave::default().picture)]);
         let angled = |l: &Look| l.kind.is_lit() || l.veil.is_some() || l.weave.is_some() || l.kind == LookKind::Satin;

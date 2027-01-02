@@ -829,10 +829,10 @@ fn levels(text: &str) -> Option<Effect> {
 fn curve(text: &str) -> Option<Curve> {
     let point = |p: &str| {
         let mut of = p.split(',').map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
-        Some([of.next()??.clamp(0.0, 1.0), of.next()??.clamp(0.0, 1.0)])
+        Some(([of.next()??.clamp(0.0, 1.0), of.next()??.clamp(0.0, 1.0)], p.contains("is_corner")))
     };
-    let points: Vec<[f32; 2]> = text.split(';').filter(|p| !p.trim().is_empty()).map(point).collect::<Option<_>>()?;
-    (points.len() > 1).then(|| Curve::new(points)).filter(|c| !c.is_plain())
+    let points: Vec<([f32; 2], bool)> = text.split(';').filter(|p| !p.trim().is_empty()).map(point).collect::<Option<_>>()?;
+    (points.len() > 1).then(|| Curve::bent(points)).filter(|c| !c.is_plain())
 }
 
 /// The filter that does what one of Krita's does, and whether it comes out the

@@ -9,6 +9,7 @@
 use crate::blend::{BlendMode, blend, blend_at};
 use crate::color::{Pf, Rgba, scale_pf};
 use crate::composite::{Work, shape_tile};
+use crate::curve::Curve;
 use crate::document::{DocState, Layer, StrokeMode, StrokeOverlay};
 use crate::filters::place_in;
 use crate::relief::{Relief, Slope};
@@ -131,6 +132,16 @@ impl LookKind {
         matches!(self, LookKind::Colour | LookKind::Gradient | LookKind::Pattern)
     }
 
+    /// Whether it lies on the layer, and so ends where that does.
+    fn within(self) -> bool {
+        self.inner() || self == LookKind::Satin
+    }
+
+    /// Whether it fades in a way that can be given a shape.
+    pub fn has_contour(self) -> bool {
+        !self.covers() && self != LookKind::Outline
+    }
+
     /// Whether it goes by where the layer is not.
     fn inner(self) -> bool {
         matches!(self, LookKind::InnerGlow | LookKind::InnerShadow)
@@ -171,9 +182,17 @@ pub struct Look {
     pub distance: f32,
     pub place: Place,
     /// The other way round: a gradient from its end, satin dark where it
-    /// would be light, a bevel sunk.
+    /// would be light, a bevel sunk, a glow from the middle.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub turned: bool,
+    /// How it fades: how much there is of it by how much there would be
+    /// without. Of a bevel, how its slope rises. None is as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contour: Option<Curve>,
+    /// Of a bevel, what becomes of its light: dark below the middle, light
+    /// above it, what lies flat in the middle itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gloss: Option<Curve>,
     /// What only effects of one kind have; each has its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub veil: Option<Veil>,
@@ -203,6 +222,8 @@ impl Look {
             distance: 0.0,
             place: Place::Outside,
             turned: false,
+            contour: None,
+            gloss: None,
             veil: None,
             weave: None,
             relief: None,
@@ -243,6 +264,8 @@ impl Look {
         let weave = self.weave.filter(|_| line && self.veil.is_none() || kind == LookKind::Pattern);
         self.weave = weave.map(Weave::checked).or(new.weave);
         self.relief = self.relief.filter(|_| kind == LookKind::Bevel).map(Relief::checked).or(new.relief);
+        self.contour = self.contour.filter(|c| kind.has_contour() && !c.is_plain());
+        self.gloss = self.gloss.filter(|c| kind == LookKind::Bevel && !c.is_plain());
         self
     }
 
@@ -517,9 +540,14 @@ fn field(work: &Work, index: usize, look: &Look, area: IRect) -> Option<Vec<f32>
         let cover = |d: f32| (to - d + 0.5).clamp(0.0, 1.0).min((d - from + 0.5).clamp(0.0, 1.0));
         of = distances(&of, w, h).into_iter().map(cover).collect();
     } else if let Some(relief) = look.relief.filter(|_| look.kind == LookKind::Bevel) {
-        of = finer(&of, w, h).into_iter().map(|d| relief.rise(d, look.size)).collect();
+        let far = finer(&of, w, h);
+        of = far.iter().map(|d| relief.rise(*d, look.size, look.contour.as_ref())).collect();
         blur(&mut of, w, h, 2.0);
         of = relief.lit(&of, w, h, look.angle, look.turned);
+        if let Some(gloss) = &look.gloss {
+            let shine = |(v, d): (&mut f32, &f32)| *v = (gloss.at((*v + 1.0) / 2.0) * 2.0 - 1.0) * relief.on(*d, look.size);
+            of.iter_mut().zip(&far).for_each(shine);
+        }
         // This smooths what there is on the one side and on the other.
         blur(&mut of, w, h, relief.soften);
     } else {
@@ -536,22 +564,30 @@ fn field(work: &Work, index: usize, look: &Look, area: IRect) -> Option<Vec<f32>
         }
         soften(&mut of, w, h, size - solid);
         if look.kind == LookKind::Satin {
-            of = folds(&of, w, h, look.away(), grain as i32, look.turned);
+            of = folds(&of, w, h, look.away(), grain as i32);
         }
     }
-    Some(part(&of, w, pad as usize, area.width() as usize, area.height() as usize, grain))
+    let mut of = part(&of, w, pad as usize, area.width() as usize, area.height() as usize, grain);
+    if let Some(contour) = look.contour.as_ref().filter(|_| look.kind != LookKind::Bevel) {
+        // Where a shadow or a glow does not come to there is none of it,
+        // whatever the contour begins with.
+        of.iter_mut().filter(|v| **v > 1e-3 || look.kind.within()).for_each(|v| *v = contour.at(*v));
+    }
+    if look.turned && matches!(look.kind, LookKind::Satin | LookKind::InnerGlow) {
+        of.iter_mut().for_each(|v| *v = 1.0 - *v);
+    }
+    Some(of)
 }
 
 /// What lies between a soft shape moved one way and the same moved the
 /// other.
-fn folds(of: &[f32], w: usize, h: usize, (dx, dy): (i32, i32), grain: i32, turned: bool) -> Vec<f32> {
+fn folds(of: &[f32], w: usize, h: usize, (dx, dy): (i32, i32), grain: i32) -> Vec<f32> {
     let near = |v: i32| (v as f32 / grain as f32).round() as isize;
     let (dx, dy) = (near(dx), near(dy));
     let at = |x: isize, y: isize| of[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize];
     let apart = |i: usize| {
         let (x, y) = ((i % w) as isize, (i / w) as isize);
-        let v = (at(x - dx, y - dy) - at(x + dx, y + dy)).abs().min(1.0);
-        if turned { 1.0 - v } else { v }
+        (at(x - dx, y - dy) - at(x + dx, y + dy)).abs().min(1.0)
     };
     (0..w * h).map(apart).collect()
 }
@@ -909,6 +945,56 @@ mod tests {
         let d = doc(&[soft]);
         let row: Vec<i32> = (180..215).map(|x| at(&d, x, 90)[0]).collect();
         assert!(row.windows(2).all(|w| w[0] <= w[1]) && (110..150).contains(&row[0]) && row[34] > 253, "{row:?}");
+    }
+
+    #[test]
+    fn a_contour_shapes_how_an_effect_fades() {
+        let row = |look: Look| -> Vec<i32> {
+            let d = doc(&[look]);
+            (180..215).map(|x| 255 - at(&d, x, 90)[0]).collect()
+        };
+        let black = Rgba::from_u8(0, 0, 0);
+        let glow = Look { size: 30.0, opacity: 1.0, colour: black, blend: BlendMode::Normal, ..Look::new(LookKind::Glow) };
+        let plain = row(glow.clone());
+        for name in ["Roof", "Steps", "Ring"] {
+            let curve = Curve::contour(name).unwrap();
+            let shaped = row(Look { contour: Some(curve.clone()), ..glow.clone() });
+            for (a, b) in plain.iter().zip(&shaped).filter(|(a, _)| **a > 0) {
+                assert!((curve.at(*a as f32 / 255.0) * 255.0 - *b as f32).abs() < 9.0, "{name}: {a} becomes {b}");
+            }
+        }
+        // One that begins high does not go on for ever.
+        let d = doc(&[Look { contour: Curve::contour("Valley"), ..glow.clone() }]);
+        assert!(at(&d, 250, 90) == WHITE && at(&d, 20, 190) == WHITE && at(&d, 184, 90)[0] < 250);
+        // A straight one is none, and some effects have none.
+        assert!(Look { contour: Some(Curve::default()), ..glow }.checked().contour.is_none());
+        assert!(Look { contour: Curve::contour("Roof"), ..Look::new(LookKind::Outline) }.checked().contour.is_none());
+    }
+
+    #[test]
+    fn an_inner_glow_can_come_from_the_middle() {
+        let edge = Look { size: 20.0, opacity: 1.0, colour: Rgba::BLACK, blend: BlendMode::Normal, ..Look::new(LookKind::InnerGlow) };
+        let (d, m) = (doc(std::slice::from_ref(&edge)), doc(&[Look { turned: true, ..edge }]));
+        assert!(at(&d, 101, 90)[0] < at(&d, 112, 90)[0] && at(&d, 140, 90) == RED);
+        assert!(at(&m, 101, 90)[0] > at(&m, 112, 90)[0] && at(&m, 140, 90) == [0, 0, 0, 255]);
+        for x in [101, 105, 112] {
+            assert!((at(&d, x, 90)[0] + at(&m, x, 90)[0] - 255).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn a_bevel_has_a_shape_and_a_shine() {
+        let bevel = Look { size: 20.0, angle: 180.0, ..Look::new(LookKind::Bevel) };
+        let of = |look: Look| doc(&[look]);
+        let plain = of(bevel.clone());
+        // A roof goes up and down again: light on both sides of each edge's slope.
+        let roof = of(Look { contour: Curve::contour("Roof"), ..bevel.clone() });
+        let row = |d: &Document| (100..125).map(|x| at(d, x, 90)).collect::<Vec<_>>();
+        assert!(row(&plain).iter().all(|p| p[1] >= RED[1] && p[0] > 250), "{:?}", row(&plain));
+        assert!(row(&roof).iter().any(|p| p[0] < 240) && row(&roof).iter().any(|p| p[1] > 20), "{:?}", row(&roof));
+        // A shine that lights what lies flat stays on the layer.
+        let shine = of(Look { gloss: Curve::contour("Roof"), ..bevel });
+        assert!(at(&shine, 140, 90)[1] > 100 && at(&shine, 95, 90) == WHITE && at(&plain, 140, 90) == RED, "{:?}", at(&shine, 140, 90));
     }
 
     #[test]

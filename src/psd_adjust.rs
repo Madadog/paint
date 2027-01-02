@@ -515,8 +515,9 @@ fn greys(out: &mut Vec<u8>, parts: [f32; 6], tint: Option<[f32; 3]>) {
 /// wrong place or they are too many, by what becomes of each level.
 fn curves(c: &Curves) -> Vec<u8> {
     let level = |v: f32| (v * 255.0).round();
-    let points = |c: &Curve| -> Vec<[u16; 2]> { c.points().iter().map(|p| [level(p[1]) as u16, level(p[0]) as u16]).collect() };
+    let points = |c: &Curve| -> Vec<[u16; 2]> { c.smooth().points().iter().map(|p| [level(p[1]) as u16, level(p[0]) as u16]).collect() };
     let fits = |c: &Curve| {
+        let c = c.smooth();
         let rounded = Curve::new(c.points().iter().map(|p| p.map(|v| level(v) / 255.0)).collect());
         c.points().len() <= ITS_POINTS
             && rounded.points().len() == c.points().len()

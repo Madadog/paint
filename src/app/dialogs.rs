@@ -422,7 +422,7 @@ fn curves_controls(ui: &mut egui::Ui, curves: &mut Curves, aids: Aids) {
                 curves.set_channel(i, Curve::new(vec![[dark, 0.0], [light, 1.0]]));
             }
         }
-        ui.label(RichText::new("Click for a point, double-click it away.").weak().small());
+        ui.label(RichText::new("Click for a point, double-click it away, Ctrl+click for a corner.").weak().small());
     });
 }
 

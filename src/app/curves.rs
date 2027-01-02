@@ -7,8 +7,9 @@ use eframe::egui::{self, Color32, CursorIcon, Pos2, Sense, Stroke, Vec2, pos2};
 const REACH: f32 = 9.0;
 
 /// Draw `curve` and let it be changed: a click on the line puts a point in,
-/// a double-click or a right-click on one takes it out. `behind` draws what
-/// lies under the line, and is told where things are.
+/// a double-click or a right-click on one takes it out, and a click with Ctrl
+/// makes a corner of it, or a smooth point again. `behind` draws what lies
+/// under the line, and is told where things are.
 pub fn curve_edit(
     ui: &mut egui::Ui,
     salt: &str,
@@ -29,19 +30,25 @@ pub fn curve_edit(
 
     let mut held: Option<usize> = ui.data(|d| d.get_temp(id));
     let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-    let pressed = ui.input(|i| i.pointer.primary_pressed());
+    let (pressed, corner) = ui.input(|i| (i.pointer.primary_pressed(), i.modifiers.command));
     if resp.contains_pointer()
         && pressed
         && let Some(p) = pointer
     {
         held = near(p, curve);
-        if held.is_none() {
+        if let Some(i) = held.filter(|_| corner) {
+            let next = curve.cornered(i);
+            if next != *curve {
+                *curve = next;
+                resp.mark_changed();
+            }
+        } else if held.is_none() {
             let [x, y] = back(p).map(|v| v.clamp(0.0, 1.0));
             // Only near the line, so that a stray click changes nothing.
             if (at([x, curve.at(x)]).y - p.y).abs() < REACH * 2.0
                 && let Some((with, i)) = curve.with([x, y])
             {
-                *curve = with;
+                *curve = if corner { with.cornered(i) } else { with };
                 held = Some(i);
                 resp.mark_changed();
             }
@@ -57,7 +64,7 @@ pub fn curve_edit(
             resp.mark_changed();
         }
     }
-    if (resp.double_clicked() || resp.secondary_clicked())
+    if (resp.double_clicked() && !corner || resp.secondary_clicked())
         && let Some(i) = pointer.and_then(|p| near(p, curve))
         && curve.points().len() > 2
     {
@@ -91,7 +98,12 @@ pub fn curve_edit(
     painter.add(egui::Shape::line(line, Stroke::new(1.5, color)));
     for (i, p) in curve.points().iter().enumerate() {
         let r = if over == Some(i) { 4.5 } else { 3.5 };
-        painter.circle(at(*p), r, Color32::from_gray(24), Stroke::new(1.5, color));
+        let (dark, edge) = (Color32::from_gray(24), Stroke::new(1.5, color));
+        if curve.is_corner(i) {
+            painter.rect(egui::Rect::from_center_size(at(*p), Vec2::splat(r * 1.8)), 0.0, dark, edge, egui::StrokeKind::Middle);
+        } else {
+            painter.circle(at(*p), r, dark, edge);
+        }
     }
     resp
 }

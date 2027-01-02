@@ -480,9 +480,9 @@ impl<'a> Params<'a> {
 fn curve_of(text: &str) -> Curve {
     let point = |p: &str| {
         let mut n = p.split(',').map(|v| v.trim().parse::<f32>());
-        Some([n.next()?.ok()?, n.next()?.ok()?])
+        Some(([n.next()?.ok()?, n.next()?.ok()?], p.contains("is_corner")))
     };
-    Curve::new(text.split(';').filter_map(point).collect())
+    Curve::bent(text.split(';').filter_map(point))
 }
 
 fn sensors_of(text: &str, same: Option<&Curve>) -> Vec<Sensed> {
@@ -513,7 +513,7 @@ fn sensors_of(text: &str, same: Option<&Curve>) -> Vec<Sensed> {
             }
             // Krita's is 1 for a pen that stands upright.
             "declination" | "xtilt" | "ytilt" => {
-                curve = Curve::new(curve.points().iter().map(|p| [1.0 - p[0], p[1]]).collect());
+                curve = curve.mirrored();
                 Some(Sensor::Tilt)
             }
             "time" => {

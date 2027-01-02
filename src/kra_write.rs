@@ -76,7 +76,7 @@ fn filter_of(effect: &Effect, space: &ColorSpace) -> Option<Filter> {
     // The other way round than it is read.
     let reach = |radius: f32| ((radius - 0.3) / 0.3).max(0.0);
     let curves = |curves: &Curves| {
-        let text = |c: &Curve| c.points().iter().map(|[x, y]| format!("{x},{y};")).collect::<String>();
+        let text = |c: &Curve| c.smooth().points().iter().map(|[x, y]| format!("{x},{y};")).collect::<String>();
         let mut of = vec![("nTransfers".to_owned(), "8".to_owned())];
         of.extend((0..8).map(|i| (format!("curve{i}"), if i < 4 { text(curves.channel(i)) } else { "0,0;1,1;".to_owned() })));
         ("perchannel", 1, of)

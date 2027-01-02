@@ -1,10 +1,12 @@
 //! The window where a layer's effects are set.
 
+use super::curves::curve_edit;
 use super::dialogs::{ABOVE_IMAGES, ramp_controls};
 use super::panels::{blend_combo, paint_gradient, percent};
 use super::{App, Cmd};
 use crate::brush::own::Picture;
 use crate::color::Rgba;
+use crate::curve::{CONTOURS, Curve};
 use crate::gradient::{Shape, Stops};
 use crate::looks::{FURTHEST, LARGEST, Look, LookKind, MOST, Place, Style};
 use crate::relief::{DEEPEST, Relief, SOFTEST, Slope};
@@ -310,11 +312,71 @@ fn controls(ui: &mut egui::Ui, look: &mut Look, aids: &Aids) -> Option<From> {
         ui.add(Slider::new(&mut relief.height, 0.0..=90.0).max_decimals(0).suffix("°").text("Height"))
             .on_hover_text("How high the light stands: 90° is straight above, where nothing is lighter than what lies flat");
     }
+    if look.kind == LookKind::InnerGlow {
+        ui.checkbox(&mut look.turned, "From the middle").on_hover_text("Glow in the middle and fade towards the edges");
+    }
     if look.kind == LookKind::Satin {
         angle(ui, &mut look.angle, "Angle", "Which way the folds are apart");
         ui.checkbox(&mut look.turned, "Inverted").on_hover_text("Shade what lies between the folds");
     }
+    if look.kind.has_contour() {
+        let (name, hint) = match look.kind {
+            LookKind::Bevel => ("Shape of the slope", "How it rises, from its foot on the left to its top on the right"),
+            _ => ("Shape", "How it fades, from where there is none of it on the left to where there is most on the right"),
+        };
+        contour(ui, "effect-contour", name, hint, &mut look.contour);
+    }
+    if look.kind == LookKind::Bevel {
+        let hint = "What becomes of the light: shade on the left, light on the right, and what lies flat in the middle";
+        contour(ui, "effect-gloss", "Shine", hint, &mut look.gloss);
+    }
     from
+}
+
+/// A shape to choose from those there are, and to draw further on.
+fn contour(ui: &mut egui::Ui, salt: &str, name: &str, hint: &str, of: &mut Option<Curve>) {
+    const DRAWN: &str = "Drawn by hand";
+    let ready = |name: &str| Curve::contour(name).filter(|c| !c.is_plain());
+    let now = CONTOURS.iter().map(|c| c.0).find(|n| ready(n) == *of).unwrap_or(DRAWN);
+    ui.horizontal(|ui| {
+        ui.menu_button(now, |ui| {
+            for (name, _) in CONTOURS {
+                let picked = ui
+                    .horizontal(|ui| {
+                        outline(ui, &Curve::contour(name).unwrap_or_default());
+                        ui.selectable_label(name == now, name).clicked()
+                    })
+                    .inner;
+                if picked {
+                    *of = ready(name);
+                    ui.close();
+                }
+            }
+            if ui.selectable_label(now == DRAWN, DRAWN).on_hover_text("Begin with a straight line, and pull it about").clicked() {
+                if of.is_none() {
+                    *of = Some(Curve::new(vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]));
+                }
+                ui.close();
+            }
+        });
+        ui.label(name).on_hover_text(hint);
+    });
+    if let Some(curve) = of {
+        let tip = "Click the line to put a point in, double-click a point to take it out, Ctrl+click it for a corner";
+        let size = vec2(ui.available_width(), 90.0);
+        let colour = if ui.visuals().dark_mode { ui.visuals().text_color() } else { Color32::from_gray(225) };
+        curve_edit(ui, salt, curve, size, colour, |_, _| {}).on_hover_text(tip);
+    }
+}
+
+/// A small drawing of a curve.
+fn outline(ui: &mut egui::Ui, curve: &Curve) {
+    let (rect, _) = ui.allocate_exact_size(vec2(26.0, 18.0), egui::Sense::hover());
+    let inner = rect.shrink(3.0);
+    let line = curve.table(40).into_iter().enumerate();
+    let place = |(x, y): (usize, f32)| inner.left_bottom() + vec2(x as f32 / 39.0 * inner.width(), -y * inner.height());
+    ui.painter().rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    ui.painter().add(egui::Shape::line(line.map(place).collect(), egui::Stroke::new(1.0, ui.visuals().text_color())));
 }
 
 fn angle(ui: &mut egui::Ui, angle: &mut f32, name: &str, hint: &str) {

@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 692 tests
+cargo test                       # 696 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -538,7 +538,10 @@ can be of either instead of one colour. They are made from what the layer
 shows, its mask included, each time it changes, so they follow a stroke as it
 is drawn. There can be several of each, each with a colour, an opacity, a blend
 mode and a size. **Paint** fades the paint and leaves the effects: at 0% only
-the shadow or the outline is left. **Copy** and **Paste** take them from layer
+the shadow or the outline is left. Shadows, glows and satin fade by a **Shape**
+and a bevel's slope rises by one: straight, or a dome, a roof, rings, steps and
+others, or one drawn by hand as a curve. A bevel has a second one for its
+**Shine**, as of metal, and an inner glow can come **From the middle**. **Copy** and **Paste** take them from layer
 to layer, and **To Paint** makes them part of the paint, as merging the layer
 does. Rows with effects are marked **fx**.
 
@@ -799,7 +802,7 @@ files such a group is one layer.
   the lightest that is there.
 - **Curves** (Ctrl+`M`) — a line from dark to light to pull about: up where the
   image should be lighter, down where darker. Click the line for a point, drag
-  it, double-click it to take it out. **All** works on red, green and blue
+  it, double-click it to take it out, and Ctrl+click it for a corner. **All** works on red, green and blue
   alike, after what each of them has of its own. **Automatic** stretches each of
   the three to its whole range, which also takes a tint or a veil away.
 - **Exposure** — more or less light in stops, as if the picture had been taken
@@ -1808,7 +1811,7 @@ opens, and when one is saved.
 
 | | Opened | Saved |
 |---|---|---|
-| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour, black and white and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, photo filters, tints, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer and as its outline; where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same, and screentones and the colours of another picture are left out. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint. Layers in grain modes go in Linear Light, with colours that come to the same |
+| **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour, black and white and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, photo filters, tints, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer and as its outline, with their contours; a texture on a bevel and noise in a shadow or a glow are left out, and it says so. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same, and screentones and the colours of another picture are left out. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint. Layers in grain modes go in Linear Light, with colours that come to the same |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out. One that is so many millimetres or inches large opens at 300 pixels per inch, or as fine as its own numbers | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks, and the size on paper if the image has one. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains and grounds of several kinds, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Krita** (`.kra`, `.krz`) | Layers and groups, pass-through ones too, with their blend modes, labels, locks and masks, and straight guides; what inherits alpha is clipped, in a group of its own where several layers lie below it. Shapes as shapes, clone layers as the picture they show, fills with a colour or a pattern, layer effects, kept selections, and animations with the time each frame is shown. Filter layers and filter masks stay filters that can be changed: levels, curves, hue and saturation, colour balance, greys, posterise, threshold, invert, blurs, sharpening, high pass and pixels; the others are left out, and it says so. All colour spaces and depths, but inks and Lab become RGB, and more than 16 bits become 16. Ways of blending that are not here become normal. Masks that transform or colour, and layers that show another file, are left out or empty | For Krita 5, looking there as it does here: layers and groups with their blend modes, labels, locks and masks, every frame of an animation at its time, 8 and 16 bits, the colour profile, straight guides, kept selections and the size on paper. Shapes stay shapes, but text goes as the outlines of its letters. Adjustment layers and filters that stay on a layer stay so where Krita has the same: invert, levels, curves, brightness and contrast (as a curve), hue and saturation, colour balance, greys, posterise, blurs, sharpening, high pass and pixels. Shadows, glows, outlines and overlays stay layer effects, and look a little different there. All else goes as the paint that it comes to; what is clipped is in a group with its base. Krita's own `--export` command draws no shapes, whoever wrote the file |

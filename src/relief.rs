@@ -2,6 +2,7 @@
 
 use crate::blend::BlendMode;
 use crate::color::Rgba;
+use crate::curve::Curve;
 use serde::{Deserialize, Serialize};
 
 /// Where the slope lies.
@@ -95,7 +96,8 @@ impl Relief {
 
     /// How high the relief is somewhere, by how far that is from the edge:
     /// above zero outside of it and below inside.
-    pub fn rise(&self, d: f32, size: f32) -> f32 {
+    /// `contour` is the shape of the slope, if it is not straight.
+    pub fn rise(&self, d: f32, size: f32, contour: Option<&Curve>) -> f32 {
         // As a share of the way up, and the same share on a rounded slope.
         let quarter = std::f32::consts::FRAC_PI_2;
         let (share, round): (f32, fn(f32) -> f32) = match self.slope {
@@ -108,7 +110,19 @@ impl Relief {
         let most = if self.slope == Slope::Pressed { size / 2.0 } else { size };
         // No steeper on the whole than what is cut straight.
         let most = if self.cut { most } else { most / quarter };
-        (if self.cut { share } else { round(share) }) * most
+        let share = if self.cut { share } else { round(share) };
+        contour.map_or(share, |c| c.at(share)) * most
+    }
+
+    /// How much of a place `d` from the edge belongs to the relief: what is
+    /// beyond a slope outside of the layer does not.
+    pub fn on(&self, d: f32, size: f32) -> f32 {
+        let far = match self.slope {
+            Slope::Inside => 0.0,
+            Slope::Outside => size,
+            Slope::Across | Slope::Pressed => size / 2.0,
+        };
+        (far - d + 1.0).clamp(0.0, 1.0)
     }
 
     /// How much lighter (above zero) or darker each place is than what lies
