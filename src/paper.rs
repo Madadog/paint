@@ -182,13 +182,13 @@ fn find(file: &mut (impl Read + Seek)) -> Result<Option<(Place, Option<f32>)>> {
         file.seek(SeekFrom::Start(2))?;
         let b = bytes::<18>(file)?;
         if b[..2] != [0xff, 0xe0] || b[4..9] != *b"JFIF\0" {
-            return Ok(Some((Place::Jpeg { at: 2, old: 0 }, None)));
+            return Ok(Some((Place::Jpeg { at: 2, old: 0 }, from_camera(file).ok().flatten())));
         }
         let x = f64::from(u16::from_be_bytes([b[12], b[13]]));
         let ppi = match b[11] {
             1 => sensible(x),
             2 => sensible(x * 2.54),
-            _ => None,
+            _ => from_camera(file).ok().flatten(),
         };
         return Ok(Some((Place::Jpeg { at: 2, old: 2 + u64::from(u16::from_be_bytes([b[2], b[3]])) }, ppi)));
     }
@@ -225,6 +225,31 @@ fn find(file: &mut (impl Read + Seek)) -> Result<Option<(Place, Option<f32>)>> {
         return Ok(Some((Place::Tiff(tiff), ppi)));
     }
     Ok(None)
+}
+
+/// What a camera or a scanner wrote into a JPEG file, in a TIFF file of its
+/// own within it.
+fn from_camera(file: &mut (impl Read + Seek)) -> Result<Option<f32>> {
+    let mut at = 2;
+    loop {
+        file.seek(SeekFrom::Start(at))?;
+        let b = bytes::<4>(file)?;
+        // The picture itself begins, or this is no list of parts.
+        if b[0] != 0xff || b[1] == 0xda {
+            return Ok(None);
+        }
+        let size = u16::from_be_bytes([b[2], b[3]]);
+        if b[1] == 0xe1 && size > 8 {
+            let mut part = vec![0; usize::from(size) - 2];
+            file.read_exact(&mut part)?;
+            if let Some(tiff) = part.strip_prefix(b"Exif\0\0") {
+                // Cameras say 72 where they mean nothing by it.
+                let said = matches!(tiff.get(..2), Some(b"II" | b"MM")).then(|| read(std::io::Cursor::new(tiff))).flatten();
+                return Ok(said.filter(|ppi| *ppi != 72.0));
+            }
+        }
+        at += 2 + u64::from(size.max(2));
+    }
 }
 
 /// How many pixels go to an inch, if the file is a picture that says so.
@@ -319,6 +344,29 @@ mod tests {
             }
         }
         assert_eq!(stamp(b"something else".to_vec(), 300.0), b"something else");
+    }
+
+    #[test]
+    fn what_a_camera_says_is_read_unless_it_means_nothing() {
+        let picture = image::RgbImage::new(8, 8);
+        let mut file = Cursor::new(Vec::new());
+        picture.write_to(&mut file, ImageFormat::Jpeg).unwrap();
+        let file = file.into_inner();
+        // Without the part that begins most files, as from a camera.
+        let rest = if file[2..4] == [0xff, 0xe0] { &file[4 + usize::from(file[5])..] } else { &file[2..] };
+        for (ppi, said) in [(300.0, Some(300.0)), (72.0, None)] {
+            let mut tiff = Cursor::new(Vec::new());
+            image::GrayImage::new(1, 1).write_to(&mut tiff, ImageFormat::Tiff).unwrap();
+            let part = [&b"Exif\0\0"[..], &stamp(tiff.into_inner(), ppi)].concat();
+            let size = (part.len() as u16 + 2).to_be_bytes();
+            let note = b"\xff\xfe\0\x05abc";
+            let whole = [&[0xff, 0xd8][..], note, &[0xff, 0xe1], &size, &part, rest].concat();
+            assert_eq!(read(Cursor::new(&whole)), said);
+            assert!(image::load_from_memory(&whole).is_ok());
+            for n in 0..whole.len().min(300) {
+                read(Cursor::new(&whole[..n]));
+            }
+        }
     }
 
     #[test]

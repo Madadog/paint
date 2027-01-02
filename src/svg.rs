@@ -37,6 +37,8 @@ const INKSCAPE: &str = "http://www.inkscape.org/namespaces/inkscape";
 
 /// The longest side an image made of a drawing may have.
 const LONGEST: f32 = 16_384.0;
+/// And one that is only as large as it is for being printed finely.
+const MOST_FINE: f32 = 6000.0;
 /// How many shapes are read before the rest is left out, and how deep
 /// things may lie in one another.
 const MOST: usize = 50_000;
@@ -594,7 +596,24 @@ pub fn read_sized(
         // What a browser makes of a drawing that says nothing of its size.
         _ => (300.0, 150.0),
     };
-    let (w, h) = size.map_or((w, h), |(w, h)| (w as f32, h as f32));
+    // One that says how large it is on paper comes as fine as that is
+    // printed, or as its own numbers are if they are pixels fine enough.
+    let on_paper = |name: &str| root.attribute(name).is_some_and(|s| ["mm", "cm", "in", "pt", "pc"].iter().any(|u| s.trim().ends_with(u)));
+    let mut ppi = None;
+    let (w, h) = match size {
+        Some((w, h)) => (w as f32, h as f32),
+        None if on_paper("width") && on_paper("height") => {
+            let own = view.as_ref().map_or(0.0, |v| v[2] / w * 96.0);
+            let fine = if (90.0..=1200.0).contains(&own) { own } else { (MOST_FINE * 96.0 / w.max(h)).min(300.0) };
+            // Such numbers were rounded on the way.
+            let fine = if (fine - fine.round()).abs() < 0.02 { fine.round() } else { fine };
+            ppi = Some(fine);
+            // What comes to whole pixels but for that is whole.
+            let whole = |v: f32| if (v - v.round()).abs() < 0.02 { v.round() } else { v };
+            (whole(w * fine / 96.0), whole(h * fine / 96.0))
+        }
+        None => (w, h),
+    };
     let fit = (LONGEST / w.max(h)).min(1.0);
     let (w, h) = (w * fit, h * fit);
     let size = ((w - 1e-3).ceil().max(1.0) as i32, (h - 1e-3).ceil().max(1.0) as i32);
@@ -602,7 +621,7 @@ pub fn read_sized(
         ids: tree.descendants().filter_map(|n| Some((n.attribute("id")?, n))).collect(),
         rules: tree.descendants().filter(|n| n.tag_name().name() == "style").flat_map(|n| rules(n.text().unwrap_or(""))).collect(),
         size,
-        plane: view.as_ref().map_or(vec2(w, h) / fit, |v| vec2(v[2], v[3])),
+        plane: view.as_ref().map_or(vec2(w, h) / fit * (96.0 / ppi.unwrap_or(96.0)), |v| vec2(v[2], v[3])),
         rows: Vec::new(),
         shapes: 0,
         groups: Vec::new(),
@@ -614,11 +633,15 @@ pub fn read_sized(
     };
     let matrix = match &view {
         Some(v) => fit_box(v, vec2(w, h), root.attribute("preserveAspectRatio")),
-        None => Affine::scale(fit, fit),
+        None => {
+            let k = fit * ppi.unwrap_or(96.0) / 96.0;
+            Affine::scale(k, k)
+        }
     };
     let look = reader.look(root, &Look::default());
     reader.children(root, &matrix, &look, 0, 0);
     let mut doc = made(std::mem::take(&mut reader.rows), size, name, id);
+    doc.state.ppi = ppi.map(|ppi| ppi * fit).filter(|ppi| crate::paper::RANGE.contains(ppi));
     if doc.state.layers.iter().all(|l| !l.has_paint()) {
         return Err("there is nothing in it that can be read".to_owned());
     }
@@ -1656,9 +1679,11 @@ pub fn write(doc: &Document, encode: Encode) -> Result<(String, Option<String>),
         let (x, y, w, h) = (rect.x0, rect.y0, rect.width(), rect.height());
         Ok(format!("<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" xlink:href=\"data:image/png;base64,{data}\"/>\n"))
     };
+    // As large as it is on paper, if that has been said.
+    let [wide, high] = [w, h].map(|v| st.ppi.map_or(v.to_string(), |ppi| format!("{:.4}mm", f64::from(v) * 25.4 / f64::from(ppi))));
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"{SVG}\" xmlns:xlink=\"{XLINK}\" xmlns:inkscape=\"{INKSCAPE}\" \
-         width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n"
+         width=\"{wide}\" height=\"{high}\" viewBox=\"0 0 {w} {h}\">\n"
     );
     // A group's own row comes after what is in it; its tag comes before.
     let mut open: Vec<usize> = Vec::new();
@@ -2055,6 +2080,39 @@ mod tests {
         let (back, _) = open(&write(&d, &crate::io::encode_picture).unwrap().0);
         for (x, y) in (0..100).flat_map(|y| (0..100).map(move |x| (x, y))) {
             assert!(at(&d, x, y).iter().zip(at(&back, x, y)).all(|(a, b)| a.abs_diff(b) <= 4), "{x}, {y}");
+        }
+    }
+
+    #[test]
+    fn a_drawing_of_some_size_on_paper_is_as_large_as_that() {
+        let told = |text: &str| {
+            let doc = open(text).0;
+            (doc.width(), doc.height(), doc.state.ppi)
+        };
+        let inside = "<rect width='50%' height='50%' fill='red'/></svg>";
+        let svg = |head: &str| format!("<svg xmlns='{SVG}' {head}>{inside}");
+        // A page whose numbers are millimetres, as Inkscape's are.
+        let page = svg("width='210mm' height='297mm' viewBox='0 0 210 297'");
+        assert_eq!(told(&page), (2481, 3508, Some(300.0)));
+        let doc = open(&page).0;
+        let px = |x, y| px_to_rgba8(flatten_to_layer(doc.source()).get(x, y));
+        assert_eq!((px(1200, 1700), px(1300, 1700)[3]), ([255, 0, 0, 255], 0));
+        // Without a box of its own it is in pixels of a screen, and as large.
+        assert_eq!(told(&svg("width='2in' height='1in'")), (600, 300, Some(300.0)));
+        assert_eq!(told(&svg("width='2in' height='1in' viewBox='0 0 1200 600'")), (1200, 600, Some(600.0)));
+        // A poster is not made as large as it could be.
+        let (w, _, ppi) = told(&svg("width='2000mm' height='1000mm'"));
+        assert!(w == 6000 && ppi.is_some_and(|p| (p - 76.2).abs() < 0.1), "{w} {ppi:?}");
+        // One in pixels says nothing of paper.
+        assert_eq!(told(&svg("width='200' height='100px'")), (200, 100, None));
+        // And it comes back as it went.
+        for ppi in [None, Some(300.0), Some(118.11), Some(600.0)] {
+            let mut doc = open(&svg("width='333' height='777'")).0;
+            doc.state.ppi = ppi;
+            let (text, _) = write(&doc, &|_, _| Ok(Vec::new())).unwrap();
+            let (w, h, back) = told(&text);
+            assert_eq!((w, h, back.is_some()), (333, 777, ppi.is_some()), "{ppi:?}");
+            assert!(ppi.is_none_or(|p| (back.unwrap() - p).abs() < 0.02), "{ppi:?} {back:?}");
         }
     }
 }
