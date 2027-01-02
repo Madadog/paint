@@ -66,7 +66,7 @@ fn seen(log: &Bands) -> [f32; 3] {
 
 /// A colour taken apart for mixing.
 #[derive(Clone, Copy)]
-struct Paint {
+pub struct Paint {
     log: Bands,
     /// What the bands do not hold.
     rest: [f32; 3],
@@ -74,7 +74,7 @@ struct Paint {
 
 impl Paint {
     /// Of a colour's numbers, without its opacity.
-    fn of(rgb: [f32; 3]) -> Self {
+    pub fn of(rgb: [f32; 3]) -> Self {
         // Near enough to how the numbers of a colour stand for light, and
         // quickly done and undone.
         let light = rgb.map(|v| v * v);
@@ -99,13 +99,21 @@ impl Paint {
     }
 
     /// `t` of the other with what is left of this.
-    fn with(&self, other: &Paint, t: f32) -> [f32; 3] {
-        let mut log = self.log;
-        for i in 0..BANDS {
-            log[i] += (other.log[i] - log[i]) * t;
+    pub fn with(&self, other: &Paint, t: f32) -> Paint {
+        let mut out = *self;
+        for (a, b) in out.log.iter_mut().zip(other.log) {
+            *a += (b - *a) * t;
         }
-        let light = seen(&log);
-        [0, 1, 2].map(|k| (light[k] + self.rest[k] + (other.rest[k] - self.rest[k]) * t).clamp(0.0, 1.0).sqrt())
+        for (a, b) in out.rest.iter_mut().zip(other.rest) {
+            *a += (b - *a) * t;
+        }
+        out
+    }
+
+    /// The numbers of its colour.
+    pub fn look(&self) -> [f32; 3] {
+        let light = seen(&self.log);
+        [0, 1, 2].map(|k| (light[k] + self.rest[k]).clamp(0.0, 1.0).sqrt())
     }
 }
 
@@ -117,7 +125,7 @@ pub fn mix(a: Pf, b: Pf, t: f32) -> Pf {
     }
     let alpha = a[3] + (b[3] - a[3]) * t;
     let straight = |p: Pf| [p[0] / p[3], p[1] / p[3], p[2] / p[3]];
-    let [r, g, b] = Paint::of(straight(a)).with(&Paint::of(straight(b)), b[3] * t / alpha);
+    let [r, g, b] = Paint::of(straight(a)).with(&Paint::of(straight(b)), b[3] * t / alpha).look();
     [r * alpha, g * alpha, b * alpha, alpha]
 }
 
@@ -139,7 +147,7 @@ impl Mixer {
             return lerp_pf(a, self.flat, t);
         }
         let alpha = a[3] + (self.flat[3] - a[3]) * t;
-        let [r, g, b] = Paint::of([a[0] / a[3], a[1] / a[3], a[2] / a[3]]).with(&self.paint, self.flat[3] * t / alpha);
+        let [r, g, b] = Paint::of([a[0] / a[3], a[1] / a[3], a[2] / a[3]]).with(&self.paint, self.flat[3] * t / alpha).look();
         [r * alpha, g * alpha, b * alpha, alpha]
     }
 }

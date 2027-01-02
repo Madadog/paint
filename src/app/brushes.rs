@@ -7,8 +7,8 @@ use super::{App, Cmd, dialogs};
 use crate::brush::preview::render_preview;
 use crate::brush::sets::{self, Found, Kind, Library};
 use crate::brush::{
-    Aim, Brush, Crossing, EngineKind, GrainMode, Link, Mark, Medium, Meld, Paints, Paper, Push, Rotation, ScatterWay, Second, Sensor,
-    Sheet, SketchMode, Spread, Stick, Tip, TipColour, Tones, Touch, own,
+    Aim, Brush, Crossing, EngineKind, Ferrule, GrainMode, Link, Mark, Medium, Meld, Paints, Paper, Push, Rotation, ScatterWay, Second,
+    Sensor, Sheet, SketchMode, Spread, Stick, Tip, TipColour, Tones, Touch, own,
 };
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
@@ -649,6 +649,22 @@ impl App {
                     "Half the angle it is sharpened to. The size is how wide its end has worn; leaning it over makes that longer.",
                 );
             }),
+            EngineKind::Hairs => section(ui, "Hairs and paint", true, &mut |ui| {
+                let hairs = &mut brush.hairs;
+                choice(ui, "hairs-shape", "Shape", &mut hairs.shape, &Ferrule::ALL, Ferrule::name);
+                percent(ui, &mut hairs.load, "Paint").on_hover_text("How much paint it takes up. With little it soon runs dry and catches only the high places; with none it only moves what is there");
+                percent(ui, &mut hairs.body, "Body")
+                    .on_hover_text("How thick the paint is: from ink, over gouache, to oil straight from the tube");
+                percent(ui, &mut hairs.wet, "Wet canvas")
+                    .on_hover_text("How wet the paint is that is on the layer already: the brush takes it up and mixes with it");
+                percent(ui, &mut hairs.relief, "Ridges")
+                    .on_hover_text("How strongly the light, from the upper left, shows how thick the paint lies");
+                ui.add(Slider::new(&mut hairs.count, 8..=300).logarithmic(true).text("Tufts"));
+                ui.add(Slider::new(&mut hairs.length, 0.3..=4.0).logarithmic(true).text("Length"))
+                    .on_hover_text("How long the hairs are, in widths of the brush. Long ones trail further behind the hand");
+                ui.add(Slider::new(&mut hairs.friction, 0.0..=1.0).text("Friction"))
+                    .on_hover_text("How hard the tips hold on to the canvas before the hand pulls them along");
+            }),
             EngineKind::Mixer => section(ui, "Wet paint", true, &mut |ui| {
                 percent(ui, &mut brush.wetness, "Wetness").on_hover_text("How much the brush drags the paint already on the canvas");
                 percent(ui, &mut brush.pickup, "Pick-up").on_hover_text("How fast the brush takes on the colours it passes over");
@@ -658,7 +674,9 @@ impl App {
             _ => {}
         }
 
-        if dabs || matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle | EngineKind::Spray | EngineKind::Pixel) {
+        if dabs
+            || matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle | EngineKind::Spray | EngineKind::Pixel | EngineKind::Hairs)
+        {
             section(ui, "Tip", true, &mut |ui| {
                 if dabs || engine == EngineKind::Spray {
                     percent(ui, &mut brush.hardness, "Hardness");
@@ -672,7 +690,7 @@ impl App {
                         curve_edit(ui, "falloff", curve, vec2(190.0, 90.0), color, |_, _| {});
                     }
                 }
-                if !matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle) {
+                if !matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle | EngineKind::Hairs) {
                     ui.add(Slider::new(&mut brush.spacing, 0.01..=2.0).logarithmic(true).text("Spacing"))
                         .on_hover_text("Distance between dabs, as a fraction of the brush size");
                     if matches!(engine, EngineKind::Stamp | EngineKind::Smudge) {
@@ -681,7 +699,9 @@ impl App {
                 }
                 if engine != EngineKind::Pixel && engine != EngineKind::Spray {
                     ui.add(Slider::new(&mut brush.angle, -180.0..=180.0).text("Angle").suffix("°"));
-                    ui.add(Slider::new(&mut brush.roundness, 0.03..=1.0).text("Roundness"));
+                    if engine != EngineKind::Hairs {
+                        ui.add(Slider::new(&mut brush.roundness, 0.03..=1.0).text("Roundness"));
+                    }
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("brush-rotation").selected_text(brush.rotation.name()).show_ui(ui, |ui| {
                             for r in Rotation::ALL {
@@ -770,7 +790,7 @@ impl App {
         if stamps || figures || engine == EngineKind::Smudge {
             section(ui, "Moved by the pen and chance", !brush.links.is_empty(), &mut |ui| links_ui(ui, &mut brush.links));
         }
-        let simulated = engine == EngineKind::Stick;
+        let simulated = matches!(engine, EngineKind::Stick | EngineKind::Hairs);
         if simulated || stamps || engine == EngineKind::Smudge {
             section(ui, "Paper texture", simulated, &mut |ui| {
                 percent(ui, &mut brush.grain, "Depth").on_hover_text(if simulated {

@@ -1,7 +1,8 @@
 //! The built-in brush library.
 
+use super::hairs::Hairs as Bundle;
 use super::hand::Hand;
-use super::{Aim, Brush, Crossing, EngineKind, Link, Mark, Medium, Paints, Push, Rotation, SketchMode, Tip, Touch};
+use super::{Aim, Brush, Crossing, EngineKind, Ferrule, Link, Mark, Medium, Paints, Push, Rotation, Sheet, SketchMode, Tip, Touch};
 use crate::blend::BlendMode;
 
 pub struct Preset {
@@ -439,6 +440,28 @@ pub fn catalog() -> Vec<Preset> {
     add("Simulated", stick("Pressed charcoal", Medium::Pressed, 0.0, 4.0, 22.0, 0.5));
     add("Simulated", stick("Soft pastel", Medium::Pastel, 2.0, 3.0, 54.0, 0.7));
     add("Simulated", stick("Wax crayon", Medium::Crayon, 0.0, 5.0, 26.0, 0.6));
+
+    let hairs = |name: &str, size, sheet, hairs: Bundle| Brush {
+        size,
+        sheet,
+        grain: 0.5,
+        smoothing: 0.15,
+        hairs,
+        // The flat ones are drawn across their width.
+        rotation: if hairs.shape == Ferrule::Round { Rotation::Fixed } else { Rotation::Direction },
+        angle: if hairs.shape == Ferrule::Round { 0.0 } else { 90.0 },
+        ..base(name, EngineKind::Hairs)
+    };
+    let hog = Bundle { shape: Ferrule::Flat, count: 80, body: 0.8, load: 0.6, wet: 0.35, ..Bundle::default() };
+    add("Simulated", hairs("Hog flat, oil", 44.0, Sheet::Canvas, hog));
+    add("Simulated", hairs("Filbert, oil", 36.0, Sheet::Canvas, Bundle { shape: Ferrule::Filbert, count: 70, ..hog }));
+    add("Simulated", hairs("Fan, oil", 60.0, Sheet::Canvas, Bundle { shape: Ferrule::Fan, count: 34, load: 0.4, ..hog }));
+    let sable = Bundle { shape: Ferrule::Round, count: 90, length: 1.6, body: 0.35, load: 0.7, wet: 0.15, relief: 0.1, ..hog };
+    add("Simulated", hairs("Sable round, gouache", 24.0, Sheet::Cartridge, sable));
+    let ink = Bundle { body: 0.05, load: 0.45, wet: 0.0, relief: 0.0, length: 2.0, count: 120, ..sable };
+    add("Simulated", hairs("Ink brush, full", 34.0, Sheet::Cartridge, Bundle { load: 0.9, body: 0.15, ..ink }));
+    add("Simulated", hairs("Ink brush, going dry", 34.0, Sheet::Cartridge, ink));
+    add("Simulated", hairs("Dry brush, blending", 50.0, Sheet::Canvas, Bundle { load: 0.0, wet: 1.0, count: 110, ..hog }));
 
     // ---- Erasers ----
     add("Erase", Brush { size: 30.0, hardness: 0.95, spacing: 0.08, size_pressure: 0.4, erase: true, ..base("Hard eraser", Stamp) });

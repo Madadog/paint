@@ -6,9 +6,11 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
-- **Twenty-two brush engines** behind more than 50 ready-made brushes, every setting editable.
+- **Twenty-three brush engines** behind nearly 70 ready-made brushes, every setting editable.
 - **Simulated materials** — pencils, charcoal, pastel and crayons worked out from
-  how they press on the paper, wear and leave themselves behind.
+  how they press on the paper, wear and leave themselves behind; and brushes of
+  hairs that bend, trail and run dry, with paint that mixes on the canvas and
+  piles up in ridges.
 - **Brushes of other programs** — Krita's bundles and presets, Photoshop's
   `.abr` and GIMP's brushes come in with their settings, as sets that can be
   searched, renamed and passed on.
@@ -143,7 +145,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 658 tests
+cargo test                       # 661 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -251,6 +253,7 @@ the window with the mouse or the keyboard.
 | Engine | What it does | Presets |
 |---|---|---|
 | Simulated pencil and chalk | Works out how a worn stick rests on the paper, rubs off and wears | Graphite HB, Graphite 2H, Graphite 6B, Vine charcoal, Pressed charcoal, Soft pastel, Wax crayon |
+| Simulated hairs and paint | Bends each tuft of hairs, and follows the paint between them and the canvas | Hog flat, Filbert, Fan, Sable round, Ink brush full and going dry, Dry brush |
 | Stamp | Stamps a tip along the stroke — round, textured or shaped, with scatter, jitter and paper grain | Pencil, Soft graphite, Marker, Hard round, Soft round, Watercolour, Chalk, Charcoal, Rake, Sponge, Splatter, Leaves, Sparkles, Wet edges, Normal map, Hard eraser, Soft eraser |
 | Airbrush | Sprays continuously: linger to build up | Airbrush |
 | Ink | Sharp, pressure-tapered lines with even opacity | Ink pen, Fine liner, Brush pen |
@@ -310,6 +313,23 @@ the point; under **Paper texture** five sheets, from smooth to canvas, and how
 deep and how large they are. The laws are those of physics, and so are the
 sizes and forces; how fast each material wears and where it crushes was set by
 eye within what is likely, not measured.
+
+**Simulated hairs and paint.** Each tuft of the brush is a springy rod held in
+the ferrule. As the hand goes down it bends; its tip holds on to the canvas by
+friction and is pulled along once the rod pulls harder than that, so the tips
+trail behind the hand, swing round in curves and spring back at the end. Every
+tuft carries paint of its own, and every place of the canvas has a layer of it,
+in millimetres. Where they touch the two trade and mix: a full tuft lays a
+film, a dry one takes wet paint up and carries it on, what is in the way is
+shoved aside into ridges, and no paint is made or lost on the way. As it runs
+out the brush catches only the high places of the sheet. Thick paint hides what
+is below, thin paint lets it through, and the light from the upper left shows
+the ridges. **Wet canvas** says how wet the paint is that is on the layer
+already; with **Paint** at nothing the brush only blends. How thick the paint
+lies is known while a stroke lasts and is then part of the picture: the next
+stroke takes what it finds for an even layer. Bending and friction are worked
+out for a rod that is about to buckle; how readily paint goes from one to the
+other was set by eye.
 
 **Warping by brush.** The Warp brushes bend the picture as if it were on
 rubber. **Push** takes it along with the pen; **Grow**, **Shrink** and
@@ -1779,9 +1799,9 @@ src/
   noise.rs         taking out grain, and the paper of scanned pages
   likeness.rs      the colours of one picture for another
   selection.rs     selection masks: shapes, combining, feathering, outlines
-  brush/           brush model, tips, what moves them, stroke path smoothing, help,
-                   simulated materials (sheet, stick)
-                   for the hand, the engines, presets, sets and their files
+  brush/           brush model, tips, what moves them, stroke path smoothing, help
+                   for the hand, the engines, presets, sets and their files;
+                   sheets and what is simulated on them: stick, hairs
   curve.rs         curves through points, for brushes and adjustments
   krita.rs         reading Krita's brushes
   abr.rs           reading Photoshop's

@@ -2,6 +2,7 @@
 
 pub mod engines;
 pub mod figures;
+pub mod hairs;
 pub mod hand;
 pub mod links;
 pub mod meld;
@@ -24,6 +25,7 @@ use crate::colorspace::ColorSpace;
 use crate::curve::Curve;
 use crate::tiles::{IRect, TileLayer};
 pub use figures::{Crossing, Mark};
+pub use hairs::{Ferrule, Hairs};
 pub use links::{Aim, Link, Sensor};
 pub use meld::Meld;
 pub use own::{OwnTip, Paper};
@@ -83,10 +85,12 @@ pub enum EngineKind {
     Heal,
     /// A stick that wears on the paper, by the laws of it.
     Stick,
+    /// Hairs that bend, and paint that goes from them to the canvas and back.
+    Hairs,
 }
 
 impl EngineKind {
-    pub const ALL: [EngineKind; 22] = [
+    pub const ALL: [EngineKind; 23] = [
         EngineKind::Stamp,
         EngineKind::Airbrush,
         EngineKind::Ink,
@@ -100,6 +104,7 @@ impl EngineKind {
         EngineKind::Grid,
         EngineKind::Fill,
         EngineKind::Stick,
+        EngineKind::Hairs,
         EngineKind::Pixel,
         EngineKind::Smudge,
         EngineKind::Mixer,
@@ -135,6 +140,7 @@ impl EngineKind {
             EngineKind::Retouch => "Dodge and burn",
             EngineKind::Heal => "Heal",
             EngineKind::Stick => "Simulated pencil and chalk",
+            EngineKind::Hairs => "Simulated hairs and paint",
         }
     }
 
@@ -162,13 +168,17 @@ impl EngineKind {
             EngineKind::Retouch => "Makes what is there lighter, darker, more or less colourful.",
             EngineKind::Heal => "Covers blemishes with texture from elsewhere, in the colours of what is round them.",
             EngineKind::Stick => "Graphite, charcoal, pastel or crayon, worked out from how it presses on the paper and wears.",
+            EngineKind::Hairs => "Hairs that bend and trail, and wet paint that goes to the canvas and back, mixes and piles up.",
         }
     }
 
     /// Direct engines edit the layer's pixels in place instead of depositing
     /// into the stroke buffer, so stroke opacity and erasing do not apply.
     pub fn is_direct(self) -> bool {
-        matches!(self, EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur | EngineKind::Sharpen | EngineKind::Warp)
+        matches!(
+            self,
+            EngineKind::Smudge | EngineKind::Mixer | EngineKind::Blur | EngineKind::Sharpen | EngineKind::Warp | EngineKind::Hairs
+        )
     }
 }
 
@@ -504,6 +514,9 @@ pub struct Brush {
     pub spine: bool,
     /// Simulated brushes: what they paint on.
     pub sheet: Sheet,
+    /// Simulated brushes of hairs.
+    #[serde(skip_serializing_if = "Hairs::is_usual")]
+    pub hairs: Hairs,
     /// Simulated pencils and chalks.
     #[serde(skip_serializing_if = "Stick::is_usual")]
     pub stick: Stick,
@@ -591,6 +604,7 @@ impl Default for Brush {
             taut: false,
             spine: true,
             sheet: Sheet::default(),
+            hairs: Hairs::default(),
             stick: Stick::default(),
             pull: 1.0,
             fan: 4.0,
@@ -768,5 +782,6 @@ pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {
         EngineKind::Thread => Box::new(figures::ThreadEngine::default()),
         EngineKind::Fill => Box::new(figures::FillEngine::default()),
         EngineKind::Stick => Box::new(stick::StickEngine::default()),
+        EngineKind::Hairs => Box::new(hairs::HairsEngine::default()),
     }
 }
