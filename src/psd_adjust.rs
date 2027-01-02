@@ -268,7 +268,7 @@ fn lab(of: [f32; 3], space: &ColorSpace) -> Option<Rgba> {
 
 /// A colour written in five numbers, the first of which says what the
 /// others count.
-fn short_colour(b: &mut Bytes, space: &ColorSpace) -> Result<Rgba, String> {
+pub fn short_colour(b: &mut Bytes, space: &ColorSpace) -> Result<Rgba, String> {
     let kind = b.u16()?;
     let whole = [b.u16()?, b.u16()?, b.u16()?, b.u16()?];
     let v = whole.map(|v| v as f32 / 65535.0);

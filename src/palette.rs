@@ -34,6 +34,12 @@ impl Palette {
     pub fn parse(text: &str, fallback: &str) -> Result<Palette, String> {
         let mut name = String::new();
         let mut colors = Vec::new();
+        let first = |line: &str| line.trim().split(|c: char| c.is_whitespace() || c == ',' || c == ';').next().unwrap_or("").to_owned();
+        // Eight digits say how much covers as well: Paint.NET has that first,
+        // and others have it last.
+        let eight = |w: &String| w.len() == 8 && w.bytes().all(|b| b.is_ascii_hexdigit());
+        let covers_last = text.lines().map(first).filter(eight).any(|w| !w[..2].eq_ignore_ascii_case("ff"))
+            && text.lines().map(first).filter(eight).all(|w| w[6..].eq_ignore_ascii_case("ff"));
         for line in text.lines() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("Name:") {
@@ -46,11 +52,12 @@ impl Palette {
             let color = match numbers[..] {
                 [r, g, b] => Some(Rgba::from_u8(r, g, b)),
                 // "#ff0000", "ff0000", or either with something after it.
-                _ => line
-                    .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-                    .next()
-                    .filter(|w| w.len() >= 6)
-                    .and_then(Rgba::parse_hex),
+                _ => match first(line) {
+                    w if eight(&w) => Rgba::parse_hex(if covers_last { &w[..6] } else { &w[2..] }),
+                    w if w.len() == 9 && w.starts_with('#') && w.is_ascii() => Rgba::parse_hex(&w[..7]),
+                    w if w.len() >= 6 => Rgba::parse_hex(&w),
+                    _ => None,
+                },
             };
             if let Some(c) = color
                 && colors.len() < MAX_COLORS
@@ -105,6 +112,11 @@ mod tests {
         let p = Palette::parse(hex, "sweetie").unwrap();
         assert_eq!((p.name.as_str(), p.colors.len()), ("sweetie", 3));
         assert_eq!(p.colors[2].to_rgb8(), [0xb1, 0x3e, 0x53]);
+        // Paint.NET has how much covers before each, and others have it behind.
+        let p = Palette::parse("; Paint.NET Palette File\n; 1a1c2cff\nFF102030\n80405060\n", "x").unwrap();
+        assert_eq!(p.colors.iter().map(|c| c.to_rgb8()).collect::<Vec<_>>(), [[0x10, 0x20, 0x30], [0x40, 0x50, 0x60]]);
+        let p = Palette::parse("102030ff\n405060FF\n#70809010\n", "x").unwrap();
+        assert_eq!(p.colors.iter().map(|c| c.to_rgb8()).collect::<Vec<_>>(), [[0x10, 0x20, 0x30], [0x40, 0x50, 0x60], [0x70, 0x80, 0x90]]);
         assert!(Palette::parse("nothing here\nat all", "x").is_err());
         assert!(Palette::parse("", "x").is_err());
     }

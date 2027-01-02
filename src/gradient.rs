@@ -113,7 +113,7 @@ pub struct Stop {
 }
 
 /// The most colours one gradient may have.
-pub const MAX_STOPS: usize = 32;
+pub const MAX_STOPS: usize = 128;
 
 /// A gradient's colours: a named list of stops, kept to be used again.
 #[derive(Clone, Debug, PartialEq)]

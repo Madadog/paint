@@ -899,6 +899,8 @@ pub enum PathPurpose {
     Save(DocId),
     ImportPalette,
     ExportPalette,
+    ImportGradients,
+    ExportGradients,
     /// Files to do recorded steps to, and the folder for what comes of it.
     StepFiles,
     StepFolder,
@@ -929,6 +931,7 @@ impl PathPurpose {
             self,
             PathPurpose::Save(_)
                 | PathPurpose::ExportPalette
+                | PathPurpose::ExportGradients
                 | PathPurpose::ExportSteps(_)
                 | PathPurpose::ExportBrushes(_)
                 | PathPurpose::Export(..)
@@ -945,6 +948,8 @@ impl PathPurpose {
             PathPurpose::ImportSteps => "Import Recorded Steps",
             PathPurpose::ExportSteps(_) => "Export Recorded Steps",
             PathPurpose::ExportPalette => "Export Palette",
+            PathPurpose::ImportGradients => "Import Gradients",
+            PathPurpose::ExportGradients => "Export Gradient",
             PathPurpose::Export(_, ExportKind::Frames(_)) => "Export Animation",
             PathPurpose::Export(_, ExportKind::Tileset(_)) => "Export Tileset",
             PathPurpose::Export(_, ExportKind::Tiled) => "Export Tilemap for Tiled",
@@ -1094,7 +1099,7 @@ pub(super) const ABOVE_IMAGES: egui::Order = egui::Order::Foreground;
 pub struct GradientEditor {
     pub open: bool,
     /// Which of the gradient's colours is being worked on.
-    stop: usize,
+    pub stop: usize,
 }
 
 impl Dialogs {
@@ -2080,8 +2085,12 @@ impl App {
             let hint = match d.purpose {
                 PathPurpose::Open => "",
                 PathPurpose::Save(_) => "The extension picks the format. “.ora” keeps layers, frames and tiles; “.gif” keeps frames; others save a flattened image.",
-                PathPurpose::ImportPalette => "A GIMP palette (.gpl), or a text file with one hex colour to a line.",
-                PathPurpose::ExportPalette => "Written as a GIMP palette (.gpl), which most paint programs read.",
+                PathPurpose::ImportPalette => "A palette of GIMP, Krita (.kpl), Adobe (.ase, .aco, .act), Procreate (.swatches) or others, a list of hex colours, or a picture of few colours.",
+                PathPurpose::ExportPalette => {
+                    "The ending says for which program: .gpl (most paint programs), .ase (Adobe's), .aco, .act, .swatches (Procreate), .pal, .hex or .txt (Paint.NET)."
+                }
+                PathPurpose::ImportGradients => "From GIMP or Krita (.ggr, .svg), or Photoshop (.grd).",
+                PathPurpose::ExportGradients => "For GIMP and Krita as .ggr, for Inkscape as .svg, or all the gradients for Photoshop as .grd.",
                 PathPurpose::Export(_, ExportKind::Tiled) => "A .tmj map, with a picture of its tiles beside it.",
                 PathPurpose::Export(..) => "",
                 PathPurpose::ImportTiles(_) => "A picture with tiles of one size side by side.",
@@ -2121,6 +2130,8 @@ impl App {
                     PathPurpose::ImportSteps => super::FileResult::Steps(vec![path]),
                     PathPurpose::ExportSteps(i) => super::FileResult::ExportSteps(i, path),
                     PathPurpose::ExportPalette => super::FileResult::ExportPalette(path),
+                    PathPurpose::ImportGradients => super::FileResult::ImportGradients(vec![path]),
+                    PathPurpose::ExportGradients => super::FileResult::ExportGradients(path),
                     PathPurpose::Export(doc, what) => super::FileResult::Export(doc, what, path),
                     PathPurpose::ImportTiles(doc) => super::FileResult::Tiles(doc, path),
                     PathPurpose::ImportFrames(doc) => super::FileResult::Frames(doc, vec![path]),
@@ -2563,7 +2574,7 @@ impl App {
         let mix = self.tools.gradient.mix;
         let (fg, bg) = (self.tools.fg, self.tools.bg);
         let at = self.mdi_rect.center() - vec2(290.0, 190.0);
-        let mut chosen = false;
+        let (mut chosen, mut file) = (false, None);
         let window = egui::Window::new("Gradients").order(ABOVE_IMAGES).open(&mut open).resizable(false).collapsible(false).default_pos(at);
         window.show(ctx, |ui| {
             ui.horizontal_top(|ui| {
@@ -2604,6 +2615,16 @@ impl App {
                             self.ui.gradients.remove(self.ui.gradient);
                             self.ui.gradient = self.ui.gradient.min(self.ui.gradients.len().saturating_sub(1));
                             self.dialogs.gradients.stop = 0;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Import…").on_hover_text("From GIMP or Krita (.ggr, .svg), or Photoshop (.grd)").clicked() {
+                            file = Some(PathPurpose::ImportGradients);
+                        }
+                        let some = egui::Button::new("Export…");
+                        let hint = "Save the one that is picked for other programs, or all of them for Photoshop";
+                        if ui.add_enabled(!self.ui.gradients.is_empty(), some).on_hover_text(hint).clicked() {
+                            file = Some(PathPurpose::ExportGradients);
                         }
                     });
                 });
@@ -2679,6 +2700,9 @@ impl App {
             self.tools.gradient.fade = Fade::Saved;
         }
         self.dialogs.gradients.open = open;
+        if let Some(purpose) = file {
+            self.ask_file(ctx, purpose);
+        }
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {

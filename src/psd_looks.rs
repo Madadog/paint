@@ -10,6 +10,7 @@ use crate::gradient::Mix;
 use crate::looks::{FURTHEST, LARGEST, Look, LookKind, Place, Style};
 use crate::psd_adjust;
 use crate::psd_shapes;
+use crate::ramps::fitting;
 use crate::relief::{DEEPEST, Relief, SOFTEST, Slope};
 use crate::vector::Swatch;
 use crate::veil::{SCALES, Veil, Weave};
@@ -88,7 +89,7 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
     };
     let veil = match veil {
         Some(mut v) => {
-            v.set_stops(&psd_shapes::stops_of(o.object("Grad")?, false, space)?);
+            v.set_stops(&fitting(psd_shapes::stops_of(o.object("Grad")?, false, space)?));
             Some(v)
         }
         None => None,

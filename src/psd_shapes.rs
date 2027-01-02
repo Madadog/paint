@@ -5,9 +5,10 @@ use crate::adobe::made::{self, obj};
 use crate::adobe::{Bytes, Object, Value};
 use crate::color::Rgba;
 use crate::colorspace::ColorSpace;
-use crate::gradient::{MAX_STOPS, Mix, Repeat, Shape, Stop};
+use crate::gradient::{Mix, Repeat, Shape, Stop};
 use crate::looks::{Look, LookKind, Place};
 use crate::psd_adjust;
+use crate::ramps::fitting;
 use crate::svg::make_holes;
 use crate::vector::{Affine, Combine, Corners, Dash, Ends, Kind, Node, Paint, Path, Style, Vector, Wash, rgba};
 use crate::veil::course;
@@ -211,7 +212,7 @@ fn paint_of(o: &Object, of: [f32; 4], size: Vec2, space: &ColorSpace, near: &mut
     if let Some(c) = o.object("Clr") {
         return Some(space.color_to_srgb(psd_adjust::colour(c, space)?).into());
     }
-    let stops = stops_of(o.object("Grad")?, o.is("Rvrs"), space)?;
+    let stops = fitting(stops_of(o.object("Grad")?, o.is("Rvrs"), space)?);
     let shape = shape_of(o.text("Type")?, near);
     let box_of = if o.get("Algn") == Some(&Value::Bool(false)) { [0.0, 0.0, size.x, size.y] } else { of };
     let share = |o: &Object, name: &str| o.number(name).unwrap_or(0.0) / 100.0;
@@ -253,7 +254,9 @@ pub fn stops_of(o: &Object, turned: bool, space: &ColorSpace) -> Option<Vec<Stop
     let colours: Option<Vec<(f32, f32, Rgba)>> = o
         .objects("Clrs")
         .map(|s| {
-            let colour = s.object("Clr").map_or(Some(Rgba::BLACK), |c| psd_adjust::colour(c, space))?;
+            // Without one it is that of the brush, or the one behind it.
+            let otherwise = if s.text("Type") == Some("BckC") { Rgba::WHITE } else { Rgba::BLACK };
+            let colour = s.object("Clr").map_or(Some(otherwise), |c| psd_adjust::colour(c, space))?;
             Some((at(s), middle(s), space.color_to_srgb(colour)))
         })
         .collect();
@@ -262,22 +265,30 @@ pub fn stops_of(o: &Object, turned: bool, space: &ColorSpace) -> Option<Vec<Stop
     let colours = with_middles(colours.filter(|c| !c.is_empty())?, mixed);
     let shown = o.objects("Trns").map(|s| (at(s), middle(s), s.number("Opct").unwrap_or(100.0) / 100.0)).collect();
     let shown = with_middles(shown, plain);
-    let mut all: Vec<Stop> =
-        colours.iter().map(|(at, c)| Stop { at: *at, colour: Rgba { a: along(&shown, *at, plain).unwrap_or(1.0), ..*c } }).collect();
-    for (at, a) in &shown {
-        if !colours.iter().any(|c| (c.0 - at).abs() < 1e-4) {
-            let mixed = along(&colours, *at, mixed)?;
-            all.push(Stop { at: *at, colour: Rgba { a: *a, ..mixed } });
-        }
-    }
+    let mut all = both_rows(&colours, &shown)?;
     if turned {
         all.iter_mut().for_each(|s| s.at = 1.0 - s.at);
         // Of two at one place, the other is first now.
         all.reverse();
     }
     all.sort_by(|a, b| a.at.total_cmp(&b.at));
-    all.truncate(MAX_STOPS);
     Some(all)
+}
+
+/// A row of colours and one of how much they cover, each in order, as one.
+pub fn both_rows(colours: &[(f32, Rgba)], shown: &[(f32, f32)]) -> Option<Vec<Stop>> {
+    let plain = |c: f32, d: f32, t: f32| c + (d - c) * t;
+    let mixed = |c: Rgba, d: Rgba, t: f32| Rgba::rgb(plain(c.r, d.r, t), plain(c.g, d.g, t), plain(c.b, d.b, t));
+    let mut all: Vec<Stop> =
+        colours.iter().map(|(at, c)| Stop { at: *at, colour: Rgba { a: along(shown, *at, plain).unwrap_or(1.0), ..*c } }).collect();
+    for (at, a) in shown {
+        if !colours.iter().any(|c| (c.0 - at).abs() < 1e-4) {
+            let mixed = along(colours, *at, mixed)?;
+            all.push(Stop { at: *at, colour: Rgba { a: *a, ..mixed } });
+        }
+    }
+    all.sort_by(|a, b| a.at.total_cmp(&b.at));
+    colours.first().map(|_| all)
 }
 
 /// What a row of values comes to at some place.

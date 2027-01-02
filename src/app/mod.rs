@@ -49,12 +49,14 @@ use crate::document::{Clip, DocId, Document, Target};
 use crate::filename;
 use crate::filters::{Effect, EffectKind};
 use crate::gradient::{Fade, Stops};
-use crate::io;
+use crate::io::{self, extension as ending_of};
 use crate::keymap::{Action, Keymap, Shortcut};
 use crate::palette::Palette;
 use crate::projection::{Projection, Quad};
+use crate::ramps;
 use crate::seen::Seen;
 use crate::settings::{self, Settings};
+use crate::swatches;
 use crate::tablet::{BackendChoice, PenSample, Tablet};
 use crate::tiles::IRect;
 use crate::tones::GradientMap;
@@ -243,6 +245,9 @@ pub enum Cmd {
     Outline(bool),
     TakeStamp,
     PaletteFromImage,
+    Palette {
+        export: bool,
+    },
     /// Ask for the colours to bring the image to, and perhaps to keep it to.
     ReduceDialog {
         keep: bool,
@@ -255,6 +260,8 @@ enum FileResult {
     /// An ICC profile picked for the colour space dialog.
     Profile(PathBuf),
     ImportPalette(PathBuf),
+    ImportGradients(Vec<PathBuf>),
+    ExportGradients(PathBuf),
     StepFiles(Vec<PathBuf>),
     StepFolder(PathBuf),
     Steps(Vec<PathBuf>),
@@ -546,6 +553,14 @@ fn prints_match(a: &[egui::Color32], b: &[egui::Color32]) -> bool {
 }
 
 /// Where the built-in path box starts out: the folder Specks was run from.
+/// A path with an ending, which is one's own if there is one.
+fn with_ending(mut path: PathBuf, ending: &str) -> PathBuf {
+    if path.extension().is_none() {
+        path.set_extension(ending);
+    }
+    path
+}
+
 fn start_folder() -> PathBuf {
     std::env::current_dir().unwrap_or_default()
 }
@@ -1097,7 +1112,14 @@ impl App {
         if !brushes.is_empty() {
             self.cmds.push(Cmd::ReadBrushes(brushes.into_iter().cloned().collect()));
         }
-        let (sounds, paths): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| sound::is_one(p));
+        let (gradients, paths): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.into_iter().partition(|p| ramps::is_one(p));
+        if !gradients.is_empty() {
+            self.import_gradients(&gradients.into_iter().cloned().collect::<Vec<_>>());
+            self.dialogs.gradients.open = true;
+        }
+        let (palettes, paths): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.into_iter().partition(|p| swatches::is_one(p));
+        palettes.into_iter().for_each(|p| self.import_palette(p));
+        let (sounds, paths): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.into_iter().partition(|p| sound::is_one(p));
         if !sounds.is_empty() {
             let sounds: Vec<PathBuf> = sounds.into_iter().cloned().collect();
             match self.active_doc().map(|d| d.id) {
@@ -1252,6 +1274,8 @@ impl App {
                 }
             }
             FileResult::ImportPalette(path) => self.import_palette(&path),
+            FileResult::ImportGradients(paths) => self.import_gradients(&paths),
+            FileResult::ExportGradients(path) => self.export_gradients(path),
             FileResult::StepFiles(paths) => self.add_step_files(paths),
             FileResult::StepFolder(path) => self.set_step_folder(path),
             FileResult::Steps(paths) => self.import_steps(paths),
@@ -1280,44 +1304,6 @@ impl App {
         }
     }
 
-    /// Ask for a palette file to read, or one to write the palette in use to.
-    fn ask_palette_file(&mut self, ctx: &egui::Context, export: bool) {
-        let name = self.current_palette().name.clone();
-        if self.simple_dialogs {
-            let mut text = start_folder().display().to_string();
-            if !text.ends_with(std::path::MAIN_SEPARATOR) {
-                text.push(std::path::MAIN_SEPARATOR);
-            }
-            let purpose = if export {
-                text.push_str(&format!("{name}.gpl"));
-                dialogs::PathPurpose::ExportPalette
-            } else {
-                dialogs::PathPurpose::ImportPalette
-            };
-            self.dialogs.path = Some(dialogs::PathDialog { purpose, text, focus: true });
-            return;
-        }
-        if self.native_dialog_open {
-            return;
-        }
-        self.native_dialog_open = true;
-        let (tx, ctx) = (self.file_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let dialog = rfd::AsyncFileDialog::new();
-            let result = if export {
-                let dialog =
-                    dialog.set_title("Export palette").set_file_name(format!("{name}.gpl")).add_filter("GIMP palette (*.gpl)", &["gpl"]);
-                pollster::block_on(dialog.save_file()).map(|f| FileResult::ExportPalette(f.path().to_owned()))
-            } else {
-                let dialog =
-                    dialog.set_title("Import palette").add_filter("Palettes", &["gpl", "hex", "txt"]).add_filter("All files", &["*"]);
-                pollster::block_on(dialog.pick_file()).map(|f| FileResult::ImportPalette(f.path().to_owned()))
-            };
-            let _ = tx.send(result.unwrap_or(FileResult::Cancelled));
-            ctx.request_repaint();
-        });
-    }
-
     /// Ask for a file to export something of an image to, or to take tiles
     /// or frames from.
     fn ask_file(&mut self, ctx: &egui::Context, purpose: dialogs::PathPurpose) {
@@ -1336,6 +1322,10 @@ impl App {
         let stem = match (purpose, d) {
             (PathPurpose::Export(_, ExportKind::Tileset(id)), Some(d)) => d.state.tileset(id).map_or(stem, |t| t.name.clone()),
             (PathPurpose::ExportSteps(i), _) => self.routines.get(i).map_or(stem, |r| r.name.replace(['/', '\\', ':'], "-")),
+            (PathPurpose::ExportPalette, _) => self.current_palette().name.replace(['/', '\\', ':'], "-"),
+            (PathPurpose::ExportGradients, _) => {
+                self.ui.gradients.get(self.ui.gradient).map_or(stem, |g| g.name.replace(['/', '\\', ':'], "-"))
+            }
             (PathPurpose::ExportBrushes(i), _) => self.ui.library.sets.get(i).map_or(stem, |s| s.name.clone()),
             _ => stem,
         };
@@ -1343,6 +1333,8 @@ impl App {
             PathPurpose::Export(_, what) => what.extension(),
             PathPurpose::ExportBrushes(_) => sets::EXTENSION,
             PathPurpose::ExportSteps(_) => crate::routine::EXTENSION,
+            PathPurpose::ExportPalette => "gpl",
+            PathPurpose::ExportGradients => "ggr",
             _ => "",
         };
         if self.simple_dialogs {
@@ -1370,6 +1362,11 @@ impl App {
             }
             if purpose == PathPurpose::ImportBrushes {
                 dialog = dialog.add_filter("Brushes", sets::READABLE).add_filter("All files", &["*"]);
+            } else if purpose == PathPurpose::ImportPalette {
+                let all: Vec<&str> = swatches::READABLE.iter().copied().chain(io::readable()).collect();
+                dialog = dialog.add_filter("Palettes and pictures", &all).add_filter("All files", &["*"]);
+            } else if purpose == PathPurpose::ImportGradients {
+                dialog = dialog.add_filter("Gradients", ramps::READABLE).add_filter("All files", &["*"]);
             } else if purpose == PathPurpose::ImportSteps {
                 dialog = dialog.add_filter("Recorded steps", &[crate::routine::EXTENSION]).add_filter("All files", &["*"]);
             } else if matches!(purpose, PathPurpose::ImportSound(_)) {
@@ -1384,7 +1381,22 @@ impl App {
                 dialog = dialog.add_filter("Images", &all).add_filter("All files", &["*"]);
             }
             let one = |f: rfd::FileHandle| f.path().to_owned();
+            // Each kind of file is a choice, and the ending says which it is.
+            let kinds = |dialog: rfd::AsyncFileDialog, all: &[(&str, &str)]| {
+                let dialog = dialog.set_file_name(format!("{stem}.{extension}"));
+                all.iter().fold(dialog, |d, (ending, name)| d.add_filter(format!("{name} (*.{ending})"), &[*ending]))
+            };
             let result = match purpose {
+                PathPurpose::ExportPalette => {
+                    pollster::block_on(kinds(dialog, swatches::WRITABLE).save_file()).map(|f| FileResult::ExportPalette(one(f)))
+                }
+                PathPurpose::ImportPalette => pollster::block_on(dialog.pick_file()).map(|f| FileResult::ImportPalette(one(f))),
+                PathPurpose::ExportGradients => {
+                    pollster::block_on(kinds(dialog, ramps::WRITABLE).save_file()).map(|f| FileResult::ExportGradients(one(f)))
+                }
+                PathPurpose::ImportGradients => {
+                    pollster::block_on(dialog.pick_files()).map(|f| FileResult::ImportGradients(f.into_iter().map(one).collect()))
+                }
                 PathPurpose::Export(doc, what) => {
                     let dialog = dialog.set_file_name(format!("{stem}.{extension}")).add_filter(format!("*.{extension}"), &[extension]);
                     pollster::block_on(dialog.save_file()).map(|f| FileResult::Export(doc, what, one(f)))
@@ -1520,27 +1532,77 @@ impl App {
         self.notify(format!("The brush has “{name}” for a tip now. Save it with the presets to keep it"));
     }
 
+    /// Take the palette of a file, which can be a picture of few colours too.
     fn import_palette(&mut self, path: &std::path::Path) {
         let fallback = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Imported");
-        let read =
-            std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| Palette::parse(&String::from_utf8_lossy(&bytes), fallback));
+        let read = if io::is_picture(path) && !swatches::is_one(path) {
+            io::load(path, 0).and_then(|d| swatches::of_picture(&d, fallback))
+        } else {
+            std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| swatches::read(&bytes, fallback))
+        };
         match read {
-            Ok(palette) => {
+            Ok(swatches::Taken { palette, of }) => {
                 let count = palette.colors.len();
                 self.add_palette(palette);
-                self.notify(format!("Imported {count} colours as “{}”", self.current_palette().name));
+                let all = if of > count { format!("the first {count} of {of}") } else { count.to_string() };
+                self.notify(format!("Imported {all} colours as “{}”", self.current_palette().name));
             }
-            Err(e) => self.dialogs.error = Some(format!("Could not read a palette from {}:\n{e}", path.display())),
+            Err(e) => self.dialogs.error = Some(format!("Could not read a palette from {}:\n{e}.", path.display())),
         }
     }
 
-    fn export_palette(&mut self, mut path: PathBuf) {
-        if path.extension().is_none() {
-            path.set_extension("gpl");
-        }
-        match std::fs::write(&path, self.current_palette().to_gpl()) {
+    fn export_palette(&mut self, path: PathBuf) {
+        let path = with_ending(path, "gpl");
+        match swatches::write(&self.current_palette(), &ending_of(&path)).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))
+        {
             Ok(()) => self.notify(format!("Wrote the palette to {}", path.display())),
-            Err(e) => self.dialogs.error = Some(format!("Could not write {}:\n{e}", path.display())),
+            Err(e) => self.dialogs.error = Some(format!("Could not write {}:\n{e}.", path.display())),
+        }
+    }
+
+    /// Add the gradients of some files to the saved ones, and pick the first.
+    fn import_gradients(&mut self, paths: &[PathBuf]) {
+        let (before, mut simpler, mut left) = (self.ui.gradients.len(), 0, 0);
+        for path in paths {
+            let fallback = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Imported");
+            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| ramps::read(&bytes, fallback)) {
+                Ok(taken) => {
+                    (simpler, left) = (simpler + taken.simpler, left + taken.left);
+                    self.ui.gradients.extend(taken.gradients);
+                }
+                Err(e) => self.dialogs.error = Some(format!("Could not read a gradient from {}:\n{e}.", path.display())),
+            }
+        }
+        let count = self.ui.gradients.len() - before;
+        if count == 0 {
+            return;
+        }
+        (self.ui.gradient, self.dialogs.gradients.stop) = (before, 0);
+        self.tools.gradient.fade = Fade::Saved;
+        let mut said = format!("Imported {count} gradient{}", if count == 1 { "" } else { "s" });
+        if simpler > 0 {
+            said.push_str(&format!(". {simpler} had more colours than one can have here, and come near to what they were"));
+        }
+        if left > 0 {
+            said.push_str(&format!(". {left} made by chance were left out"));
+        }
+        self.notify(said);
+    }
+
+    /// Write the gradient that is picked, or for Photoshop all there are.
+    fn export_gradients(&mut self, path: PathBuf) {
+        let path = with_ending(path, "ggr");
+        let ending = ending_of(&path);
+        let some = if ending == "grd" {
+            &self.ui.gradients[..]
+        } else {
+            self.ui.gradients.get(self.ui.gradient).map_or(&[][..], std::slice::from_ref)
+        };
+        match ramps::write(some, &ending).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                self.notify(format!("Wrote {} to {}", if some.len() == 1 { "the gradient" } else { "the gradients" }, path.display()))
+            }
+            Err(e) => self.dialogs.error = Some(format!("Could not write {}:\n{e}.", path.display())),
         }
     }
 
@@ -2148,6 +2210,9 @@ impl App {
             Cmd::BrushTip { file: true } => self.ask_file(ctx, dialogs::PathPurpose::BrushTip),
             Cmd::BrushTip { file: false } => self.tip_from_image(),
             Cmd::TakeStamp => self.take_stamp(),
+            Cmd::Palette { export } => {
+                self.ask_file(ctx, if export { dialogs::PathPurpose::ExportPalette } else { dialogs::PathPurpose::ImportPalette })
+            }
             Cmd::PaletteFromImage => self.palette_from_image(),
             Cmd::ReduceDialog { keep } => self.dialogs.reduce = self.active_doc().map(|d| dialogs::ReduceDialog::new(d, keep)),
             Cmd::CancelDrag => {
@@ -2646,6 +2711,12 @@ impl App {
                 self.dialogs.harmony.open = !self.dialogs.harmony.open;
                 return;
             }
+            Action::Gradients => {
+                self.dialogs.gradients.open = true;
+                return;
+            }
+            Action::ImportPalette => Cmd::Palette { export: false },
+            Action::ExportPalette => Cmd::Palette { export: true },
             Action::Histogram => {
                 self.dialogs.histogram.open = !self.dialogs.histogram.open;
                 return;

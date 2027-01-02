@@ -82,6 +82,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   the perceptual OKLCH, over sliders for RGB, HSV, HSL, OKLCH and CMYK.
 - **Colours that go together** — opposites, neighbours, shades and mixes of the
   colour in hand, and the main colours of a picture, to click or keep.
+- **Palettes and gradients** of Adobe's programs, GIMP, Krita, Procreate and others, in and out.
 - **Colour spaces** — an image works in sRGB, Display P3, Adobe RGB, Rec. 2020,
   ProPhoto RGB, linear light, or whatever ICC profile its file came with; it
   can be converted to another, and the profile goes back out with the file.
@@ -140,7 +141,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 627 tests
+cargo test                       # 637 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -663,6 +664,12 @@ drag, and **Shift** keeps the line to 15° steps.
   foreground or background colour, or one of its own) and an opacity. Two
   markers at the same place make a hard edge. **New**, **Duplicate** and
   **Delete** look after the list, which is kept in the settings file.
+  **Window ▸ Gradients** opens it too.
+- **Import…** there takes in the gradients of GIMP and Krita (`.ggr`), of SVG
+  pictures, and of Photoshop (`.grd`; those that it makes by chance are left
+  out). They look the same when **Blend** is set to **Plain**, as those programs
+  mix. Dropping such a file on the program does it as well. **Export…**
+  writes the one that is picked as `.ggr` or `.svg`, or all of them as `.grd`.
 - **Blend** chooses how the colours in between are found. **Perceptual** (the
   default) mixes in OKLab, so the steps look even and blue-to-yellow passes
   through colours rather than grey. **Plain** mixes the image's own numbers,
@@ -1398,9 +1405,16 @@ is always there; **Edit** beside its name makes palettes of your own.
 - In a palette of your own, **+** adds the foreground colour, **−** removes
   the swatch last clicked, and **Set** changes that swatch to the foreground
   colour.
-- **Import…** reads a GIMP palette (`.gpl`) or a text file with one hex colour
-  to a line, which is how most palette collections hand them out.
-  **Export…** writes a `.gpl`.
+- **Import…** reads the palettes of GIMP (`.gpl`), Krita (`.kpl`), Adobe's
+  programs (`.ase`, `.aco`, `.act`, and colour books, `.acb`), Procreate
+  (`.swatches`), Paint.NET, JASC's and Windows' (`.pal`), SwatchBooker, Scribus
+  and office programs, a text file with one hex colour to a line, and a
+  picture of few colours, each of which becomes a swatch: these are the ways
+  palette collections hand them out. Inks and Lab colours become what they look
+  like. A palette dropped on the program is taken in as well.
+- **Export…** writes one. The ending says for which program: `.gpl`, `.ase`,
+  `.aco`, `.act` (up to 256 colours), `.swatches`, `.pal`, `.hex`, or `.txt` for
+  Paint.NET.
 
 Your palettes are kept in the settings file.
 
@@ -1786,7 +1800,9 @@ src/
   even.rs          evening out steps in tone between its pieces
   mesh.rs          bending a block of pixels by a mesh of points
   tools.rs         tools, shape construction, selection areas
-  palette.rs       palettes and the files they come in
+  palette.rs       palettes, and those that are text
+  swatches.rs      the palettes of other programs
+  ramps.rs         the gradients of other programs
   keymap.rs        what keys can do, the default keys, the user's changes
   settings.rs      the settings file
   io.rs            flat image formats and OpenRaster, with their colour profiles

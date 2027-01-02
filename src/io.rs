@@ -46,7 +46,7 @@ pub const PHOTOSHOP_EXTENSION: &str = "psd";
 /// Drawings: layers of shapes stay shapes, and the others go as pictures.
 pub const DRAWING_EXTENSION: &str = "svg";
 
-fn extension(path: &Path) -> String {
+pub fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
@@ -85,6 +85,11 @@ pub fn keeps_layers(path: &Path) -> bool {
 /// True if saving to this path keeps all frames of an animation.
 pub fn keeps_frames(path: &Path) -> bool {
     keeps_layers(path) || extension(path) == "gif"
+}
+
+/// Whether a file's ending is that of a picture.
+pub fn is_picture(path: &Path) -> bool {
+    readable().any(|e| e == extension(path))
 }
 
 /// The endings of all files that can be opened.

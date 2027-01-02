@@ -221,6 +221,9 @@ pub enum Action {
     SeeGreys,
     Overview,
     Histogram,
+    Gradients,
+    ImportPalette,
+    ExportPalette,
     Harmony,
     ProofColors,
     ProofSetup,
@@ -368,6 +371,9 @@ impl Action {
             SeeGreys,
             Overview,
             Histogram,
+            Gradients,
+            ImportPalette,
+            ExportPalette,
             Harmony,
             ProofColors,
             ProofSetup,
@@ -538,6 +544,9 @@ impl Action {
             SeeGreys => "view.in_greys",
             Overview => "window.overview",
             Histogram => "window.histogram",
+            Gradients => "window.gradients",
+            ImportPalette => "palette.import",
+            ExportPalette => "palette.export",
             Harmony => "window.colours_together",
             ProofColors => "view.proof_colours",
             ProofSetup => "view.proof_setup",
@@ -713,6 +722,9 @@ impl Action {
             SeeGreys => "See images in greys",
             Overview => "Overview of the image",
             Histogram => "Histogram of the image",
+            Gradients => "Saved gradients: make, import and export them",
+            ImportPalette => "Import a palette from a file",
+            ExportPalette => "Export the palette to a file",
             Harmony => "Colours that go together",
             ProofColors => "Proof colours on or off",
             ProofSetup => "Proof setup",
@@ -888,7 +900,20 @@ impl Action {
             New | Open | Quit | Paste | SwapColors | DefaultColors | Shortcuts | TabletSettings | FileNames | Interface | ScreenColors
         ) || matches!(
             self,
-            ProofSetup | SeeGreys | Overview | Histogram | Harmony | MixingPad | ReferenceOpen | TogglePanels | PixelMode | About | Tool(_)
+            ProofSetup
+                | SeeGreys
+                | Overview
+                | Histogram
+                | Gradients
+                | ImportPalette
+                | ExportPalette
+                | Harmony
+                | MixingPad
+                | ReferenceOpen
+                | TogglePanels
+                | PixelMode
+                | About
+                | Tool(_)
         )
     }
 }

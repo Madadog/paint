@@ -711,6 +711,9 @@ impl App {
                     if item(ui, true, "Colours That Go Together", key(Action::Harmony)) {
                         self.dialogs.harmony.open = true;
                     }
+                    if item(ui, true, "Gradients", key(Action::Gradients)) {
+                        self.dialogs.gradients.open = true;
+                    }
                     if item(ui, true, "Mixing Pad", key(Action::MixingPad)) {
                         self.dialogs.pad.open = true;
                     }
@@ -1355,8 +1358,8 @@ impl App {
                 self.ui.palette_pick = None;
                 self.ui.palette_rename = None;
             }
-            Some(PaletteChange::Import) => self.ask_palette_file(&ctx, false),
-            Some(PaletteChange::Export) => self.ask_palette_file(&ctx, true),
+            Some(PaletteChange::Import) => self.ask_file(&ctx, super::dialogs::PathPurpose::ImportPalette),
+            Some(PaletteChange::Export) => self.ask_file(&ctx, super::dialogs::PathPurpose::ExportPalette),
             Some(PaletteChange::AddForeground) => {
                 let colors = &mut self.ui.palettes[index - 1].colors;
                 match colors.iter().position(|c| c.to_rgb8() == fg.to_rgb8()) {

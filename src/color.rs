@@ -113,6 +113,12 @@ impl Rgba {
         Self::rgb(r, g, b)
     }
 
+    /// With no part of it out of bounds, or no number at all.
+    pub fn within(self) -> Self {
+        let v = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        Self { r: v(self.r), g: v(self.g), b: v(self.b), a: v(self.a) }
+    }
+
     pub fn hex(self) -> String {
         let [r, g, b] = self.to_rgb8();
         format!("#{r:02x}{g:02x}{b:02x}")

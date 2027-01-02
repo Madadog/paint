@@ -87,6 +87,8 @@ fn also(what: &What) -> &'static str {
             Action::SeeGreys => "values luminosity monochrome black white colour blind",
             Action::Harmony => "harmony scheme complementary triad analogous shades tints palette",
             Action::Histogram => "levels exposure clipping tones",
+            Action::Gradients => "ggr grd ramp",
+            Action::ImportPalette | Action::ExportPalette => "swatches colours colors gpl ase aco act procreate lospec",
             Action::Overview => "navigator minimap values mirror",
             Action::ProofColors => "soft proof",
             Action::SwapColors => "foreground background",
