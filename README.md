@@ -114,7 +114,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF (animated too), QOI
   and layered OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint), and
   works with other programs' own files: Photoshop (`.psd`) and SVG drawings
-  both ways, maps of the Tiled editor both ways, documents of Krita and sprites of Aseprite to open.
+  both ways, maps of the Tiled editor both ways, documents of Krita
+  and GIMP and sprites of Aseprite to open.
 
 ## Getting it
 
@@ -139,7 +140,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 614 tests
+cargo test                       # 621 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1702,6 +1703,7 @@ opens, and when one is saved.
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains and grounds of several kinds, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
 | **Krita** (`.kra`, `.krz`) | Layers and groups, pass-through ones too, with their blend modes, labels, locks and masks; what inherits alpha is clipped, in a group of its own where several layers lie below it. Shapes as shapes, clone layers as the picture they show, fills with a colour or a pattern, layer effects, kept selections, and animations with the time each frame is shown. Filter layers and filter masks stay filters that can be changed: levels, curves, hue and saturation, colour balance, greys, posterise, threshold, invert, blurs, sharpening, high pass and pixels; the others are left out, and it says so. All colour spaces and depths, but inks and Lab become RGB, and more than 16 bits become 16. Ways of blending that are not here become normal. Masks that transform or colour, and layers that show another file, are left out or empty | — |
+| **GIMP** (`.xcf`, `.xcf.gz`) | Files of every version, up to GIMP 3's. Layers and groups, pass-through ones too, with their blend modes, labels, locks and masks, guides, saved selections, indexed images with their palette, and all depths and profiles, of which more than 16 bits become 16. Text comes as text, and keeps the picture that is in the file until it is changed. Of GIMP 3's filters that stay on a layer: levels, curves, hue and saturation, colour balance, brightness and contrast, greys, posterise, threshold, invert, exposure, blurs, sharpening, high pass and pixels; a drop shadow becomes an effect of its layer. Since 2.10 GIMP mixes colours as light where layers are see-through: if that would be seen, the image is put in a linear-light colour space, and it says so. Hue, colour, soft light and the like only come near; paths, grain modes and other filters are left out | — |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
 
 A shape of several lines, such as a letter or a ring, comes from an SVG as one
@@ -1797,6 +1799,8 @@ src/
   svg.rs           SVG drawings
   aseprite.rs      reading Aseprite's files
   kra.rs           reading Krita's documents
+  xcf.rs           reading GIMP's documents
+  rows.rs          layers of another program's file while they are being read
   numbers.rs       colours as other programs write them, of any sort and width
   tiled.rs         maps of the Tiled editor, read and written
   base64.rs        bytes as letters, for pictures inside text files

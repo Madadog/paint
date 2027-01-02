@@ -1,9 +1,10 @@
 //! The two adjustments that are made of more than a few sliders: curves, and
 //! colours given by brightness.
 
-use crate::color::Rgba;
+use crate::color::{Rgba, hsl_to_rgb, linear_to_srgb, srgb_to_linear};
 use crate::colorspace::ColorSpace;
 use crate::curve::Curve;
+use crate::filters::Effect;
 use crate::gradient::{Mix, Ramp, Stop, Stops};
 use crate::settings::SavedGradient;
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,14 @@ impl Curves {
     /// The one for all channels, then red, green and blue.
     pub fn from_channels([all, red, green, blue]: [Curve; 4]) -> Self {
         Self { all, red, green, blue, ready: OnceLock::new() }
+    }
+
+    /// The curves that do what other changes of tone do, one for each channel.
+    pub fn doing(each: [Option<Effect>; 4]) -> Self {
+        Self::from_channels(each.map(|effect| {
+            let Some(does) = effect.as_ref().and_then(|e| e.recolour(&ColorSpace::srgb())) else { return Curve::default() };
+            Curve::through(&(0..=255).map(|v| does([v as f32 / 255.0; 3])[0]).collect::<Vec<_>>())
+        }))
     }
 
     /// By number, in the order of [`Curves::NAMES`].
@@ -129,6 +138,31 @@ impl Default for GradientMap {
 impl GradientMap {
     pub fn new(gradient: Stops, mix: Mix) -> Self {
         Self { gradient, mix, ready: Mutex::default() }
+    }
+
+    /// One colour for all, a part of the whole circle and so strong, in the
+    /// lightness that is there: from black through the colour to white. That
+    /// can be lifted towards white, or lowered. By `light` its parts are
+    /// amounts of light, not how they look.
+    pub fn colouring(hue: f32, strength: f32, lift: f32, light: bool) -> Self {
+        let lifted = |v: f32| if lift < 0.0 { v * (1.0 + lift) } else { v + lift * (1.0 - v) };
+        let colour = |at: f32| {
+            let [r, g, b] = if light {
+                hsl_to_rgb([hue.rem_euclid(1.0), strength, lifted(srgb_to_linear(at))]).map(linear_to_srgb)
+            } else {
+                hsl_to_rgb([hue.rem_euclid(1.0), strength, lifted(at)])
+            };
+            Stop { at, colour: Rgba::rgb(r, g, b) }
+        };
+        let stops = if light {
+            (0..=16).map(|i| colour(i as f32 / 16.0)).collect()
+        } else {
+            // It is straight from both ends to where the colour is fullest.
+            let middle = if lift < 0.0 { 0.5 / (1.0 + lift) } else { (0.5 - lift) / (1.0 - lift) };
+            let middle = (0.01..0.99).contains(&middle).then(|| colour(middle));
+            [Some(colour(0.0)), middle, Some(colour(1.0))].into_iter().flatten().collect()
+        };
+        Self::new(Stops { name: "Colour".to_owned(), stops }, Mix::Plain)
     }
 
     pub fn gradient(&self) -> &Stops {

@@ -2270,7 +2270,6 @@ impl Document {
         true
     }
 
-    /// Have files of the image keep 16 bits per channel, or only 8.
     /// Say how large the image is on paper, which changes no pixel of it.
     pub fn set_ppi(&mut self, ppi: f32) -> bool {
         let ppi = Some(ppi.clamp(*paper::RANGE.start(), *paper::RANGE.end()));
@@ -2282,6 +2281,7 @@ impl Document {
         true
     }
 
+    /// Have files of the image keep 16 bits per channel, or only 8.
     pub fn set_deep(&mut self, deep: bool) -> bool {
         if deep == self.state.deep {
             return false;

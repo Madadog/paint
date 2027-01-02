@@ -12,11 +12,9 @@ use crate::tiles::{IRect, TileLayer, tile_index};
 pub enum Width {
     Byte,
     Short,
-    #[allow(dead_code)] // For GIMP's files.
     Long,
     Half,
     Float,
-    #[allow(dead_code)]
     Double,
 }
 

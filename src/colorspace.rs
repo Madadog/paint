@@ -501,6 +501,27 @@ impl ColorSpace {
         self.0.linear
     }
 
+    /// The space of the same colours whose numbers are amounts of light. None
+    /// if its profile does not say how to get there.
+    pub fn in_light(&self) -> Option<ColorSpace> {
+        if self.is_linear() {
+            return Some(self.clone());
+        }
+        if self.is_srgb() {
+            return Some(Self::standard(Standard::LinearSrgb));
+        }
+        let mut profile = self.0.profile.clone();
+        if profile.lut_a_to_b_perceptual.is_some() || profile.lut_a_to_b_colorimetric.is_some() || !profile.is_matrix_shaper() {
+            return None;
+        }
+        let curve = Some(ToneReprCurve::Lut(Vec::new()));
+        (profile.red_trc, profile.green_trc, profile.blue_trc) = (curve.clone(), curve.clone(), curve);
+        profile.cicp = None;
+        let name = LocalizableString::new("en".to_owned(), "US".to_owned(), format!("{} (linear light)", self.name()));
+        profile.description = Some(ProfileText::Localizable(vec![name]));
+        Self::from_icc(&conforming(profile.encode().ok()?)).ok()
+    }
+
     /// The conversion for showing this space's pixels; none for sRGB itself.
     pub fn to_srgb(&self) -> Option<&Converter> {
         self.0.to_srgb.as_ref()

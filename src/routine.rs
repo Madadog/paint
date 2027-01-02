@@ -562,13 +562,13 @@ impl Output {
     /// Returns where that is, and what there is to say about it.
     pub fn run(&self, routine: &Routine, file: &Path) -> Result<(PathBuf, Vec<String>), String> {
         let (mut doc, note) = io::load_noted(file, 0)?;
-        let mut notes = routine.play(&mut doc);
+        let mut notes: Vec<String> = note.into_iter().chain(routine.play(&mut doc)).collect();
         if let Some(folder) = &self.folder {
             std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         }
         let path = self.path(file)?;
         // What was said on opening it matters less than what it is now.
-        notes.extend(io::save_as(&doc, &path, self.quality.unwrap_or(io::QUALITY))?.or(note));
+        notes.extend(io::save_as(&doc, &path, self.quality.unwrap_or(io::QUALITY))?);
         if doc.state.animated() && !io::keeps_frames(&path) {
             notes.push("only the frame it was left at".to_owned());
         }

@@ -5,12 +5,11 @@
 use crate::adobe::{Bytes, Object};
 use crate::anim::{Cel, DURATIONS, Frame, MAX_FRAMES};
 use crate::blend::BlendMode;
-use crate::color::{Px, Rgba, hsl_to_rgb};
+use crate::color::{Px, Rgba};
 use crate::colorspace::ColorSpace;
 use crate::curve::Curve;
 use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH};
 use crate::filters::{Effect, EffectKind};
-use crate::gradient::{Mix, Stop, Stops};
 use crate::kept::Kept;
 use crate::live::{Live, LiveFilter};
 use crate::looks::Style;
@@ -18,8 +17,9 @@ use crate::mixing::{Balance, Mixer};
 use crate::numbers::{Numbers, Sort, Width, put};
 use crate::photo::Greys;
 use crate::psd_looks::{self, Patterns};
+use crate::rows::{Row, both, clipped, flat, is_all, lay, nested};
 use crate::selection::Selection;
-use crate::tiles::{IRect, TILE, TileLayer, tile_index};
+use crate::tiles::{IRect, TileLayer, tile_index};
 use crate::tones::{Curves, GradientMap};
 use crate::vector::Vector;
 use rayon::prelude::*;
@@ -77,18 +77,15 @@ const MODES: [(&str, BlendMode, bool); 38] = [
 
 type Node<'a> = roxmltree::Node<'a, 'a>;
 
-/// A row with all that is in it, while it is not yet known where it goes.
-#[derive(Clone)]
-struct Unit {
-    layer: Layer,
-    /// Bottom to top.
-    inside: Vec<Unit>,
-    /// It is seen only where there is something below it in its group.
-    inherits: bool,
+/// What is to be known of a row besides its layer.
+#[derive(Clone, Default)]
+struct About {
     uuid: String,
     /// What it is a copy of, and how far that is moved.
     copy_of: Option<(String, i32, i32)>,
 }
+
+type Unit = Row<About>;
 
 /// The pictures of a layer over time: when each is first seen, and which.
 struct Key {
@@ -601,7 +598,8 @@ impl Reader<'_> {
         let style = node.attribute("layerstyle").and_then(|id| self.styles.get(id.trim_matches(['{', '}'])));
         layer.style = style.filter(|s| !s.looks.is_empty()).map(|s| Arc::new(s.clone()));
         self.masks(node, &mut layer)?;
-        Ok(Some(Unit { layer, inside, inherits, uuid: node.attribute("uuid").unwrap_or("").to_owned(), copy_of }))
+        let about = About { uuid: node.attribute("uuid").unwrap_or("").to_owned(), copy_of };
+        Ok(Some(Unit { layer, inside, inherits, about }))
     }
 
     fn masks(&mut self, node: Node, layer: &mut Layer) -> Result<(), String> {
@@ -690,14 +688,6 @@ impl Reader<'_> {
         Ok(keys)
     }
 
-    /// Put the rows in the document, each group above what is in it.
-    fn lay(&mut self, units: Vec<Unit>, depth: u8) {
-        for unit in units {
-            self.lay(unit.inside, depth + 1);
-            self.doc.state.layers.push(Layer { depth, ..unit.layer });
-        }
-    }
-
     /// Make frames of the times at which any layer changes.
     fn animate(&mut self, image: Node) {
         let Some(about) = image.children().find(|n| n.tag_name().name() == "animation") else { return };
@@ -744,37 +734,11 @@ impl Reader<'_> {
     }
 }
 
-/// Rows in a flat list, each as deep as it says, as rows within rows.
-fn nested(rows: Vec<Layer>) -> Vec<Unit> {
-    let mut levels: Vec<Vec<Unit>> = vec![Vec::new()];
-    for layer in rows {
-        let depth = layer.depth as usize;
-        let inside = if layer.group.is_some() && levels.len() > depth + 1 { levels.split_off(depth + 1).concat() } else { Vec::new() };
-        levels.resize(levels.len().max(depth + 1), Vec::new());
-        levels[depth].push(Unit { layer, inside, inherits: false, uuid: String::new(), copy_of: None });
-    }
-    levels.concat()
-}
-
-/// Let through only what both masks do.
-fn both(mask: &mut TileLayer, other: &TileLayer) {
-    let all = mask.bounds();
-    mask.for_each_tile_mut(all, |t, r| {
-        for y in r.y0..r.y1 {
-            for x in r.x0..r.x1 {
-                let i = tile_index(x, y);
-                let v = (t[i][0] as u32 * other.get(x, y)[0] as u32 / 65535) as u16;
-                t[i] = [v, v, v, 65535];
-            }
-        }
-    });
-}
-
 /// Fill in what is a copy of another row, which may be one itself.
 fn copied(units: &mut [Unit], doc: &Document, lost: &mut BTreeSet<&'static str>) {
     fn all<'a>(units: &'a [Unit], out: &mut HashMap<String, &'a Unit>) {
         for unit in units {
-            out.insert(unit.uuid.clone(), unit);
+            out.insert(unit.about.uuid.clone(), unit);
             all(&unit.inside, out);
         }
     }
@@ -782,9 +746,9 @@ fn copied(units: &mut [Unit], doc: &Document, lost: &mut BTreeSet<&'static str>)
         let (w, h) = (doc.width(), doc.height());
         for unit in units {
             fill(&mut unit.inside, of, doc, left, lost);
-            let Some((name, dx, dy)) = &unit.copy_of else { continue };
+            let Some((name, dx, dy)) = &unit.about.copy_of else { continue };
             let Some(source) = of.get(name) else { continue };
-            if source.copy_of.is_some() {
+            if source.about.copy_of.is_some() {
                 *left = true;
                 continue;
             }
@@ -813,7 +777,7 @@ fn copied(units: &mut [Unit], doc: &Document, lost: &mut BTreeSet<&'static str>)
                 to.pixels = to.pixels.shifted(w, h, *dx, *dy);
                 to.vector = None;
             }
-            unit.copy_of = None;
+            unit.about.copy_of = None;
         }
     }
     // A copy of a copy of a copy, but not one of itself.
@@ -829,58 +793,6 @@ fn copied(units: &mut [Unit], doc: &Document, lost: &mut BTreeSet<&'static str>)
             break;
         }
     }
-}
-
-/// The rows one after another, as a document has them.
-fn flat(units: &[Unit], depth: u8, out: &mut Vec<Layer>) {
-    for unit in units {
-        flat(&unit.inside, depth + 1, out);
-        out.push(Layer { depth, ..unit.layer.clone() });
-    }
-}
-
-/// What is seen only where there is something below it, as rows that are
-/// clipped to one. Where there are several below they are put in a group.
-fn clipped(units: Vec<Unit>, depth: u8, doc: &mut Document) -> Vec<Unit> {
-    let mut out: Vec<Unit> = Vec::new();
-    for mut unit in units {
-        unit.inside = clipped(std::mem::take(&mut unit.inside), depth + 1, doc);
-        if unit.inherits {
-            let solid = |u: &Unit| {
-                let l = &u.layer;
-                let plain = l.visible && l.opacity >= 1.0 && l.mask.is_none() && l.has_paint() && !l.clip;
-                plain && is_all(&l.pixels, |p| p[3] == 65535)
-            };
-            let bases = out.iter().filter(|u| !u.layer.clip && u.layer.adjust.is_none()).count();
-            let base = out.iter().rposition(|u| !u.layer.clip).filter(|i| out[*i].layer.can_be_clip_base());
-            if out.is_empty() {
-                // With nothing below it nothing of it is seen.
-                unit.layer.visible = false;
-            } else if !out.iter().any(solid) {
-                if (bases > 1 || base.is_none()) && depth < MAX_DEPTH {
-                    doc.push_layer("Below", TileLayer::new(doc.width(), doc.height()));
-                    let mut layer = doc.state.layers.pop().expect("one was put there");
-                    layer.group = Some(Group { isolate: true, folded: false });
-                    out = vec![Unit { layer, inside: out, inherits: false, uuid: String::new(), copy_of: None }];
-                }
-                unit.layer.clip = true;
-            }
-        }
-        out.push(unit);
-    }
-    out
-}
-
-/// Whether every pixel is as `it` says.
-fn is_all(pixels: &TileLayer, it: impl Fn(&Px) -> bool) -> bool {
-    (0..pixels.tiles_high()).all(|ty| {
-        (0..pixels.tiles_wide()).all(|tx| {
-            let Some(tile) = pixels.tile(tx, ty) else { return false };
-            let (x, y) = (tx * TILE, ty * TILE);
-            let r = IRect::new(x, y, x + TILE, y + TILE).intersect(pixels.bounds());
-            (r.y0..r.y1).all(|y| (r.x0..r.x1).all(|x| it(&tile[tile_index(x, y)])))
-        })
-    })
 }
 
 /// A colour in the settings of a filter, in sRGB: by its name as on the web,
@@ -929,13 +841,7 @@ fn effect_of(name: &str, settings: &HashMap<String, String>) -> Option<(Effect, 
             match of {
                 [Some(all), None, None, None] => (all, true),
                 // One for each channel, as the curves that do the same.
-                of => {
-                    let curve = |effect: Option<Effect>| {
-                        let Some(does) = effect.as_ref().and_then(|e| e.recolour(&ColorSpace::srgb())) else { return Curve::default() };
-                        Curve::through(&(0..=255).map(|v| does([v as f32 / 255.0; 3])[0]).collect::<Vec<_>>())
-                    };
-                    (Effect::Curves(Curves::from_channels(of.map(curve))), true)
-                }
+                of => (Effect::Curves(Curves::doing(of)), true),
             }
         }
         // Of the lightness alone.
@@ -956,18 +862,8 @@ fn effect_of(name: &str, settings: &HashMap<String, String>) -> Option<(Effect, 
             (Effect::Curves(Curves::from_channels([0, 1, 2, 3].map(|i| of(i).unwrap_or_default()))), same)
         }
         "hsvadjustment" if text("colorize") == "true" => {
-            // By how light it is: from black through the colour to white.
-            let (hue, strength, lift) = (or("h", 0.0) / 360.0, share("s").max(0.0), share("v"));
-            let light = |v: f32| if lift < 0.0 { v * (1.0 + lift) } else { v + lift * (1.0 - v) };
-            let colour = |v: f32| {
-                let [r, g, b] = hsl_to_rgb([hue.rem_euclid(1.0), strength, light(v)]);
-                Stop { at: v, colour: Rgba::rgb(r, g, b) }
-            };
-            // Where the colour is at its fullest.
-            let middle = if lift < 0.0 { 0.5 / (1.0 + lift) } else { (0.5 - lift) / (1.0 - lift) };
-            let middle = (0.01..0.99).contains(&middle).then(|| colour(middle));
-            let stops = [Some(colour(0.0)), middle, Some(colour(1.0))].into_iter().flatten().collect();
-            (Effect::GradientMap(GradientMap::new(Stops { name: "Colour".to_owned(), stops }, Mix::Plain)), true)
+            let map = GradientMap::colouring(or("h", 0.0) / 360.0, share("s").max(0.0), share("v"), false);
+            (Effect::GradientMap(map), true)
         }
         "hsvadjustment" => {
             let more = share("s");
@@ -1089,7 +985,7 @@ pub fn read(bytes: &[u8], name: &str, id: DocId) -> Result<(Document, Option<Str
     }
     copied(&mut units, &reader.doc, &mut reader.lost);
     let units = clipped(units, 0, &mut reader.doc);
-    reader.lay(units, 0);
+    lay(&mut reader.doc, units, 0);
     if reader.doc.state.layers.iter().all(|l| !l.has_paint()) {
         return Err("it has no layers that can be read".to_owned());
     }

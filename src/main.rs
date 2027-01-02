@@ -71,6 +71,7 @@ mod recovery;
 mod relief;
 mod resample;
 mod routine;
+mod rows;
 mod rulers;
 mod screentone;
 mod seen;
@@ -94,6 +95,7 @@ mod vector;
 mod veil;
 mod video;
 mod view;
+mod xcf;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -114,7 +116,7 @@ Options:
   -V, --version               Show the version
 
 Files may be PNG, JPEG, WebP, BMP, TGA, TIFF, GIF, QOI, layered OpenRaster (.ora),
-Photoshop (.psd), Krita (.kra), SVG, Aseprite (.aseprite) or Tiled's maps (.tmx, .tmj).";
+Photoshop (.psd), Krita (.kra), GIMP (.xcf), SVG, Aseprite (.aseprite) or Tiled's maps (.tmx, .tmj).";
 
 struct Cli {
     renderer: Option<eframe::Renderer>,

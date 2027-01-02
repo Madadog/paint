@@ -507,6 +507,31 @@ impl Library {
         found.map(|e| e.label.clone()).map(|face| (family, face))
     }
 
+    /// The family that the system has for text of no font in particular, with
+    /// letters of one width or of their own. Specks' own if it says none.
+    pub fn usual(&mut self, even: bool) -> String {
+        let kind = if even { fontique::GenericFamily::Monospace } else { fontique::GenericFamily::SansSerif };
+        let families: Vec<_> = self.collection.generic_families(kind).collect();
+        let name = families.into_iter().find_map(|id| self.collection.family_name(id).map(str::to_owned));
+        name.filter(|n| self.families.contains(n)).unwrap_or_else(|| BUILT_IN[even as usize].to_owned())
+    }
+
+    /// The family and the face of a name that is both, such as "DejaVu Sans
+    /// Bold". Nothing if the family is not there; its nearest face if only
+    /// that is not.
+    pub fn by_name(&mut self, name: &str) -> Option<(String, String)> {
+        let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase().replace("oblique", "italic");
+        let words: Vec<&str> = name.split_whitespace().collect();
+        // A family can itself end in what sounds like a face.
+        (1..=words.len()).rev().find_map(|n| {
+            let (family, rest) = (words[..n].join(" ").to_lowercase(), plain(&words[n..].concat()));
+            let family = self.families.iter().find(|f| f.to_lowercase() == family)?.clone();
+            let faces = self.faces(&family);
+            let face = faces.iter().find(|f| plain(f) == rest).cloned();
+            Some((face.unwrap_or_else(|| self.nearest_face(&family, REGULAR)), family)).map(|(face, family)| (family, face))
+        })
+    }
+
     /// The families of all fonts by what the fonts call themselves. To find
     /// out takes a moment, and is rarely needed.
     fn named(&mut self) -> &HashMap<String, String> {
