@@ -8,7 +8,7 @@
 
 use crate::color::Rgba;
 use crate::colorspace::ColorSpace;
-use crate::document::Document;
+use crate::document::{Document, Layer};
 use crate::haste;
 use crate::pixel;
 use crate::selection::Selection;
@@ -775,28 +775,37 @@ impl Document {
     /// Make shapes of what is on the active layer, and selected if anything
     /// is, on a layer of their own above it. False if nothing came of it.
     pub fn trace_layer(&mut self, how: &Trace, hide: bool) -> bool {
-        if !can_trace(self) {
-            return false;
+        can_trace(self) && {
+            let shapes = how.layer(self.target(), self.selection().map(|s| &**s), &self.state.space);
+            self.lay_traced(how, shapes, hide)
         }
-        let shapes = how.layer(self.target(), self.selection().map(|s| &**s), &self.state.space);
-        self.lay_traced(shapes, hide)
     }
 
-    /// The same with the shapes that were made of it already.
-    pub fn lay_traced(&mut self, shapes: Vector, hide: bool) -> bool {
+    /// The same where what the current frame shows has been made into shapes
+    /// already. The layer they come on is in all else like the one they were
+    /// made from: masked and blended as that is, and with shapes of their own
+    /// in each frame in which that has a picture of its own.
+    pub fn lay_traced(&mut self, how: &Trace, shapes: Vector, hide: bool) -> bool {
         if shapes.objects.is_empty() {
             return false;
         }
         self.checkpoint("Make shapes of layer");
-        let from = self.active_layer().id;
-        let name = format!("{} as shapes", self.active_layer().name);
-        let id = self.add_vector_layer_in_step(&name);
-        self.active_layer_mut().name = name;
-        self.set_vector(id, shapes);
-        if hide && let Some(layer) = self.state.layers.iter_mut().find(|l| l.id == from) {
+        let (w, h, frame) = (self.state.width, self.state.height, self.state.frame);
+        let (space, sel) = (self.state.space.clone(), self.selection().cloned());
+        let from = self.active_layer().clone();
+        let fresh = self.fresh_layer(format!("{} as shapes", from.name));
+        let mut new = Layer { id: fresh.id, name: fresh.name, visible: true, locked: false, alpha_lock: false, ..from.clone() };
+        let mut first = Some(shapes);
+        new.each_cel(frame, |cel| {
+            let shapes = first.take().unwrap_or_else(|| how.layer(&cel.pixels, sel.as_deref(), &space));
+            cel.pixels = shapes.render(w, h, &space);
+            (cel.vector, cel.map) = (Some(std::sync::Arc::new(shapes)), None);
+        });
+        self.insert_layer(new);
+        if hide && let Some(layer) = self.state.layers.iter_mut().find(|l| l.id == from.id) {
             layer.visible = false;
-            self.damage_all();
         }
+        self.damage_all();
         true
     }
 
@@ -847,6 +856,33 @@ mod tests {
         // Up to the edge of the image as well.
         let all = paths(Trace::default().selection(&Selection::all(50, 30)).unwrap());
         assert!(all[0].nodes.len() == 4 && all[0].nodes.iter().any(|n| (n.pos() - vec2(50.0, 30.0)).length() < 0.1), "{all:?}");
+    }
+
+    #[test]
+    fn the_layer_of_shapes_is_like_the_one_they_come_from() {
+        let mut d = Document::new(1, "t", 80, 60, None);
+        let spot = |d: &mut Document, x: i32| {
+            let red = Rgba::rgb(0.8, 0.1, 0.1).to_px();
+            (x..x + 20).flat_map(|x| (20..40).map(move |y| (x, y))).for_each(|(x, y)| d.target_mut().put(x, y, red));
+        };
+        spot(&mut d, 10);
+        d.add_frame(false);
+        spot(&mut d, 40);
+        let at = d.state.active;
+        d.state.layers[at].opacity = 0.5;
+        d.state.layers[at].blend = crate::blend::BlendMode::Multiply;
+        let was = [0, 1].map(|f| d.state.layers[at].cel_pixels(f, d.state.frame).clone());
+        assert!(d.trace_layer(&Trace::default(), true));
+        let (old, new) = (&d.state.layers[at], d.active_layer());
+        assert!(!old.visible && new.visible && new.opacity == 0.5 && new.blend == old.blend && new.id != old.id);
+        for (f, was) in was.iter().enumerate() {
+            assert_eq!(new.cel_pixels(f, d.state.frame).content_bounds(), was.content_bounds(), "frame {f}");
+        }
+        d.go_to_frame(0);
+        assert!(
+            d.active_layer().vector.as_ref().is_some_and(|v| v.objects.len() == 1)
+                && d.target().content_bounds() == was[0].content_bounds()
+        );
     }
 
     #[test]

@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 718 tests
+cargo test                       # 719 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1857,6 +1857,9 @@ on a layer of their own above; the image shows what will come of it.
   that no gap shows between them.
 - **Dark lines** makes one shape, in the foreground colour, of everything darker
   than a grey that you choose: ink on paper, or a scanned signature.
+
+The new layer is masked and blended like the old one, and in an animation has
+shapes in every frame.
 
 Where an edge is soft, its colours say where it runs to a part of a pixel; where
 pixels are there wholly or not at all, the steps are smoothed out. **Smooth** is

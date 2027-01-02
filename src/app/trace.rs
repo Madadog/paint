@@ -183,7 +183,7 @@ impl App {
                 t.restore(d);
                 self.dialogs.last_trace = Last(Some(t.want), t.hide);
                 let done = match made {
-                    Some(shapes) => d.lay_traced(shapes, t.hide),
+                    Some(shapes) => d.lay_traced(&t.want, shapes, t.hide),
                     None => d.trace_layer(&t.want, t.hide),
                 };
                 if done {
