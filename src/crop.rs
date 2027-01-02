@@ -2,7 +2,7 @@
 //! turned if what is in it should be set straight.
 
 use crate::document::Document;
-use crate::resample::{Dense, Placement, Projection, Pyramid, Warp, proper_quad};
+use crate::resample::{Placement, Projection, Pyramid, Warp, proper_quad};
 use crate::selection::Selection;
 use crate::tilemap::Reframe;
 use crate::tiles::{IRect, TileLayer};
@@ -224,14 +224,10 @@ impl Document {
         let middle = quad.iter().fold(Vec2::ZERO, |sum, c| sum + *c) / 4.0;
         let m = Affine::translate(-middle).then(&turn).then(&Affine::translate(size / 2.0));
         let layer = |p: &TileLayer| {
-            let from = p.content_bounds();
             let blank = TileLayer::new(w, h);
-            if from.is_empty() { blank } else { Pyramid::new(from, Dense::from_layer(p, from)).place(&warp, &blank, hard).0 }
+            Pyramid::of(p).map_or_else(|| blank.clone(), |block| block.place(&warp, &blank, hard).0)
         };
-        let selected = |s: &Selection| {
-            let from = s.bounds();
-            Pyramid::new(from, Dense::from_selection(s, from)).place_selection(&warp, w, h, hard)
-        };
+        let selected = |s: &Selection| Pyramid::of_selection(s).place_selection(&warp, w, h, hard);
         self.replace_pixels((w, h), Reframe::Lean, m, layer, selected);
         self.keep_all_to_palette();
         Some(drawn)
@@ -256,14 +252,10 @@ impl Document {
         let turn = Placement { pivot: frame.center, center: middle, scale: Vec2::splat(1.0), angle: -frame.angle };
         let m = Affine::translate(-frame.center).then(&Affine::rotate(-frame.angle)).then(&Affine::translate(middle));
         let layer = |p: &TileLayer| {
-            let from = p.content_bounds();
             let blank = TileLayer::new(w, h);
-            if from.is_empty() { blank } else { Pyramid::new(from, Dense::from_layer(p, from)).place(Warp::Placed(turn), &blank, hard).0 }
+            Pyramid::of(p).map_or_else(|| blank.clone(), |block| block.place(Warp::Placed(turn), &blank, hard).0)
         };
-        let selected = |s: &Selection| {
-            let from = s.bounds();
-            Pyramid::new(from, Dense::from_selection(s, from)).place_selection(Warp::Placed(turn), w, h, hard)
-        };
+        let selected = |s: &Selection| Pyramid::of_selection(s).place_selection(Warp::Placed(turn), w, h, hard);
         self.replace_pixels((w, h), Reframe::Lean, m, layer, selected);
         self.keep_all_to_palette();
         true

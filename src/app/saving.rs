@@ -252,9 +252,10 @@ impl App {
                 continue;
             }
             let due = since + wait - self.now;
-            // Not in the middle of a stroke or while its paint is wet, but
-            // soon after it.
-            if due > 0.0 || !self.drag.is_none() || d.is_wet() {
+            // Not in the middle of a stroke, while its paint is wet or while it
+            // shows what a filter would do or has pixels taken up, but soon after it.
+            let tries = self.dialogs.tries_out(d.id) || self.transforming(d.id);
+            if due > 0.0 || !self.drag.is_none() || d.is_wet() || tries {
                 next = next.min(due.max(0.5));
                 continue;
             }

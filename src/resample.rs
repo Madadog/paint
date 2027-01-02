@@ -5,7 +5,7 @@ use crate::color::{PF_ZERO, PX_ZERO, Pf, Px, f_to_px, over_pf, px_to_f};
 use crate::mesh::{Mesh, Sheet};
 use crate::selection::Selection;
 use crate::stairs;
-use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
+use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect, tiles_over};
 use eframe::egui::{Vec2, vec2};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -244,23 +244,45 @@ impl Dense {
 
     /// Half the size, each pixel the mean of the four it covers.
     fn halved(&self) -> Dense {
-        let (w, h) = ((self.w + 1) / 2, (self.h + 1) / 2);
-        let px = (0..h)
-            .into_par_iter()
-            .flat_map_iter(|y| {
-                (0..w).map(move |x| {
-                    let mut sum = PF_ZERO;
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let p = self.at(x * 2 + dx, y * 2 + dy);
-                        for c in 0..4 {
-                            sum[c] += p[c];
-                        }
+        let w = self.w as usize;
+        Self::half(self.w, self.h, |y, row| row[..w].copy_from_slice(&self.px[y as usize * w..][..w]))
+    }
+
+    /// The same of a part of a layer.
+    fn half_of(layer: &TileLayer, rect: IRect) -> Dense {
+        Self::half(rect.width(), rect.height(), |y, row| {
+            let y = y + rect.y0;
+            layer.for_each_tile(IRect::new(rect.x0, y, rect.x1, y + 1), |tile, part| {
+                let i = tile_index(part.x0, y);
+                row[(part.x0 - rect.x0) as usize..(part.x1 - rect.x0) as usize].copy_from_slice(&tile[i..i + part.width() as usize]);
+            });
+        })
+    }
+
+    /// `read` puts a row of the whole into one that is clear.
+    fn half(w: i32, h: i32, read: impl Fn(i32, &mut [Px]) + Sync) -> Dense {
+        let (half, down) = ((w + 1) / 2, (h + 1) / 2);
+        let mut px = vec![PX_ZERO; half as usize * down as usize];
+        px.par_chunks_mut(half.max(1) as usize).enumerate().for_each_init(
+            || [vec![PX_ZERO; half as usize * 2], vec![PX_ZERO; half as usize * 2]],
+            |rows, (y, out)| {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row.fill(PX_ZERO);
+                    let y = y as i32 * 2 + i as i32;
+                    if y < h {
+                        read(y, row);
                     }
-                    f_to_px([sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25, sum[3] * 0.25])
-                })
-            })
-            .collect();
-        Dense { w, h, px }
+                }
+                let pairs = rows[0].as_chunks::<2>().0.iter().zip(rows[1].as_chunks::<2>().0);
+                for (o, (a, b)) in out.iter_mut().zip(pairs) {
+                    for c in 0..4 {
+                        let sum = u32::from(a[0][c]) + u32::from(a[1][c]) + u32::from(b[0][c]) + u32::from(b[1][c]);
+                        o[c] = ((sum + 2) / 4) as u16;
+                    }
+                }
+            },
+        );
+        Dense { w: half, h: down, px }
     }
 }
 
@@ -727,26 +749,193 @@ impl Warp {
     }
 }
 
+/// How finely a block is put down. While it is being dragged it need be no
+/// finer than one sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grain {
+    /// One pixel in so many, each way, is worked out and stands for those round
+    /// it: 1, 2, 4 or 8.
+    pub step: i32,
+    /// Where that holds. Elsewhere it is one in [`Grain::COARSEST`].
+    pub seen: IRect,
+}
+
+impl Grain {
+    pub const COARSEST: i32 = 8;
+    /// Every pixel.
+    pub const FINEST: Grain = Grain { step: 1, seen: IRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX) };
+
+    /// As fine as it can be told apart at this zoom.
+    pub fn at_zoom(zoom: f32, seen: IRect) -> Grain {
+        let mut step = 1;
+        while step < Self::COARSEST && zoom * (step * 2) as f32 <= 1.0 {
+            step *= 2;
+        }
+        Grain { step, seen }
+    }
+
+    fn of(&self, tx: i32, ty: i32) -> i32 {
+        if tile_rect(tx, ty).intersect(self.seen).is_empty() { Self::COARSEST } else { self.step }
+    }
+}
+
 /// A block of pixels with smaller copies of itself, so that it can be
 /// shown reduced without the shimmer of skipped pixels.
 pub struct Pyramid {
     /// Where the block was in its document.
     rect: IRect,
+    /// The block itself: what is in that part of this layer.
+    full: TileLayer,
+    /// Whether the layer has nothing beside the block.
+    alone: bool,
+    /// What is at the block's edges goes on outside it for ever.
+    endless: bool,
+    /// The block at half its size, a quarter and so on.
     levels: Vec<Dense>,
     /// The block made so many times as large by its shapes, to take whole
     /// pixels from.
     large: Option<(i32, Dense)>,
 }
 
+/// A piece of one level of a block, taken out to be sampled many times.
+struct Patch {
+    /// Where its first pixel is in the level.
+    at: [i32; 2],
+    w: i32,
+    h: i32,
+    /// Where the block begins, and how much of it a pixel of the level covers.
+    from: Vec2,
+    k: f32,
+    px: Vec<Pf>,
+}
+
+impl Patch {
+    /// A blend of the four pixels round a point.
+    #[inline(always)]
+    fn bilinear(&self, p: Vec2) -> Pf {
+        let x = (p.x - self.from.x) * self.k - 0.5;
+        let y = (p.y - self.from.y) * self.k - 0.5;
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let x0 = (x0 as i32 - self.at[0]).clamp(0, self.w - 2) as usize;
+        let y0 = (y0 as i32 - self.at[1]).clamp(0, self.h - 2) as usize;
+        let i = y0 * self.w as usize + x0;
+        // Whole pixels are passed on untouched.
+        if fx == 0.0 && fy == 0.0 {
+            return self.px[i];
+        }
+        let (above, below) = (&self.px[i..i + 2], &self.px[i + self.w as usize..i + self.w as usize + 2]);
+        blend4(above[0], above[1], below[0], below[1], fx, fy)
+    }
+}
+
+/// An empty tile: one that is not needed any more, if that can be had.
+pub fn clean(used: &mut Option<Arc<TileData>>) -> Arc<TileData> {
+    if let Some(mut tile) = used.take()
+        && let Some(px) = Arc::get_mut(&mut tile)
+    {
+        px.fill(PX_ZERO);
+        return tile;
+    }
+    Arc::new([PX_ZERO; TILE_AREA])
+}
+
+/// The neighbourhood of a few points of a block: see [`Pyramid::near`].
+pub struct Near<'a> {
+    all: &'a Pyramid,
+    hard: bool,
+    /// The level the first of the patches is of. With none, it is looked up in
+    /// the block.
+    first: usize,
+    patches: Vec<Option<Patch>>,
+}
+
+impl Near<'_> {
+    /// As [`Pyramid::sample`].
+    #[inline]
+    pub fn sample(&self, p: Vec2, reduction: f32) -> Pf {
+        if self.patches.is_empty() {
+            return self.all.sample(p, reduction, self.hard);
+        }
+        let (lower, t) = self.all.level(reduction);
+        let of = |level: usize| {
+            let i = level.clamp(self.first, self.first + self.patches.len() - 1) - self.first;
+            self.patches[i].as_ref().map_or(PF_ZERO, |patch| patch.bilinear(p))
+        };
+        if t == 0.0 { of(lower) } else { blend2(of(lower), of((lower + 1).min(self.all.levels.len())), t) }
+    }
+}
+
+#[inline(always)]
+fn blend4(a: Pf, b: Pf, c: Pf, d: Pf, fx: f32, fy: f32) -> Pf {
+    let mut out = PF_ZERO;
+    for i in 0..4 {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let bottom = c[i] + (d[i] - c[i]) * fx;
+        out[i] = top + (bottom - top) * fy;
+    }
+    out
+}
+
+#[inline(always)]
+fn blend2(a: Pf, b: Pf, t: f32) -> Pf {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+}
+
 impl Pyramid {
-    pub fn new(rect: IRect, pixels: Dense) -> Pyramid {
-        debug_assert_eq!((rect.width(), rect.height()), (pixels.w, pixels.h));
-        let mut levels = vec![pixels];
-        while levels.last().is_some_and(|l| l.w > 1 || l.h > 1) && levels.len() < 12 {
-            let next = levels[levels.len() - 1].halved();
+    /// What is in a part of a layer.
+    pub fn new(layer: &TileLayer, rect: IRect) -> Pyramid {
+        Self::made(layer, rect, false)
+    }
+
+    /// All there is on a layer, or nothing if there is nothing.
+    pub fn of(layer: &TileLayer) -> Option<Pyramid> {
+        let rect = layer.content_bounds();
+        (!rect.is_empty()).then(|| Self::made(layer, rect, true))
+    }
+
+    /// All of a mask. Put somewhere else, it goes on round about as it does at
+    /// its edges.
+    pub fn of_mask(mask: &TileLayer) -> Pyramid {
+        Pyramid { endless: true, ..Self::made(mask, mask.bounds(), true) }
+    }
+
+    /// The point of the block that is shown at one of its own, if any is.
+    #[inline(always)]
+    fn held(&self, p: Vec2) -> Option<Vec2> {
+        let (low, high) = (vec2(self.rect.x0 as f32, self.rect.y0 as f32), vec2(self.rect.x1 as f32, self.rect.y1 as f32));
+        if self.endless {
+            return Some(p.clamp(low + Vec2::splat(0.5), high - Vec2::splat(0.5)));
+        }
+        let (low, high) = (low - Vec2::splat(1.0), high + Vec2::splat(1.0));
+        (p.x > low.x && p.y > low.y && p.x < high.x && p.y < high.y).then_some(p)
+    }
+
+    /// The coverage of a selection, as pixels of that opacity.
+    pub fn of_selection(sel: &Selection) -> Pyramid {
+        let (rect, mut layer) = (sel.bounds(), TileLayer::new(sel.width(), sel.height()));
+        layer.each_tile_mut(rect, |tile, part| {
+            for y in part.y0..part.y1 {
+                for x in part.x0..part.x1 {
+                    tile[tile_index(x, y)] = [u16::from(sel.get(x, y)) * 257; 4];
+                }
+            }
+        });
+        Self::made(&layer, rect, true)
+    }
+
+    fn made(layer: &TileLayer, rect: IRect, alone: bool) -> Pyramid {
+        let mut levels: Vec<Dense> = Vec::new();
+        let (mut w, mut h) = (rect.width(), rect.height());
+        while (w > 1 || h > 1) && levels.len() < 11 {
+            let next = match levels.last() {
+                Some(level) => level.halved(),
+                None => Dense::half_of(layer, rect),
+            };
+            (w, h) = (next.w, next.h);
             levels.push(next);
         }
-        Pyramid { rect, levels, large: None }
+        Pyramid { rect, full: layer.clone(), alone, endless: false, levels, large: None }
     }
 
     /// Whole pixels taken from the block are to go by its shapes, or not.
@@ -757,7 +946,7 @@ impl Pyramid {
             self.large = None;
         } else if self.large.is_none() {
             let mut times = 1;
-            let mut large = self.levels[0].clone();
+            let mut large = Dense::from_layer(&self.full, self.rect);
             // Each time by three, which leaves the middle of a pixel alone.
             while times < 9 && large.px.len() * 9 <= 16_000_000 {
                 large = large.tripled();
@@ -771,6 +960,13 @@ impl Pyramid {
         self.rect
     }
 
+    /// A pixel of the block itself, by its place in the block.
+    #[inline(always)]
+    fn at(&self, x: i32, y: i32) -> Pf {
+        let (x, y) = (x + self.rect.x0, y + self.rect.y0);
+        if self.rect.contains(x, y) { self.full.get_f(x, y) } else { PF_ZERO }
+    }
+
     /// The pixel nearest a point of the document as it was.
     #[inline]
     fn nearest(&self, p: Vec2) -> Pf {
@@ -778,13 +974,13 @@ impl Pyramid {
             let k = *k as f32;
             return large.at(((p.x - self.rect.x0 as f32) * k).floor() as i32, ((p.y - self.rect.y0 as f32) * k).floor() as i32);
         }
-        self.levels[0].at((p.x - self.rect.x0 as f32).floor() as i32, (p.y - self.rect.y0 as f32).floor() as i32)
+        self.at((p.x - self.rect.x0 as f32).floor() as i32, (p.y - self.rect.y0 as f32).floor() as i32)
     }
 
     /// A blend of the four pixels round a point, in one level.
     #[inline]
     fn bilinear(&self, level: usize, p: Vec2) -> Pf {
-        let l = &self.levels[level];
+        let at = |x: i32, y: i32| if level == 0 { self.at(x, y) } else { self.levels[level - 1].at(x, y) };
         let k = 1.0 / (1u32 << level) as f32;
         let x = (p.x - self.rect.x0 as f32) * k - 0.5;
         let y = (p.y - self.rect.y0 as f32) * k - 0.5;
@@ -793,16 +989,19 @@ impl Pyramid {
         let (x0, y0) = (x0 as i32, y0 as i32);
         // Whole pixels are passed on untouched.
         if fx == 0.0 && fy == 0.0 {
-            return l.at(x0, y0);
+            return at(x0, y0);
         }
-        let (a, b, c, d) = (l.at(x0, y0), l.at(x0 + 1, y0), l.at(x0, y0 + 1), l.at(x0 + 1, y0 + 1));
-        let mut out = PF_ZERO;
-        for i in 0..4 {
-            let top = a[i] + (b[i] - a[i]) * fx;
-            let bottom = c[i] + (d[i] - c[i]) * fx;
-            out[i] = top + (bottom - top) * fy;
-        }
-        out
+        blend4(at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1), fx, fy)
+    }
+
+    /// Between which two levels to look for a block shown this much smaller,
+    /// and how far along from the first.
+    #[inline]
+    fn level(&self, reduction: f32) -> (usize, f32) {
+        let level = reduction.max(1.0).log2().min(self.levels.len() as f32);
+        let lower = level.floor();
+        let t = level - lower;
+        (lower as usize, if t < 0.02 { 0.0 } else { t })
     }
 
     /// The colour at a point of the block, for showing it `reduction`
@@ -812,102 +1011,234 @@ impl Pyramid {
         if hard {
             return self.nearest(p);
         }
-        let top = (self.levels.len() - 1) as f32;
-        let level = reduction.max(1.0).log2().min(top);
-        let lower = level.floor();
-        let t = level - lower;
-        let a = self.bilinear(lower as usize, p);
-        if t < 0.02 {
+        let (lower, t) = self.level(reduction);
+        let a = self.bilinear(lower, p);
+        if t == 0.0 {
             return a;
         }
-        let b = self.bilinear((lower as usize + 1).min(self.levels.len() - 1), p);
-        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+        blend2(a, self.bilinear((lower + 1).min(self.levels.len()), p), t)
+    }
+
+    /// What of a level is needed to sample the block between two points of
+    /// it, or nothing if there is nothing there.
+    fn patch(&self, level: usize, low: Vec2, high: Vec2) -> Option<Patch> {
+        let (from, k) = (vec2(self.rect.x0 as f32, self.rect.y0 as f32), 1.0 / (1u32 << level) as f32);
+        let (low, high) = ((low - from) * k - Vec2::splat(0.5), (high - from) * k - Vec2::splat(0.5));
+        // A little more than it takes, for the last digits.
+        let (x0, y0) = ((low.x - 0.01).floor() as i32, (low.y - 0.01).floor() as i32);
+        let (w, h) = ((high.x + 0.01).floor() as i32 + 2 - x0, (high.y + 0.01).floor() as i32 + 2 - y0);
+        let (w, h) = (w.max(2), h.max(2));
+        let want = IRect::new(x0, y0, x0 + w, y0 + h);
+        let mut out = Patch { at: [x0, y0], w, h, from, k, px: Vec::new() };
+        if level > 0 {
+            let l = &self.levels[level - 1];
+            let have = want.intersect(IRect::from_size(l.w, l.h));
+            if have.is_empty() {
+                return None;
+            }
+            out.px = vec![PF_ZERO; w as usize * h as usize];
+            for y in have.y0..have.y1 {
+                let to = ((y - y0) * w + have.x0 - x0) as usize;
+                let row = &l.px[(y * l.w + have.x0) as usize..(y * l.w + have.x1) as usize];
+                out.px[to..to + row.len()].iter_mut().zip(row).for_each(|(o, p)| *o = px_to_f(*p));
+            }
+            return Some(out);
+        }
+        let have = want.translate(self.rect.x0, self.rect.y0).intersect(self.rect);
+        self.full.for_each_tile(have, |tile, part| {
+            if out.px.is_empty() {
+                out.px = vec![PF_ZERO; w as usize * h as usize];
+            }
+            for y in part.y0..part.y1 {
+                let to = ((y - self.rect.y0 - y0) * w + part.x0 - self.rect.x0 - x0) as usize;
+                let i = tile_index(part.x0, y);
+                let row = &tile[i..i + part.width() as usize];
+                out.px[to..to + row.len()].iter_mut().zip(row).for_each(|(o, p)| *o = px_to_f(*p));
+            }
+        });
+        (!out.px.is_empty()).then_some(out)
+    }
+
+    /// What it takes to sample the block many times between two points, shown
+    /// from this much to that much smaller. Nothing if there is nothing there.
+    pub fn near(&self, low: Vec2, high: Vec2, [least, most]: [f32; 2], hard: bool) -> Option<Near<'_>> {
+        let (low, high) = self.reached(low, high);
+        if !self.has_any(low, high, most.max(1.0) * 4.0 + 2.0) {
+            return None;
+        }
+        let (first, last) = (self.level(least).0, (self.level(most).0 + 1).min(self.levels.len()));
+        // Near the horizon a small place can show all of the block.
+        let size = (high - low) / (1u32 << first) as f32;
+        let patches = match !hard && size.x * size.y < 300_000.0 {
+            true => (first..=last).map(|l| self.patch(l, low, high)).collect(),
+            false => Vec::new(),
+        };
+        Some(Near { all: self, hard, first, patches })
+    }
+
+    /// What of the block is looked at for all that is between two points.
+    fn reached(&self, low: Vec2, high: Vec2) -> (Vec2, Vec2) {
+        if self.endless { (self.held(low).unwrap_or(low), self.held(high).unwrap_or(high)) } else { (low, high) }
+    }
+
+    /// Whether there is anything of the block itself between two points.
+    fn has_any(&self, low: Vec2, high: Vec2, around: f32) -> bool {
+        let area = IRect::covering(low.x - around, low.y - around, high.x + around, high.y + around).intersect(self.rect);
+        !area.is_empty() && tiles_over(area).into_iter().any(|(tx, ty)| self.full.tile(tx, ty).is_some())
     }
 
     /// One tile of the block as placed, or nothing if it leaves the tile empty.
-    fn tile(&self, warp: &Warp, tx: i32, ty: i32, within: IRect, hard: bool) -> Option<Box<TileData>> {
+    fn tile(
+        &self,
+        warp: &Warp,
+        (tx, ty): (i32, i32),
+        within: IRect,
+        hard: bool,
+        step: i32,
+        used: &mut Option<Arc<TileData>>,
+    ) -> Option<Arc<TileData>> {
         let part = tile_rect(tx, ty).intersect(within);
         if part.is_empty() {
             return None;
         }
-        let (x0, y0, x1, y1) = (self.rect.x0 as f32 - 1.0, self.rect.y0 as f32 - 1.0, self.rect.x1 as f32 + 1.0, self.rect.y1 as f32 + 1.0);
-        let placement = match warp {
-            Warp::Placed(placement) => placement,
+        // The first of the places worked out, and how many there are.
+        let (left, top) = (part.x0 & !(step - 1), part.y0 & !(step - 1));
+        let (across, down) = ((part.x1 - left + step - 1) / step, (part.y1 - top + step - 1) / step);
+        let mut made = None;
+        let mut put = |i: i32, j: i32, p: Pf| {
+            let px = f_to_px(p);
+            if px[3] == 0 {
+                return;
+            }
+            let tile = made.get_or_insert_with(|| clean(used));
+            let Some(tile) = Arc::get_mut(tile) else { return };
+            if step == 1 {
+                tile[tile_index(left + i, top + j)] = px;
+                return;
+            }
+            let cell = IRect::new(left + i * step, top + j * step, left + (i + 1) * step, top + (j + 1) * step).intersect(part);
+            for y in cell.y0..cell.y1 {
+                let i = tile_index(cell.x0, y);
+                tile[i..i + cell.width() as usize].fill(px);
+            }
+        };
+        let middle = |i: i32, j: i32| ((left + i * step) as f64 + f64::from(step) * 0.5, (top + j * step) as f64 + f64::from(step) * 0.5);
+        match warp {
             Warp::Projected(projection) => {
-                let (step, scale) = (projection.step(), projection.scale());
-                let mut tile = Box::new([PX_ZERO; TILE_AREA]);
-                let mut any = false;
-                for y in part.y0..part.y1 {
-                    let mut at = projection.back(part.x0 as f64 + 0.5, y as f64 + 0.5);
-                    for x in part.x0..part.x1 {
+                let (by, scale) = (projection.step().map(|s| s * f64::from(step)), projection.scale());
+                let coarser = step as f32;
+                // Lines stay lines, so what is furthest out is in the corners.
+                let corners = [(0, 0), (across - 1, 0), (0, down - 1), (across - 1, down - 1)].map(|(i, j)| {
+                    let (x, y) = middle(i, j);
+                    resolve(projection.back(x, y), scale)
+                });
+                let round = corners.into_iter().collect::<Option<Vec<_>>>().map(|c| {
+                    let (low, high) = c.iter().fold((c[0].0, c[0].0), |(a, b), (p, _)| (a.min(*p), b.max(*p)));
+                    let sizes = c.iter().fold((c[0].1, c[0].1), |(a, b), (_, r)| (a.min(*r), b.max(*r)));
+                    (low, high, sizes)
+                });
+                let near = match round {
+                    Some((low, high, (least, most))) => self.near(low, high, [least * coarser, most * coarser], hard)?,
+                    None => Near { all: self, hard, first: 0, patches: Vec::new() },
+                };
+                for j in 0..down {
+                    let (x, y) = middle(0, j);
+                    let mut at = projection.back(x, y);
+                    for i in 0..across {
                         let here = resolve(at, scale);
-                        at = [at[0] + step[0], at[1] + step[1], at[2] + step[2]];
-                        let Some((p, reduction)) = here else { continue };
-                        if p.x <= x0 || p.y <= y0 || p.x >= x1 || p.y >= y1 {
-                            continue;
-                        }
-                        let px = f_to_px(self.sample(p, reduction, hard));
-                        if px[3] != 0 {
-                            tile[tile_index(x, y)] = px;
-                            any = true;
+                        at = [at[0] + by[0], at[1] + by[1], at[2] + by[2]];
+                        if let Some((p, reduction)) = here.and_then(|(p, r)| Some((self.held(p)?, r))) {
+                            put(i, j, near.sample(p, reduction * coarser));
                         }
                     }
                 }
-                return any.then_some(tile);
+            }
+            Warp::Placed(placement) => {
+                let s = placement.safe_scale();
+                let reduction = step as f32 / (s.x.abs() * s.y.abs()).sqrt();
+                // Stepping one pixel across or down the document moves this far
+                // in the block.
+                let source = |i: i32, j: i32| {
+                    let (x, y) = middle(i, j);
+                    placement.to_source(vec2(x as f32, y as f32))
+                };
+                let origin = source(0, 0);
+                let (dx, dy) = (source(1, 0) - origin, source(0, 1) - origin);
+                let (right, below) = (dx * (across - 1) as f32, dy * (down - 1) as f32);
+                let ends = [origin, origin + right, origin + below, origin + right + below];
+                let (low, high) = ends.iter().fold((origin, origin), |(a, b), p| (a.min(*p), b.max(*p)));
+                let near = self.near(low, high, [reduction; 2], hard)?;
+                for j in 0..down {
+                    let row = origin + dy * j as f32;
+                    for i in 0..across {
+                        let Some(p) = self.held(row + dx * i as f32) else { continue };
+                        put(i, j, near.sample(p, reduction));
+                    }
+                }
             }
             Warp::Bent(..) => return None,
-        };
-        let s = placement.safe_scale();
-        let reduction = 1.0 / (s.x.abs() * s.y.abs()).sqrt();
-        // Stepping one pixel across or down the document moves this far
-        // in the block.
-        let origin = placement.to_source(vec2(part.x0 as f32 + 0.5, part.y0 as f32 + 0.5));
-        let dx = placement.to_source(vec2(part.x0 as f32 + 1.5, part.y0 as f32 + 0.5)) - origin;
-        let dy = placement.to_source(vec2(part.x0 as f32 + 0.5, part.y0 as f32 + 1.5)) - origin;
-        let mut tile = Box::new([PX_ZERO; TILE_AREA]);
-        let mut any = false;
-        for y in part.y0..part.y1 {
-            let row = origin + dy * (y - part.y0) as f32;
-            for x in part.x0..part.x1 {
-                let p = row + dx * (x - part.x0) as f32;
-                if p.x <= x0 || p.y <= y0 || p.x >= x1 || p.y >= y1 {
-                    continue;
-                }
-                let px = f_to_px(self.sample(p, reduction, hard));
-                if px[3] != 0 {
-                    tile[tile_index(x, y)] = px;
-                    any = true;
-                }
-            }
         }
-        any.then_some(tile)
+        made
     }
 
     /// The block as placed, laid over `rest`. Returns the new layer and
     /// the rectangle the block can have touched.
     pub fn place(&self, warp: impl Into<Warp>, rest: &TileLayer, hard: bool) -> (TileLayer, IRect) {
+        self.place_as(warp, rest, hard, Grain::FINEST, None)
+    }
+
+    /// The same, no finer than asked. What was put down before can be given
+    /// to be written over.
+    pub fn place_as(
+        &self,
+        warp: impl Into<Warp>,
+        rest: &TileLayer,
+        hard: bool,
+        grain: Grain,
+        before: Option<TileLayer>,
+    ) -> (TileLayer, IRect) {
         let warp = &warp.into();
         let sheet = match warp {
-            Warp::Bent(mesh, then) => Some(Sheet::new(mesh, then, self.rect, rest.bounds())),
+            // What goes on for ever is bent where the mesh is.
+            Warp::Bent(mesh, then) if self.endless => {
+                let round = self.place_as(&**then, rest, hard, grain, before);
+                let inner = Pyramid::new(&self.full, mesh.rect().intersect(self.rect));
+                return (inner.place_as(warp, &round.0, hard, grain, None).0, rest.bounds());
+            }
+            Warp::Bent(mesh, then) => Some(Sheet::new(mesh, then, self.rect, rest.bounds(), grain.step)),
             _ => None,
         };
-        let within = sheet.as_ref().map_or_else(|| warp.bounds(self.rect, rest.bounds()), Sheet::bounds);
+        let within = match &sheet {
+            Some(sheet) => sheet.bounds(),
+            None if self.endless => rest.bounds(),
+            None => warp.bounds(self.rect, rest.bounds()),
+        };
         let mut out = rest.clone();
         if within.is_empty() {
             return (out, within);
         }
-        let coords: Vec<(i32, i32)> = ((within.y0 >> TILE_SHIFT)..=((within.y1 - 1) >> TILE_SHIFT))
-            .flat_map(|ty| ((within.x0 >> TILE_SHIFT)..=((within.x1 - 1) >> TILE_SHIFT)).map(move |tx| (tx, ty)))
-            .collect();
-        let tiles: Vec<Option<Box<TileData>>> = coords
+        // Only moved, all of it goes over as it is.
+        if let (Warp::Placed(p), true) = (warp, self.alone && !self.endless && rest.is_blank() && grain.step == 1) {
+            let by = p.center - p.pivot;
+            if p.scale == Vec2::splat(1.0) && p.quarter_turns() == Some(0) && by == by.round() {
+                return (self.full.shifted(rest.width(), rest.height(), by.x as i32, by.y as i32), within);
+            }
+        }
+        let coords = tiles_over(within);
+        let mut before = before.unwrap_or_else(|| TileLayer::new(0, 0));
+        let used: Vec<_> = coords.iter().map(|&(tx, ty)| before.take_tile(tx, ty)).collect();
+        let tiles: Vec<Option<Arc<TileData>>> = coords
             .par_iter()
-            .map(|&(tx, ty)| {
+            .zip(used)
+            .map(|(&(tx, ty), mut used)| {
+                let used = &mut used;
+                let step = grain.of(tx, ty);
                 let mut tile = match &sheet {
-                    Some(sheet) => sheet.tile(self, tx, ty, hard),
-                    None => self.tile(warp, tx, ty, within, hard),
+                    Some(sheet) => sheet.tile(self, (tx, ty), hard, step, used),
+                    None => self.tile(warp, (tx, ty), within, hard, step, used),
                 }?;
                 // Over whatever the layer keeps underneath.
-                if let Some(under) = rest.tile(tx, ty) {
+                if let (Some(under), Some(tile)) = (rest.tile(tx, ty), Arc::get_mut(&mut tile)) {
                     for (t, u) in tile.iter_mut().zip(under.iter()) {
                         if t[3] == 0 {
                             *t = *u;
@@ -919,10 +1250,13 @@ impl Pyramid {
                 Some(tile)
             })
             .collect();
+        // Flat tiles are kept once, as of a plain background or a mask.
+        let mut flat: HashMap<Px, Arc<TileData>> = HashMap::new();
         for (&(tx, ty), tile) in coords.iter().zip(tiles) {
-            if let Some(tile) = tile {
-                out.set_tile(tx, ty, Some(Arc::from(tile)));
-            }
+            let Some(tile) = tile else { continue };
+            let first = tile[0];
+            let tile = if tile.iter().all(|p| *p == first) { flat.entry(first).or_insert(tile).clone() } else { tile };
+            out.set_tile(tx, ty, Some(tile));
         }
         (out, within)
     }
@@ -966,7 +1300,7 @@ mod tests {
     }
 
     fn block(layer: &TileLayer, rect: IRect) -> Pyramid {
-        Pyramid::new(rect, Dense::from_layer(layer, rect))
+        Pyramid::new(layer, rect)
     }
 
     #[test]
@@ -1179,7 +1513,7 @@ mod tests {
 
         // The selection goes where the pixels go.
         let sel = Selection::from_rect(400, 300, IRect::new(100, 100, 200, 140));
-        let mask = Pyramid::new(sel.bounds(), Dense::from_selection(&sel, sel.bounds()));
+        let mask = Pyramid::of_selection(&sel);
         let p = Placement { center: vec2(250.0, 200.0), scale: vec2(0.5, 2.0), ..Placement::identity(sel.bounds()) };
         let placed = mask.place_selection(&p, 400, 300, false);
         assert_eq!((placed.get(250, 200), placed.get(250, 150), placed.get(215, 200)), (255, 0, 0));
@@ -1266,13 +1600,13 @@ mod tests {
 
         // A selection taken along ends up the same shape.
         let sel = Selection::from_rect(400, 300, rect);
-        let placed = Pyramid::new(rect, Dense::from_selection(&sel, rect)).place_selection(&warp, 400, 300, false);
+        let placed = Pyramid::of_selection(&sel).place_selection(&warp, 400, 300, false);
         assert_eq!((placed.get(200, 150), placed.get(100, 60), placed.get(120, 240), placed.get(50, 60)), (255, 255, 0, 0));
         assert_eq!(placed.bounds().intersect(IRect::new(59, 49, 341, 251)), placed.bounds());
         // One that reached further than the pixels did is carried by the same projection.
         let wide = IRect::new(80, 90, 220, 150);
         let sel = Selection::from_rect(400, 300, wide);
-        let placed = Pyramid::new(wide, Dense::from_selection(&sel, wide)).place_selection(&warp, 400, 300, false);
+        let placed = Pyramid::of_selection(&sel).place_selection(&warp, 400, 300, false);
         assert_eq!((placed.get(200, 150), placed.get(30, 20), placed.get(45, 10)), (255, 255, 255));
     }
 
@@ -1302,5 +1636,93 @@ mod tests {
             let turn = Placement { angle: quarter as f32 * std::f32::consts::FRAC_PI_2, ..Placement::identity(rect) }.snapped(rect);
             assert!(by.place(&turn, &none, true).0.same_as(&block(&art, rect).place(&turn, &none, true).0), "{quarter}");
         }
+    }
+
+    /// Something different in every pixel, with holes in it.
+    fn speckled(w: i32, h: i32, rect: IRect) -> TileLayer {
+        let mut layer = TileLayer::new(w, h);
+        for (x, y) in
+            (rect.y0..rect.y1).flat_map(|y| (rect.x0..rect.x1).map(move |x| (x, y))).filter(|(x, y)| x / 9 % 3 != 1 || y / 7 % 4 != 2)
+        {
+            let a = if x % 5 == 0 { 30000 } else { 65535u16 };
+            layer.put(x, y, [(x * 97 % 211) as u16 * 140, (y * 61 % 199) as u16 * 150, (x * y % 173) as u16 * 170, a].map(|c| c.min(a)));
+        }
+        layer
+    }
+
+    /// The warps that have ways of their own to be quick.
+    fn several_warps(rect: IRect) -> Vec<Warp> {
+        let p = Placement::identity(rect);
+        let corners = |c: [f32; 8]| {
+            let to = [vec2(c[0], c[1]), vec2(c[2], c[3]), vec2(c[4], c[5]), vec2(c[6], c[7])];
+            let (from, far) = (vec2(rect.x0 as f32, rect.y0 as f32), vec2(rect.x1 as f32, rect.y1 as f32));
+            Warp::Projected(Projection::pin(from, far, to).unwrap())
+        };
+        vec![
+            Warp::Placed(Placement { angle: 0.3, center: p.center + vec2(3.2, -7.7), ..p }),
+            Warp::Placed(Placement { angle: -2.0, scale: vec2(0.4, -0.55), ..p }),
+            Warp::Placed(Placement { scale: vec2(2.3, 1.7), ..p }),
+            corners([30.0, 20.0, 260.0, 60.0, 220.0, 190.0, 10.0, 150.0]),
+            corners([120.0, 30.0, 150.0, 30.0, 290.0, 195.0, 5.0, 195.0]),
+        ]
+    }
+
+    #[test]
+    fn what_is_worked_out_by_the_tile_is_what_each_pixel_would_be() {
+        let rect = IRect::new(33, 21, 251, 170);
+        let (layer, blank) = (speckled(300, 200, rect), TileLayer::new(300, 200));
+        let block = Pyramid::of(&layer).unwrap();
+        for warp in several_warps(block.rect()) {
+            let (out, within) = block.place(&warp, &blank, false);
+            for (x, y) in (within.y0..within.y1).flat_map(|y| (within.x0..within.x1).map(move |x| (x, y))) {
+                let at = vec2(x as f32 + 0.5, y as f32 + 0.5);
+                let from = match &warp {
+                    Warp::Placed(p) => Some((p.to_source(at), 1.0 / (p.scale.x * p.scale.y).abs().sqrt())),
+                    Warp::Projected(p) => p.to_source(at),
+                    Warp::Bent(..) => unreachable!(),
+                };
+                let held = from.and_then(|(p, reduction)| Some((block.held(p)?, reduction)));
+                let want = held.map_or(PX_ZERO, |(p, reduction)| f_to_px(block.sample(p, reduction, false)));
+                let far = out.get(x, y).iter().zip(want).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                assert!(far < 400, "{warp:?} at {x},{y}: {:?} {want:?}", out.get(x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn a_draft_looks_like_what_it_stands_for() {
+        let rect = IRect::new(20, 20, 280, 180);
+        let (layer, blank) = (speckled(300, 200, rect), TileLayer::new(300, 200));
+        let block = Pyramid::of(&layer).unwrap();
+        let mut warps = several_warps(block.rect());
+        let mut mesh = Mesh::flat(block.rect(), 2, 2);
+        mesh.put(4, mesh.points()[4] + vec2(25.0, -15.0));
+        warps.push(Warp::Bent(Arc::new(mesh), Box::new(Warp::Placed(Placement::identity(block.rect())))));
+        // The mean of a square of pixels.
+        let mean = |l: &TileLayer, x: i32, y: i32| {
+            let sum = (0..256).fold([0.0; 4], |s, i| {
+                let p = l.get_f(x + i % 16, y + i / 16);
+                [s[0] + p[0], s[1] + p[1], s[2] + p[2], s[3] + p[3]]
+            });
+            sum.map(|s: f32| s / 256.0)
+        };
+        for warp in warps {
+            let fine = block.place(&warp, &blank, false).0;
+            let mut before = None;
+            for step in [2, 4, 8] {
+                let (draft, _) = block.place_as(&warp, &blank, false, Grain { step, seen: blank.bounds() }, before.take());
+                // One value to a cell, but where the block's box ends.
+                let first = |x: i32, y: i32| draft.get(x & !(step - 1), y & !(step - 1));
+                let even = |x: i32, y: i32| draft.get(x, y) == first(x, y) || draft.get(x, y)[3] == 0 || first(x, y)[3] == 0;
+                assert!((0..200).all(|y| (0..300).all(|x| even(x, y))), "{warp:?} at {step}");
+                let mut off = 0.0f32;
+                for (x, y) in (0..12).flat_map(|y| (0..18).map(move |x| (x * 16, y * 16))) {
+                    off = mean(&fine, x, y).iter().zip(mean(&draft, x, y)).fold(off, |off, (a, b)| off.max((a - b).abs()));
+                }
+                assert!(off < 0.25, "{warp:?} at {step}: {off}");
+                before = Some(draft);
+            }
+        }
+        assert_eq!([1.0, 0.6, 0.5, 0.16, 0.01].map(|z| Grain::at_zoom(z, rect).step), [1, 1, 2, 4, 8]);
     }
 }

@@ -6,11 +6,12 @@
 //! is cut up into triangles too small for the bend to show in, and each
 //! pixel takes its paint from the place in the block its triangle says.
 
-use crate::color::{PX_ZERO, f_to_px, over_pf, px_to_f};
-use crate::resample::{Pyramid, Warp};
-use crate::tiles::{IRect, TILE_AREA, TILE_SHIFT, TileData, tile_index, tile_rect};
+use crate::color::{Px, f_to_px, over_pf, px_to_f};
+use crate::resample::{Pyramid, Warp, clean};
+use crate::tiles::{IRect, TILE_SHIFT, TileData, tile_index, tile_rect};
 use eframe::egui::{Vec2, vec2};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The most parts a mesh has either way.
 pub const MOST: usize = 10;
@@ -74,6 +75,12 @@ fn slope(t: f32) -> [f32; 4] {
 }
 
 impl Mesh {
+    /// The block it was laid over.
+    pub fn rect(&self) -> IRect {
+        let to = self.from + self.size;
+        IRect::new(self.from.x.round() as i32, self.from.y.round() as i32, to.x.round() as i32, to.y.round() as i32)
+    }
+
     /// One that leaves a block as it is.
     pub fn flat(rect: IRect, across: usize, down: usize) -> Mesh {
         let parts = [across.clamp(1, MOST), down.clamp(1, MOST)];
@@ -213,6 +220,11 @@ impl Facet {
         })
     }
 
+    /// How many pixels of the block, along a side, one of these covers.
+    fn reduction(&self) -> f32 {
+        (self.right.x * self.down.y - self.right.y * self.down.x).abs().sqrt()
+    }
+
     fn source(&self, p: Vec2) -> Vec2 {
         let d = p - self.at[0];
         self.from + self.right * d.x + self.down * d.y
@@ -228,7 +240,8 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    pub fn new(mesh: &Mesh, then: &Warp, rect: IRect, canvas: IRect) -> Sheet {
+    /// Cut for pixels taken `step` at a time each way.
+    pub fn new(mesh: &Mesh, then: &Warp, rect: IRect, canvas: IRect, step: i32) -> Sheet {
         // One pixel more all round, for the edges to fade out into.
         let (from, size) = (vec2(rect.x0 as f32 - 1.0, rect.y0 as f32 - 1.0), vec2(rect.width() as f32 + 2.0, rect.height() as f32 + 2.0));
         // How big it comes out, going by its points.
@@ -237,7 +250,7 @@ impl Sheet {
         let far = |a: usize, b: usize| out[a].zip(out[b]).map_or(0.0, |(a, b)| (a - b).length());
         let wide = (0..=mesh.parts[1]).map(|y| (0..mesh.parts[0]).map(|x| far(y * rows + x, y * rows + x + 1)).sum::<f32>());
         let high = (0..rows).map(|x| (0..mesh.parts[1]).map(|y| far(y * rows + x, (y + 1) * rows + x)).sum::<f32>());
-        let cuts = |long: f32, parts: usize| ((long / 8.0).ceil() as usize).clamp(parts * 8, 400);
+        let cuts = |long: f32, parts: usize| ((long / (8 * step) as f32).ceil() as usize).clamp(parts * 8, 400);
         let (nx, ny) = (cuts(wide.fold(0.0, f32::max), mesh.parts[0]), cuts(high.fold(0.0, f32::max), mesh.parts[1]));
 
         let corner = |x: usize, y: usize| {
@@ -278,35 +291,63 @@ impl Sheet {
         self.bounds
     }
 
-    /// One tile of it, or nothing if that stays empty.
-    pub fn tile(&self, pixels: &Pyramid, tx: i32, ty: i32, hard: bool) -> Option<Box<TileData>> {
-        let mut tile = Box::new([PX_ZERO; TILE_AREA]);
-        let mut any = false;
+    /// One tile of it, or nothing if that stays empty; worked out for one
+    /// pixel in `step` each way.
+    pub fn tile(
+        &self,
+        pixels: &Pyramid,
+        (tx, ty): (i32, i32),
+        hard: bool,
+        step: i32,
+        used: &mut Option<Arc<TileData>>,
+    ) -> Option<Arc<TileData>> {
+        let mut made = None;
         let part = tile_rect(tx, ty).intersect(self.bounds);
-        for i in self.tiles.get(&(tx, ty))? {
+        let facets = self.tiles.get(&(tx, ty))?;
+        let (mut from, mut to) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        let (mut least, mut most) = (f32::MAX, 0f32);
+        for f in facets.iter().map(|i| &self.facets[*i as usize]) {
+            for p in f.at {
+                let p = f.source(p);
+                (from, to) = (from.min(p), to.max(p));
+            }
+            (least, most) = (least.min(f.reduction()), most.max(f.reduction()));
+        }
+        // A cell's middle can lie a little way out of what it is taken for.
+        let near = pixels.near(from - Vec2::splat(1.0), to + Vec2::splat(1.0), [least, most].map(|r| r * step as f32), hard)?;
+        for i in facets {
             let f = &self.facets[*i as usize];
             let (low, high) = (f.at[0].min(f.at[1]).min(f.at[2]), f.at[0].max(f.at[1]).max(f.at[2]));
             let area = IRect::new(low.x.floor() as i32, low.y.floor() as i32, high.x.ceil() as i32, high.y.ceil() as i32);
             let area = area.intersect(part);
-            let reduction = (f.right.x * f.down.y - f.right.y * f.down.x).abs().sqrt();
-            for y in area.y0..area.y1 {
-                for x in area.x0..area.x1 {
-                    let p = vec2(x as f32 + 0.5, y as f32 + 0.5);
+            let reduction = f.reduction() * step as f32;
+            // The cells, each of `step` pixels across and down, whose middles
+            // it may hold.
+            let (left, top) = (area.x0 & !(step - 1), area.y0 & !(step - 1));
+            for y in (top..area.y1).step_by(step as usize) {
+                for x in (left..area.x1).step_by(step as usize) {
+                    let p = vec2(x as f32, y as f32) + Vec2::splat(step as f32 * 0.5);
                     if !f.covers(p) {
                         continue;
                     }
-                    let px = f_to_px(pixels.sample(whole(f.source(p)), reduction, hard));
+                    let px = f_to_px(near.sample(whole(f.source(p)), reduction));
                     if px[3] == 0 {
                         continue;
                     }
-                    any = true;
+                    let Some(tile) = Arc::get_mut(made.get_or_insert_with(|| clean(used))) else { continue };
                     // Folded over, it lies on top of itself.
-                    let under = &mut tile[tile_index(x, y)];
-                    *under = if px[3] == 65535 || under[3] == 0 { px } else { f_to_px(over_pf(px_to_f(*under), px_to_f(px))) };
+                    let lay = |under: &mut Px| {
+                        *under = if px[3] == 65535 || under[3] == 0 { px } else { f_to_px(over_pf(px_to_f(*under), px_to_f(px))) };
+                    };
+                    let cell = IRect::new(x, y, x + step, y + step).intersect(part);
+                    for y in cell.y0..cell.y1 {
+                        let i = tile_index(cell.x0, y);
+                        tile[i..i + cell.width() as usize].iter_mut().for_each(lay);
+                    }
                 }
             }
         }
-        any.then_some(tile)
+        made
     }
 }
 
@@ -321,9 +362,8 @@ fn whole(p: Vec2) -> Vec2 {
 mod tests {
     use super::*;
     use crate::color::Rgba;
-    use crate::resample::{Dense, Placement};
+    use crate::resample::Placement;
     use crate::tiles::TileLayer;
-    use std::sync::Arc;
 
     fn chequers() -> (TileLayer, Pyramid, IRect) {
         let mut layer = TileLayer::new(300, 200);
@@ -335,7 +375,7 @@ mod tests {
                 layer.fill_rect(IRect::new(x, y, x + 10, y + 10), c.to_px());
             }
         }
-        let pixels = Pyramid::new(rect, Dense::from_layer(&layer, rect));
+        let pixels = Pyramid::new(&layer, rect);
         (layer, pixels, rect)
     }
 

@@ -47,7 +47,7 @@ use crate::brush::tips::Tip;
 use crate::brush::{EngineKind, OwnTip};
 use crate::color::{ColorState, Rgba};
 use crate::colorspace::ColorSpace;
-use crate::document::{Clip, DocId, Document, Target};
+use crate::document::{Clip, DocId, Document};
 use crate::filename;
 use crate::filters::{Effect, EffectKind};
 use crate::gradient::{Fade, Stops};
@@ -459,7 +459,7 @@ pub struct App {
     last_press: Option<(f64, egui::Pos2)>,
     /// Where that tool's frame would start out in each image, and the
     /// revision and layer that was worked out for.
-    transform_frames: HashMap<DocId, ((u64, Target), Option<IRect>)>,
+    transform_frames: HashMap<DocId, (transform::FrameKey, Option<(IRect, bool)>)>,
     /// Pen samples not yet consumed by a stroke.
     pen_backlog: Vec<PenSample>,
     /// Where the last stroke ended, for Shift+click lines.
@@ -533,6 +533,8 @@ pub struct App {
     /// A transient message for the status bar and when it expires.
     notice: Option<(String, f64)>,
     now: f64,
+    /// How many pixels of the screen go to a point.
+    fine: f32,
     last_title: String,
 }
 
@@ -731,6 +733,7 @@ impl App {
             window_settled: false,
             notice: None,
             now: 0.0,
+            fine: 1.0,
             last_title: String::new(),
         };
         if app.settings_path.is_some() {
@@ -2882,6 +2885,7 @@ impl eframe::App for App {
         }
         self.tablet.keep_polling(&ctx);
         self.now = ctx.input(|i| i.time);
+        self.fine = ctx.pixels_per_point();
         crate::brush::sheet::Sheet::warm(self.tools.active_brush());
         // Wet paint goes on drying, except under a stroke, which sees to
         // that. Tools other than brushes have it dry at once.

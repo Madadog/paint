@@ -5,6 +5,7 @@ use super::crop::CropDrag;
 use super::pixel::{PixelDrag, TileDrag};
 use super::rulers::Moving;
 use super::rulers::RulerDrag;
+use super::transform::takes_rows;
 use super::vector::VectorDrag;
 use super::{App, Cmd};
 use crate::brush::{Brush, EngineKind, RawSample, Rotation, Stroke, StrokeParams, lay_paths};
@@ -874,7 +875,12 @@ impl App {
             }
             // Layers can be moved whatever they are made of.
             let d = &self.docs[di].doc;
-            let whole = tool == Tool::Move && moves_rows(d) || tool == Tool::Gradient && d.active_vector().is_some();
+            let whole = match tool {
+                Tool::Move => moves_rows(d),
+                Tool::Transform => takes_rows(d),
+                Tool::Gradient => d.active_vector().is_some(),
+                _ => false,
+            };
             if whole && d.picks_locked() {
                 self.notify(super::LOCKED);
                 return;

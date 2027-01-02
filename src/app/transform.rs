@@ -1,6 +1,6 @@
-//! The transform tool: the selected pixels, or all of a layer, moved,
-//! scaled and turned by a frame with handles, or pulled out of shape by
-//! their corners, or bent by a mesh laid over them.
+//! The transform tool: the selected pixels, or all of a layer, of several or
+//! of a group, moved, scaled and turned by a frame with handles, or pulled out
+//! of shape by their corners, or bent by a mesh laid over them.
 //!
 //! The first press takes the pixels up out of their layer; from then
 //! until Enter or Esc a *session* holds them, and the layer shows them
@@ -10,15 +10,19 @@
 use super::App;
 use super::canvas::Drag;
 use super::rulers::Moving;
-use crate::document::{DocId, Document, Target};
+use crate::document::{DocId, Document, Layer, Target};
 use crate::mesh::{self, Mesh};
-use crate::resample::{Dense, Placement, Projection, Pyramid, Warp, proper_quad};
+use crate::resample::{Grain, Placement, Projection, Pyramid, Warp, proper_quad};
 use crate::selection::{self, Selection};
 use crate::tiles::{IRect, TileLayer};
 use crate::tools::{Reshape, Tool};
+use crate::vector::{Affine, Vector};
 use crate::view::{ViewTransform, paint_outline, wrap_angle};
 use eframe::egui::{self, Color32, CursorIcon, Modifiers, Pos2, Rect, RichText, Vec2, vec2};
 use std::sync::Arc;
+
+/// What the frame round what could be taken up depends on.
+pub type FrameKey = (u64, Target, bool, Vec<u64>);
 
 /// How near a handle the pointer has to be, in screen points.
 const GRIP: f32 = 9.0;
@@ -282,16 +286,151 @@ pub(super) fn turn_icon(painter: &egui::Painter, pointer: Pos2) -> CursorIcon {
     CursorIcon::Crosshair
 }
 
-/// The pixels a transform would take up from a document, and the box
-/// round them.
-fn lift(doc: &Document) -> Option<(TileLayer, IRect)> {
-    let layer = doc.target();
-    let pixels = match doc.selection() {
-        Some(sel) => selection::extract(layer, sel),
-        None => layer.clone(),
+/// Whether the tool takes whole rows of the layer list, with all that is in
+/// them: several, a group, shapes, or a layer with its mask. Otherwise it takes
+/// the one picture that is being worked on.
+pub(super) fn takes_rows(d: &Document) -> bool {
+    let layer = d.active_layer();
+    let whole = d.several() || layer.group.is_some();
+    !(d.editing_mask() && d.edit_mask) && (whole || (d.selection().is_none() && (layer.vector.is_some() || layer.mask.is_some())))
+}
+
+/// One of the pictures taken up, and where it came from.
+struct Part {
+    from: Target,
+    /// The picture as it was.
+    original: TileLayer,
+    what: Taken,
+}
+
+enum Taken {
+    /// Paint, and what stays put of it.
+    Paint { rest: TileLayer, pixels: Pyramid },
+    /// A mask that goes along with what it hides.
+    Mask(Pyramid),
+    /// Shapes, which stay shapes.
+    Shapes(Arc<Vector>),
+}
+
+/// What a transform would take up from a document, and the box round it.
+fn lift(doc: &Document) -> Option<(Vec<Part>, IRect)> {
+    let paint = |from: Target, picture: &TileLayer| {
+        let (lifted, rest) = match doc.selection() {
+            Some(sel) => {
+                let mut rest = picture.clone();
+                selection::erase(&mut rest, sel);
+                (selection::extract(picture, sel), rest)
+            }
+            None => (picture.clone(), TileLayer::new(doc.width(), doc.height())),
+        };
+        Pyramid::of(&lifted).map(|pixels| Part { from, original: picture.clone(), what: Taken::Paint { rest, pixels } })
     };
-    let rect = pixels.content_bounds();
-    (!rect.is_empty()).then_some((pixels, rect))
+    let mut parts = Vec::new();
+    if takes_rows(doc) {
+        for (_, layer) in doc.picked_layers() {
+            let from = Target { layer: layer.id, mask: false };
+            if let Some(shapes) = &layer.vector {
+                // Shapes are not cut up by a selection.
+                if doc.selection().is_none() {
+                    parts.push(Part { from, original: layer.pixels.clone(), what: Taken::Shapes(shapes.clone()) });
+                }
+            } else if layer.has_paint() {
+                parts.extend(paint(from, &layer.pixels));
+            }
+            if let Some(mask) = layer.mask.as_ref().filter(|m| doc.selection().is_none() && !m.pixels.is_blank()) {
+                let what = Taken::Mask(Pyramid::of_mask(&mask.pixels));
+                parts.push(Part { from: Target { mask: true, ..from }, original: mask.pixels.clone(), what });
+            }
+        }
+    } else {
+        parts.extend(paint(doc.active_target(), doc.target()));
+    }
+    let rect = frame_round(parts.iter().map(|p| (p.from.mask && !matches!(p.what, Taken::Paint { .. }), p.rect())));
+    (!rect.is_empty()).then_some((parts, rect))
+}
+
+/// The box round pictures, each given with whether it is a mask: those count
+/// only where there is nothing else.
+fn frame_round(pictures: impl Iterator<Item = (bool, IRect)>) -> IRect {
+    let (mut paint, mut masks) = (IRect::EMPTY, IRect::EMPTY);
+    pictures.for_each(|(mask, rect)| if mask { masks.add(rect) } else { paint.add(rect) });
+    if paint.is_empty() { masks } else { paint }
+}
+
+/// The box round what a transform would take up, and whether shapes are among
+/// it: without taking anything up.
+fn frame_of(doc: &Document) -> Option<(IRect, bool)> {
+    let selected =
+        |picture: &TileLayer| doc.selection().map_or_else(|| picture.content_bounds(), |s| selection::extract(picture, s).content_bounds());
+    let rows = takes_rows(doc).then(|| doc.picked_layers());
+    let rect = match &rows {
+        Some(rows) => frame_round(rows.iter().flat_map(|(_, l): &(usize, Layer)| {
+            let paint = (l.has_paint() && (l.vector.is_none() || doc.selection().is_none())).then(|| (false, selected(&l.pixels)));
+            let mask = l.mask.as_ref().filter(|_| doc.selection().is_none()).map(|m| (true, m.pixels.content_bounds()));
+            paint.into_iter().chain(mask)
+        })),
+        None => selected(doc.target()),
+    };
+    let shapes = doc.selection().is_none() && rows.is_some_and(|rows| rows.iter().any(|(_, l)| l.vector.is_some()));
+    (!rect.is_empty()).then_some((rect, shapes))
+}
+
+impl Part {
+    fn rect(&self) -> IRect {
+        match &self.what {
+            Taken::Paint { pixels, .. } => pixels.rect(),
+            _ => self.original.content_bounds(),
+        }
+    }
+
+    /// Show it put somewhere else. Gives the area that may have changed.
+    fn show(&mut self, doc: &mut Document, warp: &Warp, how: Whole, grain: Grain) -> IRect {
+        let (w, h, all) = (doc.width(), doc.height(), doc.bounds());
+        let hard = how != Whole::No;
+        if let Taken::Shapes(shapes) = &self.what {
+            let space = doc.state.space.clone();
+            let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.from.layer) else { return IRect::EMPTY };
+            // Shapes are only ever moved, scaled and turned.
+            if let Warp::Placed(p) = warp {
+                let mut moved = (**shapes).clone();
+                moved.transform(&affine(p));
+                layer.pixels = moved.render(w, h, &space);
+                layer.vector = Some(Arc::new(moved));
+            }
+            return all;
+        }
+        let Some(picture) = doc.picture_mut(self.from) else { return IRect::EMPTY };
+        let before = std::mem::replace(picture, TileLayer::new(w, h));
+        let (made, area) = match &mut self.what {
+            Taken::Paint { rest, pixels } => {
+                pixels.go_by_shapes(how == Whole::ByShapes);
+                pixels.place_as(warp, rest, hard, grain, Some(before))
+            }
+            Taken::Mask(pixels) => pixels.place_as(warp, &TileLayer::new(w, h), hard, grain, Some(before)),
+            Taken::Shapes(_) => unreachable!("seen to above"),
+        };
+        *picture = made;
+        area
+    }
+
+    /// Put it back as it was.
+    fn put_back(&self, doc: &mut Document) {
+        if let Taken::Shapes(shapes) = &self.what
+            && let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.from.layer)
+        {
+            layer.vector = Some(shapes.clone());
+        }
+        if let Some(picture) = doc.picture_mut(self.from) {
+            *picture = self.original.clone();
+        }
+    }
+}
+
+/// A placement as shapes are put somewhere.
+fn affine(p: &Placement) -> Affine {
+    let ((ex, ey), s) = (p.axes(), p.scale);
+    let m = Affine([ex.x * s.x, ex.y * s.x, ey.x * s.y, ey.y * s.y, 0.0, 0.0]);
+    Affine::translate(-p.pivot).then(&m).then(&Affine::translate(p.center))
 }
 
 /// What a press takes hold of when the handles are a mesh's points. Beside
@@ -351,16 +490,12 @@ enum Whole {
 /// Pixels taken up by the transform tool and not yet put down for good.
 pub struct Session {
     pub doc: DocId,
-    /// The picture they came from: a layer's paint, or its mask.
-    target: Target,
     /// The document's revision as the session left it: anything else
     /// changing the image shows as a different one.
     revision: u64,
-    /// The layer as it was.
-    original: TileLayer,
-    /// What stays put: the layer without what was taken up.
-    rest: TileLayer,
-    pixels: Pyramid,
+    parts: Vec<Part>,
+    /// The box round all of it as it was.
+    rect: IRect,
     /// The selection that was taken up with them, if it was one.
     mask: Option<Arc<Selection>>,
     /// Where the block is put. Its pivot is the middle of the frame.
@@ -370,35 +505,30 @@ pub struct Session {
     quad: Option<[Vec2; 4]>,
     /// The mesh that bends it, before any of that, once it does.
     mesh: Option<Arc<Mesh>>,
-    /// What the layer shows now: how the block is put, whether in whole
-    /// pixels, and the area it touched.
-    shown: Option<(Warp, Whole, IRect)>,
+    /// What the layers show now: how the block is put, whether in whole
+    /// pixels, how finely, and the area it touched.
+    shown: Option<(Warp, Whole, Grain, IRect)>,
     grab: Option<Grab>,
 }
 
 impl Session {
-    /// Take up what is selected on a document's active layer, or all of
-    /// the layer. Nothing if there is nothing there to take.
+    /// Take up what is selected on a document's active layer, or all of the
+    /// layer, or of all that is picked. Nothing if there is nothing there to
+    /// take.
     fn begin(d: &mut Document) -> Option<Session> {
-        let (lifted, rect) = lift(d)?;
+        let (parts, rect) = lift(d)?;
         let mask = d.selection().cloned();
-        d.checkpoint(if mask.is_some() { "Transform selection" } else { "Transform layer" });
-        let original = d.target().clone();
-        let rest = match &mask {
-            Some(sel) => {
-                let mut rest = original.clone();
-                selection::erase(&mut rest, sel);
-                rest
-            }
-            None => TileLayer::new(d.width(), d.height()),
-        };
+        d.checkpoint(match (&mask, d.several()) {
+            (Some(_), _) => "Transform selection",
+            (None, true) => "Transform layers",
+            (None, false) if d.active_layer().group.is_some() => "Transform group",
+            (None, false) => "Transform layer",
+        });
         Some(Session {
             doc: d.id,
-            target: d.active_target(),
             revision: d.revision(),
-            original,
-            rest,
-            pixels: Pyramid::new(rect, Dense::from_layer(&lifted, rect)),
+            parts,
+            rect,
             mask,
             placement: Placement::identity(rect),
             quad: None,
@@ -406,6 +536,12 @@ impl Session {
             shown: None,
             grab: None,
         })
+    }
+
+    /// Whether shapes are among what was taken up. They can be moved, scaled
+    /// and turned, and nothing else.
+    fn has_shapes(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p.what, Taken::Shapes(_)))
     }
 
     /// The block is exactly where and as it was.
@@ -496,13 +632,16 @@ impl Session {
         if self.untouched() {
             return self.cancel(d);
         }
-        self.show(d, how);
+        self.show(d, how, Grain::FINEST);
         // On a tilemap, what was laid down becomes tiles.
-        d.absorb_target();
+        for part in self.parts.iter().filter(|p| !p.from.mask && matches!(p.what, Taken::Paint { .. })) {
+            if let Some(row) = d.state.layers.iter().position(|l| l.id == part.from.layer) {
+                d.absorb_tiles(row, d.bounds());
+            }
+        }
         // The selection goes where its pixels went.
         if let Some(mask) = &self.mask {
-            let b = mask.bounds();
-            let mut moved = Pyramid::new(b, Dense::from_selection(mask, b));
+            let mut moved = Pyramid::of_selection(mask);
             moved.go_by_shapes(how == Whole::ByShapes);
             let moved = moved.place_selection(self.warp(), d.width(), d.height(), how != Whole::No);
             d.state.selection = (!moved.is_empty()).then(|| Arc::new(moved));
@@ -518,44 +657,55 @@ impl Session {
     }
 
     fn rect(&self) -> IRect {
-        self.pixels.rect()
+        self.rect
     }
 
     /// Nothing but the session has changed the image since it began.
     fn is_live(&self, doc: &Document) -> bool {
-        doc.revision() == self.revision && doc.picture(self.target).is_some()
+        doc.revision() == self.revision && self.parts.iter().all(|p| doc.picture(p.from).is_some())
     }
 
-    /// Bring the layer up to date with the placement.
-    fn show(&mut self, doc: &mut Document, how: Whole) {
+    /// Bring the layers up to date with the placement, at least as finely as
+    /// asked.
+    fn show(&mut self, doc: &mut Document, how: Whole, grain: Grain) {
         let warp = self.warp();
-        if self.shown.as_ref().is_some_and(|(w, h, _)| *w == warp && *h == how) {
+        let all = doc.bounds();
+        let enough = |g: &Grain| g.step <= grain.step && g.seen.intersect(all).union(grain.seen.intersect(all)) == g.seen.intersect(all);
+        if self.shown.as_ref().is_some_and(|(w, h, g, _)| *w == warp && *h == how && enough(g)) {
             return;
         }
-        let Some(picture) = doc.picture_mut(self.target) else { return };
-        self.pixels.go_by_shapes(how == Whole::ByShapes);
         // Left where it was, the block is the layer as it was. (Lifting a
         // soft-edged selection and laying it back would thin its edge.)
-        let (pixels, touched) =
-            if self.untouched() { (self.original.clone(), self.rect()) } else { self.pixels.place(&warp, &self.rest, how != Whole::No) };
-        *picture = pixels;
-        let mut area = touched;
-        area.add(self.rect());
-        if let Some((_, _, before)) = &self.shown {
-            area.add(*before);
-        }
-        self.shown = Some((warp, how, touched));
+        let (touched, grain) = if self.untouched() {
+            self.parts.iter().for_each(|p| p.put_back(doc));
+            (self.rect, Grain::FINEST)
+        } else {
+            (self.parts.iter_mut().fold(IRect::EMPTY, |area, p| area.union(p.show(doc, &warp, how, grain))), grain)
+        };
+        let mut area = self.around();
+        area.add(touched);
+        self.shown = Some((warp, how, grain, touched));
         doc.damage(area);
     }
 
-    /// Give the layer back as it was.
+    /// Where the image differs from what it would be without what was taken
+    /// up, as it was or as it shows now.
+    fn around(&self) -> IRect {
+        let mut area = self.rect;
+        // A mask shows wherever it was something, which can be all over.
+        self.parts.iter().filter(|p| matches!(p.what, Taken::Mask(_))).for_each(|p| area.add(p.rect()));
+        if let Some((.., before)) = &self.shown {
+            area.add(*before);
+        }
+        area
+    }
+
+    /// Give the layers back as they were.
     fn put_back(&self, doc: &mut Document) {
-        let Some((_, _, touched)) = self.shown.as_ref().map(|(w, h, t)| (w, h, *t)) else { return };
-        let Some(picture) = doc.picture_mut(self.target) else { return };
-        *picture = self.original.clone();
-        let mut area = touched;
-        area.add(self.rect());
-        doc.damage(area);
+        if self.shown.is_some() {
+            self.parts.iter().for_each(|p| p.put_back(doc));
+            doc.damage(self.around());
+        }
     }
 }
 
@@ -564,23 +714,25 @@ impl App {
         self.transform.as_ref().is_some_and(|s| s.doc == doc)
     }
 
-    /// The frame the tool would start from in a document: the box round
-    /// what is selected on the active layer, or round all that is on it.
-    pub(super) fn transform_frame(&mut self, di: usize) -> Option<IRect> {
+    /// The frame the tool would start from in a document: the box round what is
+    /// selected on the active layer, or round all that is on it or in what is
+    /// picked; and whether shapes are among that.
+    pub(super) fn transform_frame(&mut self, di: usize) -> Option<(IRect, bool)> {
         let d = &self.docs[di].doc;
         // While its pixels are taken up, the layer is not what to go by.
         if self.transforming(d.id) {
             return None;
         }
-        let key = (d.revision(), d.active_target());
-        if let Some((k, rect)) = self.transform_frames.get(&d.id)
+        let rows = d.picked_rows().into_iter().map(|r| d.state.layers[r].id).collect();
+        let key = (d.revision(), d.active_target(), d.edit_mask, rows);
+        if let Some((k, frame)) = self.transform_frames.get(&d.id)
             && *k == key
         {
-            return *rect;
+            return *frame;
         }
-        let rect = lift(d).map(|(_, rect)| rect);
-        self.transform_frames.insert(d.id, (key, rect));
-        rect
+        let frame = frame_of(d);
+        self.transform_frames.insert(d.id, (key, frame));
+        frame
     }
 
     /// Take up what is selected in a document. False if there is nothing
@@ -593,7 +745,8 @@ impl App {
             self.notify("The active layer is hidden. Show it or pick another layer to work on.");
             return false;
         }
-        if !d.paintable() {
+        let fixed = if takes_rows(d) { d.picks_locked() } else { !d.paintable() };
+        if fixed {
             return false;
         }
         let Some(session) = Session::begin(d) else {
@@ -618,9 +771,10 @@ impl App {
         let t = self.views[vi].transform(canvas);
         let options = self.tools.transform;
         let Some(s) = self.transform.as_mut() else { return false };
+        let reshape = if s.has_shapes() { Reshape::Frame } else { options.reshape };
         let at = t.screen_to_doc(pos);
         let corners = s.corners();
-        let handle = match options.reshape {
+        let handle = match reshape {
             Reshape::Mesh => hit_mesh(&s.mesh_or(options.parts), &s.flat(), &t, pos),
             kind => hit_frame(&s.placement, s.frame(), (kind == Reshape::Corners).then_some(&corners), &t, pos),
         };
@@ -677,6 +831,7 @@ impl App {
         let hard = self.hard_pixels();
         let parts = self.tools.transform.parts;
         let by = self.lined_up(di, modifiers);
+        let grain = self.grain_of(self.docs[di].doc.id);
         let Some(s) = self.transform.as_mut() else { return };
         if let Some(g) = &s.grab {
             let (start, start_quad, from, to) = (g.start, g.start_quad, g.from, g.to + by);
@@ -701,7 +856,7 @@ impl App {
             }
         }
         if s.doc == self.docs[di].doc.id {
-            s.show(&mut self.docs[di].doc, hard);
+            s.show(&mut self.docs[di].doc, hard, grain);
         }
     }
 
@@ -747,6 +902,13 @@ impl App {
         Some(s)
     }
 
+    /// How finely an image has to be put down for the windows that show it.
+    fn grain_of(&self, doc: DocId) -> Grain {
+        let zoom = self.views.iter().filter(|v| v.doc == doc).map(|v| v.zoom).fold(0.0, f32::max);
+        // And a little round about, for when it is scrolled.
+        Grain::at_zoom(zoom * self.fine, self.seen_of(doc).expand(64))
+    }
+
     /// Whether pixels are moved whole, never blended.
     fn hard_pixels(&self) -> Whole {
         let options = &self.tools.transform;
@@ -772,13 +934,14 @@ impl App {
         if self.tools.tool != Tool::Transform {
             self.transform_frames.clear();
         }
+        let Some(grain) = self.transform.as_ref().map(|s| self.grain_of(s.doc)) else { return };
         let hard = self.hard_pixels();
         let Some(s) = self.transform.as_mut() else { return };
         let doc = self.docs.iter_mut().map(|e| &mut e.doc).find(|d| d.id == s.doc);
         match doc {
             Some(d) if s.is_live(d) => {
                 if self.tools.tool == Tool::Transform || s.grab.is_some() {
-                    s.show(d, hard);
+                    s.show(d, hard, grain);
                 } else {
                     self.apply_transform();
                 }
@@ -801,11 +964,11 @@ impl App {
     pub(super) fn transform_options(&mut self, ui: &mut egui::Ui) {
         let Some(di) = self.active_doc_index() else { return };
         let active = self.transforming(self.docs[di].doc.id);
-        let rect = match self.transform.as_ref() {
-            Some(s) if active => Some(s.rect()),
+        let frame = match self.transform.as_ref() {
+            Some(s) if active => Some((s.rect(), s.has_shapes())),
             _ => self.transform_frame(di),
         };
-        let Some(rect) = rect else {
+        let Some((rect, shapes)) = frame else {
             ui.label(RichText::new("Nothing here to transform: the layer, or what is selected of it, is empty.").weak());
             return;
         };
@@ -882,12 +1045,18 @@ impl App {
                 "Bend the block by points laid over it, or by pulling the picture between them. With Shift, straight across or down.",
             ),
         ];
+        let now = if shapes { Reshape::Frame } else { options.reshape };
         for (kind, name, tip) in kinds {
-            ui.selectable_value(&mut options.reshape, kind, name).on_hover_text(tip);
+            let button = ui.add_enabled(!shapes || kind == Reshape::Frame, egui::Button::selectable(now == kind, name)).on_hover_text(tip);
+            let why =
+                "Shapes and text can only be moved, scaled and turned. Layer ▸ Rasterise Layer makes paint of them, which can be bent.";
+            if button.on_disabled_hover_text(why).clicked() {
+                options.reshape = kind;
+            }
         }
         let mut divide = None;
         let mut straighten = false;
-        if options.reshape == Reshape::Mesh {
+        if now == Reshape::Mesh {
             let mut parts = bend.as_ref().map_or(options.parts, |m| m.parts());
             fn part(n: &mut usize) -> egui::DragValue<'_> {
                 egui::DragValue::new(n).range(1..=mesh::MOST).speed(0.05)
@@ -937,21 +1106,26 @@ impl App {
         doc: DocId,
         pointer: Option<Pos2>,
     ) -> Option<CursorIcon> {
+        let shapes = match self.transform.as_deref() {
+            Some(s) if s.doc == doc => s.has_shapes(),
+            _ => self.transform_frames.get(&doc).and_then(|f| f.1).is_some_and(|f| f.1),
+        };
         let options = &self.tools.transform;
+        let reshape = if shapes { Reshape::Frame } else { options.reshape };
         let (mut mesh, mut flat) = (None, None);
         let (placement, corners, size, bent, held) = match self.transform.as_deref() {
             Some(s) if s.doc == doc => {
                 let held = s.grab.as_ref().map(|g| g.handle);
                 mesh = s.mesh.clone().map(|m| (m, s.rect()));
-                if options.reshape == Reshape::Mesh {
+                if reshape == Reshape::Mesh {
                     mesh = Some((s.mesh_or(options.parts), s.rect()));
                 }
                 flat = Some(s.flat());
                 (s.placement, s.corners(), s.frame(), s.quad.is_some() || s.mesh.is_some(), held)
             }
             _ if self.tools.tool == Tool::Transform => {
-                let rect = self.transform_frames.get(&doc)?.1?;
-                if options.reshape == Reshape::Mesh {
+                let rect = self.transform_frames.get(&doc)?.1?.0;
+                if reshape == Reshape::Mesh {
                     mesh = Some((Arc::new(Mesh::flat(rect, options.parts[0], options.parts[1])), rect));
                 }
                 (Placement::identity(rect), corners_of(rect), size_of(rect), false, None)
@@ -960,7 +1134,7 @@ impl App {
         };
         let flat = flat.unwrap_or(Warp::Placed(placement));
         if let Some((mesh, rect)) = &mesh {
-            let meshed = options.reshape == Reshape::Mesh;
+            let meshed = reshape == Reshape::Mesh;
             for line in mesh_lines(mesh, *rect, &flat, meshed) {
                 paint_outline(painter, t, &line);
             }
@@ -977,7 +1151,7 @@ impl App {
         }
         // The handles are on the block's own corners while they are what
         // is being moved, and otherwise on the frame round it.
-        let pins = (options.reshape == Reshape::Corners || matches!(held, Some(Handle::Pin { .. }))).then_some(&corners);
+        let pins = (reshape == Reshape::Corners || matches!(held, Some(Handle::Pin { .. }))).then_some(&corners);
         let c = corners.map(|c| placement.to_doc(c));
         if mesh.is_none() {
             paint_outline(painter, t, &[c[0], c[1], c[2], c[3], c[0]]);
@@ -1035,6 +1209,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::color::Rgba;
+    use crate::vector::{Kind, Path, Style};
     use crate::view::View;
     use eframe::egui::pos2;
 
@@ -1165,22 +1340,22 @@ mod tests {
         let mut s = Session::begin(&mut d).unwrap();
         assert_eq!(s.rect(), IRect::new(70, 20, 120, 60));
         assert_eq!((d.undo_depth(), d.undo_label()), (depth + 1, Some("Transform selection")));
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
 
         // Moved: the selected half goes, the rest of the layer stays.
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(80.0, 30.0), vec2(180.0, 90.0), NONE);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         let px = |d: &Document, x, y| d.active_layer().pixels.get(x, y);
         assert_eq!((px(&d, 30, 30), px(&d, 100, 30), px(&d, 200, 90), px(&d, 240, 150)), (red, clear, red, blue));
         assert!(d.take_damage().rect.contains(100, 30));
         // Moved again, it is laid out afresh from what was taken up.
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(-50.0, 0.0), NONE);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         assert_eq!((px(&d, 200, 90), px(&d, 150, 90), px(&d, 100, 30)), (clear, red, clear));
         // Over what the layer keeps, it lies on top.
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(80.0, 40.0), NONE);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         assert_eq!((px(&d, 240, 150), px(&d, 249, 159), px(&d, 205, 125), px(&d, 195, 125)), (red, red, red, clear));
         let placement = s.placement;
         s.apply(&mut d, Whole::No);
@@ -1202,7 +1377,7 @@ mod tests {
         assert!(d.undo());
         let mut s = Session::begin(&mut d).unwrap();
         s.placement = dragged(Handle::Rotate, &s.placement, s.rect(), vec2(200.0, 40.0), vec2(95.0, 150.0), NONE);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         assert!(!d.active_layer().pixels.diff_rect(&before).is_empty());
         s.cancel(&mut d);
         assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
@@ -1210,7 +1385,7 @@ mod tests {
         // So does one that ends where it began.
         let mut s = Session::begin(&mut d).unwrap();
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(40.0, 0.0), NONE);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(-40.0, 0.0), NONE);
         s.apply(&mut d, Whole::No);
         assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
@@ -1220,7 +1395,7 @@ mod tests {
         // of it rather than undo someone else's work.
         let mut s = Session::begin(&mut d).unwrap();
         s.placement = dragged(Handle::Move, &s.placement, s.rect(), vec2(0.0, 0.0), vec2(40.0, 0.0), NONE);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         d.clear_layer();
         let cleared = d.active_layer().pixels.clone();
         assert!(!s.is_live(&d));
@@ -1250,8 +1425,11 @@ mod tests {
         d.active_layer_mut().pixels.fill_rect(IRect::new(20, 30, 120, 70), Rgba::BLACK.to_px());
         assert_eq!(lift(&d).unwrap().1, IRect::new(20, 30, 120, 70));
         d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(100, 0, 200, 50))), "Select");
-        let (pixels, rect) = lift(&d).unwrap();
-        assert_eq!(rect, IRect::new(100, 30, 120, 50));
+        let (parts, rect) = lift(&d).unwrap();
+        assert_eq!((rect, frame_of(&d)), (IRect::new(100, 30, 120, 50), Some((rect, false))));
+        let Taken::Paint { rest, pixels } = &parts[0].what else { panic!() };
+        assert_eq!((rest.get(110, 40)[3], rest.get(90, 40)[3]), (0, 65535));
+        let pixels = pixels.place(&Placement::identity(rect), &TileLayer::new(200, 100), false).0;
         assert_eq!((pixels.get(110, 40), pixels.get(90, 40)), (Rgba::BLACK.to_px(), crate::color::PX_ZERO));
         d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(150, 0, 200, 20))), "Select");
         assert!(lift(&d).is_none());
@@ -1312,7 +1490,7 @@ mod tests {
         assert_eq!(quad, [vec2(100.0, 100.0), vec2(200.0, 100.0), vec2(260.0, 160.0), vec2(40.0, 160.0)]);
         s.reshape(&start, quad);
         assert!(!s.untouched() && s.frame() == vec2(220.0, 60.0));
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         assert_eq!((px(&d, 150, 130), px(&d, 60, 155), px(&d, 240, 155)), (red, red, red));
         assert_eq!((px(&d, 60, 105), px(&d, 240, 105), px(&d, 150, 165)), (clear, clear, clear));
         // A shape no flat sheet can take is refused, and the last good one kept.
@@ -1321,14 +1499,14 @@ mod tests {
 
         // The frame's handles now work on the shape as a whole: moved...
         s.placement = dragged_frame(Handle::Move, &s.placement, s.frame(), None, vec2(0.0, 0.0), vec2(100.0, 50.0), NONE);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         assert_eq!((px(&d, 250, 180), px(&d, 160, 205), px(&d, 150, 130)), (red, red, clear));
         // ...and made half as wide about its middle.
         let frame = s.frame();
         let grip = handle_point(&s.placement, frame, 1, 0);
         assert!(close(grip, vec2(360.0, 180.0)), "{grip:?}");
         s.placement = dragged_frame(Handle::Scale { x: 1, y: 0 }, &s.placement, frame, None, grip, grip - vec2(55.0, 0.0), ALT);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         assert_eq!((px(&d, 250, 180), px(&d, 200, 205), px(&d, 300, 205)), (red, red, red));
         assert_eq!((px(&d, 160, 205), px(&d, 340, 205)), (clear, clear));
 
@@ -1371,7 +1549,7 @@ mod tests {
         assert!(s.untouched());
         // Pulled up, straight for Shift, it makes a hill of the top side.
         s.bend(Handle::Knot(1), None, [2, 2], vec2(150.0, 100.0), vec2(160.0, 60.0), SHIFT);
-        s.show(&mut d, Whole::No);
+        s.show(&mut d, Whole::No, Grain::FINEST);
         assert!(solid(&d, 150, 65) && !solid(&d, 105, 90) && !solid(&d, 195, 90) && solid(&d, 105, 155));
         // The whole is then moved by its frame, bend and all.
         s.placement = dragged_frame(Handle::Move, &s.placement, s.frame(), None, Vec2::ZERO, vec2(100.0, 50.0), NONE);
@@ -1383,5 +1561,122 @@ mod tests {
         assert_eq!((sel.get(250, 115), sel.get(205, 140), sel.get(150, 130)), (255, 0, 0));
         assert!(d.undo());
         assert!(d.active_layer().pixels.diff_rect(&before).is_empty());
+    }
+
+    /// A document with a group that holds two painted layers, one of them
+    /// masked, and a layer with a square shape.
+    fn grouped() -> Document {
+        let mut d = Document::new(1, "x", 300, 200, Some(Rgba::WHITE));
+        d.active_layer_mut().pixels.fill_rect(IRect::new(100, 80, 140, 100), Rgba::rgb(1.0, 0.0, 0.0).to_px());
+        d.add_layer();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(160, 100, 200, 120), Rgba::rgb(0.0, 0.0, 1.0).to_px());
+        d.add_mask();
+        // Black from the left edge to the middle of the blue.
+        d.active_layer_mut().mask.as_mut().unwrap().pixels.fill_rect(IRect::new(0, 0, 180, 200), Rgba::BLACK.to_px());
+        d.add_vector_layer();
+        let id = d.active_layer().id;
+        let mut shapes = Vector::default();
+        let square = Path::rect(vec2(150.0, 60.0), vec2(170.0, 80.0));
+        shapes.add(Kind::Path(square), Style::new(Some(Rgba::BLACK), None, 0.0), Affine::IDENTITY);
+        d.set_vector(id, shapes);
+        let top = d.state.layers.len() - 1;
+        d.pick(top);
+        d.pick_range(top - 2);
+        d.group_layer();
+        d
+    }
+
+    #[test]
+    fn a_group_is_transformed_with_all_it_holds() {
+        let mut d = grouped();
+        assert!(d.active_layer().group.is_some());
+        let before = d.state.clone();
+        let depth = d.undo_depth();
+        let rect = IRect::new(100, 60, 200, 120);
+        assert_eq!(frame_of(&d), Some((rect, true)));
+        let mut s = Session::begin(&mut d).unwrap();
+        assert_eq!((s.rect(), s.has_shapes(), s.parts.len()), (rect, true, 4));
+        // Twice the size from the corner at the upper left, first as a draft.
+        let at = Placement { scale: vec2(2.0, 2.0), ..s.placement };
+        s.placement = Placement { center: at.center + vec2(100.0, 60.0) - at.corners(rect)[0] - vec2(60.0, 40.0), ..at };
+        let layer = |d: &Document, n: usize| d.state.layers[d.state.layers.len() - 1 - n].clone();
+        for grain in [Grain { step: 4, seen: d.bounds() }, Grain { step: 1, seen: IRect::new(0, 0, 100, 100) }, Grain::FINEST] {
+            s.show(&mut d, Whole::No, grain);
+            let (shapes, blue, red) = (layer(&d, 1), layer(&d, 2), layer(&d, 3));
+            assert_eq!(red.pixels.get(80, 80)[3], 65535);
+            assert_eq!((red.pixels.get(36, 80)[3], red.pixels.get(80, 108)[3]), (0, 0));
+            assert_eq!(blue.pixels.content_bounds().intersect(IRect::new(156, 96, 244, 144)), blue.pixels.content_bounds());
+            let cover = |x, y| crate::document::mask_cover(blue.mask.as_ref().unwrap().pixels.get(x, y));
+            assert_eq!((cover(0, 0), cover(190, 199), cover(212, 0), cover(299, 199)), (0.0, 0.0, 1.0, 1.0), "{grain:?}");
+            assert_eq!((shapes.pixels.get(160, 40)[3], shapes.pixels.get(136, 40)[3]), (65535, 0));
+        }
+        assert_eq!(layer(&d, 3).pixels.content_bounds(), IRect::new(39, 59, 121, 101));
+        s.apply(&mut d, Whole::No);
+        assert_eq!(d.undo_depth(), depth + 1);
+        // The shape is still one, twice as large.
+        assert!(layer(&d, 1).vector.is_some());
+        assert_eq!(layer(&d, 1).pixels.content_bounds(), IRect::new(140, 20, 180, 60));
+        assert!(d.undo());
+        let same = |d: &Document| {
+            d.state.layers.iter().zip(&before.layers).all(|(a, b)| {
+                let masks = a.mask.as_ref().zip(b.mask.as_ref()).is_none_or(|(a, b)| a.pixels.same_as(&b.pixels));
+                a.pixels.same_as(&b.pixels) && a.vector == b.vector && masks
+            })
+        };
+        assert!(same(&d));
+        // Given up, nothing has happened to any of them.
+        let mut s = Session::begin(&mut d).unwrap();
+        s.placement.angle = 0.4;
+        s.show(&mut d, Whole::No, Grain::FINEST);
+        assert!(!same(&d));
+        s.cancel(&mut d);
+        assert!(same(&d));
+    }
+
+    #[test]
+    fn a_selection_takes_its_part_of_every_layer_of_a_group() {
+        let mut d = grouped();
+        d.set_selection(Some(Selection::from_rect(300, 200, IRect::new(120, 0, 170, 200))), "Select");
+        let rect = IRect::new(120, 80, 170, 120);
+        assert_eq!(frame_of(&d), Some((rect, false)), "shapes and masks are left alone");
+        let mut s = Session::begin(&mut d).unwrap();
+        assert_eq!(s.parts.len(), 2);
+        s.placement.center += vec2(0.0, 50.0);
+        s.apply(&mut d, Whole::No);
+        let n = d.state.layers.len();
+        let (blue, red) = (&d.state.layers[n - 3].pixels, &d.state.layers[n - 4].pixels);
+        assert_eq!([(110, 90), (130, 90), (130, 140)].map(|(x, y)| red.get(x, y)[3]), [65535, 0, 65535]);
+        assert_eq!([(180, 110), (165, 110), (165, 160)].map(|(x, y)| blue.get(x, y)[3]), [65535, 0, 65535]);
+        assert_eq!(d.selection().unwrap().bounds(), IRect::new(120, 50, 170, 200));
+    }
+
+    #[test]
+    fn a_mask_goes_along_and_goes_on_at_its_edges() {
+        let masked = || {
+            let mut d = Document::new(1, "x", 200, 100, None);
+            d.active_layer_mut().pixels.fill_rect(IRect::new(50, 20, 150, 80), Rgba::BLACK.to_px());
+            d.add_mask();
+            d.active_layer_mut().mask.as_mut().unwrap().pixels.fill_rect(IRect::new(0, 0, 100, 100), Rgba::BLACK.to_px());
+            d.edit_mask = false;
+            d
+        };
+        let (mut d, mut moved) = (masked(), masked());
+        // Moved, it is as the Move tool has it.
+        let rows = moved.picked_layers();
+        moved.shift_layers(&rows, 30, -10, true);
+        let mut s = Session::begin(&mut d).unwrap();
+        s.placement.center += vec2(30.0, -10.0);
+        s.show(&mut d, Whole::No, Grain::FINEST);
+        let mask = |d: &Document| d.active_layer().mask.as_ref().unwrap().pixels.clone();
+        assert!(mask(&d).same_as(&mask(&moved)));
+        assert!(d.active_layer().pixels.same_as(&moved.active_layer().pixels));
+        // Bent, it is bent with the paint.
+        s.placement = Placement::identity(s.rect());
+        let mut mesh = (*s.mesh_or([2, 2])).clone();
+        mesh.put(4, mesh.points()[4] + vec2(20.0, 0.0));
+        s.mesh = Some(Arc::new(mesh));
+        s.show(&mut d, Whole::No, Grain::FINEST);
+        let cover = |x: i32, y: i32| crate::document::mask_cover(mask(&d).get(x, y));
+        assert_eq!((cover(110, 50), cover(130, 50), cover(110, 5), cover(90, 5), cover(0, 99)), (0.0, 1.0, 1.0, 0.0, 0.0));
     }
 }

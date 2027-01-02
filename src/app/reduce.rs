@@ -38,7 +38,7 @@ struct Want {
 }
 
 pub struct ReduceDialog {
-    doc: DocId,
+    pub doc: DocId,
     how: Reduce,
     from: Whence,
     count: usize,

@@ -1045,6 +1045,11 @@ pub struct GradientEditor {
 }
 
 impl Dialogs {
+    /// Whether a dialog has an image look as it would afterwards.
+    pub fn tries_out(&self, doc: DocId) -> bool {
+        self.effect.as_ref().is_some_and(|d| d.doc == doc) || self.reduce.as_ref().is_some_and(|d| d.doc == doc)
+    }
+
     /// True while a dialog that takes over the keyboard is up.
     pub fn any_open(&self) -> bool {
         self.new_image.is_some()

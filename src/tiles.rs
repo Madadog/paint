@@ -243,6 +243,10 @@ impl TileLayer {
         Arc::make_mut(self.tiles[i].get_or_insert_with(blank_tile))
     }
 
+    pub fn take_tile(&mut self, tx: i32, ty: i32) -> Option<Arc<TileData>> {
+        self.slot(tx, ty).and_then(|i| self.tiles[i].take())
+    }
+
     pub fn set_tile(&mut self, tx: i32, ty: i32, tile: Option<Arc<TileData>>) {
         if let Some(i) = self.slot(tx, ty) {
             self.tiles[i] = tile;
@@ -558,15 +562,44 @@ impl TileLayer {
             return out;
         }
         let dst = out.bounds().intersect(self.bounds().translate(dx, dy));
-        let src = self;
-        out.for_each_tile_mut(dst, |t, r| {
-            for y in r.y0..r.y1 {
-                for x in r.x0..r.x1 {
-                    t[tile_index(x, y)] = src.get(x - dx, y - dy);
+        let coords = tiles_over(dst);
+        let tiles: Vec<Option<Arc<TileData>>> = coords
+            .par_iter()
+            .map(|&(tx, ty)| {
+                // What comes together in a tile lies in up to four.
+                let part = tile_rect(tx, ty).intersect(dst).translate(-dx, -dy);
+                let from = tiles_over(part);
+                let first = self.tile_arc(from[0].0, from[0].1);
+                if first.is_none() && from.iter().all(|t| self.tile(t.0, t.1).is_none()) {
+                    return None;
                 }
-            }
-        });
-        out.compact(dst);
+                // The same flat one all over, as of a plain background.
+                if let Some(one) = first
+                    && part.area() == TILE_AREA as i64
+                    && from[1..].iter().all(|t| self.tile_arc(t.0, t.1).is_some_and(|a| Arc::ptr_eq(a, one)))
+                    && one.iter().all(|p| *p == one[0])
+                {
+                    return Some(one.clone());
+                }
+                let mut tile = blank_tile();
+                let out = Arc::make_mut(&mut tile);
+                let mut any = false;
+                for (sx, sy) in from {
+                    let Some(src) = self.tile(sx, sy) else { continue };
+                    let r = tile_rect(sx, sy).intersect(part);
+                    for y in r.y0..r.y1 {
+                        let (i, to) = (tile_index(r.x0, y), tile_index(r.x0 + dx, y + dy));
+                        let row = &src[i..i + r.width() as usize];
+                        any |= row.iter().any(|p| p[3] != 0);
+                        out[to..to + row.len()].copy_from_slice(row);
+                    }
+                }
+                any.then_some(tile)
+            })
+            .collect();
+        for ((tx, ty), tile) in coords.into_iter().zip(tiles) {
+            out.set_tile(tx, ty, tile);
+        }
         out
     }
 
@@ -603,11 +636,11 @@ impl TileLayer {
 
     /// Build a new layer by pulling each destination pixel from a source
     /// coordinate (used for flips and quarter-turn rotations).
-    pub fn remapped(&self, nw: i32, nh: i32, src_of: impl Fn(i32, i32) -> (i32, i32)) -> TileLayer {
+    pub fn remapped(&self, nw: i32, nh: i32, src_of: impl Fn(i32, i32) -> (i32, i32) + Sync) -> TileLayer {
         let mut out = TileLayer::new(nw, nh);
         let src = self;
         let b = out.bounds();
-        out.for_each_tile_mut(b, |t, r| {
+        out.each_tile_mut(b, |t, r| {
             for y in r.y0..r.y1 {
                 for x in r.x0..r.x1 {
                     let (sx, sy) = src_of(x, y);
@@ -764,6 +797,19 @@ mod tests {
         assert_eq!(t.content_bounds(), IRect::new(74, 10, 75, 11));
         let grown = l.shifted(164, 100, 64, 0);
         assert_eq!(grown.get(163, 99), [8, 8, 8, 8]);
+        // Put together from up to four tiles, every pixel is where it should be.
+        let mut full = TileLayer::new(200, 150);
+        for (x, y) in (0..150).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|(x, y)| x < &130 || y < &64) {
+            full.put(x, y, [x as u16, y as u16, 1, 9]);
+        }
+        for (w, h, dx, dy) in [(200, 150, 5, -3), (90, 300, -70, 80), (260, 200, 1, 127), (200, 150, 300, 0)] {
+            let s = full.shifted(w, h, dx, dy);
+            assert!((0..h).all(|y| (0..w).all(|x| s.get(x, y) == full.get(x - dx, y - dy))), "{dx} {dy}");
+        }
+        // A plain background stays one tile.
+        full.fill([5, 5, 5, 65535]);
+        let s = full.shifted(200, 150, 7, 9);
+        assert!(Arc::ptr_eq(s.tile_arc(1, 1).unwrap(), full.tile_arc(0, 0).unwrap()));
     }
 
     #[test]

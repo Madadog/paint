@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 702 tests
+cargo test                       # 707 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -939,6 +939,9 @@ know are left out, and it says so.
 
 The **Transform** tool (`T`) puts a frame round what is selected on the active
 layer — or round everything on it, if nothing is selected.
+With a **group** or **several layers** picked it takes all of them at once: paint,
+masks, and shapes and text, which stay shapes and text. A selection then takes
+its part out of every layer of paint among them.
 
 | Drag | Does |
 |---|---|
@@ -961,6 +964,9 @@ can be leant, tapered, or fitted to a wall or a screen in a photograph.
 that side's other end to meet it, which is how things narrow as they recede.
 Choose **Frame** and the frame is back, round the new shape, to move, scale and
 turn it as a whole. A shape that would fold the sheet over is not taken.
+
+Shapes and text can be moved, scaled and turned, but not distorted: **Layer ▸
+Rasterise Layer** makes paint of them first.
 
 **Mesh** lays points over the block in rows and columns. Pull a point and the
 picture round it follows, in smooth curves through all the points, or take hold
@@ -986,6 +992,9 @@ step to undo. The selection ends up where its pixels went.
   with none but its own colours.
 - However many times the frame is dragged before Enter, the pixels are
   resampled once, from the original.
+- While the frame is up, the image is worked out no finer than it can be seen at
+  the zoom you have, which keeps large layers under the hand; Enter works it out
+  in full.
 - Layers are the size of the canvas: what is moved off it is cut away when
   the transform is applied. (Until then it is all still there.)
 
