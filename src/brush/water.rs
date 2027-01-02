@@ -482,8 +482,11 @@ impl Engine for WaterEngine {
 
     fn tick(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, time: f32) {
         self.wet(brush, p);
+        let before = self.now;
         self.until(brush, time);
-        self.show(cx, brush);
+        if self.now != before {
+            self.show(cx, brush);
+        }
     }
 
     fn end(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, _p: &StrokePoint) {

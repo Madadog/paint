@@ -60,6 +60,8 @@ struct ProjTile {
     tex: Option<TextureHandle>,
     /// Cells whose content changed since the texture was last written.
     dirty: Option<CellRect>,
+    /// Which change it was that made it so.
+    since: u64,
     last_used: u64,
 }
 
@@ -85,6 +87,8 @@ pub struct Projection {
     cells_w: i32,
     cells_h: i32,
     levels: Vec<Level>,
+    /// How many changes there have been.
+    changes: u64,
     name: String,
     /// The space the screen shows.
     screen: ColorSpace,
@@ -103,6 +107,7 @@ impl Projection {
             cells_w: 0,
             cells_h: 0,
             levels: Vec::new(),
+            changes: 0,
             name: name.into(),
             screen: ColorSpace::srgb(),
             to_screen: None,
@@ -152,6 +157,7 @@ impl Projection {
     /// Note that part of the document changed.
     pub fn invalidate(&mut self, rect: IRect) {
         let Some((cx0, cy0, cx1, cy1)) = self.cells_of(rect) else { return };
+        self.changes += 1;
         for level in &mut self.levels {
             let cpt = level.cells_per_tile;
             for ty in (cy0 / cpt)..=((cy1 - 1) / cpt).min(level.ny - 1) {
@@ -160,6 +166,9 @@ impl Projection {
                     // Tiles without a texture are rebuilt whole when next needed.
                     if tile.tex.is_some() {
                         let within = (cx0.max(tx * cpt), cy0.max(ty * cpt), cx1.min((tx + 1) * cpt), cy1.min((ty + 1) * cpt));
+                        if tile.dirty.is_none() {
+                            tile.since = self.changes;
+                        }
                         tile.dirty = Some(union_cells(tile.dirty, within));
                     }
                 }
@@ -186,42 +195,48 @@ impl Projection {
         let tiles_x = (cx0 / cpt)..=((cx1 - 1) / cpt).min(level.nx - 1);
         let tiles_y = (cy0 / cpt)..=((cy1 - 1) / cpt).min(level.ny - 1);
         let mut complete = true;
-        let mut did_work = false;
+
+        // Those that have waited longest come first: else a brush that goes
+        // on changing all it has painted would keep the last ones waiting.
+        let mut turns: Vec<(u64, i32, i32)> = tiles_y.flat_map(|ty| tiles_x.clone().map(move |tx| (0, tx, ty))).collect();
+        for (since, tx, ty) in &mut turns {
+            *since = level.tiles[(*ty * level.nx + *tx) as usize].since;
+        }
+        turns.sort_by_key(|(since, ..)| *since);
 
         // Pass 1: refresh damaged parts of existing tiles — this is what
         // makes a stroke appear under the pen, so it goes first.
         // Pass 2: build tiles that do not exist yet.
         for pass in 0..2 {
-            for ty in tiles_y.clone() {
-                for tx in tiles_x.clone() {
-                    let tile = &mut level.tiles[(ty * level.nx + tx) as usize];
-                    tile.last_used = frame;
-                    let work = match (pass, &tile.tex, tile.dirty) {
-                        (0, Some(_), Some(dirty)) => Some(dirty),
-                        (1, None, _) => Some((tx * cpt, ty * cpt, ((tx + 1) * cpt).min(cells_w), ((ty + 1) * cpt).min(cells_h))),
-                        _ => None,
-                    };
-                    let Some((x0, y0, x1, y1)) = work else { continue };
-                    // Always make some progress, then respect the budget.
-                    if did_work && Instant::now() >= deadline {
-                        complete = false;
-                        continue;
-                    }
-                    did_work = true;
-                    let (pixels, size) = render_cells(src, x0, y0, x1, y1, lod.level, to_screen.as_ref());
-                    let image = ColorImage::new(size, pixels);
-                    match &mut tile.tex {
-                        Some(tex) => {
-                            let pos = [(x0 - tx * cpt) as usize * texels_per_cell, (y0 - ty * cpt) as usize * texels_per_cell];
-                            tex.set_partial(pos, image, options);
-                        }
-                        None => {
-                            let label = format!("{name}/{}{}/{tx},{ty}", lod.level, if lod.nearest { "n" } else { "" });
-                            tile.tex = Some(ctx.load_texture(label, image, options));
-                        }
-                    }
-                    tile.dirty = None;
+            let mut did_work = false;
+            for &(_, tx, ty) in &turns {
+                let tile = &mut level.tiles[(ty * level.nx + tx) as usize];
+                tile.last_used = frame;
+                let work = match (pass, &tile.tex, tile.dirty) {
+                    (0, Some(_), Some(dirty)) => Some(dirty),
+                    (1, None, _) => Some((tx * cpt, ty * cpt, ((tx + 1) * cpt).min(cells_w), ((ty + 1) * cpt).min(cells_h))),
+                    _ => None,
+                };
+                let Some((x0, y0, x1, y1)) = work else { continue };
+                // Always make some progress, then respect the budget.
+                if did_work && Instant::now() >= deadline {
+                    complete = false;
+                    continue;
                 }
+                did_work = true;
+                let (pixels, size) = render_cells(src, x0, y0, x1, y1, lod.level, to_screen.as_ref());
+                let image = ColorImage::new(size, pixels);
+                match &mut tile.tex {
+                    Some(tex) => {
+                        let pos = [(x0 - tx * cpt) as usize * texels_per_cell, (y0 - ty * cpt) as usize * texels_per_cell];
+                        tex.set_partial(pos, image, options);
+                    }
+                    None => {
+                        let label = format!("{name}/{}{}/{tx},{ty}", lod.level, if lod.nearest { "n" } else { "" });
+                        tile.tex = Some(ctx.load_texture(label, image, options));
+                    }
+                }
+                tile.dirty = None;
             }
         }
         complete
@@ -358,5 +373,21 @@ mod tests {
         }
         // 16 tiles, one per call when the budget is already spent.
         assert_eq!(rounds, 15);
+    }
+
+    #[test]
+    fn what_changes_all_the_time_does_not_keep_the_rest_waiting() {
+        let ctx = egui::Context::default();
+        let doc = Document::new(1, "t", 1024, 1024, Some(Rgba::WHITE));
+        let mut proj = Projection::new("t", 1024, 1024);
+        let lod = Lod { level: 0, nearest: true };
+        proj.prepare(&ctx, doc.source(), lod, doc.bounds(), 0, Instant::now() + Duration::from_secs(60));
+        let past = Instant::now() - Duration::from_millis(1);
+        proj.invalidate(IRect::new(900, 900, 910, 910));
+        for frame in 1..4 {
+            proj.invalidate(IRect::new(0, 0, 600, 300));
+            proj.prepare(&ctx, doc.source(), lod, doc.bounds(), frame, past);
+        }
+        assert!(proj.levels[lod.index()].tiles[15].dirty.is_none());
     }
 }
