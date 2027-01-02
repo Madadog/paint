@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 696 tests
+cargo test                       # 699 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -616,7 +616,8 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
 - **Select ▸ Grow / Shrink / Feather / Border** change the outline of what is
   already selected, by a number of pixels: outwards (corners come out round),
   inwards, softened, or cut down to a band along the edge. Soft edges stay
-  soft when grown or shrunk. Shrinking leaves a selection that runs along
+  soft when grown or shrunk. While the slider is pulled the image shows what
+  would be selected, with red over the rest. Shrinking leaves a selection that runs along
   the image's edge where it is, unless you ask otherwise.
 - The selection is part of undo, and follows the image when it is flipped,
   rotated, scaled, resized or cropped. Changing only the selection does not

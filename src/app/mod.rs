@@ -27,6 +27,7 @@ mod proofing;
 mod range;
 mod reduce;
 mod reference;
+mod reshape;
 mod rulers;
 mod saving;
 mod sound;
@@ -206,7 +207,7 @@ pub enum Cmd {
     /// Ask for colours to select.
     ColoursDialog,
     /// Ask by how much to grow, shrink, feather or border the selection.
-    ReshapeDialog(dialogs::ReshapeKind),
+    ReshapeDialog(reshape::ReshapeKind),
     /// Set up an adjustment or filter (or just do it, if it has nothing to set).
     EffectDialog(EffectKind),
     RepeatEffect,
@@ -2139,7 +2140,7 @@ impl App {
                 }
             }
             Cmd::ReshapeDialog(kind) => match self.active_doc() {
-                Some(d) if d.selection().is_some() => self.dialogs.reshape = Some(dialogs::ReshapeDialog { doc: d.id, kind }),
+                Some(d) if d.selection().is_some() => self.dialogs.reshape = Some(reshape::ReshapeDialog::new(d.id, kind)),
                 Some(_) => self.notify("Nothing is selected"),
                 None => {}
             },
@@ -2606,10 +2607,10 @@ impl App {
             Action::SelectLayer => Cmd::SelectLayer,
             Action::SelectPaint => Cmd::PaintSelection,
             Action::SelectColours => Cmd::ColoursDialog,
-            Action::SelectGrow => Cmd::ReshapeDialog(dialogs::ReshapeKind::Grow),
-            Action::SelectShrink => Cmd::ReshapeDialog(dialogs::ReshapeKind::Shrink),
-            Action::SelectFeather => Cmd::ReshapeDialog(dialogs::ReshapeKind::Feather),
-            Action::SelectBorder => Cmd::ReshapeDialog(dialogs::ReshapeKind::Border),
+            Action::SelectGrow => Cmd::ReshapeDialog(reshape::ReshapeKind::Grow),
+            Action::SelectShrink => Cmd::ReshapeDialog(reshape::ReshapeKind::Shrink),
+            Action::SelectFeather => Cmd::ReshapeDialog(reshape::ReshapeKind::Feather),
+            Action::SelectBorder => Cmd::ReshapeDialog(reshape::ReshapeKind::Border),
             Action::RepeatEffect => Cmd::RepeatEffect,
             Action::Effect(kind) => Cmd::EffectDialog(kind),
             Action::ZoomIn => Cmd::ZoomIn,

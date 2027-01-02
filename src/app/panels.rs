@@ -558,7 +558,7 @@ impl App {
                         cmds.push(Cmd::PaintSelection);
                     }
                     ui.separator();
-                    use super::dialogs::ReshapeKind;
+                    use super::reshape::ReshapeKind;
                     for (text, action, kind) in [
                         ("Grow…", Action::SelectGrow, ReshapeKind::Grow),
                         ("Shrink…", Action::SelectShrink, ReshapeKind::Shrink),

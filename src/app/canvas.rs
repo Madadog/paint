@@ -1529,7 +1529,14 @@ impl App {
         // go along with the pixels; while it is being transformed, the
         // tool's frame stands in for them.
         let transforming = self.transforming(doc_id);
-        if let Some(sel) = self.docs[di].doc.selection()
+        // One that is being changed is shown as it would be.
+        let instead = self.dialogs.reshape.as_ref().and_then(|r| r.instead(doc_id)).cloned();
+        if instead.is_some()
+            && let Some(reshape) = &mut self.dialogs.reshape
+        {
+            reshape.veil(painter, v.id, &t, rect, self.docs[di].doc.bounds());
+        }
+        if let Some(sel) = instead.as_ref().or(self.docs[di].doc.selection())
             && !transforming
         {
             let offset = match &self.drag {

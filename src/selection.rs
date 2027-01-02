@@ -11,7 +11,7 @@
 
 use crate::blend::{BlendMode, blend};
 use crate::color::{PX_ZERO, Rgba, f_to_px, lerp_pf, over_pf, px_to_f, scale_pf};
-use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect};
+use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer, tile_index, tile_rect, tiles_over};
 use eframe::egui::Vec2;
 use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
@@ -120,43 +120,53 @@ fn add_span(acc: &mut [f32], left: i32, x0: f32, x1: f32, weight: f32) {
     acc[i1 - 1] += (x1 - (i1 - 1) as f32) * weight;
 }
 
-/// One pass of a box blur along a line of `len` bytes, repeating the end
-/// values beyond the ends.
-fn blur_line(buf: &mut [u8], start: usize, stride: usize, len: usize, k: usize, tmp: &mut Vec<u8>) {
+/// One pass of a box blur along a line, repeating the end values beyond the
+/// ends.
+fn blur_line(line: &mut [u8], k: usize, tmp: &mut Vec<u8>) {
     tmp.clear();
-    tmp.extend((0..len).map(|i| buf[start + i * stride]));
+    tmp.extend_from_slice(line);
     let window = 2 * k as u32 + 1;
-    let at = |i: isize| tmp[i.clamp(0, len as isize - 1) as usize] as u32;
+    let last = line.len() as isize - 1;
+    let at = |i: isize| tmp[i.clamp(0, last) as usize] as u32;
     let k = k as isize;
     let mut sum: u32 = (-k..=k).map(at).sum();
-    for i in 0..len as isize {
-        buf[start + i as usize * stride] = ((sum + window / 2) / window) as u8;
-        sum = sum + at(i + k + 1) - at(i - k);
+    for (i, v) in line.iter_mut().enumerate() {
+        *v = ((sum + window / 2) / window) as u8;
+        sum = sum + at(i as isize + k + 1) - at(i as isize - k);
     }
 }
 
-/// Raise each `dst[i]` to the largest of `src[i..i + k]`. `src` is longer
-/// than `dst` by `k - 1`. (Van Herk's method: the cost does not depend on `k`.)
-fn window_max(src: &[u8], k: usize, g: &mut Vec<u8>, h: &mut Vec<u8>, dst: &mut [u8]) {
-    let n = src.len();
-    if k <= 1 {
-        for (d, s) in dst.iter_mut().zip(src) {
-            *d = (*d).max(*s);
+/// Rows `w` long as columns, and columns as rows.
+fn on_its_side(data: &[u8], w: usize) -> Vec<u8> {
+    let h = data.len() / w;
+    let mut out = vec![0u8; data.len()];
+    // So many rows at a time that what they are made from stays at hand.
+    const SIDE: usize = 64;
+    out.par_chunks_mut(h * SIDE).enumerate().for_each(|(band, rows)| {
+        for top in (0..h).step_by(SIDE) {
+            for (i, row) in rows.chunks_mut(h).enumerate() {
+                let x = band * SIDE + i;
+                row.iter_mut().enumerate().skip(top).take(SIDE).for_each(|(y, v)| *v = data[y * w + x]);
+            }
         }
-        return;
-    }
-    g.clear();
-    g.resize(n, 0);
-    h.clear();
-    h.resize(n, 0);
-    for i in 0..n {
-        g[i] = if i % k == 0 { src[i] } else { g[i - 1].max(src[i]) };
-    }
-    for i in (0..n).rev() {
-        h[i] = if i % k == k - 1 || i == n - 1 { src[i] } else { h[i + 1].max(src[i]) };
-    }
-    for (i, d) in dst.iter_mut().enumerate() {
-        *d = (*d).max(h[i].max(g[i + k - 1]));
+    });
+    out
+}
+
+/// Raise each of `to` to what `from` has there, if that is more.
+fn raise(to: &mut [u8], from: &[u8]) {
+    to.iter_mut().zip(from).for_each(|(a, b)| *a = (*a).max(*b));
+}
+
+/// Have each take the largest within `k` places of it. What lies beyond the
+/// ends counts as nothing.
+fn widen(line: &mut [u8], k: usize, tmp: &mut Vec<u8>) {
+    for _ in 0..k {
+        tmp.clear();
+        tmp.extend_from_slice(line);
+        let n = line.len();
+        raise(&mut line[1..], &tmp[..n - 1]);
+        raise(&mut line[..n - 1], &tmp[1..]);
     }
 }
 
@@ -170,33 +180,43 @@ impl Mask {
         }
         let r = r.max(0);
         let (w, sw) = (out.width() as usize, self.rect.width() as usize);
-        let live: Vec<bool> = self.data.chunks(sw).map(|row| row.iter().any(|v| *v != 0)).collect();
         // Half the width of a disc of that radius, row by row from its middle.
         let half: Vec<usize> = (0..=r).map(|dy| ((r * r + r - dy * dy) as f32).sqrt() as usize).collect();
+        let most = half[0];
+        // The rows as they lie over those that are made, with room for the
+        // disc either side, and which there is anything on.
+        let wide = w + 2 * most;
+        let first = out.x0 - most as i32;
+        let (a, b) = (self.rect.x0.max(first), self.rect.x1.min(first + wide as i32));
+        if a >= b {
+            return result;
+        }
+        let live: Vec<bool> = self.data.par_chunks(sw).map(|row| row.iter().any(|v| *v != 0)).collect();
+        let lay = |line: &mut [u8], y: i32| {
+            if y >= self.rect.y0 && y < self.rect.y1 && live[(y - self.rect.y0) as usize] {
+                let row = &self.data[(y - self.rect.y0) as usize * sw..][..sw];
+                raise(
+                    &mut line[(a - first) as usize..(b - first) as usize],
+                    &row[(a - self.rect.x0) as usize..(b - self.rect.x0) as usize],
+                );
+            }
+        };
+        // From the middle row of the disc outwards: what the rows before made
+        // is widened by as much as they are wider than the next.
         result.data.par_chunks_mut(w).enumerate().for_each_init(
-            || (Vec::new(), Vec::new(), Vec::new()),
-            |(pad, g, h), (row, dst)| {
+            || (Vec::new(), Vec::new()),
+            |(line, tmp), (row, dst)| {
                 let y = out.y0 + row as i32;
-                for dy in -r..=r {
-                    let sy = y + dy;
-                    if sy < self.rect.y0 || sy >= self.rect.y1 || !live[(sy - self.rect.y0) as usize] {
-                        continue;
-                    }
-                    let k = half[dy.unsigned_abs() as usize];
-                    // The source row as it lies over this one, with room
-                    // for the disc either side.
-                    pad.clear();
-                    pad.resize(w + 2 * k, 0u8);
-                    let first = out.x0 - k as i32;
-                    let (a, b) = (self.rect.x0.max(first), self.rect.x1.min(first + pad.len() as i32));
-                    if a >= b {
-                        continue;
-                    }
-                    let src = &self.data[(sy - self.rect.y0) as usize * sw..][..sw];
-                    pad[(a - first) as usize..(b - first) as usize]
-                        .copy_from_slice(&src[(a - self.rect.x0) as usize..(b - self.rect.x0) as usize]);
-                    window_max(pad, 2 * k + 1, g, h, dst);
+                line.clear();
+                line.resize(wide, 0u8);
+                lay(line, y);
+                for dy in 1..=r as usize {
+                    widen(line, half[dy - 1] - half[dy], tmp);
+                    lay(line, y - dy as i32);
+                    lay(line, y + dy as i32);
                 }
+                widen(line, half[r as usize], tmp);
+                dst.copy_from_slice(&line[most..most + w]);
             },
         );
         result
@@ -339,15 +359,16 @@ impl Mask {
                 out.data[(y - rect.y0) as usize * w + (x - rect.x0) as usize] = self.get(x, y);
             }
         }
-        let mut tmp = Vec::new();
-        for _ in 0..3 {
-            for y in 0..h {
-                blur_line(&mut out.data, y * w, 1, w, k, &mut tmp);
-            }
-            for x in 0..w {
-                blur_line(&mut out.data, x, w, h, k, &mut tmp);
-            }
+        if w == 0 || h == 0 {
+            return out;
         }
+        let blur = |data: &mut [u8], w: usize| {
+            data.par_chunks_mut(w).for_each_init(Vec::new, |tmp, line| (0..3).for_each(|_| blur_line(line, k, tmp)));
+        };
+        blur(&mut out.data, w);
+        let mut turned = on_its_side(&out.data, w);
+        blur(&mut turned, h);
+        out.data = on_its_side(&turned, h);
         out
     }
 }
@@ -483,7 +504,22 @@ impl Selection {
     }
 
     pub fn from_mask(w: i32, h: i32, mask: &Mask) -> Self {
-        Self::from_fn(w, h, mask.rect, |x, y| mask.get(x, y))
+        let mut out = Self::blank(w, h);
+        let r = mask.rect.intersect(IRect::from_size(out.w, out.h));
+        let made: Vec<_> = tiles_over(r)
+            .into_par_iter()
+            .map(|(tx, ty)| {
+                let part = tile_rect(tx, ty).intersect(r);
+                let mut data = Box::new([0u8; TILE_AREA]);
+                for y in part.y0..part.y1 {
+                    let from = (y - mask.rect.y0) as usize * mask.rect.width() as usize + (part.x0 - mask.rect.x0) as usize;
+                    data[tile_index(part.x0, y)..][..part.width() as usize].copy_from_slice(&mask.data[from..][..part.width() as usize]);
+                }
+                (tx, ty, data)
+            })
+            .collect();
+        made.into_iter().for_each(|(tx, ty, data)| out.put(tx, ty, data));
+        out
     }
 
     /// A hard-edged rectangle. However large, it costs only its border tiles.
@@ -643,13 +679,13 @@ impl Selection {
     /// for what lies beyond the image.
     fn mask_of(&self, rect: IRect, outside: u8) -> Mask {
         let mut m = Mask::new(rect);
-        let mut i = 0;
-        for y in rect.y0..rect.y1 {
-            for x in rect.x0..rect.x1 {
-                m.data[i] = if x < 0 || y < 0 || x >= self.w || y >= self.h { outside } else { self.get(x, y) };
-                i += 1;
+        let rows = m.data.par_chunks_mut(rect.width().max(1) as usize).enumerate();
+        rows.for_each(|(i, row)| {
+            let y = rect.y0 + i as i32;
+            for (x, v) in (rect.x0..rect.x1).zip(row) {
+                *v = if x < 0 || y < 0 || x >= self.w || y >= self.h { outside } else { self.get(x, y) };
             }
-        }
+        });
         m
     }
 
@@ -1069,6 +1105,23 @@ mod tests {
         for x in 40..70 {
             assert_eq!(grown.get(x - 7, 80), soft.get(x, 80));
         }
+    }
+
+    #[test]
+    fn growing_takes_the_most_within_a_disc() {
+        let value = |x: i32, y: i32| ((x * 7919 + y * 104729) % 97 == 0) as u8 * (x * 13 + y * 5).rem_euclid(251) as u8;
+        let rect = IRect::new(-9, 4, 50, 41);
+        let mut m = Mask::new(rect);
+        let places: Vec<_> = (rect.y0..rect.y1).flat_map(|y| (rect.x0..rect.x1).map(move |x| (x, y))).collect();
+        m.data = places.iter().map(|(x, y)| value(*x, *y)).collect();
+        for (r, out) in [(0, rect), (1, rect.expand(1)), (6, rect.expand(9)), (17, IRect::new(20, 30, 70, 35))] {
+            let grown = m.dilated(r, out);
+            for (x, y) in (out.y0..out.y1).flat_map(|y| (out.x0..out.x1).map(move |x| (x, y))) {
+                let near = places.iter().filter(|(a, b)| (a - x).pow(2) + (b - y).pow(2) <= r * r + r);
+                assert_eq!(grown.get(x, y), near.map(|(a, b)| m.get(*a, *b)).max().unwrap_or(0), "{r} at {x},{y}");
+            }
+        }
+        assert!(m.dilated(3, IRect::new(200, 0, 210, 50)).data.iter().all(|v| *v == 0));
     }
 
     #[test]

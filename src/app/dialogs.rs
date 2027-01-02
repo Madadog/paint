@@ -2,6 +2,7 @@
 //! changes, tablet settings, help.
 
 use super::App;
+use super::reshape::{ReshapeAmounts, ReshapeDialog};
 use super::sound::SoundDialog;
 use super::tiles::TileSizeDialog;
 use super::timeline::{ExportDialog, SheetDialog, TagDialog};
@@ -24,7 +25,6 @@ use crate::photo::{Exposure, Glass, Greys, Vibrance};
 use crate::resample::Filter;
 use crate::routine::{Size, Step};
 use crate::screentone::{Colours, Marks, Screentone};
-use crate::selection::Reshape;
 use crate::settings::ScreenSettings;
 use crate::tablet::PenButtonAction;
 use crate::tiles::{IRect, TileLayer};
@@ -220,36 +220,6 @@ impl ScaleImage {
         let (w, h) = (self.old.0 as f64, self.old.1 as f64);
         let factor = factor.min(MAX_SIDE as f64 / w.max(h)).max(1.0 / w.min(h));
         self.size.size = [w * factor, h * factor];
-    }
-}
-
-/// The ways the Select menu can change the selection's outline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReshapeKind {
-    Grow,
-    Shrink,
-    Feather,
-    Border,
-}
-
-/// Asking by how much to change the selection's outline.
-pub struct ReshapeDialog {
-    pub doc: DocId,
-    pub kind: ReshapeKind,
-}
-
-/// The amounts last used for each kind of change, in pixels.
-pub struct ReshapeAmounts {
-    grow: i32,
-    shrink: i32,
-    feather: f32,
-    border: i32,
-    from_edges: bool,
-}
-
-impl Default for ReshapeAmounts {
-    fn default() -> Self {
-        Self { grow: 4, shrink: 4, feather: 8.0, border: 4, from_edges: false }
     }
 }
 
@@ -1712,62 +1682,6 @@ impl App {
                 }
                 self.dialogs.effect = Some(d);
             }
-        }
-    }
-
-    fn reshape_dialog(&mut self, ctx: &egui::Context) {
-        let Some(d) = self.dialogs.reshape.take() else { return };
-        let a = &mut self.dialogs.reshape_amounts;
-        let mut result = None;
-        egui::Modal::new(egui::Id::unique("specks-reshape")).show(ctx, |ui| {
-            ui.set_width(280.0);
-            let (heading, about, ok) = match d.kind {
-                ReshapeKind::Grow => ("Grow Selection", "Take in everything this close to the selection.", "Grow"),
-                ReshapeKind::Shrink => ("Shrink Selection", "Give up everything this close to the selection's edge.", "Shrink"),
-                ReshapeKind::Feather => ("Feather Selection", "Soften the edge over about this distance either side of it.", "Feather"),
-                ReshapeKind::Border => ("Border Selection", "Keep only a band of this width along the selection's edge.", "Border"),
-            };
-            ui.heading(heading);
-            ui.label(RichText::new(about).weak());
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(if d.kind == ReshapeKind::Border { "Width" } else { "By" });
-                match d.kind {
-                    ReshapeKind::Grow => ui.add(egui::DragValue::new(&mut a.grow).range(1..=250).suffix(" px").speed(0.2)),
-                    ReshapeKind::Shrink => ui.add(egui::DragValue::new(&mut a.shrink).range(1..=250).suffix(" px").speed(0.2)),
-                    ReshapeKind::Feather => {
-                        ui.add(egui::DragValue::new(&mut a.feather).range(0.5..=250.0).suffix(" px").speed(0.2).max_decimals(1))
-                    }
-                    ReshapeKind::Border => ui.add(egui::DragValue::new(&mut a.border).range(1..=250).suffix(" px").speed(0.2)),
-                };
-            });
-            if d.kind == ReshapeKind::Shrink {
-                ui.checkbox(&mut a.from_edges, "Away from the image's edges too")
-                    .on_hover_text("Otherwise a selection that runs along an edge of the image stays there");
-            }
-            result = confirm_row(ui, ok);
-        });
-        match result {
-            Some(true) => {
-                let change = match d.kind {
-                    ReshapeKind::Grow => Reshape::Grow(a.grow),
-                    ReshapeKind::Shrink => Reshape::Shrink { by: a.shrink, from_edges: a.from_edges },
-                    ReshapeKind::Feather => Reshape::Feather(a.feather),
-                    ReshapeKind::Border => Reshape::Border(a.border),
-                };
-                if let Some(di) = self.doc_index(d.doc) {
-                    let doc = &mut self.docs[di].doc;
-                    let done = doc.reshape_selection(change);
-                    if done && doc.selection().is_none() {
-                        self.notify("Nothing is left selected");
-                    }
-                    if done {
-                        self.record(d.doc, Step::Reshape(change));
-                    }
-                }
-            }
-            Some(false) => {}
-            None => self.dialogs.reshape = Some(d),
         }
     }
 
