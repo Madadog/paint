@@ -926,7 +926,7 @@ impl App {
                     let key = self.preview_key(vi, di, Tool::Line, from, at, erase);
                     let seed = self.hover_seed;
                     if let Some(line) = self.lay_preview(di, key, seed) {
-                        line.stroke.end(&mut self.docs[di].doc);
+                        line.stroke.rest(&mut self.docs[di].doc);
                     }
                     self.hover_seed = self.next_seed();
                     self.last_stroke_end = Some((doc, at));
@@ -1313,7 +1313,7 @@ impl App {
         if let Some(ruled) = &mut s.ruled {
             s.stroke.add(&mut self.docs[di].doc, &ruled.finish());
         }
-        s.stroke.end(&mut self.docs[di].doc);
+        s.stroke.rest(&mut self.docs[di].doc);
         self.last_stroke_end = Some((s.doc, s.last_doc));
         if !s.erase {
             let c = self.tools.fg;

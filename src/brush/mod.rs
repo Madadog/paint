@@ -20,6 +20,7 @@ pub mod stroke;
 pub mod tips;
 pub mod warp;
 pub mod water;
+pub mod wet;
 
 use crate::blend::BlendMode;
 use crate::color::{Rgba, Rng};
@@ -736,6 +737,11 @@ impl Brush {
         self.engine.is_direct() || self.engine == EngineKind::Grid && self.from_image
     }
 
+    /// Whether what it paints is still wet when the pen is lifted.
+    pub fn stays_wet(&self) -> bool {
+        self.engine == EngineKind::Water && self.water.stays && self.second.is_none() && self.wet_edge <= 0.0
+    }
+
     /// Whether it copies from a place that is to be picked first.
     pub fn is_cloning(&self) -> bool {
         self.engine == EngineKind::Clone || self.engine == EngineKind::Heal && !self.find
@@ -783,6 +789,10 @@ pub trait Engine: Send {
     fn tick(&mut self, _cx: &mut PaintCtx<'_>, _brush: &Brush, _p: &StrokePoint, _dt: f32) {}
     /// The pen lifted.
     fn end(&mut self, _cx: &mut PaintCtx<'_>, _brush: &Brush, _p: &StrokePoint) {}
+    /// The water it has on the paper, if that is what it paints with.
+    fn water(&mut self) -> Option<water::WaterEngine> {
+        None
+    }
 }
 
 pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {

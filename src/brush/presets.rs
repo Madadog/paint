@@ -477,11 +477,12 @@ pub fn catalog() -> Vec<Preset> {
     };
     let plain = Wash::default();
     add("Simulated", water("Watercolour round", 40.0, Sheet::Cartridge, plain));
-    add("Simulated", water("Watercolour wash", 110.0, Sheet::Rough, Wash { water: 1.0, pigment: 0.5, grains: 0.7, ..plain }));
+    add("Simulated", water("Watercolour wash", 110.0, Sheet::Rough, Wash { water: 1.0, pigment: 0.5, grains: 0.7, dries: 20.0, ..plain }));
     add(
         "Simulated",
-        water("Watercolour, damp paper", 50.0, Sheet::Rough, Wash { damp: 0.8, pigment: 0.9, rim: 0.2, dries: 10.0, ..plain }),
+        water("Watercolour, damp paper", 50.0, Sheet::Rough, Wash { damp: 0.8, pigment: 0.9, rim: 0.2, dries: 20.0, ..plain }),
     );
+    add("Simulated", water("Watercolour, clear water", 40.0, Sheet::Cartridge, Wash { water: 1.0, pigment: 0.0, ..plain }));
     add("Simulated", water("Watercolour, dry brush", 46.0, Sheet::Rough, Wash { water: 0.12, pigment: 1.0, ..plain }));
 
     let pen = |name: &str, size, angle, nib| Brush {

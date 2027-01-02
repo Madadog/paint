@@ -669,8 +669,8 @@ impl App {
                 let water = &mut brush.water;
                 percent(ui, &mut water.water, "Water")
                     .on_hover_text("How full the brush is. With little water it skips over the valleys of the paper");
-                ui.add(Slider::new(&mut water.pigment, 0.05..=3.0).logarithmic(true).text("Pigment"))
-                    .on_hover_text("How many layers of the colour one stroke leaves: at 1 it dries to the colour in hand");
+                ui.add(Slider::new(&mut water.pigment, 0.0..=3.0).logarithmic(true).smallest_positive(0.05).text("Pigment"))
+                    .on_hover_text("How many layers of the colour one stroke leaves: at 1 it dries to the colour in hand. With none it is clear water, which pushes wet paint aside");
                 percent(ui, &mut water.damp, "Damp paper")
                     .on_hover_text("How wet the paper is before: on damp paper the paint runs far and has soft edges");
                 percent(ui, &mut water.rim, "Dark rim")
@@ -678,7 +678,9 @@ impl App {
                 percent(ui, &mut water.grains, "Granulation")
                     .on_hover_text("How coarse the pigment is: coarse grains gather in the valleys of the paper");
                 ui.add(Slider::new(&mut water.dries, 0.5..=60.0).logarithmic(true).text("Dries in").suffix(" s"))
-                    .on_hover_text("How long it stays wet while you paint. When you lift the pen the rest of the time goes by at once");
+                    .on_hover_text("How long it takes until all of it is dry");
+                ui.checkbox(&mut water.stays, "Stays wet when the pen is lifted")
+                    .on_hover_text("Strokes that are begun before the last ones are dry run into them. Else each dries at once");
             }),
             EngineKind::Nib => section(ui, "Nib and ink", true, &mut |ui| {
                 let nib = &mut brush.nib;

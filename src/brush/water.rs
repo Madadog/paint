@@ -12,16 +12,21 @@
 //! What is left is a filter for the light: twice as much pigment lets through
 //! the square of what one layer does, in each band of the spectrum, so a thin
 //! wash is not only paler but of another hue.
+//!
+//! When the pen is lifted the water stays and goes on drying, and a stroke
+//! that is begun before it has dried runs into it, be it of another colour:
+//! see [`super::wet`].
 
 use super::path::Spacer;
 use super::sheet::Ground;
 use super::{Brush, Engine, PaintCtx, StrokePoint};
 use crate::color::{PF_ZERO, Pf, Px, f_to_px, px_to_f};
 use crate::pigment::Paint;
-use crate::tiles::IRect;
+use crate::tiles::{IRect, TileLayer};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The settings of watercolour.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,11 +45,13 @@ pub struct Water {
     pub grains: f32,
     /// How long it takes to dry, in seconds.
     pub dries: f32,
+    /// Whether it stays wet when the pen is lifted.
+    pub stays: bool,
 }
 
 impl Default for Water {
     fn default() -> Self {
-        Self { water: 0.7, pigment: 0.7, damp: 0.0, rim: 0.5, grains: 0.4, dries: 5.0 }
+        Self { water: 0.7, pigment: 0.7, damp: 0.0, rim: 0.5, grains: 0.4, dries: 10.0, stays: true }
     }
 }
 
@@ -64,6 +71,10 @@ const CELLS: usize = WIDE * WIDE;
 const DRYING: f32 = 160.0;
 /// How readily water flows: more would not be stable.
 const FLOW: f32 = 0.22;
+/// The share of the paper that is touched where its deepest valleys are too.
+const ALL: f32 = 1.1;
+/// How many pigments there can be in the water.
+const MOST: usize = 8;
 /// How deep the film is at most, for that to hold.
 const DEEPEST: f32 = 1.45;
 
@@ -72,7 +83,8 @@ struct Tile {
     at: (i32, i32),
     /// The depth of the water, as shares of what a full brush leaves.
     water: Vec<f32>,
-    /// The pigment in it, and the pigment that lies on the paper.
+    /// The pigments in it, and those that lie on the paper: all cells of the
+    /// first, then all of the next.
     swims: Vec<f32>,
     lies: Vec<f32>,
     /// How far a cell is within what has been wet: a half at the edge.
@@ -87,10 +99,19 @@ struct Tile {
     wet: bool,
     fresh: bool,
     /// What was last put into the stroke there.
-    put: Vec<Px>,
+    put: Arc<Vec<Px>>,
 }
 
-#[derive(Default)]
+/// A colour in the water.
+#[derive(Clone)]
+struct Pigment {
+    rgb: [f32; 3],
+    paint: Paint,
+    /// What is left of the light for so many 64ths of a layer of it.
+    light: Vec<[f32; 3]>,
+}
+
+#[derive(Clone, Default)]
 pub struct WaterEngine {
     spacer: Spacer,
     pts: Vec<StrokePoint>,
@@ -98,11 +119,16 @@ pub struct WaterEngine {
     of: HashMap<(i32, i32), usize>,
     /// How many pixels a cell is from side to side.
     cell: i32,
-    /// What is left of the light for so many 64ths of a layer of pigment.
-    light: Vec<[f32; 3]>,
+    pigments: Vec<Pigment>,
+    /// Which of them is in the brush.
+    now_in: usize,
+    /// The brush that came first, which says what the paper is like.
+    first: Option<Box<Brush>>,
     /// The time that the water has got to, in seconds.
-    now: f32,
+    pub(super) now: f32,
     damp: f32,
+    /// How damp the paper has been, from 0 to 1.
+    soaked: f32,
     /// How much of that is left where nothing has been painted.
     moist: f32,
     last: StrokePoint,
@@ -129,18 +155,19 @@ impl WaterEngine {
             })
             .collect();
         let none = vec![0.0f32; CELLS];
+        let pigment = vec![0.0f32; CELLS * self.pigments.len().max(1)];
         self.tiles.push(Tile {
             at,
             water: vec![self.moist; CELLS],
-            swims: none.clone(),
-            lies: none.clone(),
+            swims: pigment.clone(),
+            lies: pigment,
             within: if self.moist > 0.0 { vec![1.0; CELLS] } else { none.clone() },
-            share: if self.moist > 0.0 { vec![1.0; CELLS] } else { none.clone() },
+            share: if self.moist > 0.0 { vec![ALL; CELLS] } else { none.clone() },
             airy: none,
             high,
             wet: self.moist > 0.0,
             fresh: false,
-            put: Vec::new(),
+            put: Arc::default(),
         });
         self.of.insert(at, self.tiles.len() - 1);
         self.tiles.len() - 1
@@ -149,14 +176,16 @@ impl WaterEngine {
     /// The brush leaves water and pigment at `p`.
     fn wet(&mut self, brush: &Brush, p: &StrokePoint) {
         let set = brush.water;
-        let ground = Ground::of(brush);
+        let paper = self.first.take().unwrap_or_else(|| Box::new(brush.clone()));
+        let ground = Ground::of(&paper);
+        let which = self.now_in * CELLS;
         let cell = self.cell as f32;
         let (x, y, r) = (p.pos.x / cell, p.pos.y / cell, (brush.radius_at(p) / cell).max(0.5));
         let full = set.water.clamp(0.0, 1.0);
         let flow = brush.flow_at(p);
         // With little water it skips over the valleys, the more so the
         // lighter and the quicker it goes.
-        let share = (full * 1.5 + 0.55 * p.pressure - 0.35 * p.speed + 0.1).clamp(0.05, 1.1);
+        let share = (full * 1.5 + 0.55 * p.pressure - 0.35 * p.speed + 0.1).clamp(0.05, ALL);
         let (x0, x1) = ((x - r - 1.0).floor() as i32, (x + r + 1.0).ceil() as i32);
         let (y0, y1) = ((y - r - 1.0).floor() as i32, (y + r + 1.0).ceil() as i32);
         const SPAN: i32 = SIDE as i32;
@@ -182,12 +211,20 @@ impl WaterEngine {
                         let deep = (0.35 + 0.75 * full) * (0.7 + 0.3 * p.pressure);
                         let more = (deep + self.damp - t.water[k]).max(0.0) * 0.4 * flow;
                         t.water[k] += more;
-                        t.swims[k] += more * set.pigment.max(0.0) / deep;
+                        // And the two trade: some of what is there goes into
+                        // the brush, and as much comes out of it.
+                        let trade = 0.07 * flow;
+                        for s in t.swims[k..].iter_mut().step_by(CELLS) {
+                            *s *= 1.0 - trade;
+                        }
+                        let comes = more + trade * (t.water[k] - self.damp).clamp(0.0, deep);
+                        t.swims[which + k] += comes * set.pigment.max(0.0) / deep;
                         t.wet = true;
                     }
                 }
             }
         }
+        self.first = Some(paper);
     }
 
     /// Give every tile what its neighbours have next to it.
@@ -211,12 +248,17 @@ impl WaterEngine {
                     for (k, x) in xs.clone().enumerate() {
                         let (to, from) = (index(x, y), index(fx + k, fy + j));
                         let none = if self.moist > 0.0 { 1.0 } else { 0.0 };
-                        let (w, s, l, n, h, a) = other.map_or((self.moist, 0.0, 0.0, none, none, 0.0), |o| {
+                        let (w, n, h, a) = other.map_or((self.moist, none, none * ALL, 0.0), |o| {
                             let o = &self.tiles[o];
-                            (o.water[from], o.swims[from], o.lies[from], o.within[from], o.share[from], o.airy[from])
+                            (o.water[from], o.within[from], o.share[from], o.airy[from])
                         });
+                        for p in (0..self.pigments.len()).map(|p| p * CELLS) {
+                            let (s, l) = other.map_or((0.0, 0.0), |o| (self.tiles[o].swims[p + from], self.tiles[o].lies[p + from]));
+                            let t = &mut self.tiles[i];
+                            (t.swims[p + to], t.lies[p + to]) = (s, l);
+                        }
                         let t = &mut self.tiles[i];
-                        (t.water[to], t.swims[to], t.lies[to], t.within[to], t.share[to], t.airy[to]) = (w, s, l, n, h, a);
+                        (t.water[to], t.within[to], t.share[to], t.airy[to]) = (w, n, h, a);
                     }
                 }
             }
@@ -225,13 +267,14 @@ impl WaterEngine {
 
     /// One step of the water. Says whether there is still any.
     fn flow(&mut self, brush: &Brush) -> bool {
-        let ground = Ground::of(brush);
+        let paper = self.first.take().unwrap_or_else(|| Box::new(brush.clone()));
+        let ground = Ground::of(&paper);
         // Where it comes to the edge of a tile there has to be another.
         let mut more = Vec::new();
         for t in self.tiles.iter().filter(|t| t.wet) {
             let near = |x: usize, y: usize| {
                 let k = index(x, y);
-                if self.damp > 0.0 { t.swims[k] > 2e-3 } else { t.water[k] > 0.7 }
+                self.moist < 0.3 && t.water[k] > 0.7 || self.soaked > 0.0 && t.swims.iter().skip(k).step_by(CELLS).any(|s| *s > 2e-3)
             };
             for (d, side) in [((-1, 0), 0), ((1, 0), 1), ((0, -1), 2), ((0, 1), 3)] {
                 let at = (t.at.0 + d.0, t.at.1 + d.1);
@@ -249,8 +292,9 @@ impl WaterEngine {
         for at in more {
             self.tile(&ground, at);
         }
+        self.first = Some(paper);
         self.share_edges(false);
-        let set = brush.water;
+        let (set, soaked) = (brush.water, self.soaked);
         // A tile that is dry may still be run into.
         let wet: HashMap<(i32, i32), ()> = self.tiles.iter().filter(|t| t.wet).map(|t| (t.at, ())).collect();
         let near_wet =
@@ -259,14 +303,14 @@ impl WaterEngine {
         if work.is_empty() {
             return false;
         }
-        work.into_par_iter().for_each(|t| t.step(&set));
+        work.into_par_iter().for_each(|t| t.step(&set, soaked));
         self.moist = (self.moist - evaporation(self.moist)).max(0.0);
         true
     }
 
     /// Let it flow until `time`, in seconds since the stroke began.
-    fn until(&mut self, brush: &Brush, time: f32) {
-        let step = brush.water.dries.clamp(0.2, 60.0) / DRYING;
+    pub(super) fn until(&mut self, brush: &Brush, time: f32) {
+        let step = Self::step(brush);
         // Should the machine not keep up, it dries later.
         let mut most = 12;
         while self.now + step <= time && most > 0 {
@@ -279,9 +323,16 @@ impl WaterEngine {
 
     /// Put it into the stroke as it looks now.
     fn show(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush) {
+        cx.dirty.add(self.show_in(cx.buf, cx.clip, brush));
+    }
+
+    /// The same, and says where it has changed.
+    pub(super) fn show_in(&mut self, buf: &mut TileLayer, clip: IRect, brush: &Brush) -> IRect {
         self.share_edges(true);
-        let (ground, set, cell) = (Ground::of(brush), brush.water, self.cell);
-        let light = &self.light;
+        let paper = self.first.as_deref().unwrap_or(brush);
+        let (ground, set, cell) = (Ground::of(paper), brush.water, self.cell);
+        let pigments = &self.pigments;
+        let mut dirty = IRect::EMPTY;
         let painted: Vec<(IRect, Vec<Pf>)> = self
             .tiles
             .par_iter()
@@ -292,7 +343,7 @@ impl WaterEngine {
                 let mut out = vec![PF_ZERO; (wide * wide) as usize];
                 for (i, px) in out.iter_mut().enumerate() {
                     let (x, y) = (i as i32 % wide, i as i32 / wide);
-                    *px = t.look(light, &ground, &set, cell, (x, y), (rect.x0 + x, rect.y0 + y));
+                    *px = t.look(pigments, &ground, &set, cell, (x, y), (rect.x0 + x, rect.y0 + y));
                 }
                 (rect, out)
             })
@@ -300,10 +351,10 @@ impl WaterEngine {
         let mut there = Vec::new();
         for (t, (rect, mut new)) in self.tiles.iter_mut().filter(|t| t.fresh).zip(painted) {
             t.fresh = false;
-            let before = std::mem::replace(&mut t.put, new.iter().map(|p| f_to_px(*p)).collect());
+            let before = std::mem::replace(&mut t.put, Arc::new(new.iter().map(|p| f_to_px(*p)).collect()));
             // Another brush of a symmetry may have painted there too: then
             // the light goes through both.
-            cx.buf.read_rect(rect, &mut there);
+            buf.read_rect(rect, &mut there);
             for (i, (new, there)) in new.iter_mut().zip(&there).enumerate() {
                 let mine = before.get(i).copied().unwrap_or([0; 4]);
                 if f_to_px(*there) != mine {
@@ -312,8 +363,72 @@ impl WaterEngine {
                     *new = filter([0, 1, 2].map(|c| (both[c] / mine[c].max(1e-3) * own[c]).min(1.0)));
                 }
             }
-            cx.buf.write_rect(rect, &new, cx.clip);
-            cx.dirty.add(rect.intersect(cx.clip));
+            buf.write_rect(rect, &new, clip);
+            dirty.add(rect.intersect(clip));
+        }
+        dirty
+    }
+
+    /// Let it dry to the end, at once.
+    pub(super) fn dry(&mut self, brush: &Brush) {
+        for _ in 0..DRYING as i32 * 2 {
+            if !self.flow(brush) {
+                break;
+            }
+        }
+        for t in &mut self.tiles {
+            for (lies, swims) in t.lies.iter_mut().zip(&mut t.swims) {
+                *lies += std::mem::take(swims);
+            }
+            (t.fresh, t.wet) = (true, false);
+        }
+    }
+
+    /// How much room it takes, in bytes, but for what copies of it share.
+    pub(super) fn room(&self) -> usize {
+        self.tiles.len() * CELLS * size_of::<f32>() * (5 + 2 * self.pigments.len())
+    }
+
+    pub(super) fn is_wet(&self) -> bool {
+        self.tiles.iter().any(|t| t.wet)
+    }
+
+    /// How long a step takes, in seconds.
+    pub(super) fn step(brush: &Brush) -> f32 {
+        brush.water.dries.clamp(0.2, 60.0) / DRYING
+    }
+
+    /// Whether a brush can go on in this water: not with one much finer or
+    /// wider than the cells, nor with one colour too many.
+    pub(super) fn takes(&self, brush: &Brush, rgb: [f32; 3]) -> bool {
+        let across = brush.size / self.cell as f32;
+        (5.0..=150.0).contains(&across) && (self.pigments.len() < MOST || self.pigments.iter().any(|p| p.rgb == rgb))
+    }
+
+    /// Have a colour in the brush.
+    fn load(&mut self, rgb: [f32; 3]) {
+        self.now_in = self.pigments.iter().position(|p| p.rgb == rgb).unwrap_or_else(|| {
+            let paint = Paint::of(rgb);
+            self.pigments.push(Pigment { rgb, paint, light: (0..=THICKEST).map(|i| paint.thick(i as f32 / 64.0)).collect() });
+            for t in &mut self.tiles {
+                t.swims.resize(self.pigments.len() * CELLS, 0.0);
+                t.lies.resize(self.pigments.len() * CELLS, 0.0);
+            }
+            self.pigments.len() - 1
+        });
+    }
+
+    /// Wet the paper round what has been painted once more.
+    fn moisten(&mut self) {
+        for t in &mut self.tiles {
+            for k in 0..CELLS {
+                let bare = (k..t.lies.len()).step_by(CELLS).all(|k| t.lies[k] + t.swims[k] < 1e-3);
+                t.water[k] = t.water[k].max(self.moist);
+                if bare {
+                    (t.within[k], t.share[k]) = (1.0, ALL);
+                }
+            }
+            t.wet = true;
         }
     }
 }
@@ -341,22 +456,30 @@ fn evaporation(water: f32) -> f32 {
 }
 
 impl Tile {
-    fn step(&mut self, set: &Water) {
+    fn step(&mut self, set: &Water, soaked: f32) {
         let (w, s, airy) = (self.water.clone(), self.swims.clone(), self.airy.clone());
+        // Those there are any of.
+        let some = |v: &[f32]| v.iter().any(|v| *v > 0.0);
+        let there_is: Vec<usize> =
+            (0..s.len() / CELLS).map(|p| p * CELLS).filter(|p| some(&s[*p..p + CELLS]) || some(&self.lies[*p..p + CELLS])).collect();
         // Rough paper hinders the water, and lets it run in its valleys.
         const UNEVEN: f32 = 0.03;
         let rim = set.rim.clamp(0.0, 1.0) * 3.0 / DRYING;
         // In water that lies in the paper too pigment strays far.
-        let strays = 0.012 + 0.12 * set.damp.clamp(0.0, 1.0);
+        let strays = 0.012 + 0.12 * soaked;
         let sinks = 0.003 + 0.01 * set.grains;
         let mut any = false;
         for y in 1..=SIDE {
             for x in 1..=SIDE {
                 let k = index(x, y);
                 let here = w[k];
-                let (mut water, mut swims, mut dry) = (here, s[k], false);
+                let (mut water, mut dry) = (here, false);
+                // What runs here from each side, and how readily pigment strays.
+                let mut runs = [0.0f32; 4];
+                let mut stray = [0.0f32; 4];
                 let mut air = 0.0f32;
-                for n in [k - 1, k + 1, k - WIDE, k + WIDE] {
+                let round = [k - 1, k + 1, k - WIDE, k + WIDE];
+                for (i, n) in round.into_iter().enumerate() {
                     let there = w[n];
                     air = air.max(airy[n]);
                     if here <= 0.0 && there <= 0.0 {
@@ -371,43 +494,49 @@ impl Tile {
                     }
                     let falls = (there - here) + UNEVEN * (self.high[n] - self.high[k]) * there.min(here).min(1.0);
                     // The skin of the water pulls it level, also where it is thin.
-                    let runs = FLOW * ((here + there) * 2.5).min(1.0) * falls;
-                    water += runs;
-                    // It takes along the pigment of where it comes from.
-                    swims += runs * if runs > 0.0 { s[n] / there.max(0.05) } else { s[k] / here.max(0.05) };
-                    // And pigment goes its own ways a little.
-                    swims += strays
-                        * (1.5 - self.high[k].max(self.high[n]))
-                        * here.min(there).min(1.0)
-                        * (s[n] / there.max(0.05) - s[k] / here.max(0.05));
+                    runs[i] = FLOW * ((here + there) * 2.5).min(1.0) * falls;
+                    stray[i] = strays * (1.5 - self.high[k].max(self.high[n])) * here.min(there).min(1.0);
+                    water += runs[i];
                 }
                 if here <= 0.0 && water > 0.0 {
                     self.within[k] = 1.0;
-                    self.share[k] = 1.1;
+                    self.share[k] = ALL;
                 }
-                if water <= 0.0 && swims <= 0.0 {
+                let swam = there_is.iter().any(|p| s[p + k] > 0.0);
+                if water <= 0.0 && !swam {
                     continue;
                 }
                 // The edge stays where it is for as long as water comes to it.
                 self.airy[k] = if dry { 1.0 } else { air * 0.72 };
                 water = (water - evaporation(water) - rim * self.airy[k] * (water * 6.0).min(1.0)).min(DEEPEST);
-                swims = swims.max(0.0);
-                if water <= 0.004 {
-                    self.lies[k] += swims;
-                    (water, swims) = (0.0, 0.0);
-                    // Damp paper that nothing came to is as if untouched.
-                    if self.lies[k] < 1e-3 {
-                        (self.within[k], self.share[k]) = (0.0, 0.0);
+                let dried = water <= 0.004;
+                let low = 1.0 - self.high[k];
+                for p in &there_is {
+                    let own = s[p + k] / here.max(0.05);
+                    let mut swims = s[p + k];
+                    for (i, n) in round.into_iter().enumerate() {
+                        // It is taken along from where the water comes from,
+                        // and goes its own ways a little.
+                        let other = s[p + n] / w[n].max(0.05);
+                        swims += runs[i] * if runs[i] > 0.0 { other } else { own } + stray[i] * (other - own);
                     }
+                    let (mut swims, lies) = (swims.max(0.0), &mut self.lies[p + k]);
+                    if dried {
+                        *lies += std::mem::take(&mut swims);
+                    } else {
+                        let down = swims * sinks * (0.5 + low);
+                        let up = *lies * 0.012 * water.min(1.0);
+                        *lies += down - up;
+                        swims += up - down;
+                    }
+                    self.swims[p + k] = swims;
+                }
+                if dried {
+                    water = 0.0;
                 } else {
-                    let low = 1.0 - self.high[k];
-                    let down = swims * sinks * (0.5 + low);
-                    let up = self.lies[k] * 0.012 * water.min(1.0);
-                    self.lies[k] += down - up;
-                    swims += up - down;
                     any = true;
                 }
-                (self.water[k], self.swims[k]) = (water, swims);
+                self.water[k] = water;
             }
         }
         self.wet = any;
@@ -415,7 +544,7 @@ impl Tile {
     }
 
     /// What a pixel looks like, at a place of the tile and of the image.
-    fn look(&self, light: &[[f32; 3]], ground: &Ground<'_>, set: &Water, cell: i32, at: (i32, i32), place: (i32, i32)) -> Pf {
+    fn look(&self, pigments: &[Pigment], ground: &Ground<'_>, set: &Water, cell: i32, at: (i32, i32), place: (i32, i32)) -> Pf {
         // Between which four cells it is.
         let split = |v: i32| {
             let v = (v as f32 + 0.5) / cell as f32 + 0.5;
@@ -424,18 +553,21 @@ impl Tile {
         let ((x, tx), (y, ty)) = (split(at.0), split(at.1));
         let k = index(x, y);
         let parts = [(k, (1.0 - tx) * (1.0 - ty)), (k + 1, tx * (1.0 - ty)), (k + WIDE, (1.0 - tx) * ty), (k + WIDE + 1, tx * ty)];
-        let (mut within, mut whole, mut lies, mut swims, mut share) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut within, mut whole, mut share) = (0.0, 0.0, 0.0);
+        let (mut lies, mut swims) = ([0.0f32; MOST], [0.0f32; MOST]);
         for (k, part) in parts {
             within += self.within[k] * part;
             // What is beyond the edge has no say in how much there is.
             if self.within[k] >= sill(cell) {
                 whole += part;
-                lies += self.lies[k] * part;
-                swims += self.swims[k] * part;
                 share += self.share[k] * part;
+                for p in 0..pigments.len() {
+                    lies[p] += self.lies[p * CELLS + k] * part;
+                    swims[p] += self.swims[p * CELLS + k] * part;
+                }
             }
         }
-        if whole <= 0.0 || lies + swims <= 1e-4 {
+        if whole <= 0.0 || lies.iter().chain(&swims).sum::<f32>() <= 1e-4 {
             return PF_ZERO;
         }
         let high = ground.high(place.0 as f32, place.1 as f32);
@@ -445,7 +577,14 @@ impl Tile {
         let edge = if cell == 1 { within } else { ((within - 0.5 + uneven) * cell as f32 * 1.1 + 0.5).clamp(0.0, 1.0) };
         let touched = ((share / whole - 1.0 + high.mul_add(rough, 1.0 - rough)) * 5.0 + 0.5).clamp(0.0, 1.0);
         let coarse = (1.0 + set.grains * rough * 1.3 * (0.5 - high)).max(0.1);
-        let depth = (lies * coarse + swims) / whole * edge * touched * 64.0;
+        let shows = edge * touched / whole;
+        let depth = |p: usize| (lies[p] * coarse + swims[p]) * shows;
+        let mut there = (0..pigments.len()).filter(|p| depth(*p) > 1e-4);
+        let (Some(p), more) = (there.next(), there.next()) else { return PF_ZERO };
+        if more.is_some() {
+            return filter(Paint::together(pigments.iter().enumerate().map(|(p, of)| (&of.paint, depth(p).min(THICKEST as f32 / 64.0)))));
+        }
+        let (light, depth) = (&pigments[p].light, depth(p) * 64.0);
         let i = (depth as usize).min(THICKEST - 1);
         let t = (depth - i as f32).clamp(0.0, 1.0);
         filter([0, 1, 2].map(|c| light[i][c] + (light[i + 1][c] - light[i][c]) * t))
@@ -454,12 +593,18 @@ impl Tile {
 
 impl Engine for WaterEngine {
     fn begin(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
-        let color = Paint::of([cx.color.r, cx.color.g, cx.color.b]);
-        self.light = (0..=THICKEST).map(|i| color.thick(i as f32 / 64.0)).collect();
-        self.cell = if brush.size < 12.0 { 1 } else { ((brush.size / 30.0).round() as i32).clamp(2, 4) };
-        self.damp = brush.water.damp.clamp(0.0, 1.0) * 0.8;
-        self.moist = self.damp;
-        (self.now, self.last) = (p.time, *p);
+        if self.tiles.is_empty() {
+            self.cell = if brush.size < 12.0 { 1 } else { ((brush.size / 30.0).round() as i32).clamp(2, 4) };
+            self.now = p.time;
+        }
+        self.load([cx.color.r, cx.color.g, cx.color.b]);
+        let damp = brush.water.damp.clamp(0.0, 1.0);
+        self.soaked = self.soaked.max(damp);
+        (self.damp, self.moist) = (self.moist.max(damp * 0.8), self.moist.max(damp * 0.8));
+        if damp > 0.0 {
+            self.moisten();
+        }
+        self.last = *p;
         self.wet(brush, p);
         self.spacer = Spacer::new(brush.radius_at(p).max(1.0) * 0.25);
     }
@@ -491,18 +636,12 @@ impl Engine for WaterEngine {
 
     fn end(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, _p: &StrokePoint) {
         // The rest of the time goes by at once.
-        for _ in 0..DRYING as i32 * 2 {
-            if !self.flow(brush) {
-                break;
-            }
-        }
-        for t in &mut self.tiles {
-            for (lies, swims) in t.lies.iter_mut().zip(&mut t.swims) {
-                *lies += std::mem::take(swims);
-            }
-            t.fresh = true;
-        }
+        self.dry(brush);
         self.show(cx, brush);
+    }
+
+    fn water(&mut self) -> Option<WaterEngine> {
+        Some(std::mem::take(self))
     }
 }
 
@@ -523,7 +662,8 @@ mod tests {
     /// How deep the pigment lies across the middle of a line, from its edge on.
     fn across(water: Water) -> (WaterEngine, Vec<f32>) {
         let brush = brush(water);
-        let mut e = WaterEngine { cell: 2, damp: water.damp * 0.8, moist: water.damp * 0.8, ..WaterEngine::default() };
+        let mut e = WaterEngine { cell: 2, damp: water.damp * 0.8, moist: water.damp * 0.8, soaked: water.damp, ..WaterEngine::default() };
+        e.load([0.1, 0.3, 0.8]);
         for x in 0..100 {
             e.wet(&brush, &StrokePoint { pos: vec2(x as f32 * 2.0, 64.0), pressure: 0.7, ..StrokePoint::default() });
         }

@@ -110,6 +110,19 @@ impl Paint {
         out
     }
 
+    /// The numbers of what light is left by so many layers of each of some
+    /// paints together, on white.
+    pub fn together<'a>(all: impl Iterator<Item = (&'a Paint, f32)>) -> [f32; 3] {
+        let (mut log, mut rest, mut layers) = ([0.0; BANDS], [0.0; 3], 0.0);
+        for (paint, n) in all {
+            log.iter_mut().zip(paint.log).for_each(|(a, b)| *a += b * n);
+            rest.iter_mut().zip(paint.rest).for_each(|(a, b)| *a += b * n);
+            layers += n;
+        }
+        let whole = layers.max(1e-6);
+        Paint { log: log.map(|l| l / whole), rest: rest.map(|r| r / whole) }.thick(layers)
+    }
+
     /// The numbers of what light is left by so many layers of it, on white.
     pub fn thick(&self, layers: f32) -> [f32; 3] {
         let none = seen(&[0.0; BANDS]);

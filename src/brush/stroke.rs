@@ -4,6 +4,7 @@
 use super::hand::{self, Leash};
 use super::path::PathBuilder;
 use super::retouch::{Tone, mend};
+use super::wet::Wet;
 use super::{Brush, Engine, EngineKind, Meld, PaintCtx, RawSample, StrokePoint, make_engine};
 use crate::blend::BlendMode;
 use crate::color::{Rgba, Rng, f_to_px, px_to_f};
@@ -119,6 +120,8 @@ pub struct Stroke {
     /// What it takes to draw it again when all of it is known: how it was
     /// begun, and where it has been.
     again: Option<Box<(StrokeParams, Vec<RawSample>)>>,
+    /// The water it was begun in, as it was then.
+    was_wet: Option<Box<Wet>>,
 }
 
 impl Stroke {
@@ -145,9 +148,13 @@ impl Stroke {
             _ => StrokeMode::Paint(brush.blend),
         };
         let label = if erase { "Erase" } else { brush.engine.name() };
-        let id = doc.begin_stroke(mode, if direct { 1.0 } else { brush.opacity }, label);
         // Paint goes down in the numbers of the document's colour space.
         let color = doc.state.space.color_from_srgb(color);
+        // Into water that is still there, if it can be.
+        let simple = symmetry.iter().all(|arm| *arm == Arm::SAME) && brush.stays_wet() && !brush.hand.waits();
+        let goes_on = simple && doc.wet.as_ref().is_some_and(|w| w.takes(doc, &brush, [color.r, color.g, color.b], mode));
+        let was_wet = if goes_on { doc.wet.take() } else { None };
+        let id = doc.begin_stroke(mode, if direct { 1.0 } else { brush.opacity }, label);
         let copies = brush.engine == EngineKind::Clone || heals;
         let mut snapshot =
             if copies && brush.from_all && !doc.editing_mask() { flatten_to_layer(doc.source()) } else { doc.target().clone() };
@@ -215,13 +222,25 @@ impl Stroke {
             zoom,
             leash: None,
             again: None,
+            was_wet,
         };
+        if let Some(wet) = stroke.was_wet.clone() {
+            let mut water = wet.water;
+            // Its time goes on from where it was left.
+            water.now = wet.began.map_or(0.0, |began| (began + f64::from(water.now) - first.time) as f32);
+            stroke.limbs[0].engine = Box::new(water);
+            stroke.dirty = wet.overlay.buf.allocated_bounds();
+            if let Some(overlay) = &mut doc.overlay {
+                overlay.buf = wet.overlay.buf;
+            }
+            *doc.target_mut() = wet.base;
+        }
         stroke.with_ctx(doc, |engine, cx, brush, limb| engine.begin(cx, brush, limb.last));
         stroke
     }
 
-    /// Let each copy of the stroke paint in turn, with each of its brushes.
-    fn with_ctx(&mut self, doc: &mut Document, mut f: impl FnMut(&mut dyn Engine, &mut PaintCtx<'_>, &Brush, Going<'_>)) {
+    /// Where it may paint: an image that repeats has no edges.
+    fn clip(&self, doc: &Document) -> IRect {
         let (mut clip, around) = (doc.state.bounds(), doc.wrap);
         const FAR: i32 = 1 << 28;
         if around[0] {
@@ -230,6 +249,12 @@ impl Stroke {
         if around[1] {
             (clip.y0, clip.y1) = (-FAR, FAR);
         }
+        clip
+    }
+
+    /// Let each copy of the stroke paint in turn, with each of its brushes.
+    fn with_ctx(&mut self, doc: &mut Document, mut f: impl FnMut(&mut dyn Engine, &mut PaintCtx<'_>, &Brush, Going<'_>)) {
+        let (clip, around) = (self.clip(doc), doc.wrap);
         let Some(overlay) = doc.overlay.as_mut().filter(|o| o.serial() == self.id) else { return };
         let Some(layer) = doc.state.layers.get_mut(overlay.layer).and_then(|l| l.picture_mut(overlay.on_mask)) else { return };
         let mut damaged = Vec::new();
@@ -385,7 +410,17 @@ impl Stroke {
     }
 
     /// Finish the stroke and bake it into the layer.
-    pub fn end(mut self, doc: &mut Document) {
+    pub fn end(self, doc: &mut Document) {
+        self.lift(doc, false);
+    }
+
+    /// Lift the pen. The same, but that watercolour stays wet: then
+    /// [`Document::dry_on`] has to be called now and again.
+    pub fn rest(self, doc: &mut Document) {
+        self.lift(doc, true);
+    }
+
+    fn lift(mut self, doc: &mut Document, stays: bool) {
         if !self.is_live(doc) {
             return;
         }
@@ -394,18 +429,47 @@ impl Stroke {
         {
             self = again;
         }
+        if stays && self.stay_wet(doc) {
+            return;
+        }
         self.finish_paths(doc);
         if let (Some(heal), Some(overlay)) = (self.heal, &mut doc.overlay) {
             mend(&mut overlay.buf, &self.snapshot, heal.find, &mut self.rng);
             overlay.opacity = heal.opacity.clamp(0.0, 1.0);
         }
+        let depth = doc.undo_depth();
         doc.end_stroke(self.dirty);
+        if doc.undo_depth() != depth {
+            doc.was_wet(self.was_wet);
+        }
+    }
+
+    /// Lay it on the layer and leave its water there, if there is any.
+    fn stay_wet(&mut self, doc: &mut Document) -> bool {
+        let plain = doc.state.indexed.is_none() && doc.active_layer().map.is_none();
+        let [limb] = &mut self.limbs[..] else { return false };
+        if !plain || !limb.brush.stays_wet() {
+            return false;
+        }
+        limb.path.finish(&mut limb.scratch);
+        self.run_scratch(doc);
+        let clip = self.clip(doc);
+        let limb = &mut self.limbs[0];
+        let (Some(water), Some(overlay)) = (limb.engine.water(), doc.overlay.clone()) else { return false };
+        let base = doc.target().clone();
+        doc.end_stroke(self.dirty);
+        doc.was_wet(self.was_wet.take());
+        let (result, layer) = (doc.target().clone(), doc.active_layer().id);
+        let brush = limb.brush.clone();
+        doc.wet = Some(Box::new(Wet { water, brush, overlay, base, result, layer, clip, began: Some(self.t0) }));
+        true
     }
 
     /// Abandon the stroke, leaving the document as it was.
     pub fn cancel(self, doc: &mut Document) {
         if self.is_live(doc) {
             doc.cancel_stroke();
+            doc.wet = self.was_wet;
         }
     }
 }

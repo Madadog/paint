@@ -156,6 +156,17 @@ impl TileLayer {
         self.around
     }
 
+    /// Whether the other is a copy of this that has not been changed since.
+    /// Two that only look the same are not.
+    pub fn is_same(&self, other: &TileLayer) -> bool {
+        let same = |(a, b): (&Option<Arc<TileData>>, &Option<Arc<TileData>>)| match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        (self.w, self.h) == (other.w, other.h) && self.tiles.iter().zip(&other.tiles).all(same)
+    }
+
     pub fn goes_round(&self) -> bool {
         self.around != [false; 2]
     }

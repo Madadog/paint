@@ -1,7 +1,7 @@
 //! Renders sample strokes: preset thumbnails for the UI and a contact sheet
 //! of every preset for checking the engines by eye.
 
-use super::stroke::paint_path;
+use super::stroke::{Stroke, paint_path};
 use super::{Brush, EngineKind, RawSample, StrokeParams};
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
@@ -50,6 +50,18 @@ pub fn render_preview(brush: &Brush, w: i32, h: i32, ink: Rgba, paper: Rgba, sca
     }
     let samples = sample_stroke(w as f32, h as f32);
     let clone_source = Some(vec2(w as f32 * 0.2, h as f32 * 0.5));
+    if brush.engine == EngineKind::Water && brush.water.pigment <= 0.0 {
+        // Clear water is seen only in paint that is still wet.
+        let wash = super::Water { pigment: 1.0, water: 0.8, ..brush.water };
+        let wash = Brush { size: h as f32 * 0.5, water: wash, ..brush.clone() };
+        let color = Rgba::from_u8(52, 120, 198);
+        let params = StrokeParams { brush: wash, color, zoom: 1.0, seed: 1, erase: false, clone_source: None, symmetry: Vec::new() };
+        let across: Vec<RawSample> =
+            (0..=30).map(|i| RawSample::new(w as f32 * (0.15 + 0.7 * i as f32 / 30.0), h as f32 * 0.5, 1.0, f64::from(i) * 0.01)).collect();
+        let mut stroke = Stroke::begin(&mut doc, params, across[0]);
+        stroke.add(&mut doc, &across[1..]);
+        stroke.rest(&mut doc);
+    }
     let params = StrokeParams { brush, color: ink, zoom: 1.0, seed: 0x5EED, erase: false, clone_source, symmetry: Vec::new() };
     paint_path(&mut doc, params, &samples);
     doc

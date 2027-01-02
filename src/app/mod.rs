@@ -179,6 +179,8 @@ pub enum Cmd {
     /// Send edits to the mask (or back to the layer's paint).
     MaskEdit(bool),
     LayerClear,
+    /// Have wet paint dry at once.
+    Dry,
     LayerFill,
     Mend,
     /// Do recorded steps.
@@ -1773,6 +1775,9 @@ impl App {
         if busy && edits {
             return;
         }
+        if edits && !matches!(cmd, Cmd::Copy | Cmd::NewView | Cmd::Undo) {
+            self.docs.iter_mut().for_each(|d| d.doc.dry());
+        }
         if (edits && cmd != Cmd::Frames(timeline::FrameCmd::Play)) || cmd == Cmd::CancelDrag {
             self.stop_playing();
         }
@@ -2063,6 +2068,8 @@ impl App {
                     self.notify("The layer has no mask. Layer ▸ Add Mask gives it one.");
                 }
             }
+            // All commands do that first.
+            Cmd::Dry => {}
             Cmd::LayerClear => {
                 // With a shape picked, it is the shape that goes.
                 if !self.vector_delete() && !self.ruler_delete() && self.can_edit() {
@@ -2873,6 +2880,12 @@ impl eframe::App for App {
         }
         self.tablet.keep_polling(&ctx);
         self.now = ctx.input(|i| i.time);
+        // Wet paint goes on drying, except under a stroke, which sees to that.
+        for d in &mut self.docs {
+            if let Some(wait) = d.doc.dry_on(self.now) {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f32(wait));
+            }
+        }
         self.lining.get_mut().free = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
         if self.drag.is_none() {
             self.lining.get_mut().end();

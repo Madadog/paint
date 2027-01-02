@@ -8,6 +8,7 @@
 use crate::anim::{Cel, Frame, Tag};
 use crate::blend::{BlendMode, blend, blend_at};
 use crate::brush::retouch::Tone;
+use crate::brush::wet::Wet;
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
 use crate::composite::{self, Source, merge_stroke_tile};
@@ -25,7 +26,7 @@ use crate::selection::{self, MaskTile, Reshape, SelectOp, Selection};
 use crate::sound::Sound;
 use crate::symmetry::{Arm, Symmetry};
 use crate::tilemap::{Reframe, TileEditing, Tilemap, Tileset};
-use crate::tiles::{IRect, TILE_AREA, TileLayer, tile_rect};
+use crate::tiles::{IRect, TILE, TILE_AREA, TileLayer, tile_rect};
 use crate::timelapse::Recording;
 use crate::vector::{Affine, Vector};
 use eframe::egui::{Vec2, vec2};
@@ -454,6 +455,8 @@ struct UndoEntry {
     state: DocState,
     /// The number of that state: see [`Document::version`].
     version: u64,
+    /// What was wet then.
+    wet: Option<Box<Wet>>,
 }
 
 /// What changed on screen since the last [`Document::take_damage`].
@@ -511,6 +514,8 @@ pub struct Document {
     pub(crate) picks: Picks,
     next_stroke: u64,
     coalesce: Option<(u64, Instant)>,
+    /// Paint that is still wet.
+    pub(crate) wet: Option<Box<Wet>>,
 }
 
 /// What a mask lets show, as a selection.
@@ -589,6 +594,7 @@ impl Document {
             picks: Picks::default(),
             next_stroke: 1,
             coalesce: None,
+            wet: None,
         }
     }
 
@@ -798,7 +804,7 @@ impl Document {
     }
 
     fn push_undo(&mut self, label: String, state: DocState, quiet: bool) {
-        self.undo.push(UndoEntry { label, state, version: self.version });
+        self.undo.push(UndoEntry { label, state, version: self.version, wet: None });
         if self.undo.len() > self.undo_limit.max(1) {
             let extra = self.undo.len() - self.undo_limit.max(1);
             self.undo.drain(..extra);
@@ -902,27 +908,33 @@ impl Document {
 
     pub fn undo(&mut self) -> bool {
         self.cancel_stroke();
+        self.dry();
         let Some(entry) = self.undo.pop() else { return false };
         self.withdrawn.clear();
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.keep_target(&previous);
         self.damage_between(&previous);
         let version = std::mem::replace(&mut self.version, entry.version);
-        self.redo.push(UndoEntry { label: entry.label, state: previous, version });
+        self.redo.push(UndoEntry { label: entry.label, state: previous, version, wet: None });
         self.revision += 1;
+        self.wet = entry.wet.map(|mut wet| {
+            wet.stop_clock();
+            wet
+        });
         self.coalesce = None;
         true
     }
 
     pub fn redo(&mut self) -> bool {
         self.cancel_stroke();
+        self.dry();
         let Some(entry) = self.redo.pop() else { return false };
         self.withdrawn.clear();
         let previous = std::mem::replace(&mut self.state, entry.state);
         self.keep_target(&previous);
         self.damage_between(&previous);
         let version = std::mem::replace(&mut self.version, entry.version);
-        self.undo.push(UndoEntry { label: entry.label, state: previous, version });
+        self.undo.push(UndoEntry { label: entry.label, state: previous, version, wet: None });
         self.revision += 1;
         self.coalesce = None;
         true
@@ -1025,6 +1037,7 @@ impl Document {
     /// picture itself. Returns the stroke's serial number.
     pub fn begin_stroke(&mut self, mode: StrokeMode, opacity: f32, label: &str) -> u64 {
         self.cancel_stroke();
+        self.dry();
         let layer = self.state.active.min(self.state.layers.len() - 1);
         let serial = self.next_stroke;
         self.next_stroke += 1;
@@ -1051,6 +1064,47 @@ impl Document {
     /// Bake the overlay into its picture and record the stroke as an undo
     /// step. `dirty` is everything the stroke touched; if it is empty the
     /// stroke leaves no trace at all.
+    /// Lay on a layer what is wet on it, anew within `rect`.
+    pub(crate) fn lay_wet(&mut self, wet: &mut Wet, rect: IRect) {
+        let ov = &wet.overlay;
+        let Some(picture) = self.state.layers.get_mut(ov.layer).and_then(|l| l.picture_mut(ov.on_mask)) else { return };
+        let mut merged = Box::new([PX_ZERO; TILE_AREA]);
+        let mut touched = IRect::EMPTY;
+        let r = rect.intersect(picture.bounds());
+        let across = r.x0.div_euclid(TILE)..(r.x1 + TILE - 1).div_euclid(TILE);
+        for (tx, ty) in (r.y0.div_euclid(TILE)..(r.y1 + TILE - 1).div_euclid(TILE)).flat_map(|ty| across.clone().map(move |tx| (tx, ty))) {
+            let Some(stroke) = ov.buf.tile(tx, ty) else { continue };
+            let mask = ov.mask.as_ref().map_or(MaskTile::Full, |m| m.tile(tx, ty));
+            if matches!(mask, MaskTile::Empty) {
+                continue;
+            }
+            merge_stroke_tile([tx, ty], wet.base.tile(tx, ty), stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
+            *picture.tile_mut(tx, ty) = *merged;
+            touched.add(tile_rect(tx, ty));
+        }
+        picture.compact(touched);
+        wet.result = picture.clone();
+        self.damage(r);
+    }
+
+    /// Remember for the step just taken what was wet before it. Only the
+    /// last few do, as it takes room.
+    pub(crate) fn was_wet(&mut self, wet: Option<Box<Wet>>) {
+        const KEPT: usize = 8;
+        const ROOM: usize = 150 << 20;
+        if let Some(entry) = self.undo.last_mut() {
+            entry.wet = wet;
+        }
+        let (mut n, mut room) = (0, 0);
+        for entry in self.undo.iter_mut().rev() {
+            let Some(wet) = &entry.wet else { continue };
+            (n, room) = (n + 1, room + wet.room());
+            if n > KEPT || room > ROOM {
+                entry.wet = None;
+            }
+        }
+    }
+
     pub fn end_stroke(&mut self, dirty: IRect) {
         let Some(ov) = self.overlay.take() else { return };
         if dirty.is_empty() || self.state.layers.get(ov.layer).is_none_or(|l| l.picture(ov.on_mask).is_none()) {

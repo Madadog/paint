@@ -269,6 +269,7 @@ impl App {
         let layers = self.active_doc().map_or(0, |d| d.state.layers.len());
         let row = self.active_doc().map(LayerRow::of).unwrap_or_default();
         let selected = self.active_doc().is_some_and(|d| d.selection().is_some());
+        let wet = self.docs.iter().any(|d| d.doc.is_wet());
         let view_list: Vec<(u64, String, bool)> = self
             .views
             .iter()
@@ -383,6 +384,9 @@ impl App {
                     let fill = if selected { "Fill Selection with Foreground" } else { "Fill Layer with Foreground" };
                     if item(ui, has_doc, fill, key(Action::Fill)) {
                         cmds.push(Cmd::LayerFill);
+                    }
+                    if item(ui, wet, "Dry Wet Paint", "") {
+                        cmds.push(Cmd::Dry);
                     }
                     if item(ui, selected, "Fill From Around It…", key(Action::Mend)) {
                         cmds.push(Cmd::Mend);

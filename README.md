@@ -11,7 +11,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   how they press on the paper, wear and leave themselves behind; and brushes of
   hairs that bend, trail and run dry, with paint that mixes on the canvas and
   piles up in ridges; and watercolour that flows, dries with a dark rim and
-  shines through; and nibs that spread, run out of ink and make blots.
+  shines through, and that runs into the last stroke while it is wet; and nibs that spread, run out of ink and make blots.
 - **Brushes of other programs** — Krita's bundles and presets, Photoshop's
   `.abr` and GIMP's brushes come in with their settings, as sets that can be
   searched, renamed and passed on.
@@ -146,7 +146,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 671 tests
+cargo test                       # 677 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -255,7 +255,7 @@ the window with the mouse or the keyboard.
 |---|---|---|
 | Simulated pencil and chalk | Works out how a worn stick rests on the paper, rubs off and wears | Graphite HB, Graphite 2H, Graphite 6B, Vine charcoal, Pressed charcoal, Soft pastel, Wax crayon |
 | Simulated hairs and paint | Bends each tuft of hairs, and follows the paint between them and the canvas | Hog flat, Filbert, Fan, Sable round, Ink brush full and going dry, Dry brush |
-| Simulated watercolour | Lets water flow on the paper, carry pigment along and dry | Watercolour round, Watercolour wash, Watercolour on damp paper, Watercolour dry brush |
+| Simulated watercolour | Lets water flow on the paper, carry pigment along and dry | Watercolour round, Watercolour wash, Watercolour on damp paper, Watercolour dry brush, Watercolour clear water |
 | Simulated pen and ink | Parts the tines of a nib by force, and follows the ink through the slit | Dip pen flexible and broad edge, Fountain pen, Pen on blotting paper |
 | Stamp | Stamps a tip along the stroke — round, textured or shaped, with scatter, jitter and paper grain | Pencil, Soft graphite, Marker, Hard round, Soft round, Watercolour, Chalk, Charcoal, Rake, Sponge, Splatter, Leaves, Sparkles, Wet edges, Normal map, Hard eraser, Soft eraser |
 | Airbrush | Sprays continuously: linger to build up | Airbrush |
@@ -341,9 +341,16 @@ fastest, water comes after it from within and brings pigment, and so the dark
 rim comes about. Pigment settles sooner in the valleys of the paper
 (**Granulation**), the water lifts some of it again, and a wet stroke led into
 one that is half dry pushes its pigment away. On **Damp paper** there is no edge
-to hold it, and the paint runs far and softly. **Dries in** says how long the
-water stays while the pen is down; when you lift it the rest of that time goes
-by at once, so strokes do not run into each other unless they are one. What is
+to hold it, and the paint runs far and softly. 
+**Dries in** says how long it takes until all is dry. It goes on drying when
+you lift the pen, and a stroke begun before that runs into the last one: two
+colours go over into each other while both are wet, and lie over each other when
+the first is dry. A full brush trades paint with what is there, so you can drop
+a colour into a wash; clear water (no **Pigment**) lifts paint and pushes it
+aside. Undo goes back stroke by stroke, to paint as wet as it was then. What
+you do otherwise, such as saving or another kind of brush, has it dry first, and
+so does **Edit ▸ Dry Wet Paint**; without **Stays wet** each stroke dries at
+once, as it does with symmetry on. What is
 left is a filter for the light, worked out in ten bands of the spectrum: two
 layers let through the square of one, so a colour gets deeper and turns in hue as
 it gets thicker, and blue over yellow is green. Such brushes are set to
@@ -1832,7 +1839,8 @@ src/
   brush/           brush model, tips, what moves them, stroke path smoothing, help
                    for the hand, the engines, presets, sets and their files;
                    sheets and what is simulated on them: stick, hairs,
-                   water, nib
+                   water, nib; wet: what is still wet when the pen is
+                   lifted
   curve.rs         curves through points, for brushes and adjustments
   krita.rs         reading Krita's brushes
   abr.rs           reading Photoshop's
