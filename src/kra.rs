@@ -18,10 +18,12 @@ use crate::numbers::{Numbers, Sort, Width, put};
 use crate::photo::Greys;
 use crate::psd_looks::{self, Patterns};
 use crate::rows::{Row, both, clipped, flat, is_all, lay, nested};
+use crate::rulers::{Ruler, RulerKind};
 use crate::selection::Selection;
 use crate::tiles::{IRect, TileLayer, tile_index};
 use crate::tones::{Curves, GradientMap};
 use crate::vector::Vector;
+use eframe::egui::{Vec2, vec2};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Cursor, Read};
@@ -109,6 +111,8 @@ struct Reader<'a> {
     /// The effects of layers, by their ids.
     styles: HashMap<String, Style>,
     lost: BTreeSet<&'static str>,
+    /// The layer that was being worked on.
+    picked: Option<u64>,
     count: usize,
 }
 
@@ -442,6 +446,9 @@ impl Reader<'_> {
         let mut layer = self.doc.state.layers.pop().expect("one was put there");
         layer.visible = node.attribute("visible") != Some("0");
         layer.locked = is(node, "locked");
+        if node.attribute("selected") == Some("true") {
+            self.picked = Some(layer.id);
+        }
         // Blue, green, yellow, orange, brown, red, violet and grey.
         layer.label = [0, 5, 4, 3, 2, 2, 1, 6, 7].get(whole(node, "colorlabel").max(0) as usize).copied().unwrap_or(0);
         layer.opacity = node.attribute("opacity").and_then(|v| v.parse::<f32>().ok()).map_or(1.0, |v| (v / 255.0).clamp(0.0, 1.0));
@@ -937,6 +944,21 @@ fn effect_of(name: &str, settings: &HashMap<String, String>) -> Option<(Effect, 
 }
 
 /// Read a document. What comes with it says what could not be taken over.
+/// The guides, which are measured in points.
+fn guides(image: Node, w: i32, h: i32, ppi: f32) -> Vec<Ruler> {
+    let Some(list) = image.children().find(|n| n.tag_name().name() == "guides") else { return Vec::new() };
+    let places = |name: &str, side: i32| -> Vec<f32> {
+        let all = list.children().filter(|n| n.tag_name().name() == name).flat_map(|n| n.children());
+        let all = all.filter_map(|n| n.attribute("value")?.parse::<f32>().ok()).map(|v| v * ppi / 72.0);
+        // Those beside the canvas are of no use here.
+        all.filter(|v| (0.0..=side as f32).contains(v)).collect()
+    };
+    let (w, h, guide) = (w as f32, h as f32, |ends: [Vec2; 2]| Ruler::new(RulerKind::Guide, &ends));
+    let level = places("horizontalGuides", h as i32).into_iter().map(|y| guide([vec2(0.0, y), vec2(w, y)]));
+    let upright = places("verticalGuides", w as i32).into_iter().map(|x| guide([vec2(x, 0.0), vec2(x, h)]));
+    level.chain(upright).take(crate::rulers::MOST).collect()
+}
+
 pub fn read(bytes: &[u8], name: &str, id: DocId) -> Result<(Document, Option<String>), String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("not a Krita document: {e}"))?;
     let mut text = String::new();
@@ -965,6 +987,7 @@ pub fn read(bytes: &[u8], name: &str, id: DocId) -> Result<(Document, Option<Str
         styles: HashMap::new(),
         lost: BTreeSet::new(),
         count: 0,
+        picked: None,
     };
     reader.icc = icc.and_then(|name| reader.bytes(&name));
     let (sort, width) = sort_of(image.attribute("colorspacename").unwrap_or("RGBA")).unwrap_or((Sort::Rgb, Width::Byte));
@@ -993,8 +1016,11 @@ pub fn read(bytes: &[u8], name: &str, id: DocId) -> Result<(Document, Option<Str
         return Err("it has no layers that can be read".to_owned());
     }
     reader.animate(image);
-    let Reader { mut doc, lost, .. } = reader;
-    doc.state.active = doc.state.layers.iter().rposition(|l| l.has_paint()).unwrap_or(0);
+    let Reader { mut doc, lost, picked, .. } = reader;
+    let layers = &doc.state.layers;
+    let picked = picked.and_then(|id| layers.iter().position(|l| l.id == id));
+    doc.state.active = picked.or_else(|| layers.iter().rposition(|l| l.has_paint())).unwrap_or(0);
+    doc.state.rulers = guides(image, w, h, ppi.unwrap_or(72.0));
     doc.state.tidy();
     let lost: Vec<&str> = lost.into_iter().collect();
     let note = (!lost.is_empty()).then(|| format!("Not all could be taken over: {}.", lost.join("; ")));

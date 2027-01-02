@@ -455,8 +455,9 @@ fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
+/// Words as they stand in XML, where a new line stays one.
 fn escaped(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    text.split('\n').map(crate::svg::escaped).collect::<Vec<_>>().join("\n")
 }
 
 /// A named piece of data that goes with an image or a layer.

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub const HELP: &str = "\
 Without a window, to each of the files, or to those in a folder:
-      --to <FORMAT>           Write it as png, jpg, webp, bmp, tga, tiff, gif, qoi, ora, psd, xcf or svg
+      --to <FORMAT>           Write it as png, jpg, webp, bmp, tga, tiff, gif, qoi, ora, psd, kra, xcf or svg
       --do <STEPS>            Do recorded steps: a .specksteps file, or the name they have in
                               Specks. Can be given several times
       --size <SIZE>           Scale it, after the steps: 50%, 800x600, 800x (as wide), x600 (as

@@ -1143,7 +1143,7 @@ impl App {
                     }
                     let frames = doc.state.frames.len();
                     if frames > 1 && !io::keeps_frames(path) && !io::only_read(path) {
-                        self.notify(format!("Opened {} frames of {}. They can be saved as .ora or .gif.", frames, path.display()));
+                        self.notify(format!("Opened {} frames of {}. They can be saved as .ora, .kra or .gif.", frames, path.display()));
                     }
                     self.add_document(doc);
                     self.note_recent(path);
@@ -1233,6 +1233,7 @@ impl App {
                 .add_filter("OpenRaster, keeps layers and frames (*.ora)", &["ora"])
                 .add_filter("PNG (*.png)", &["png"])
                 .add_filter("Photoshop, keeps layers (*.psd)", &["psd"])
+                .add_filter("Krita, keeps layers and frames (*.kra)", &["kra"])
                 .add_filter("GIMP, keeps layers (*.xcf)", &["xcf"])
                 .add_filter("SVG, keeps shapes (*.svg)", &["svg"])
                 .add_filter("JPEG (*.jpg)", &["jpg", "jpeg"])

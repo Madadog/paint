@@ -1360,7 +1360,7 @@ fn placed(picture: &TileLayer, w: i32, h: i32, m: &Affine, size: (i32, i32), opa
 
 // ------------------------------------------------------------------ write
 
-fn escaped(s: &str) -> String {
+pub fn escaped(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())
         .map(|c| match c {
@@ -1400,8 +1400,18 @@ fn path_data(path: &Path) -> String {
     out
 }
 
+/// How a round gradient is measured.
+#[derive(Clone, Copy, PartialEq)]
+enum Measure {
+    /// As the shape is.
+    Shape,
+    /// By the box round the shape, if that is known and not flat. Krita gets
+    /// the others wrong if they are mapped as well.
+    Box(Option<[f32; 4]>),
+}
+
 /// A gradient as an element of its own, for paint to name.
-fn gradient_element(wash: &Wash, id: &str) -> String {
+fn gradient_element(wash: &Wash, id: &str, measure: Measure) -> String {
     let mut stops = wash.stops();
     if wash.mix == Mix::Perceptual {
         // Drawings mix plainly: with enough colours on the way it comes to
@@ -1428,7 +1438,8 @@ fn gradient_element(wash: &Wash, id: &str) -> String {
         stops.splice(0..0, behind);
     }
     let (tag, places) = match round {
-        true => ("radialGradient", "cx=\"0\" cy=\"0\" r=\"1\"".to_owned()),
+        // Krita takes the focus to be elsewhere if it is not said.
+        true => ("radialGradient", "cx=\"0\" cy=\"0\" fx=\"0\" fy=\"0\" r=\"1\"".to_owned()),
         false => ("linearGradient", format!("x1=\"{x1}\" y1=\"0\" x2=\"1\" y2=\"0\"")),
     };
     let spread = match wash.repeat {
@@ -1436,12 +1447,18 @@ fn gradient_element(wash: &Wash, id: &str) -> String {
         Repeat::Again => " spreadMethod=\"repeat\"",
         Repeat::BackAndForth => " spreadMethod=\"reflect\"",
     };
-    let [a, b, c, d, e, f] = wash.map.0;
-    let mut out = format!(
-        "<defs><{tag} id=\"{id}\" gradientUnits=\"userSpaceOnUse\" {places}{spread} gradientTransform=\"matrix({a} {b} {c} {d} {} {})\">",
-        short(e),
-        short(f)
-    );
+    let map = match measure {
+        Measure::Box(Some([x0, y0, x1, y1])) if round => Affine([x1 - x0, 0.0, 0.0, y1 - y0, x0, y0])
+            .inverse()
+            .map(|back| ("objectBoundingBox", wash.map.then(&back).0.map(|v| v.to_string()))),
+        _ => None,
+    };
+    let (units, map) = map.unwrap_or_else(|| {
+        let [a, b, c, d, e, f] = wash.map.0;
+        ("userSpaceOnUse", [a.to_string(), b.to_string(), c.to_string(), d.to_string(), short(e), short(f)])
+    });
+    let map = map.join(" ");
+    let mut out = format!("<defs><{tag} id=\"{id}\" gradientUnits=\"{units}\" {places}{spread} gradientTransform=\"matrix({map})\">");
     for Stop { at, colour } in stops {
         let solid = if colour.a < 0.9995 { format!(" stop-opacity=\"{}\"", short(colour.a)) } else { String::new() };
         _ = write!(out, "<stop offset=\"{}\" stop-color=\"{}\"{solid}/>", short(at), colour_name(colour));
@@ -1470,16 +1487,20 @@ fn colour_name(c: Rgba) -> String {
 }
 
 /// How a shape is painted, as attributes. Its gradients go into `out`.
-fn paint_attributes(style: &Style, out: &mut String, lost: &mut BTreeSet<&'static str>) -> String {
+fn paint_attributes(style: &Style, measure: Measure, out: &mut String, lost: &mut BTreeSet<&'static str>) -> String {
     let mut one = |name: &str, paint: Option<&Paint>| {
         if let Some(Paint::Wash(wash)) = paint {
             if wash.shape == gradient::Shape::Reflected && wash.repeat == Repeat::Again {
                 lost.insert("a mirrored gradient that repeats runs back and forth instead");
             }
+            // Krita lays those of outlines elsewhere.
+            if matches!(measure, Measure::Box(known) if name == "stroke" || (known.is_none() && wash.shape == gradient::Shape::Radial)) {
+                lost.insert("gradients of outlines and letters");
+            }
             if wash.shape != gradient::Shape::Conical {
                 // No two begin at the same place in the file.
                 let id = format!("paint{}", out.len());
-                out.push_str(&gradient_element(wash, &id));
+                out.push_str(&gradient_element(wash, &id, measure));
                 return format!(" {name}=\"url(#{id})\"");
             }
             lost.insert("gradients that go round a point are one colour each, for drawings have none");
@@ -1522,7 +1543,7 @@ fn paint_attributes(style: &Style, out: &mut String, lost: &mut BTreeSet<&'stati
     said
 }
 
-fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) {
+fn shapes(vector: &Vector, boxes: bool, out: &mut String, lost: &mut BTreeSet<&'static str>) {
     let mut open: Vec<u64> = Vec::new();
     for object in &vector.objects {
         let same = open.iter().zip(&object.groups).take_while(|(a, b)| a == b).count();
@@ -1533,6 +1554,12 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
             open.push(*group);
         }
         let (mut d, mut m, mut label) = (String::new(), object.matrix, String::new());
+        let parts = if boxes { Measure::Box(None) } else { Measure::Shape };
+        let flat = |b: &[f32; 4]| b[2] - b[0] < 0.01 || b[3] - b[1] < 0.01;
+        let whole = match parts {
+            Measure::Box(_) if object.text().is_none() => Measure::Box(object.frame().map(|f| f.own).filter(|b| !flat(b))),
+            _ => parts,
+        };
         // Letters with colours of their own, each colour by itself.
         let mut coloured = Vec::new();
         match &object.kind {
@@ -1553,7 +1580,7 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
         if let Some((balloon, lines)) = object.text().and_then(TextObject::balloon) {
             let d: String = lines.iter().map(|(line, _)| path_data(&Path::polygon(line, true))).collect();
             let [a, b, c, e, x, y] = object.matrix.0;
-            let paint = paint_attributes(&balloon.style(), out, lost);
+            let paint = paint_attributes(&balloon.style(), parts, out, lost);
             _ = writeln!(out, "<path{paint} d=\"{d}\" transform=\"matrix({a} {b} {c} {e} {} {})\"/>", short(x), short(y));
         }
         if d.is_empty() && coloured.is_empty() {
@@ -1568,7 +1595,7 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
         };
         let pictures = coloured.iter().any(|p| matches!(p.0, Some(Paint::Pattern(_))));
         if (object.style.fill.is_none() && !pictures) || coloured.iter().all(|p| p.0.is_none()) {
-            let paint = paint_attributes(&object.style, out, lost);
+            let paint = paint_attributes(&object.style, whole, out, lost);
             _ = writeln!(out, "<path{label}{paint} d=\"{d}\"{m}/>");
             continue;
         }
@@ -1578,12 +1605,12 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
             if object.style.fill.is_none() && !matches!(own, Some(Paint::Pattern(_))) {
                 continue;
             }
-            let paint = paint_attributes(&style, out, lost);
+            let paint = paint_attributes(&style, parts, out, lost);
             _ = writeln!(out, "<path{paint} d=\"{d}\"/>");
         }
         // The outlines go over all of them.
         if object.style.stroke().is_some() && !d.is_empty() {
-            let paint = paint_attributes(&Style { fill: None, ..object.style.clone() }, out, lost);
+            let paint = paint_attributes(&Style { fill: None, ..object.style.clone() }, parts, out, lost);
             _ = writeln!(out, "<path{paint} d=\"{d}\"/>");
         }
         out.push_str("</g>\n");
@@ -1594,9 +1621,23 @@ fn shapes(vector: &Vector, out: &mut String, lost: &mut BTreeSet<&'static str>) 
 /// Shapes alone as a drawing, for the clipboard.
 pub fn write_shapes(vector: &Vector, w: i32, h: i32) -> String {
     let mut out = format!("<svg xmlns=\"{SVG}\" xmlns:xlink=\"{XLINK}\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n");
-    shapes(vector, &mut out, &mut BTreeSet::new());
+    shapes(vector, false, &mut out, &mut BTreeSet::new());
     out += "</svg>\n";
     out
+}
+
+/// The shapes of a layer as Krita has them, if it has all of them, and
+/// whether they are letters no more.
+pub fn write_for_krita(vector: &Vector, w: i32, h: i32, ppi: f32) -> Option<(String, bool)> {
+    let (mut inside, mut lost) = (String::new(), BTreeSet::new());
+    shapes(vector, true, &mut inside, &mut lost);
+    let letters = lost.remove("text went as outlines");
+    if !lost.is_empty() || inside.contains("<pattern") {
+        return None;
+    }
+    let [wide, high] = [w, h].map(|v| v as f32 * 72.0 / ppi);
+    let head = format!("<svg xmlns=\"{SVG}\" xmlns:xlink=\"{XLINK}\" width=\"{wide}pt\" height=\"{high}pt\" viewBox=\"0 0 {w} {h}\">");
+    Some((format!("<?xml version=\"1.0\" standalone=\"no\"?>\n{head}\n{inside}</svg>\n"), letters))
 }
 
 /// The image as a drawing, and what there is to say about what it has not.
@@ -1679,7 +1720,7 @@ pub fn write(doc: &Document, encode: Encode) -> Result<(String, Option<String>),
         } else {
             tag(&mut out, st, i, "", &mut lost, 1.0, true)?;
             if let Some(vector) = &layer.vector {
-                shapes(vector, &mut out, &mut lost);
+                shapes(vector, false, &mut out, &mut lost);
             } else {
                 let rect = layer.pixels.content_bounds();
                 if !rect.is_empty() {

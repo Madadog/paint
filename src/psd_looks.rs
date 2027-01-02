@@ -188,11 +188,9 @@ pub fn id_of(picture: &Swatch) -> String {
     format!("{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", a >> 32, a >> 16 & 0xffff, a & 0xffff, b >> 48, b & 0xffff_ffff_ffff)
 }
 
-/// The effects as a part of a layer, and what that part is called.
-pub fn write(style: &Style, group: bool, space: &ColorSpace) -> Option<(&'static [u8; 4], Vec<u8>)> {
-    if style.looks.is_empty() {
-        return None;
-    }
+/// The effects as settings of a class, and whether there are several of a
+/// kind.
+pub fn all(style: &Style, class: &str, space: &ColorSpace) -> (Object, bool) {
     let mut items = vec![("Scl", percent(1.0)), ("masterFXSwitch", Value::Bool(style.on))];
     let mut several = false;
     for (kind, one, many) in KINDS {
@@ -205,7 +203,15 @@ pub fn write(style: &Style, group: bool, space: &ColorSpace) -> Option<(&'static
         }
     }
     items.push(("numModifyingFX", Value::Number(style.looks.iter().filter(|l| l.on).count() as f64)));
-    let all = Object { class: "null".to_owned(), items: items.into_iter().map(|(n, v)| (n.to_owned(), v)).collect() };
+    (Object { class: class.to_owned(), items: items.into_iter().map(|(n, v)| (n.to_owned(), v)).collect() }, several)
+}
+
+/// The effects as a part of a layer, and what that part is called.
+pub fn write(style: &Style, group: bool, space: &ColorSpace) -> Option<(&'static [u8; 4], Vec<u8>)> {
+    if style.looks.is_empty() {
+        return None;
+    }
+    let (all, several) = all(style, "null", space);
     let mut out = vec![0, 0, 0, 0, 0, 0, 0, 16];
     made::object(&mut out, &all);
     let name = match (group, several) {

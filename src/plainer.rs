@@ -7,20 +7,23 @@ use crate::blend::BlendMode;
 use crate::color::{PX_ZERO, f_to_px};
 use crate::composite::{Source, flatten_rows, flatten_to_layer};
 use crate::document::{DocState, Group, Layer};
-use crate::filters::{Effect, place_in};
+use crate::filters::place_in;
 use crate::live::Live;
+use crate::looks::Style;
 use crate::rows::{Row, flat, nested};
 use crate::tiles::{TILE_SHIFT, TileLayer};
 use std::collections::BTreeSet;
 
 /// What can stay as it is.
 pub struct Keep<'a> {
-    pub adjust: &'a dyn Fn(&Effect) -> bool,
+    pub adjust: &'a dyn Fn(&Layer) -> bool,
     pub live: &'a dyn Fn(&Live) -> bool,
+    /// The effects of a layer that has nothing clipped to it.
+    pub style: &'a dyn Fn(&Style) -> bool,
 }
 
 impl Keep<'_> {
-    pub const NOTHING: Keep<'static> = Keep { adjust: &|_| false, live: &|_| false };
+    pub const NOTHING: Keep<'static> = Keep { adjust: &|_| false, live: &|_| false, style: &|_| false };
 }
 
 pub type Notes = BTreeSet<&'static str>;
@@ -60,6 +63,13 @@ impl Plainer<'_> {
 
     /// A row with those that are clipped to it.
     fn run(&mut self, base: Row<()>, clipped: Vec<Row<()>>) -> Row<()> {
+        let stays = clipped.is_empty() && base.layer.style.as_ref().is_some_and(|s| (self.keep.style)(s));
+        if stays {
+            let style = base.layer.style.clone();
+            let mut row = self.one(base);
+            row.layer.style = style;
+            return row;
+        }
         if base.layer.style_on().is_some() {
             self.notes.insert("layer effects went as part of the paint");
             let pixels = self.alone(&base, &clipped);
@@ -113,7 +123,7 @@ impl Plainer<'_> {
     fn adjustment(&mut self, mut row: Row<()>, below: impl Fn(&Self, u64) -> TileLayer) -> Row<()> {
         row.layer.clip = false;
         let Some(effect) = row.layer.adjust.clone() else { return row };
-        if (self.keep.adjust)(&effect) {
+        if (self.keep.adjust)(&row.layer) {
             return row;
         }
         self.notes.insert("adjustment layers went as the colours that they make of what is below them now");
@@ -203,7 +213,7 @@ pub(crate) mod tests {
     use crate::document::Document;
     use crate::filters::Effect;
     use crate::live::LiveFilter;
-    use crate::looks::{Look, LookKind, Style};
+    use crate::looks::{Look, LookKind};
     use crate::tiles::IRect;
 
     /// An image in which there is some of everything.

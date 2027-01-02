@@ -351,7 +351,7 @@ fn sampled(f: impl Fn(f32) -> f32) -> Curve {
 }
 
 /// The curve that does what an adjustment does to each channel.
-fn as_curve(effect: &Effect, space: &ColorSpace) -> Curve {
+pub fn as_curve(effect: &Effect, space: &ColorSpace) -> Curve {
     match *effect {
         Effect::BrightnessContrast { brightness, contrast } => {
             let slope = ((contrast.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4).tan().min(1e4);

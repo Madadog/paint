@@ -36,7 +36,7 @@ impl App {
         egui::Modal::new(egui::Id::unique("specks-keep")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("Keep the Selection");
-            ui.label(RichText::new("It stays in the image, and goes along into .ora, .psd and .xcf files.").weak());
+            ui.label(RichText::new("It stays in the image, and goes along into .ora, .psd, .kra and .xcf files.").weak());
             ui.add_space(6.0);
             let end = egui::text::CCursor::new(k.name.chars().count());
             let mut field = egui::TextEdit::singleline(&mut k.name).desired_width(f32::INFINITY).hint_text("Name").show(ui);

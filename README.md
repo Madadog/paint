@@ -114,9 +114,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   OpenRaster files when you ask for them.
 - Opens and saves PNG, JPEG, WebP, BMP, TGA, TIFF, GIF (animated too), QOI
   and layered OpenRaster (`.ora`, readable by Krita, GIMP and MyPaint), and
-  works with other programs' own files: Photoshop (`.psd`), GIMP (`.xcf`) and
-  SVG drawings both ways, maps of the Tiled editor both ways, documents of
-  Krita and sprites of Aseprite to open.
+  works with other programs' own files: Photoshop (`.psd`), Krita (`.kra`), GIMP
+  (`.xcf`) and SVG drawings both ways, maps of the Tiled editor both ways, and
+  sprites of Aseprite to open.
 
 ## Getting it
 
@@ -141,7 +141,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 647 tests
+cargo test                       # 653 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -179,8 +179,8 @@ specks --size 400% --method shapes sprite.png      # pixel art by its shapes
 specks --info *.ora                                # only say what they hold
 ```
 
-`--to` gives the format (png, jpg, webp, bmp, tga, tiff, gif, qoi, ora, psd, xcf or
-svg), and everything Specks opens can go in. `--do` does recorded steps, from a
+`--to` gives the format (png, jpg, webp, bmp, tga, tiff, gif, qoi, ora, psd, kra,
+xcf or svg), and everything Specks opens can go in. `--do` does recorded steps, from a
 `.specksteps` file or by the name they have in **Edit ▸ Recorded Steps…**, and can
 be given several times. `--size` then scales the image: `50%`, `800x600`, `800x` as
 wide, `x600` as high, or `1200` for the longer side; `--method` is smooth, sharper,
@@ -1722,7 +1722,7 @@ opens, and when one is saved.
 | **Photoshop** (`.psd`, and `.psb` to open) | Layers, groups, masks, clipping, blend modes, 8 and 16 bits, grey and indexed images, the colour profile. Adjustment layers as such: exactly for levels, curves, hue, invert, posterise, threshold, selective colour, black and white and channel mixers; nearly, and it says so, for colour balance, exposure, vibrance, photo filters, tints, brightness and contrast. Layer effects: shadows, glows, outlines, satin, bevels, and colours, gradients and patterns over a layer and as its outline; where a contour shapes an effect it only comes near. Text comes as text, with its fonts, sizes, colours and box, and shapes as shapes, with flat and gradient fills and their outlines. Both keep the picture that is in the file until they are changed, which matters where a font is missing: it is named. Bent text and text along a path come as paint. CMYK and Lab images become RGB. Not 32 bits | The same, adjustment layers included; brightness and contrast goes as the curve that does the same, and screentones and the colours of another picture are left out. A layer with one text or one shape on it goes as that; one with several, with a brushed outline or a repeating picture as its fill goes as paint. Layers in grain modes go in Linear Light, with colours that come to the same |
 | **SVG** | Paths, boxes, ovals, lines, text (across or downwards), pictures inside the file, style sheets, and Inkscape's layers, as layers of shapes that can be worked on, gradients, dashes and groups included. Patterns become pictures that repeat; filters, masks and clipping are left out | Shapes as paths, text as outlines, painted layers as pictures inside the file; layers as Inkscape's, with their opacity, blend modes and masks. Brushed outlines go as plain ones, and conical gradients, which drawings have not, as one colour |
 | **Tiled** (`.tmx`, `.tmj`) | Layers of tiles as tilemaps, on every kind of grid, endless maps too, with tilesets in files of their own or made of single pictures, terrains and grounds of several kinds, groups, picture layers. Slantwise isometric maps become staggered ones, which look the same. Objects, tints and moving tiles are left out | Tilemap layers, as `.tmj`, by **Pixel ▸ Export Tilemap for Tiled…** |
-| **Krita** (`.kra`, `.krz`) | Layers and groups, pass-through ones too, with their blend modes, labels, locks and masks; what inherits alpha is clipped, in a group of its own where several layers lie below it. Shapes as shapes, clone layers as the picture they show, fills with a colour or a pattern, layer effects, kept selections, and animations with the time each frame is shown. Filter layers and filter masks stay filters that can be changed: levels, curves, hue and saturation, colour balance, greys, posterise, threshold, invert, blurs, sharpening, high pass and pixels; the others are left out, and it says so. All colour spaces and depths, but inks and Lab become RGB, and more than 16 bits become 16. Ways of blending that are not here become normal. Masks that transform or colour, and layers that show another file, are left out or empty | — |
+| **Krita** (`.kra`, `.krz`) | Layers and groups, pass-through ones too, with their blend modes, labels, locks and masks, and straight guides; what inherits alpha is clipped, in a group of its own where several layers lie below it. Shapes as shapes, clone layers as the picture they show, fills with a colour or a pattern, layer effects, kept selections, and animations with the time each frame is shown. Filter layers and filter masks stay filters that can be changed: levels, curves, hue and saturation, colour balance, greys, posterise, threshold, invert, blurs, sharpening, high pass and pixels; the others are left out, and it says so. All colour spaces and depths, but inks and Lab become RGB, and more than 16 bits become 16. Ways of blending that are not here become normal. Masks that transform or colour, and layers that show another file, are left out or empty | For Krita 5, looking there as it does here: layers and groups with their blend modes, labels, locks and masks, every frame of an animation at its time, 8 and 16 bits, the colour profile, straight guides, kept selections and the size on paper. Shapes stay shapes, but text goes as the outlines of its letters. Adjustment layers and filters that stay on a layer stay so where Krita has the same: invert, levels, curves, brightness and contrast (as a curve), hue and saturation, colour balance, greys, posterise, blurs, sharpening, high pass and pixels. Shadows, glows, outlines and overlays stay layer effects, and look a little different there. All else goes as the paint that it comes to; what is clipped is in a group with its base. Krita's own `--export` command draws no shapes, whoever wrote the file |
 | **GIMP** (`.xcf`, `.xcf.gz`) | Files of every version, up to GIMP 3's. Layers and groups, pass-through ones too, with their blend modes, labels, locks and masks, guides, saved selections, indexed images with their palette, and all depths and profiles, of which more than 16 bits become 16. Text comes as text, and keeps the picture that is in the file until it is changed. Of GIMP 3's filters that stay on a layer or a group: levels, curves, hue and saturation, colour balance, brightness and contrast, greys, posterise, threshold, invert, exposure, blurs, sharpening, high pass and pixels; a drop shadow becomes an effect of its layer. Since 2.10 GIMP mixes colours as light where layers are see-through: if that would be seen, the image is put in a linear-light colour space, and it says so. Hue, colour, soft light and the like only come near; paths and other filters are left out | For GIMP 2.10 and later, looking there as it does here: layers and groups with their blend modes, labels, locks and masks, 8 and 16 bits, the colour profile, straight guides, kept selections, the palette where every colour is in it, and the size on paper. A text goes as text, unless it is turned, upright or along a path. What is clipped is in a group with its base. Adjustment layers go as the colours that they make of what is below them now, and filters and effects of layers as part of their paint; tiles and shapes go as paint, and of an animation only the frame that is shown. Hue, colour, soft light and the like only come near |
 | **Aseprite** (`.aseprite`, `.ase`) | Frames and their times, tags, layers, groups, linked pictures, tilemaps, and indexed images with their palette. Reference layers and slices are left out | — |
 
@@ -1821,6 +1821,7 @@ src/
   svg.rs           SVG drawings
   aseprite.rs      reading Aseprite's files
   kra.rs           reading Krita's documents
+  kra_write.rs     writing them
   xcf.rs           reading GIMP's documents
   xcf_write.rs     writing them
   plainer.rs       an image for programs whose layers can do less

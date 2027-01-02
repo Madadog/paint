@@ -40,6 +40,7 @@ mod io;
 mod kept;
 mod keymap;
 mod kra;
+mod kra_write;
 mod krita;
 mod layers;
 mod likeness;

@@ -40,15 +40,17 @@ use std::sync::Arc;
 pub const FLAT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga", "tif", "tiff", "gif", "qoi"];
 pub const LAYERED_EXTENSION: &str = "ora";
 /// Files of other programs that are read whole but not written.
-pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb", "kra", "krz", "xcfgz", "gz", "tmx", "tmj"];
+pub const FOREIGN_EXTENSIONS: &[&str] = &["aseprite", "ase", "psb", "krz", "xcfgz", "gz", "tmx", "tmj"];
 /// Photoshop's: holds layers, though not all that one can have here.
 pub const PHOTOSHOP_EXTENSION: &str = "psd";
 /// Drawings: layers of shapes stay shapes, and the others go as pictures.
 pub const DRAWING_EXTENSION: &str = "svg";
+/// Krita's.
+pub const KRITA_EXTENSION: &str = "kra";
 /// GIMP's.
 pub const GIMP_EXTENSION: &str = "xcf";
 /// The files of other programs that layers can go to.
-pub const LAYERED_ELSEWHERE: [&str; 3] = [PHOTOSHOP_EXTENSION, GIMP_EXTENSION, DRAWING_EXTENSION];
+pub const LAYERED_ELSEWHERE: [&str; 4] = [PHOTOSHOP_EXTENSION, KRITA_EXTENSION, GIMP_EXTENSION, DRAWING_EXTENSION];
 
 pub fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
@@ -88,7 +90,7 @@ pub fn keeps_layers(path: &Path) -> bool {
 
 /// True if saving to this path keeps all frames of an animation.
 pub fn keeps_frames(path: &Path) -> bool {
-    keeps_layers(path) || extension(path) == "gif"
+    keeps_layers(path) || ["gif", KRITA_EXTENSION].contains(&extension(path).as_str())
 }
 
 /// Whether a file's ending is that of a picture.
@@ -950,6 +952,12 @@ fn write_image(doc: &Document, path: &Path, file: &Path, quality: u8) -> Result<
         std::fs::write(file, bytes).map_err(|e| e.to_string())?;
         return Ok(note);
     }
+    if extension(path) == KRITA_EXTENSION {
+        let [whole, small] = looks_of(doc)?;
+        let (bytes, note) = crate::kra_write::write(doc, [&whole, &small])?;
+        std::fs::write(file, bytes).map_err(|e| e.to_string())?;
+        return Ok(note);
+    }
     if extension(path) == GIMP_EXTENSION {
         let (bytes, note) = crate::xcf_write::write(doc)?;
         std::fs::write(file, bytes).map_err(|e| e.to_string())?;
@@ -1076,6 +1084,24 @@ pub fn write_png(pixels: &TileLayer, indexed: Option<&Indexed>, path: &Path) -> 
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The flattened image and a small one, for viewers and file managers: these
+/// are in sRGB whatever the layers are in.
+fn looks_of(doc: &Document) -> Result<[Vec<u8>; 2], String> {
+    let st = &doc.state;
+    let (w, h) = (st.width as u32, st.height as u32);
+    let mut flat = flatten_to_layer(doc.source());
+    if let Some(convert) = st.space.to_srgb() {
+        flat = convert.layer(&flat);
+    }
+    let merged = layer_rgba8(&flat, doc.bounds());
+    let whole = encode_png(&merged, w, h, ExtendedColorType::Rgba8, None)?;
+    let scale = (256.0 / w.max(h) as f32).min(1.0);
+    let (tw, th) = (((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
+    let merged = image::RgbaImage::from_raw(w, h, merged).ok_or("internal error: bad buffer size")?;
+    let small = image::imageops::thumbnail(&merged, tw, th);
+    Ok([whole, encode_png(small.as_raw(), tw, th, ExtendedColorType::Rgba8, None)?])
 }
 
 fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
@@ -1293,22 +1319,11 @@ fn save_ora(doc: &Document, path: &Path) -> Result<(), String> {
         zip.write_all(shapes).map_err(io)?;
     }
 
-    // The flattened image and a thumbnail, for viewers and file managers:
-    // these are in sRGB whatever the layers are in.
-    let (w, h) = (st.width as u32, st.height as u32);
-    let mut flat = flatten_to_layer(doc.source());
-    if let Some(convert) = st.space.to_srgb() {
-        flat = convert.layer(&flat);
+    let [whole, small] = looks_of(doc)?;
+    for (name, png) in [("mergedimage.png", whole), ("Thumbnails/thumbnail.png", small)] {
+        zip.start_file(name, stored).map_err(err)?;
+        zip.write_all(&png).map_err(io)?;
     }
-    let merged = layer_rgba8(&flat, doc.bounds());
-    zip.start_file("mergedimage.png", stored).map_err(err)?;
-    zip.write_all(&encode_png(&merged, w, h, ExtendedColorType::Rgba8, None)?).map_err(io)?;
-    let scale = (256.0 / w.max(h) as f32).min(1.0);
-    let (tw, th) = (((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
-    let merged = image::RgbaImage::from_raw(w, h, merged).ok_or("internal error: bad buffer size")?;
-    let thumb = image::imageops::thumbnail(&merged, tw, th);
-    zip.start_file("Thumbnails/thumbnail.png", stored).map_err(err)?;
-    zip.write_all(&encode_png(thumb.as_raw(), tw, th, ExtendedColorType::Rgba8, None)?).map_err(io)?;
 
     zip.finish().map_err(err)?.flush().map_err(io)
 }
