@@ -191,7 +191,7 @@ fn corners(points: &[StrokePoint], over: f32) -> Vec<usize> {
 
 /// Whether an engine goes on by itself while the pen rests.
 pub fn flows(engine: EngineKind, hold: bool) -> bool {
-    hold || matches!(engine, EngineKind::Airbrush | EngineKind::Spray | EngineKind::Warp)
+    hold || matches!(engine, EngineKind::Airbrush | EngineKind::Spray | EngineKind::Warp | EngineKind::Water)
 }
 
 #[cfg(test)]

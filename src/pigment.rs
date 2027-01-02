@@ -110,6 +110,15 @@ impl Paint {
         out
     }
 
+    /// The numbers of what light is left by so many layers of it, on white.
+    pub fn thick(&self, layers: f32) -> [f32; 3] {
+        let none = seen(&[0.0; BANDS]);
+        let light = seen(&self.log.map(|l| (l * layers).max(-30.0)));
+        // What white is out by goes as the layers come.
+        let bare = (1.0 - layers).max(0.0);
+        [0, 1, 2].map(|k| (light[k] + self.rest[k] * layers.min(1.0) + (1.0 - none[k]) * bare).clamp(0.0, 1.0).sqrt())
+    }
+
     /// The numbers of its colour.
     pub fn look(&self) -> [f32; 3] {
         let light = seen(&self.log);

@@ -4,7 +4,6 @@
 use super::tips::fbm;
 use super::{Brush, own::Paper};
 use crate::color::Rng;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
@@ -55,6 +54,8 @@ impl Sheet {
         ALL[self as usize].get_or_init(|| self.build())
     }
 
+    /// By one thread: in a slot that is filled once no work may be shared out,
+    /// as a thread that waits for it might be given work that waits for the slot.
     fn build(self) -> Relief {
         let seed = 1200 + self as u32 * 77;
         let fibres = fibres(u64::from(seed), if self == Sheet::Canvas { 0 } else { 5200 });
@@ -67,7 +68,6 @@ impl Sheet {
             Sheet::Canvas => ([(30, 0.12), (130, 0.15)], 0.25, 0.0),
         };
         let mut data: Vec<f32> = (0..SIDE * SIDE)
-            .into_par_iter()
             .map(|i| {
                 let (x, y) = ((i % SIDE) as f32, (i / SIDE) as f32);
                 let (u, v) = (x / SIDE as f32, y / SIDE as f32);
@@ -95,7 +95,7 @@ impl Sheet {
         // As much of the paper is high as is low: what share of it is up to so
         // high then says itself.
         let mut order: Vec<u32> = (0..data.len() as u32).collect();
-        order.par_sort_unstable_by(|a, b| data[*a as usize].total_cmp(&data[*b as usize]));
+        order.sort_unstable_by(|a, b| data[*a as usize].total_cmp(&data[*b as usize]));
         let whole = order.len() as f32;
         for (rank, i) in order.into_iter().enumerate() {
             let t = (rank as f32 + 0.5) / whole;
@@ -158,6 +158,11 @@ impl<'a> Ground<'a> {
         let scale = brush.grain_scale.max(0.05);
         let depth = brush.sheet.depth() * brush.grain.clamp(0.0, 1.0) * 2.0;
         Self { relief: brush.sheet.relief(), own: brush.paper.as_deref(), scale, mm: PIXEL / scale, depth }
+    }
+
+    /// How much there is to be seen of its relief, from none to all.
+    pub fn rough(&self) -> f32 {
+        (self.depth * 8.0).min(1.0)
     }
 
     /// How high it is at a place of the image, from 0 to 1.

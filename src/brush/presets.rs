@@ -2,6 +2,7 @@
 
 use super::hairs::Hairs as Bundle;
 use super::hand::Hand;
+use super::water::Water as Wash;
 use super::{Aim, Brush, Crossing, EngineKind, Ferrule, Link, Mark, Medium, Paints, Push, Rotation, Sheet, SketchMode, Tip, Touch};
 use crate::blend::BlendMode;
 
@@ -462,6 +463,25 @@ pub fn catalog() -> Vec<Preset> {
     add("Simulated", hairs("Ink brush, full", 34.0, Sheet::Cartridge, Bundle { load: 0.9, body: 0.15, ..ink }));
     add("Simulated", hairs("Ink brush, going dry", 34.0, Sheet::Cartridge, ink));
     add("Simulated", hairs("Dry brush, blending", 50.0, Sheet::Canvas, Bundle { load: 0.0, wet: 1.0, count: 110, ..hog }));
+
+    let water = |name: &str, size, sheet, water| Brush {
+        size,
+        sheet,
+        grain: 0.5,
+        smoothing: 0.15,
+        blend: BlendMode::Multiply,
+        size_pressure: 0.6,
+        water,
+        ..base(name, EngineKind::Water)
+    };
+    let plain = Wash::default();
+    add("Simulated", water("Watercolour round", 40.0, Sheet::Cartridge, plain));
+    add("Simulated", water("Watercolour wash", 110.0, Sheet::Rough, Wash { water: 1.0, pigment: 0.5, grains: 0.7, ..plain }));
+    add(
+        "Simulated",
+        water("Watercolour, damp paper", 50.0, Sheet::Rough, Wash { damp: 0.8, pigment: 0.9, rim: 0.2, dries: 10.0, ..plain }),
+    );
+    add("Simulated", water("Watercolour, dry brush", 46.0, Sheet::Rough, Wash { water: 0.12, pigment: 1.0, ..plain }));
 
     // ---- Erasers ----
     add("Erase", Brush { size: 30.0, hardness: 0.95, spacing: 0.08, size_pressure: 0.4, erase: true, ..base("Hard eraser", Stamp) });

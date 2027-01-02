@@ -665,6 +665,21 @@ impl App {
                 ui.add(Slider::new(&mut hairs.friction, 0.0..=1.0).text("Friction"))
                     .on_hover_text("How hard the tips hold on to the canvas before the hand pulls them along");
             }),
+            EngineKind::Water => section(ui, "Water and pigment", true, &mut |ui| {
+                let water = &mut brush.water;
+                percent(ui, &mut water.water, "Water")
+                    .on_hover_text("How full the brush is. With little water it skips over the valleys of the paper");
+                ui.add(Slider::new(&mut water.pigment, 0.05..=3.0).logarithmic(true).text("Pigment"))
+                    .on_hover_text("How many layers of the colour one stroke leaves: at 1 it dries to the colour in hand");
+                percent(ui, &mut water.damp, "Damp paper")
+                    .on_hover_text("How wet the paper is before: on damp paper the paint runs far and has soft edges");
+                percent(ui, &mut water.rim, "Dark rim")
+                    .on_hover_text("How much faster the edge dries. Water flows there to make up for it, and brings pigment");
+                percent(ui, &mut water.grains, "Granulation")
+                    .on_hover_text("How coarse the pigment is: coarse grains gather in the valleys of the paper");
+                ui.add(Slider::new(&mut water.dries, 0.5..=60.0).logarithmic(true).text("Dries in").suffix(" s"))
+                    .on_hover_text("How long it stays wet while you paint. When you lift the pen the rest of the time goes by at once");
+            }),
             EngineKind::Mixer => section(ui, "Wet paint", true, &mut |ui| {
                 percent(ui, &mut brush.wetness, "Wetness").on_hover_text("How much the brush drags the paint already on the canvas");
                 percent(ui, &mut brush.pickup, "Pick-up").on_hover_text("How fast the brush takes on the colours it passes over");
@@ -790,7 +805,7 @@ impl App {
         if stamps || figures || engine == EngineKind::Smudge {
             section(ui, "Moved by the pen and chance", !brush.links.is_empty(), &mut |ui| links_ui(ui, &mut brush.links));
         }
-        let simulated = matches!(engine, EngineKind::Stick | EngineKind::Hairs);
+        let simulated = matches!(engine, EngineKind::Stick | EngineKind::Hairs | EngineKind::Water);
         if simulated || stamps || engine == EngineKind::Smudge {
             section(ui, "Paper texture", simulated, &mut |ui| {
                 percent(ui, &mut brush.grain, "Depth").on_hover_text(if simulated {
