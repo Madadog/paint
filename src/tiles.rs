@@ -598,7 +598,7 @@ impl TileLayer {
         out.for_each_tile_mut(b, |t, r| {
             for y in r.y0..r.y1 {
                 for x in r.x0..r.x1 {
-                    let i = ((y * w + x) * 4) as usize;
+                    let i = (y as usize * w as usize + x as usize) * 4;
                     let a = data[i + 3] as u32;
                     // 8-bit -> 16-bit is ×257; premultiply with rounding.
                     let ch = |c: u8| ((c as u32 * 257 * a + 127) / 255) as u16;
@@ -618,7 +618,7 @@ impl TileLayer {
             for y in r.y0..r.y1 {
                 for x in r.x0..r.x1 {
                     let p = t[tile_index(x, y)];
-                    let i = ((y * w + x) * 4) as usize;
+                    let i = (y as usize * w as usize + x as usize) * 4;
                     out[i..i + 4].copy_from_slice(&px_to_rgba8(p));
                 }
             }

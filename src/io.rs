@@ -136,13 +136,13 @@ fn layer_from_image(img: DynamicImage, w: i32, h: i32, ox: i32, oy: i32) -> Tile
 
 /// A rectangle of a layer as 8-bit straight-alpha RGBA.
 pub(crate) fn layer_rgba8(layer: &TileLayer, rect: IRect) -> Vec<u8> {
-    let w = rect.width();
-    let mut out = vec![0u8; (w * rect.height()).max(0) as usize * 4];
+    let w = rect.width().max(0) as usize;
+    let mut out = vec![0u8; rect.area().max(0) as usize * 4];
     layer.for_each_tile(rect, |t, r| {
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
                 let p: Px = t[tile_index(x, y)];
-                let i = (((y - rect.y0) * w + (x - rect.x0)) * 4) as usize;
+                let i = ((y - rect.y0) as usize * w + (x - rect.x0) as usize) * 4;
                 out[i..i + 4].copy_from_slice(&px_to_rgba8(p));
             }
         }
@@ -153,8 +153,8 @@ pub(crate) fn layer_rgba8(layer: &TileLayer, rect: IRect) -> Vec<u8> {
 /// A rectangle of a layer as 16-bit straight-alpha RGBA, in the byte
 /// order encoders take.
 fn layer_rgba16(layer: &TileLayer, rect: IRect) -> Vec<u8> {
-    let w = rect.width();
-    let mut out = vec![0u8; (w * rect.height()).max(0) as usize * 8];
+    let w = rect.width().max(0) as usize;
+    let mut out = vec![0u8; rect.area().max(0) as usize * 8];
     layer.for_each_tile(rect, |t, r| {
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
@@ -164,7 +164,7 @@ fn layer_rgba16(layer: &TileLayer, rect: IRect) -> Vec<u8> {
                     continue;
                 }
                 let un = |c: u16| ((c as u32 * 65535 + a / 2) / a).min(65535) as u16;
-                let i = (((y - rect.y0) * w + (x - rect.x0)) * 8) as usize;
+                let i = ((y - rect.y0) as usize * w + (x - rect.x0) as usize) * 8;
                 for (k, v) in [un(p[0]), un(p[1]), un(p[2]), p[3]].into_iter().enumerate() {
                     out[i + k * 2..i + k * 2 + 2].copy_from_slice(&v.to_ne_bytes());
                 }
@@ -1005,6 +1005,7 @@ fn write_image(doc: &Document, path: &Path, file: &Path, quality: u8) -> Result<
         ImageFormat::Png => write(image::codecs::png::PngEncoder::new(create()?), icc, &pixels, w, h, color)?,
         ImageFormat::Tiff => write(image::codecs::tiff::TiffEncoder::new(create()?), icc, &pixels, w, h, color)?,
         ImageFormat::WebP => write(image::codecs::webp::WebPEncoder::new_lossless(create()?), icc, &pixels, w, h, color)?,
+        ImageFormat::Tga => std::fs::write(file, tga(&pixels, w, h)?).map_err(|e| e.to_string())?,
         _ => {
             image::save_buffer_with_format(file, &pixels, w, h, color, format).map_err(|e| e.to_string())?;
         }
@@ -1020,6 +1021,36 @@ fn write_image(doc: &Document, path: &Path, file: &Path, quality: u8) -> Result<
         notes.push(format!("at 8 bits per channel, all a .{} file holds", extension(path)));
     }
     Ok((!notes.is_empty()).then(|| notes.join(", ")))
+}
+
+/// A picture as a TGA file, packed by runs. None of them goes on into the next
+/// row, which not all programs could read.
+fn tga(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let size = |v: u32| u16::try_from(v).map(u16::to_le_bytes).map_err(|_| "a .tga file holds no more than 65535 pixels a side".to_owned());
+    let ([w0, w1], [h0, h1]) = (size(w)?, size(h)?);
+    // Colours in runs, no palette, 32 bits a pixel of which 8 are alpha, and
+    // the uppermost row first.
+    let mut out = vec![0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, w0, w1, h0, h1, 32, 0x28];
+    for row in rgba.chunks_exact(w as usize * 4) {
+        let row: Vec<[u8; 4]> = row.chunks_exact(4).map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        let mut rest = row.as_slice();
+        while let Some(first) = rest.first() {
+            let run = rest.iter().take(128).take_while(|p| *p == first).count();
+            if run > 1 {
+                out.push(127 + run as u8);
+                out.extend(first);
+                rest = &rest[run..];
+            } else {
+                // As they are, up to where two are the same.
+                let n = rest.windows(2).take(127).take_while(|p| p[0] != p[1]).count();
+                let n = if n + 1 == rest.len().min(128) { n + 1 } else { n };
+                out.push(n as u8 - 1);
+                out.extend(rest[..n].as_flattened());
+                rest = &rest[n..];
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Write a picture that is in sRGB as an 8-bit PNG, with a palette if it
@@ -1782,6 +1813,22 @@ mod tests {
         assert_eq!((back.width(), back.height()), (150, 100));
         let p = back.state.layers[0].pixels.get_f(120, 20);
         assert!(p[0] > 0.9 && p[1] < 0.1 && p[2] < 0.1 && p[3] == 1.0, "{p:?}");
+    }
+
+    #[test]
+    fn runs_in_a_tga_file_end_with_their_row() {
+        let (a, b) = ([1, 2, 3, 255], [9, 9, 9, 0]);
+        let of = |rows: &[&[[u8; 4]]]| tga(rows.concat().as_flattened(), rows[0].len() as u32, rows.len() as u32).unwrap()[18..].to_vec();
+        assert_eq!(of(&[&[a, a], &[a, a]]), [129, 3, 2, 1, 255, 129, 3, 2, 1, 255]);
+        assert_eq!(of(&[&[a, b, b]]), [0, 3, 2, 1, 255, 129, 9, 9, 9, 0]);
+        assert_eq!(of(&[&[a, b]]), [1, 3, 2, 1, 255, 9, 9, 9, 0]);
+        // Rows longer than any run, alike and not.
+        let long: Vec<[u8; 4]> = (0..300u32).map(|i| [(i / 2) as u8, i as u8, 0, if i < 150 { 255 } else { 7 }]).collect();
+        for row in [vec![a; 300], long] {
+            let bytes = tga(row.as_flattened(), 300, 1).unwrap();
+            let back = image::load_from_memory_with_format(&bytes, ImageFormat::Tga).unwrap().into_rgba8();
+            assert_eq!(back.as_raw().as_slice(), row.as_flattened());
+        }
     }
 
     #[test]

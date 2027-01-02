@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Images do not get larger than this by being scaled.
-const MOST: f32 = 30_000.0;
+const MOST: i64 = 30_000;
+/// And no more pixels than this.
+const MOST_PIXELS: i64 = 1 << 29;
 
 /// What needs no settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -97,6 +99,11 @@ pub enum Size {
     Exactly(i32, i32),
 }
 
+/// Whether an image of that size is more than there can be.
+pub fn too_large(w: i64, h: i64) -> bool {
+    w > MOST || h > MOST || w * h > MOST_PIXELS
+}
+
 impl Size {
     pub fn of(self, (w, h): (i32, i32)) -> (i32, i32) {
         let (fw, fh) = (w as f32, h as f32);
@@ -105,9 +112,9 @@ impl Size {
             Size::Longest(n) => n as f32 / fw.max(fh),
             Size::Width(n) => n as f32 / fw,
             Size::Height(n) => n as f32 / fh,
-            Size::Exactly(w, h) => return (w.clamp(1, MOST as i32), h.clamp(1, MOST as i32)),
+            Size::Exactly(w, h) => return (w.max(1), h.max(1)),
         };
-        let side = |v: f32| (v * by).round().clamp(1.0, MOST) as i32;
+        let side = |v: f32| (v * by).round().max(1.0) as i32;
         (side(fw), side(fh))
     }
 }
@@ -360,6 +367,9 @@ impl Step {
             }
             Step::Scale { to, by } => {
                 let (w, h) = to.of((doc.width(), doc.height()));
+                if too_large(i64::from(w), i64::from(h)) {
+                    return Err("the image would be too large");
+                }
                 doc.scale_image(w, h, *by);
                 Ok(())
             }
@@ -369,8 +379,7 @@ impl Step {
                 if w < 1 || h < 1 {
                     return Err("nothing would be left of the canvas");
                 }
-                let most = MOST as i64;
-                if w > most || h > most || [left, top].iter().any(|v| i64::from(**v).abs() > most) {
+                if too_large(w, h) || [left, top].iter().any(|v| i64::from(**v).abs() > MOST) {
                     return Err("the canvas would be too large");
                 }
                 let (w, h) = (w as i32, h as i32);
@@ -697,6 +706,13 @@ mod tests {
             (Size::Exactly(7, 9), (7, 9)),
         ] {
             assert_eq!(to.of((600, 400)), size);
+        }
+        // What is asked for too large is told so, and nothing is done.
+        let mut doc = Document::new(0, "x", 24, 24, None);
+        for to in [Size::Longest(100_000), Size::Exactly(i32::MAX, 1), Size::Exactly(29_000, 29_000), Size::Percent(f32::MAX)] {
+            let routine = Routine { name: "a".into(), steps: vec![entry(Step::Scale { to, by: Filter::Nearest })], key: None };
+            assert!(!routine.play(&mut doc).is_empty(), "{to:?}");
+            assert_eq!(doc.width(), 24);
         }
     }
 

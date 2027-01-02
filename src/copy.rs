@@ -6,7 +6,7 @@ use crate::colorspace::ColorSpace;
 use crate::io;
 use crate::pixel::{self, Reduce};
 use crate::resample::{Filter, scale_layer};
-use crate::routine::Size;
+use crate::routine::{Size, too_large};
 use crate::tiles::{TileLayer, px_to_rgba8};
 use image::ImageEncoder;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
@@ -103,6 +103,9 @@ pub struct Copy {
 /// Make the copy of an image given flattened.
 pub fn make(flat: &TileLayer, space: &ColorSpace, what: &CopySettings) -> Result<Copy, String> {
     let (w, h) = what.size.of((flat.width(), flat.height()));
+    if too_large(i64::from(w), i64::from(h)) {
+        return Err("the image would be too large".to_owned());
+    }
     let mut picture = if (w, h) == (flat.width(), flat.height()) { flat.clone() } else { scale_layer(flat, w, h, what.filter) };
     let mut space = space.clone();
     // Colours for a palette are chosen in sRGB, and so are those of light in
