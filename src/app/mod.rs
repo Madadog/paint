@@ -459,7 +459,7 @@ pub struct App {
     last_press: Option<(f64, egui::Pos2)>,
     /// Where that tool's frame would start out in each image, and the
     /// revision and layer that was worked out for.
-    transform_frames: HashMap<DocId, (transform::FrameKey, Option<(IRect, bool)>)>,
+    transform_frames: HashMap<DocId, (transform::FrameKey, Option<IRect>)>,
     /// Pen samples not yet consumed by a stroke.
     pen_backlog: Vec<PenSample>,
     /// Where the last stroke ended, for Shift+click lines.

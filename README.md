@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 707 tests
+cargo test                       # 710 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -965,9 +965,6 @@ that side's other end to meet it, which is how things narrow as they recede.
 Choose **Frame** and the frame is back, round the new shape, to move, scale and
 turn it as a whole. A shape that would fold the sheet over is not taken.
 
-Shapes and text can be moved, scaled and turned, but not distorted: **Layer ▸
-Rasterise Layer** makes paint of them first.
-
 **Mesh** lays points over the block in rows and columns. Pull a point and the
 picture round it follows, in smooth curves through all the points, or take hold
 of the picture anywhere between them. **Shift** keeps to straight across or
@@ -976,6 +973,10 @@ how many parts the mesh has: fewer bend the whole in one sweep, more bend small
 places by themselves, and changing them keeps the bend there is. **Straighten**
 takes the bend out. Frame, corners and mesh can be used in turn on the same
 block, and the pixels are still resampled only once.
+
+Shapes stay shapes through all of this: distorted or bent, their lines go where
+the picture beside them goes, and can still be changed node by node. Text has to
+become shapes for that, and does; moved, scaled and turned it stays text.
 
 **Enter** (or **Apply**) keeps the result and **Esc** (or **Cancel**) puts
 everything back; undo while the frame is up also puts it back. Anything else

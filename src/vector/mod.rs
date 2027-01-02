@@ -13,6 +13,7 @@
 //! turned to the way the path runs under it.
 
 pub mod balloon;
+mod bend;
 mod combine;
 mod divide;
 mod edges;

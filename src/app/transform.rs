@@ -308,8 +308,9 @@ enum Taken {
     Paint { rest: TileLayer, pixels: Pyramid },
     /// A mask that goes along with what it hides.
     Mask(Pyramid),
-    /// Shapes, which stay shapes.
-    Shapes(Arc<Vector>),
+    /// Shapes, which stay shapes; and the same without text, once that had to
+    /// be made shapes of to be bent.
+    Shapes(Arc<Vector>, Option<Box<Vector>>),
 }
 
 /// What a transform would take up from a document, and the box round it.
@@ -332,7 +333,7 @@ fn lift(doc: &Document) -> Option<(Vec<Part>, IRect)> {
             if let Some(shapes) = &layer.vector {
                 // Shapes are not cut up by a selection.
                 if doc.selection().is_none() {
-                    parts.push(Part { from, original: layer.pixels.clone(), what: Taken::Shapes(shapes.clone()) });
+                    parts.push(Part { from, original: layer.pixels.clone(), what: Taken::Shapes(shapes.clone(), None) });
                 }
             } else if layer.has_paint() {
                 parts.extend(paint(from, &layer.pixels));
@@ -357,13 +358,12 @@ fn frame_round(pictures: impl Iterator<Item = (bool, IRect)>) -> IRect {
     if paint.is_empty() { masks } else { paint }
 }
 
-/// The box round what a transform would take up, and whether shapes are among
-/// it: without taking anything up.
-fn frame_of(doc: &Document) -> Option<(IRect, bool)> {
+/// The box round what a transform would take up, without taking anything up.
+fn frame_of(doc: &Document) -> Option<IRect> {
     let selected =
         |picture: &TileLayer| doc.selection().map_or_else(|| picture.content_bounds(), |s| selection::extract(picture, s).content_bounds());
     let rows = takes_rows(doc).then(|| doc.picked_layers());
-    let rect = match &rows {
+    let rect = match rows {
         Some(rows) => frame_round(rows.iter().flat_map(|(_, l): &(usize, Layer)| {
             let paint = (l.has_paint() && (l.vector.is_none() || doc.selection().is_none())).then(|| (false, selected(&l.pixels)));
             let mask = l.mask.as_ref().filter(|_| doc.selection().is_none()).map(|m| (true, m.pixels.content_bounds()));
@@ -371,8 +371,7 @@ fn frame_of(doc: &Document) -> Option<(IRect, bool)> {
         })),
         None => selected(doc.target()),
     };
-    let shapes = doc.selection().is_none() && rows.is_some_and(|rows| rows.iter().any(|(_, l)| l.vector.is_some()));
-    (!rect.is_empty()).then_some((rect, shapes))
+    (!rect.is_empty()).then_some(rect)
 }
 
 impl Part {
@@ -387,13 +386,19 @@ impl Part {
     fn show(&mut self, doc: &mut Document, warp: &Warp, how: Whole, grain: Grain) -> IRect {
         let (w, h, all) = (doc.width(), doc.height(), doc.bounds());
         let hard = how != Whole::No;
-        if let Taken::Shapes(shapes) = &self.what {
+        if let Taken::Shapes(shapes, plain) = &mut self.what {
             let space = doc.state.space.clone();
             let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.from.layer) else { return IRect::EMPTY };
-            // Shapes are only ever moved, scaled and turned.
-            if let Warp::Placed(p) = warp {
+            let moved = if let Warp::Placed(p) = warp {
                 let mut moved = (**shapes).clone();
                 moved.transform(&affine(p));
+                Some(moved)
+            } else {
+                let plain = plain.get_or_insert_with(|| Box::new(shapes.with_letters_as_shapes()));
+                plain.bent(&|p| warp.to_doc(p), matches!(warp, Warp::Projected(_)))
+            };
+            // Where some of it would be beyond the horizon, it stays.
+            if let Some(moved) = moved {
                 layer.pixels = moved.render(w, h, &space);
                 layer.vector = Some(Arc::new(moved));
             }
@@ -407,7 +412,7 @@ impl Part {
                 pixels.place_as(warp, rest, hard, grain, Some(before))
             }
             Taken::Mask(pixels) => pixels.place_as(warp, &TileLayer::new(w, h), hard, grain, Some(before)),
-            Taken::Shapes(_) => unreachable!("seen to above"),
+            Taken::Shapes(..) => unreachable!("seen to above"),
         };
         *picture = made;
         area
@@ -415,7 +420,7 @@ impl Part {
 
     /// Put it back as it was.
     fn put_back(&self, doc: &mut Document) {
-        if let Taken::Shapes(shapes) = &self.what
+        if let Taken::Shapes(shapes, _) = &self.what
             && let Some(layer) = doc.state.layers.iter_mut().find(|l| l.id == self.from.layer)
         {
             layer.vector = Some(shapes.clone());
@@ -538,10 +543,11 @@ impl Session {
         })
     }
 
-    /// Whether shapes are among what was taken up. They can be moved, scaled
-    /// and turned, and nothing else.
-    fn has_shapes(&self) -> bool {
-        self.parts.iter().any(|p| matches!(p.what, Taken::Shapes(_)))
+    /// Whether text is among what is taken up, and is no longer any as it is
+    /// put now.
+    fn undoes_text(&self) -> bool {
+        let bent = self.quad.is_some() || self.mesh.is_some();
+        bent && self.parts.iter().any(|p| matches!(&p.what, Taken::Shapes(shapes, _) if shapes.has_text()))
     }
 
     /// The block is exactly where and as it was.
@@ -716,8 +722,8 @@ impl App {
 
     /// The frame the tool would start from in a document: the box round what is
     /// selected on the active layer, or round all that is on it or in what is
-    /// picked; and whether shapes are among that.
-    pub(super) fn transform_frame(&mut self, di: usize) -> Option<(IRect, bool)> {
+    /// picked.
+    pub(super) fn transform_frame(&mut self, di: usize) -> Option<IRect> {
         let d = &self.docs[di].doc;
         // While its pixels are taken up, the layer is not what to go by.
         if self.transforming(d.id) {
@@ -771,10 +777,9 @@ impl App {
         let t = self.views[vi].transform(canvas);
         let options = self.tools.transform;
         let Some(s) = self.transform.as_mut() else { return false };
-        let reshape = if s.has_shapes() { Reshape::Frame } else { options.reshape };
         let at = t.screen_to_doc(pos);
         let corners = s.corners();
-        let handle = match reshape {
+        let handle = match options.reshape {
             Reshape::Mesh => hit_mesh(&s.mesh_or(options.parts), &s.flat(), &t, pos),
             kind => hit_frame(&s.placement, s.frame(), (kind == Reshape::Corners).then_some(&corners), &t, pos),
         };
@@ -924,7 +929,11 @@ impl App {
         let hard = self.hard_pixels();
         let Some(s) = self.transform_end() else { return };
         if let Some(di) = self.doc_index(s.doc) {
+            let undoes_text = s.undoes_text();
             s.apply(&mut self.docs[di].doc, hard);
+            if undoes_text {
+                self.notify("The text is shapes now, as it had to be bent");
+            }
         }
     }
 
@@ -965,10 +974,10 @@ impl App {
         let Some(di) = self.active_doc_index() else { return };
         let active = self.transforming(self.docs[di].doc.id);
         let frame = match self.transform.as_ref() {
-            Some(s) if active => Some((s.rect(), s.has_shapes())),
+            Some(s) if active => Some(s.rect()),
             _ => self.transform_frame(di),
         };
-        let Some((rect, shapes)) = frame else {
+        let Some(rect) = frame else {
             ui.label(RichText::new("Nothing here to transform: the layer, or what is selected of it, is empty.").weak());
             return;
         };
@@ -1045,18 +1054,12 @@ impl App {
                 "Bend the block by points laid over it, or by pulling the picture between them. With Shift, straight across or down.",
             ),
         ];
-        let now = if shapes { Reshape::Frame } else { options.reshape };
         for (kind, name, tip) in kinds {
-            let button = ui.add_enabled(!shapes || kind == Reshape::Frame, egui::Button::selectable(now == kind, name)).on_hover_text(tip);
-            let why =
-                "Shapes and text can only be moved, scaled and turned. Layer ▸ Rasterise Layer makes paint of them, which can be bent.";
-            if button.on_disabled_hover_text(why).clicked() {
-                options.reshape = kind;
-            }
+            ui.selectable_value(&mut options.reshape, kind, name).on_hover_text(tip);
         }
         let mut divide = None;
         let mut straighten = false;
-        if now == Reshape::Mesh {
+        if options.reshape == Reshape::Mesh {
             let mut parts = bend.as_ref().map_or(options.parts, |m| m.parts());
             fn part(n: &mut usize) -> egui::DragValue<'_> {
                 egui::DragValue::new(n).range(1..=mesh::MOST).speed(0.05)
@@ -1106,12 +1109,8 @@ impl App {
         doc: DocId,
         pointer: Option<Pos2>,
     ) -> Option<CursorIcon> {
-        let shapes = match self.transform.as_deref() {
-            Some(s) if s.doc == doc => s.has_shapes(),
-            _ => self.transform_frames.get(&doc).and_then(|f| f.1).is_some_and(|f| f.1),
-        };
         let options = &self.tools.transform;
-        let reshape = if shapes { Reshape::Frame } else { options.reshape };
+        let reshape = options.reshape;
         let (mut mesh, mut flat) = (None, None);
         let (placement, corners, size, bent, held) = match self.transform.as_deref() {
             Some(s) if s.doc == doc => {
@@ -1124,7 +1123,7 @@ impl App {
                 (s.placement, s.corners(), s.frame(), s.quad.is_some() || s.mesh.is_some(), held)
             }
             _ if self.tools.tool == Tool::Transform => {
-                let rect = self.transform_frames.get(&doc)?.1?.0;
+                let rect = self.transform_frames.get(&doc)?.1?;
                 if reshape == Reshape::Mesh {
                     mesh = Some((Arc::new(Mesh::flat(rect, options.parts[0], options.parts[1])), rect));
                 }
@@ -1426,7 +1425,7 @@ mod tests {
         assert_eq!(lift(&d).unwrap().1, IRect::new(20, 30, 120, 70));
         d.set_selection(Some(Selection::from_rect(200, 100, IRect::new(100, 0, 200, 50))), "Select");
         let (parts, rect) = lift(&d).unwrap();
-        assert_eq!((rect, frame_of(&d)), (IRect::new(100, 30, 120, 50), Some((rect, false))));
+        assert_eq!((rect, frame_of(&d)), (IRect::new(100, 30, 120, 50), Some(rect)));
         let Taken::Paint { rest, pixels } = &parts[0].what else { panic!() };
         assert_eq!((rest.get(110, 40)[3], rest.get(90, 40)[3]), (0, 65535));
         let pixels = pixels.place(&Placement::identity(rect), &TileLayer::new(200, 100), false).0;
@@ -1593,9 +1592,9 @@ mod tests {
         let before = d.state.clone();
         let depth = d.undo_depth();
         let rect = IRect::new(100, 60, 200, 120);
-        assert_eq!(frame_of(&d), Some((rect, true)));
+        assert_eq!(frame_of(&d), Some(rect));
         let mut s = Session::begin(&mut d).unwrap();
-        assert_eq!((s.rect(), s.has_shapes(), s.parts.len()), (rect, true, 4));
+        assert_eq!((s.rect(), s.parts.len()), (rect, 4));
         // Twice the size from the corner at the upper left, first as a draft.
         let at = Placement { scale: vec2(2.0, 2.0), ..s.placement };
         s.placement = Placement { center: at.center + vec2(100.0, 60.0) - at.corners(rect)[0] - vec2(60.0, 40.0), ..at };
@@ -1624,6 +1623,18 @@ mod tests {
             })
         };
         assert!(same(&d));
+        // Leant over, the shape leans with the paint beside it and is one still.
+        let mut s = Session::begin(&mut d).unwrap();
+        let [a, b, c, e] = s.corners();
+        s.quad = Some([a + vec2(20.0, 0.0), b + vec2(20.0, 0.0), c, e]);
+        s.show(&mut d, Whole::No, Grain::FINEST);
+        let square = layer(&d, 1);
+        assert_eq!(square.vector.as_ref().unwrap().objects[0].path().unwrap().nodes.len(), 4);
+        assert!(!s.undoes_text());
+        let box_of = square.pixels.content_bounds();
+        assert_eq!(box_of, IRect::new(163, 60, 190, 80));
+        s.cancel(&mut d);
+        assert!(same(&d));
         // Given up, nothing has happened to any of them.
         let mut s = Session::begin(&mut d).unwrap();
         s.placement.angle = 0.4;
@@ -1638,7 +1649,7 @@ mod tests {
         let mut d = grouped();
         d.set_selection(Some(Selection::from_rect(300, 200, IRect::new(120, 0, 170, 200))), "Select");
         let rect = IRect::new(120, 80, 170, 120);
-        assert_eq!(frame_of(&d), Some((rect, false)), "shapes and masks are left alone");
+        assert_eq!(frame_of(&d), Some(rect), "shapes and masks are left alone");
         let mut s = Session::begin(&mut d).unwrap();
         assert_eq!(s.parts.len(), 2);
         s.placement.center += vec2(0.0, 50.0);
