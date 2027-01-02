@@ -6,6 +6,7 @@ pub mod hairs;
 pub mod hand;
 pub mod links;
 pub mod meld;
+pub mod nib;
 pub mod own;
 pub mod path;
 pub mod presets;
@@ -29,6 +30,7 @@ pub use figures::{Crossing, Mark};
 pub use hairs::{Ferrule, Hairs};
 pub use links::{Aim, Link, Sensor};
 pub use meld::Meld;
+pub use nib::{Cut, Nib};
 pub use own::{OwnTip, Paper};
 pub use path::{RawSample, StrokePoint};
 pub use retouch::{Tones, Touch};
@@ -91,10 +93,12 @@ pub enum EngineKind {
     Hairs,
     /// A film of water that flows, carries pigment along and dries.
     Water,
+    /// Tines that part, and ink that follows them.
+    Nib,
 }
 
 impl EngineKind {
-    pub const ALL: [EngineKind; 24] = [
+    pub const ALL: [EngineKind; 25] = [
         EngineKind::Stamp,
         EngineKind::Airbrush,
         EngineKind::Ink,
@@ -110,6 +114,7 @@ impl EngineKind {
         EngineKind::Stick,
         EngineKind::Hairs,
         EngineKind::Water,
+        EngineKind::Nib,
         EngineKind::Pixel,
         EngineKind::Smudge,
         EngineKind::Mixer,
@@ -147,6 +152,7 @@ impl EngineKind {
             EngineKind::Stick => "Simulated pencil and chalk",
             EngineKind::Hairs => "Simulated hairs and paint",
             EngineKind::Water => "Simulated watercolour",
+            EngineKind::Nib => "Simulated pen and ink",
         }
     }
 
@@ -176,6 +182,9 @@ impl EngineKind {
             EngineKind::Stick => "Graphite, charcoal, pastel or crayon, worked out from how it presses on the paper and wears.",
             EngineKind::Hairs => "Hairs that bend and trail, and wet paint that goes to the canvas and back, mixes and piles up.",
             EngineKind::Water => "Water that flows on the paper, carries pigment to its edges and leaves it there as it dries.",
+            EngineKind::Nib => {
+                "Tines that part as they are pressed, with ink that keeps up with them or breaks off, and creeps into the paper."
+            }
         }
     }
 
@@ -521,6 +530,9 @@ pub struct Brush {
     pub spine: bool,
     /// Simulated brushes: what they paint on.
     pub sheet: Sheet,
+    /// Simulated pens.
+    #[serde(skip_serializing_if = "Nib::is_usual")]
+    pub nib: Nib,
     /// Simulated watercolour.
     #[serde(skip_serializing_if = "Water::is_usual")]
     pub water: Water,
@@ -614,6 +626,7 @@ impl Default for Brush {
             taut: false,
             spine: true,
             sheet: Sheet::default(),
+            nib: Nib::default(),
             water: Water::default(),
             hairs: Hairs::default(),
             stick: Stick::default(),
@@ -795,5 +808,6 @@ pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {
         EngineKind::Stick => Box::new(stick::StickEngine::default()),
         EngineKind::Hairs => Box::new(hairs::HairsEngine::default()),
         EngineKind::Water => Box::new(water::WaterEngine::default()),
+        EngineKind::Nib => Box::new(nib::NibEngine::default()),
     }
 }

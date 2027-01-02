@@ -7,7 +7,7 @@ use super::{App, Cmd, dialogs};
 use crate::brush::preview::render_preview;
 use crate::brush::sets::{self, Found, Kind, Library};
 use crate::brush::{
-    Aim, Brush, Crossing, EngineKind, Ferrule, GrainMode, Link, Mark, Medium, Meld, Paints, Paper, Push, Rotation, ScatterWay, Second,
+    Aim, Brush, Crossing, Cut, EngineKind, Ferrule, GrainMode, Link, Mark, Medium, Meld, Paints, Paper, Push, Rotation, ScatterWay, Second,
     Sensor, Sheet, SketchMode, Spread, Stick, Tip, TipColour, Tones, Touch, own,
 };
 use crate::color::Rgba;
@@ -680,6 +680,24 @@ impl App {
                 ui.add(Slider::new(&mut water.dries, 0.5..=60.0).logarithmic(true).text("Dries in").suffix(" s"))
                     .on_hover_text("How long it stays wet while you paint. When you lift the pen the rest of the time goes by at once");
             }),
+            EngineKind::Nib => section(ui, "Nib and ink", true, &mut |ui| {
+                let nib = &mut brush.nib;
+                choice(ui, "nib-cut", "Nib", &mut nib.cut, &Cut::ALL, Cut::name);
+                if nib.cut != Cut::Ball {
+                    percent(ui, &mut nib.fine, "Finest line")
+                        .on_hover_text("How wide the line is across its thin side, as a share of the size");
+                }
+                if nib.cut == Cut::Pointed {
+                    percent(ui, &mut nib.stiff, "Stiffness").on_hover_text("How hard it has to be pressed before the tines part");
+                }
+                ui.add(Slider::new(&mut nib.feed, 0.05..=6.0).logarithmic(true).text("Ink flow").suffix(" mm³/s"))
+                    .on_hover_text("How much ink comes through the slit. Where the line asks for more than that, by its width and speed, it gets pale, and at last the tines draw two lines");
+                ui.add(Slider::new(&mut nib.holds, 0.0..=40.0).logarithmic(true).smallest_positive(0.5).text("Ink held").suffix(" mm³"))
+                    .on_hover_text("How much ink there is for a stroke. At nothing it never runs out");
+                percent(ui, &mut nib.dark, "Darkness").on_hover_text("How dark the ink is. Paler ink shows where it lies thick");
+                percent(ui, &mut nib.soaks, "Paper soaks up")
+                    .on_hover_text("How far the ink creeps along the fibres, and how fast a resting pen makes a blot");
+            }),
             EngineKind::Mixer => section(ui, "Wet paint", true, &mut |ui| {
                 percent(ui, &mut brush.wetness, "Wetness").on_hover_text("How much the brush drags the paint already on the canvas");
                 percent(ui, &mut brush.pickup, "Pick-up").on_hover_text("How fast the brush takes on the colours it passes over");
@@ -689,9 +707,9 @@ impl App {
             _ => {}
         }
 
-        if dabs
-            || matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle | EngineKind::Spray | EngineKind::Pixel | EngineKind::Hairs)
-        {
+        // These have a shape of their own, and only an angle they are held at.
+        let held = matches!(engine, EngineKind::Hairs | EngineKind::Nib);
+        if dabs || held || matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle | EngineKind::Spray | EngineKind::Pixel) {
             section(ui, "Tip", true, &mut |ui| {
                 if dabs || engine == EngineKind::Spray {
                     percent(ui, &mut brush.hardness, "Hardness");
@@ -705,7 +723,7 @@ impl App {
                         curve_edit(ui, "falloff", curve, vec2(190.0, 90.0), color, |_, _| {});
                     }
                 }
-                if !matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle | EngineKind::Hairs) {
+                if !held && !matches!(engine, EngineKind::Calligraphy | EngineKind::Bristle) {
                     ui.add(Slider::new(&mut brush.spacing, 0.01..=2.0).logarithmic(true).text("Spacing"))
                         .on_hover_text("Distance between dabs, as a fraction of the brush size");
                     if matches!(engine, EngineKind::Stamp | EngineKind::Smudge) {
@@ -714,7 +732,7 @@ impl App {
                 }
                 if engine != EngineKind::Pixel && engine != EngineKind::Spray {
                     ui.add(Slider::new(&mut brush.angle, -180.0..=180.0).text("Angle").suffix("°"));
-                    if engine != EngineKind::Hairs {
+                    if !held {
                         ui.add(Slider::new(&mut brush.roundness, 0.03..=1.0).text("Roundness"));
                     }
                     ui.horizontal(|ui| {
@@ -805,7 +823,7 @@ impl App {
         if stamps || figures || engine == EngineKind::Smudge {
             section(ui, "Moved by the pen and chance", !brush.links.is_empty(), &mut |ui| links_ui(ui, &mut brush.links));
         }
-        let simulated = matches!(engine, EngineKind::Stick | EngineKind::Hairs | EngineKind::Water);
+        let simulated = matches!(engine, EngineKind::Stick | EngineKind::Hairs | EngineKind::Water | EngineKind::Nib);
         if simulated || stamps || engine == EngineKind::Smudge {
             section(ui, "Paper texture", simulated, &mut |ui| {
                 percent(ui, &mut brush.grain, "Depth").on_hover_text(if simulated {

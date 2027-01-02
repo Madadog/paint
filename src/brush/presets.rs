@@ -2,8 +2,9 @@
 
 use super::hairs::Hairs as Bundle;
 use super::hand::Hand;
+use super::nib::Nib as Quill;
 use super::water::Water as Wash;
-use super::{Aim, Brush, Crossing, EngineKind, Ferrule, Link, Mark, Medium, Paints, Push, Rotation, Sheet, SketchMode, Tip, Touch};
+use super::{Aim, Brush, Crossing, Cut, EngineKind, Ferrule, Link, Mark, Medium, Paints, Push, Rotation, Sheet, SketchMode, Tip, Touch};
 use crate::blend::BlendMode;
 
 pub struct Preset {
@@ -482,6 +483,22 @@ pub fn catalog() -> Vec<Preset> {
         water("Watercolour, damp paper", 50.0, Sheet::Rough, Wash { damp: 0.8, pigment: 0.9, rim: 0.2, dries: 10.0, ..plain }),
     );
     add("Simulated", water("Watercolour, dry brush", 46.0, Sheet::Rough, Wash { water: 0.12, pigment: 1.0, ..plain }));
+
+    let pen = |name: &str, size, angle, nib| Brush {
+        size,
+        angle,
+        sheet: Sheet::Smooth,
+        grain: 0.5,
+        smoothing: 0.25,
+        nib,
+        ..base(name, EngineKind::Nib)
+    };
+    let dip = Quill { holds: 6.0, ..Quill::default() };
+    add("Simulated", pen("Dip pen, flexible", 18.0, 60.0, dip));
+    add("Simulated", pen("Dip pen, broad edge", 22.0, -40.0, Quill { cut: Cut::Broad, fine: 0.12, feed: 2.5, holds: 12.0, ..dip }));
+    add("Simulated", pen("Fountain pen", 6.0, 60.0, Quill { cut: Cut::Ball, feed: 0.45, holds: 0.0, dark: 0.45, ..dip }));
+    let soft = Brush { sheet: Sheet::Cartridge, ..pen("Pen on blotting paper", 14.0, 60.0, Quill { soaks: 0.9, holds: 0.0, ..dip }) };
+    add("Simulated", soft);
 
     // ---- Erasers ----
     add("Erase", Brush { size: 30.0, hardness: 0.95, spacing: 0.08, size_pressure: 0.4, erase: true, ..base("Hard eraser", Stamp) });

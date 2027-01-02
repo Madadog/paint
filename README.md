@@ -6,12 +6,12 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
-- **Twenty-four brush engines** behind more than 70 ready-made brushes, every setting editable.
+- **Twenty-five brush engines** behind nearly 80 ready-made brushes, every setting editable.
 - **Simulated materials** — pencils, charcoal, pastel and crayons worked out from
   how they press on the paper, wear and leave themselves behind; and brushes of
   hairs that bend, trail and run dry, with paint that mixes on the canvas and
   piles up in ridges; and watercolour that flows, dries with a dark rim and
-  shines through.
+  shines through; and nibs that spread, run out of ink and make blots.
 - **Brushes of other programs** — Krita's bundles and presets, Photoshop's
   `.abr` and GIMP's brushes come in with their settings, as sets that can be
   searched, renamed and passed on.
@@ -146,7 +146,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 665 tests
+cargo test                       # 669 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -256,6 +256,7 @@ the window with the mouse or the keyboard.
 | Simulated pencil and chalk | Works out how a worn stick rests on the paper, rubs off and wears | Graphite HB, Graphite 2H, Graphite 6B, Vine charcoal, Pressed charcoal, Soft pastel, Wax crayon |
 | Simulated hairs and paint | Bends each tuft of hairs, and follows the paint between them and the canvas | Hog flat, Filbert, Fan, Sable round, Ink brush full and going dry, Dry brush |
 | Simulated watercolour | Lets water flow on the paper, carry pigment along and dry | Watercolour round, Watercolour wash, Watercolour on damp paper, Watercolour dry brush |
+| Simulated pen and ink | Parts the tines of a nib by force, and follows the ink through the slit | Dip pen flexible and broad edge, Fountain pen, Pen on blotting paper |
 | Stamp | Stamps a tip along the stroke — round, textured or shaped, with scatter, jitter and paper grain | Pencil, Soft graphite, Marker, Hard round, Soft round, Watercolour, Chalk, Charcoal, Rake, Sponge, Splatter, Leaves, Sparkles, Wet edges, Normal map, Hard eraser, Soft eraser |
 | Airbrush | Sprays continuously: linger to build up | Airbrush |
 | Ink | Sharp, pressure-tapered lines with even opacity | Ink pen, Fine liner, Brush pen |
@@ -348,6 +349,17 @@ layers let through the square of one, so a colour gets deeper and turns in hue a
 it gets thicker, and blue over yellow is green. Such brushes are set to
 **Multiply** for that; on an empty layer they cover only as much as they darken.
 The water is a model in rough steps, not the full equations of a fluid.
+
+**Simulated pen and ink.** The two tines of a pointed nib are springs: they part
+as you press, the more so when the pen is pulled towards the hand, and the line
+is as wide as they are apart across the way it goes. The slit points to where
+the pen leans, or by **Angle** without a pen that tells. Through it comes so
+much ink a second, in mm³. Draw slowly and the line gets all it can hold; draw
+wide and fast and it gets paler, until the film between the tines breaks and
+each draws a line of its own. **Broad edge** is a nib of one width for
+lettering, **Round point** a fountain pen whose ink shows where it lies thick.
+Hold the pen still and a blot grows, with the root of the time; the more the
+**Paper soaks up**, the further the ink creeps along its fibres.
 
 **Warping by brush.** The Warp brushes bend the picture as if it were on
 rubber. **Push** takes it along with the pen; **Grow**, **Shrink** and
@@ -1820,7 +1832,7 @@ src/
   brush/           brush model, tips, what moves them, stroke path smoothing, help
                    for the hand, the engines, presets, sets and their files;
                    sheets and what is simulated on them: stick, hairs,
-                   water
+                   water, nib
   curve.rs         curves through points, for brushes and adjustments
   krita.rs         reading Krita's brushes
   abr.rs           reading Photoshop's
