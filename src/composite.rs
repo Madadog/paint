@@ -125,6 +125,25 @@ pub fn merge_stroke_tile(
     mask: MaskTile<'_>,
     out: &mut TileData,
 ) {
+    // What nearly every stroke is, with no need to ask at each pixel.
+    if mode == StrokeMode::Paint(BlendMode::Normal) && !alpha_lock {
+        return merge_with(layer, stroke, opacity, mask, out, |p, s, _| {
+            let k = 1.0 - s[3];
+            [s[0] + p[0] * k, s[1] + p[1] * k, s[2] + p[2] * k, s[3] + p[3] * k]
+        });
+    }
+    merge_with(layer, stroke, opacity, mask, out, |p, s, i| stroked(p, s, mode, alpha_lock, || place_in(tx, ty, i)));
+}
+
+#[inline(always)]
+fn merge_with(
+    layer: Option<&TileData>,
+    stroke: &TileData,
+    opacity: f32,
+    mask: MaskTile<'_>,
+    out: &mut TileData,
+    over: impl Fn(Pf, Pf, usize) -> Pf,
+) {
     for i in 0..TILE_AREA {
         let l = layer.map_or(PX_ZERO, |t| t[i]);
         let s = stroke[i];
@@ -134,8 +153,7 @@ pub fn merge_stroke_tile(
             continue;
         }
         let s = scale_pf(px_to_f(s), if m == 255 { opacity } else { opacity * (m as f32 / 255.0) });
-        let l = px_to_f(l);
-        out[i] = f_to_px(stroked(l, s, mode, alpha_lock, || place_in(tx, ty, i)));
+        out[i] = f_to_px(over(px_to_f(l), s, i));
     }
 }
 

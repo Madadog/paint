@@ -2881,6 +2881,7 @@ impl eframe::App for App {
         }
         self.tablet.keep_polling(&ctx);
         self.now = ctx.input(|i| i.time);
+        crate::brush::sheet::Sheet::warm(self.tools.active_brush());
         // Wet paint goes on drying, except under a stroke, which sees to
         // that. Tools other than brushes have it dry at once.
         let wet = self.tools.tool.leaves_wet();

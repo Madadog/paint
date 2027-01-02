@@ -125,7 +125,7 @@ fn stretch(shifts: &Shifts, x: i32, y: i32, more: [bool; 2]) -> i32 {
     let next = |on: bool, by: usize| if on { shifts[i + by] - shifts[i] } else { shifts[i] - shifts[i - by] };
     let across = vec2(1.0, 0.0) + next(lx == 0 || lx + 1 < TILE && more[0], 1);
     let down = vec2(0.0, 1.0) + next(ly == 0 || ly + 1 < TILE && more[1], TILE as usize);
-    (across.length().max(down.length()) - 0.25).ceil().clamp(1.0, 4.0) as i32
+    (across.length_sq().max(down.length_sq()).sqrt() - 0.25).ceil().clamp(1.0, 4.0) as i32
 }
 
 /// The paint for the pixel at `x`, `y`, whose own came from `by` away: a
@@ -202,7 +202,6 @@ fn sample(was: &TileLayer, at: Vec2) -> Pf {
 /// travels its own width.
 const RESTING: f32 = 1.5;
 
-#[derive(Default)]
 pub struct WarpEngine {
     spacer: Spacer,
     pts: Vec<StrokePoint>,
@@ -211,6 +210,23 @@ pub struct WarpEngine {
     mask: Vec<f32>,
     before: Vec<Vec2>,
     after: Vec<Vec2>,
+    /// Where the map has been bent since it was last shown.
+    changed: IRect,
+}
+
+impl Default for WarpEngine {
+    fn default() -> Self {
+        Self {
+            spacer: Spacer::default(),
+            pts: Vec::new(),
+            last: None,
+            last_time: 0.0,
+            mask: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            changed: IRect::EMPTY,
+        }
+    }
 }
 
 impl WarpEngine {
@@ -280,8 +296,12 @@ impl WarpEngine {
         self.after.par_chunks_mut(across).zip(self.mask.par_chunks(across)).enumerate().for_each(|(j, (after, mask))| {
             for (i, (to, m)) in after.iter_mut().zip(mask).enumerate() {
                 let at = vec2(rect.x0 as f32 + i as f32 + 0.5, rect.y0 as f32 + j as f32 + 0.5);
-                let d = if *m > 0.0 { way(at, *m) } else { Vec2::ZERO };
-                *to = d + was(at + d);
+                *to = if *m > 0.0 {
+                    let d = way(at, *m);
+                    d + was(at + d)
+                } else {
+                    before[(j + (rect.y0 - wide.y0) as usize) * w as usize + i + (rect.x0 - wide.x0) as usize]
+                };
             }
         });
         cx.bent.write(cx.snapshot, rect, &self.after);
@@ -319,12 +339,18 @@ impl Engine for WarpEngine {
             self.last_time = self.last_time.max(p.time);
         }
         self.pts = pts;
-        Self::show(cx, area);
+        self.changed.add(area);
+    }
+
+    fn settle(&mut self, cx: &mut PaintCtx<'_>, _brush: &Brush) {
+        Self::show(cx, std::mem::replace(&mut self.changed, IRect::EMPTY));
     }
 
     fn tick(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint, time: f32) {
         let dt = time - self.last_time;
-        if dt > 0.0 && brush.push != Push::Along {
+        // Large ones take their time, and do as much at once then.
+        let waits = (brush.size / 16000.0).min(0.03);
+        if dt > waits && brush.push != Push::Along {
             self.last_time = time;
             let area = self.dab(cx, brush, p, RESTING * dt.min(0.1));
             Self::show(cx, area);

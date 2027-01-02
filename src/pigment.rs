@@ -67,12 +67,30 @@ fn seen(log: &Bands) -> [f32; 3] {
 /// A colour taken apart for mixing.
 #[derive(Clone, Copy)]
 pub struct Paint {
-    log: Bands,
-    /// What the bands do not hold.
-    rest: [f32; 3],
+    /// The logarithms of the bands, then what the bands do not hold, and as
+    /// many noughts as make it a number of four at a time.
+    all: [f32; 16],
 }
 
 impl Paint {
+    #[inline(always)]
+    fn new(log: &Bands, rest: [f32; 3]) -> Self {
+        let mut all = [0.0; 16];
+        all[..BANDS].copy_from_slice(log);
+        all[BANDS..BANDS + 3].copy_from_slice(&rest);
+        Self { all }
+    }
+
+    #[inline(always)]
+    fn log(&self) -> Bands {
+        std::array::from_fn(|i| self.all[i])
+    }
+
+    #[inline(always)]
+    fn rest(&self) -> [f32; 3] {
+        std::array::from_fn(|i| self.all[BANDS + i])
+    }
+
     /// Of a colour's numbers, without its opacity.
     pub fn of(rgb: [f32; 3]) -> Self {
         // Near enough to how the numbers of a colour stand for light, and
@@ -95,47 +113,40 @@ impl Paint {
             log[i] = log2((WHITE[i] * least + two[i] * second + one[i] * first).clamp(LEAST, 1.0));
         }
         let held = seen(&log);
-        Self { log, rest: [0, 1, 2].map(|k| light[k] - held[k]) }
+        Self::new(&log, [0, 1, 2].map(|k| light[k] - held[k]))
     }
 
     /// `t` of the other with what is left of this.
+    #[inline(always)]
     pub fn with(&self, other: &Paint, t: f32) -> Paint {
-        let mut out = *self;
-        for (a, b) in out.log.iter_mut().zip(other.log) {
-            *a += (b - *a) * t;
-        }
-        for (a, b) in out.rest.iter_mut().zip(other.rest) {
-            *a += (b - *a) * t;
-        }
-        out
+        Paint { all: std::array::from_fn(|i| self.all[i] + (other.all[i] - self.all[i]) * t) }
     }
 
     /// The numbers of what light is left by so many layers of each of some
     /// paints together, on white.
     pub fn together<'a>(all: impl Iterator<Item = (&'a Paint, f32)>) -> [f32; 3] {
-        let (mut log, mut rest, mut layers) = ([0.0; BANDS], [0.0; 3], 0.0);
+        let (mut sum, mut layers) = ([0.0; 16], 0.0);
         for (paint, n) in all {
-            log.iter_mut().zip(paint.log).for_each(|(a, b)| *a += b * n);
-            rest.iter_mut().zip(paint.rest).for_each(|(a, b)| *a += b * n);
+            sum.iter_mut().zip(paint.all).for_each(|(a, b)| *a += b * n);
             layers += n;
         }
         let whole = layers.max(1e-6);
-        Paint { log: log.map(|l| l / whole), rest: rest.map(|r| r / whole) }.thick(layers)
+        Paint { all: sum.map(|v| v / whole) }.thick(layers)
     }
 
     /// The numbers of what light is left by so many layers of it, on white.
     pub fn thick(&self, layers: f32) -> [f32; 3] {
         let none = seen(&[0.0; BANDS]);
-        let light = seen(&self.log.map(|l| (l * layers).max(-30.0)));
+        let light = seen(&self.log().map(|l| (l * layers).max(-30.0)));
         // What white is out by goes as the layers come.
         let bare = (1.0 - layers).max(0.0);
-        [0, 1, 2].map(|k| (light[k] + self.rest[k] * layers.min(1.0) + (1.0 - none[k]) * bare).clamp(0.0, 1.0).sqrt())
+        [0, 1, 2].map(|k| (light[k] + self.rest()[k] * layers.min(1.0) + (1.0 - none[k]) * bare).clamp(0.0, 1.0).sqrt())
     }
 
     /// The numbers of its colour.
     pub fn look(&self) -> [f32; 3] {
-        let light = seen(&self.log);
-        [0, 1, 2].map(|k| (light[k] + self.rest[k]).clamp(0.0, 1.0).sqrt())
+        let light = seen(&self.log());
+        [0, 1, 2].map(|k| (light[k] + self.rest()[k]).clamp(0.0, 1.0).sqrt())
     }
 }
 

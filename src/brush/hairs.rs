@@ -23,6 +23,7 @@ use crate::color::Pf;
 use crate::pigment::Paint;
 use crate::tiles::IRect;
 use eframe::egui::{Vec2, vec2};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -129,6 +130,8 @@ struct Cell {
     thick: f32,
     /// How thick it was before the brush came.
     before: f32,
+    /// How far the ground is there below its highest, with dry paint on it.
+    floor: f32,
     paint: Paint,
     touched: bool,
 }
@@ -152,8 +155,10 @@ struct Film {
     tiles: Vec<Tile>,
     /// Which of them is where.
     at: HashMap<(i32, i32), usize>,
-    /// The one asked for last, as the next is mostly the same.
-    last: Option<((i32, i32), usize)>,
+    /// The ones asked for last, as the next is mostly one of them: one each for
+    /// even and uneven columns and rows, so that those round a corner all have
+    /// a place.
+    last: [Option<((i32, i32), usize)>; 4],
     /// How thick paint on the canvas is taken to be where it is opaque.
     lies: f32,
     /// How many pixels wide a cell is: more than one under thick tufts.
@@ -162,7 +167,7 @@ struct Film {
 
 impl Default for Film {
     fn default() -> Self {
-        Self { tiles: Vec::new(), at: HashMap::new(), last: None, lies: 0.0, cell: 1 }
+        Self { tiles: Vec::new(), at: HashMap::new(), last: [None; 4], lies: 0.0, cell: 1 }
     }
 }
 
@@ -173,8 +178,10 @@ impl Film {
     }
 
     /// The tile of a cell, which takes what is on the canvas for paint.
-    fn tile(&mut self, cx: &PaintCtx<'_>, at: (i32, i32)) -> usize {
-        if let Some((_, i)) = self.last.filter(|l| l.0 == at) {
+    #[inline]
+    fn tile(&mut self, cx: &PaintCtx<'_>, ground: &Ground<'_>, at: (i32, i32)) -> usize {
+        let slot = (at.0 & 1 | (at.1 & 1) << 1) as usize;
+        if let Some((_, i)) = self.last[slot].filter(|l| l.0 == at) {
             return i;
         }
         let i = self.at.get(&at).copied().unwrap_or_else(|| {
@@ -187,25 +194,30 @@ impl Film {
                 let all = (0..size * size).map(|k| base[first + k / size * wide + k % size]);
                 let p = all.fold([0.0; 4], |a, b| [0, 1, 2, 3].map(|c| a[c] + b[c])).map(|v| v / (size * size) as f32);
                 let paint = if p[3] > 0.0 && lies > 0.0 { Paint::of([p[0], p[1], p[2]].map(|v| v / p[3])) } else { none };
-                Cell { thick: lies * p[3], before: lies * p[3], paint, touched: false }
+                Cell { thick: lies * p[3], before: lies * p[3], floor: 0.0, paint, touched: false }
             };
-            let cells = (0..(SIDE * SIDE) as usize).map(cell).collect();
+            let mut cells: Vec<Cell> = (0..(SIDE * SIDE) as usize).map(cell).collect();
             let ridges = cx.ridges.read(cx.snapshot, self.rect(at), self.cell);
+            let middle = |t: i32, i: i32| ((t * SIDE + i) * self.cell) as f32 + (self.cell - 1) as f32 * 0.5;
+            for (i, c) in cells.iter_mut().enumerate() {
+                let high = ground.high(middle(at.0, i as i32 % SIDE), middle(at.1, i as i32 / SIDE));
+                c.floor = (1.0 - high) * ground.depth - ridges.get(i).copied().unwrap_or(0.0);
+            }
             self.tiles.push(Tile { at, cells, ridges, base, looks: vec![[0.0; 4]; (SIDE * SIDE) as usize], fresh: false, next: false });
             self.at.insert(at, self.tiles.len() - 1);
             self.tiles.len() - 1
         });
-        self.last = Some((at, i));
+        self.last[slot] = Some((at, i));
         i
     }
 
     #[inline]
-    fn cell(&mut self, cx: &PaintCtx<'_>, x: i32, y: i32) -> (&mut Cell, f32) {
-        let i = self.tile(cx, (x.div_euclid(SIDE), y.div_euclid(SIDE)));
+    fn cell(&mut self, cx: &PaintCtx<'_>, ground: &Ground<'_>, x: i32, y: i32) -> &mut Cell {
+        let i = self.tile(cx, ground, (x.div_euclid(SIDE), y.div_euclid(SIDE)));
         let tile = &mut self.tiles[i];
         tile.fresh = true;
         let i = (y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize;
-        (&mut tile.cells[i], tile.ridges.get(i).copied().unwrap_or(0.0))
+        &mut tile.cells[i]
     }
 
     fn thick(&self, x: i32, y: i32) -> Option<f32> {
@@ -231,20 +243,25 @@ impl Film {
         self.tiles.iter().filter_map(of).collect()
     }
 
-    /// Work out how the cells of a tile look in the light.
-    fn light(&mut self, n: usize, brush: &Brush) {
+    /// How the cells of a tile look in the light.
+    fn light(&self, n: usize, brush: &Brush) -> Vec<Pf> {
         let hairs = &brush.hairs;
         let (veil, mm) = (hairs.veil(), Ground::of(brush).mm * self.cell as f32);
         const WIDE: usize = SIDE as usize + 2;
         let mut high = vec![0.0f32; WIDE * WIDE];
-        let at = self.tiles[n].at;
-        for (i, h) in high.iter_mut().enumerate() {
+        let Tile { at, cells, looks, ridges, .. } = &self.tiles[n];
+        for (i, c) in cells.iter().enumerate() {
+            high[(i / SIDE as usize + 1) * WIDE + i % SIDE as usize + 1] = c.thick - c.before + ridges.get(i).copied().unwrap_or(0.0);
+        }
+        let rim = (0..WIDE).flat_map(|i| [i, i + WIDE * (WIDE - 1), i * WIDE, i * WIDE + WIDE - 1]);
+        for i in rim {
+            let h = &mut high[i];
             let (i, j) = ((i % WIDE) as i32 - 1, (i / WIDE) as i32 - 1);
             let near = |x: i32, y: i32| self.thick(at.0 * SIDE + x, at.1 * SIDE + y);
             *h = near(i, j).or_else(|| near(i.clamp(0, SIDE - 1), j.clamp(0, SIDE - 1))).unwrap_or(0.0);
         }
-        let Tile { cells, looks, .. } = &mut self.tiles[n];
-        for ((i, cell), look) in cells.iter().enumerate().zip(looks).filter(|((_, c), _)| c.touched) {
+        let mut looks = looks.clone();
+        for ((i, cell), look) in cells.iter().enumerate().zip(&mut looks).filter(|((_, c), _)| c.touched) {
             let hides = (1.0 - (-cell.thick / veil).exp()) * brush.opacity;
             let mut rgb = cell.paint.look();
             if hairs.relief > 0.0 {
@@ -262,6 +279,7 @@ impl Film {
             }
             *look = [rgb[0] * hides, rgb[1] * hides, rgb[2] * hides, hides];
         }
+        looks
     }
 
     /// Put what has changed on the layer.
@@ -289,27 +307,23 @@ impl Film {
                 };
                 let next: Vec<(i32, i32)> = (0..9).map(|k| (k % 3 - 1, k / 3 - 1)).filter(|d| *d != (0, 0) && side(d.0, d.1)).collect();
                 for (i, j) in next {
-                    let other = self.tile(cx, (at.0 + i, at.1 + j));
+                    let other = self.tile(cx, &Ground::of(brush), (at.0 + i, at.1 + j));
                     self.tiles[other].next = true;
                 }
             }
         }
-        for n in 0..self.tiles.len() {
-            if self.tiles[n].fresh {
-                self.light(n, brush);
-            }
-        }
-        let mut out = Vec::new();
-        for n in 0..self.tiles.len() {
-            let tile = &mut self.tiles[n];
-            if !std::mem::take(&mut tile.fresh) & !std::mem::take(&mut tile.next) {
-                continue;
-            }
+        let fresh: Vec<usize> = (0..self.tiles.len()).filter(|n| self.tiles[*n].fresh).collect();
+        let lit: Vec<_> = fresh.into_par_iter().map(|n| (n, self.light(n, brush))).collect();
+        lit.into_iter().for_each(|(n, looks)| self.tiles[n].looks = looks);
+        let changed: Vec<usize> = (0..self.tiles.len()).filter(|n| self.tiles[*n].fresh || self.tiles[*n].next).collect();
+        let (layer, alpha_lock) = (&*cx.layer, cx.alpha_lock);
+        let of_tile = |n: usize| {
+            let tile = &self.tiles[n];
             let at = tile.at;
             let rect = self.rect(at);
             // The layer may hold what another brush of a symmetry painted.
-            cx.layer.read_rect(rect, &mut out);
-            let tile = &self.tiles[n];
+            let mut out = Vec::new();
+            layer.read_rect(rect, &mut out);
             let wide = SIDE * size;
             for (i, out) in out.iter_mut().enumerate() {
                 let (x, y) = (i as i32 % wide, i as i32 / wide);
@@ -335,8 +349,13 @@ impl Film {
                 }
                 let base = tile.base[i];
                 let new = [0, 1, 2, 3].map(|k| look[k] + base[k] * (1.0 - look[3]));
-                *out = if cx.alpha_lock { lock_alpha(new, base) } else { new };
+                *out = if alpha_lock { lock_alpha(new, base) } else { new };
             }
+            (n, rect, out)
+        };
+        let made: Vec<_> = changed.into_par_iter().map(of_tile).collect();
+        for (n, rect, out) in made {
+            (self.tiles[n].fresh, self.tiles[n].next) = (false, false);
             cx.layer.write_rect(rect, &out, cx.clip);
             cx.dirty.add(rect.intersect(cx.clip));
         }
@@ -500,21 +519,21 @@ impl HairsEngine {
         let whole = |v: i32| (v + size - 1).div_euclid(size);
         let clip = IRect::new(c.x0.div_euclid(size), c.y0.div_euclid(size), whole(c.x1), whole(c.y1));
         let rect = IRect::around(at.x, at.y, half).intersect(clip);
-        let middle = (size - 1) as f32 * 0.5;
         let t = &mut self.tufts[i];
         for y in rect.y0..rect.y1 {
             for x in rect.x0..rect.x1 {
                 let d = vec2(x as f32 + 0.5, y as f32 + 0.5) - at;
-                let near = (half + 0.5 - d.length()).clamp(0.0, 1.0);
-                if near <= 0.0 {
+                let far = d.length_sq();
+                if far >= (half + 0.5) * (half + 0.5) {
                     continue;
                 }
+                let near = (half + 0.5 - far.sqrt()).min(1.0);
                 let full = (t.has / t.full * 4.0).min(1.0);
                 // The film its paint could make there.
-                let lays = film * full.sqrt() * (1.0 - 0.35 * (d.length_sq() / (half * half)).min(1.0));
-                let (cell, ridge) = self.film.cell(cx, x, y);
+                let lays = film * full.sqrt() * (1.0 - 0.35 * (far / (half * half)).min(1.0));
+                let cell = self.film.cell(cx, ground, x, y);
                 // It reaches down as far as it is pressed and as it is wet.
-                let low = (1.0 - ground.high((x * size) as f32 + middle, (y * size) as f32 + middle)) * ground.depth - cell.thick - ridge;
+                let low = cell.floor - cell.thick;
                 let reach = ((press * (0.3 + 0.7 * full) + lays - low) / (0.008 + film * 0.1)).clamp(0.0, 1.0);
                 let k = trades * near * reach;
                 if k <= 0.0 {
@@ -545,7 +564,7 @@ impl HairsEngine {
                     if (tx, ty) != (x, y) && clip.contains(tx, ty) {
                         let paint = cell.paint;
                         cell.thick -= shoved;
-                        let (other, _) = self.film.cell(cx, tx, ty);
+                        let other = self.film.cell(cx, ground, tx, ty);
                         other.touched = true;
                         other.paint = other.paint.with(&paint, shoved / (other.thick + shoved));
                         other.thick += shoved;

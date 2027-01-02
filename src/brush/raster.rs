@@ -185,9 +185,16 @@ impl PreparedDab<'_> {
     }
 }
 
+/// How long a way is. `Vec2::length` minds lengths whose squares are beyond
+/// all numbers, and takes its time for it.
+#[inline(always)]
+pub(super) fn length(v: Vec2) -> f32 {
+    v.length_sq().sqrt()
+}
+
 /// Visit every pixel a dab covers. The callback gets the stored pixel, the
 /// coverage and the pixel coordinates. Returns the touched rectangle.
-pub fn for_each_dab_px(target: &mut TileLayer, clip: IRect, dab: &Dab<'_>, mut f: impl FnMut(&mut Px, f32, i32, i32)) -> IRect {
+pub fn for_each_dab_px(target: &mut TileLayer, clip: IRect, dab: &Dab<'_>, f: impl Fn(&mut Px, f32, i32, i32) + Sync) -> IRect {
     let (centre, p) = (vec2(dab.cx, dab.cy), dab.prepared());
     visit(target, dab.bounds().intersect(clip), |px, x, y| {
         let m = p.mask(x as f32 + 0.5 - centre.x, y as f32 + 0.5 - centre.y);
@@ -203,7 +210,7 @@ pub fn for_each_tint_px(
     clip: IRect,
     dab: &Dab<'_>,
     tint: &Tint,
-    mut f: impl FnMut(&mut Px, Pf, i32, i32),
+    f: impl Fn(&mut Px, Pf, i32, i32) + Sync,
 ) -> IRect {
     let (centre, p) = (vec2(dab.cx, dab.cy), dab.prepared());
     visit(target, dab.bounds().intersect(clip), |px, x, y| {
@@ -215,9 +222,9 @@ pub fn for_each_tint_px(
     })
 }
 
-fn visit(target: &mut TileLayer, b: IRect, mut f: impl FnMut(&mut Px, i32, i32)) -> IRect {
+fn visit(target: &mut TileLayer, b: IRect, f: impl Fn(&mut Px, i32, i32) + Sync) -> IRect {
     if !b.is_empty() {
-        target.for_each_tile_mut(b, |tile, r| {
+        target.each_tile_mut(b, |tile, r| {
             for y in r.y0..r.y1 {
                 for x in r.x0..r.x1 {
                     f(&mut tile[tile_index(x, y)], x, y);
@@ -330,7 +337,7 @@ pub fn draw_capsule(
             for x in r.x0..r.x1 {
                 let p = vec2(x as f32 + 0.5, y as f32 + 0.5) - a;
                 let t = (p.dot(ab) * inv_len2).clamp(0.0, 1.0);
-                let d = (p - ab * t).length();
+                let d = length(p - ab * t);
                 let cov = band_coverage(d, ra + (rb - ra) * t);
                 if cov > 0.0 {
                     apply(&mut tile[tile_index(x, y)], color, cov * alpha, combine);

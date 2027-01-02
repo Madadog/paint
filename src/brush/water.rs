@@ -97,7 +97,10 @@ struct Tile {
     high: Vec<f32>,
     /// Whether there is water that flows.
     wet: bool,
+    /// It looks otherwise than what was last put into the stroke.
     fresh: bool,
+    /// The brush was there since then.
+    brushed: bool,
     /// What was last put into the stroke there.
     put: Arc<Vec<Px>>,
 }
@@ -124,6 +127,8 @@ pub struct WaterEngine {
     now_in: usize,
     /// The brush that came first, which says what the paper is like.
     first: Option<Box<Brush>>,
+    /// How many times it has been shown.
+    times: usize,
     /// The time that the water has got to, in seconds.
     pub(super) now: f32,
     damp: f32,
@@ -167,6 +172,7 @@ impl WaterEngine {
             high,
             wet: self.moist > 0.0,
             fresh: false,
+            brushed: false,
             put: Arc::default(),
         });
         self.of.insert(at, self.tiles.len() - 1);
@@ -202,7 +208,7 @@ impl WaterEngine {
                         }
                         let k = index((cx - tx * SPAN + 1) as usize, (cy - ty * SPAN + 1) as usize);
                         t.within[k] = t.within[k].max(within);
-                        t.fresh = true;
+                        (t.fresh, t.brushed) = (true, true);
                         if within < sill(self.cell) {
                             continue;
                         }
@@ -326,31 +332,39 @@ impl WaterEngine {
         cx.dirty.add(self.show_in(cx.buf, cx.clip, brush));
     }
 
-    /// The same, and says where it has changed.
+    /// The same, and says where it has changed. Where the brush is not, water
+    /// goes slowly: that is seen to in turns.
     pub(super) fn show_in(&mut self, buf: &mut TileLayer, clip: IRect, brush: &Brush) -> IRect {
         self.share_edges(true);
         let paper = self.first.as_deref().unwrap_or(brush);
         let (ground, set, cell) = (Ground::of(paper), brush.water, self.cell);
         let pigments = &self.pigments;
         let mut dirty = IRect::EMPTY;
-        let painted: Vec<(IRect, Vec<Pf>)> = self
+        self.times += 1;
+        // Those that came one after another lie side by side.
+        const TURNS: usize = 3;
+        let (turn, count) = (self.times % TURNS, self.tiles.len());
+        let now = |(i, t): &(usize, &Tile)| t.fresh && (t.brushed || !t.wet || i * TURNS / count == turn);
+        let painted: Vec<(usize, IRect, Vec<Pf>)> = self
             .tiles
             .par_iter()
-            .filter(|t| t.fresh)
-            .map(|t| {
+            .enumerate()
+            .filter(now)
+            .map(|(i, t)| {
                 let wide = SIDE as i32 * cell;
                 let rect = IRect::new(t.at.0 * wide, t.at.1 * wide, (t.at.0 + 1) * wide, (t.at.1 + 1) * wide);
                 let mut out = vec![PF_ZERO; (wide * wide) as usize];
-                for (i, px) in out.iter_mut().enumerate() {
-                    let (x, y) = (i as i32 % wide, i as i32 / wide);
+                for (k, px) in out.iter_mut().enumerate() {
+                    let (x, y) = (k as i32 % wide, k as i32 / wide);
                     *px = t.look(pigments, &ground, &set, cell, (x, y), (rect.x0 + x, rect.y0 + y));
                 }
-                (rect, out)
+                (i, rect, out)
             })
             .collect();
         let mut there = Vec::new();
-        for (t, (rect, mut new)) in self.tiles.iter_mut().filter(|t| t.fresh).zip(painted) {
-            t.fresh = false;
+        for (i, rect, mut new) in painted {
+            let t = &mut self.tiles[i];
+            (t.fresh, t.brushed) = (false, false);
             let before = std::mem::replace(&mut t.put, Arc::new(new.iter().map(|p| f_to_px(*p)).collect()));
             // Another brush of a symmetry may have painted there too: then
             // the light goes through both.
@@ -553,6 +567,9 @@ impl Tile {
         let ((x, tx), (y, ty)) = (split(at.0), split(at.1));
         let k = index(x, y);
         let parts = [(k, (1.0 - tx) * (1.0 - ty)), (k + 1, tx * (1.0 - ty)), (k + WIDE, (1.0 - tx) * ty), (k + WIDE + 1, tx * ty)];
+        if parts.iter().all(|(k, _)| self.within[*k] <= 0.0) {
+            return PF_ZERO;
+        }
         let (mut within, mut whole, mut share) = (0.0, 0.0, 0.0);
         let (mut lies, mut swims) = ([0.0f32; MOST], [0.0f32; MOST]);
         for (k, part) in parts {

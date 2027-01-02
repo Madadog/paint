@@ -6,12 +6,16 @@
 //! tile the next edit does not touch.
 
 use crate::color::{PF_ZERO, PX_ZERO, Pf, Px, f_to_px, px_to_f};
+use rayon::prelude::*;
 use std::sync::Arc;
 
 pub const TILE: i32 = 64;
 pub const TILE_SHIFT: u32 = 6;
 pub const TILE_MASK: i32 = TILE - 1;
 pub const TILE_AREA: usize = (TILE * TILE) as usize;
+
+/// From how many pixels on it pays to share work on them out.
+pub const MANY: i64 = 16_000;
 
 pub type TileData = [Px; TILE_AREA];
 
@@ -314,6 +318,20 @@ impl TileLayer {
             return;
         }
         self.visit_mut(r, &mut f);
+    }
+
+    /// The same, several tiles at once if the part is large: for work that
+    /// needs nothing of what was done to the tiles before.
+    pub fn each_tile_mut(&mut self, rect: IRect, f: impl Fn(&mut TileData, IRect) + Sync) {
+        let r = rect.intersect(self.bounds());
+        if r.area() < MANY || self.goes_round() && r != rect {
+            return self.for_each_tile_mut(rect, f);
+        }
+        let places = tiles_over(r).into_iter().filter_map(|(tx, ty)| Some((self.slot(tx, ty)?, tile_rect(tx, ty).intersect(r))));
+        let places: Vec<_> = places.collect();
+        let mut lent: Vec<_> = places.into_iter().map(|(i, r)| (i, r, self.tiles[i].take())).collect();
+        lent.par_iter_mut().for_each(|(_, r, tile)| f(Arc::make_mut(tile.get_or_insert_with(blank_tile)), *r));
+        lent.into_iter().for_each(|(i, _, tile)| self.tiles[i] = tile);
     }
 
     /// What is at a part of a tile past the edge, laid out as in that tile.

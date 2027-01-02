@@ -2,10 +2,11 @@
 //! deep they go in millimetres. Simulated brushes are pressed on them.
 
 use super::tips::fbm;
-use super::{Brush, own::Paper};
+use super::{Brush, EngineKind, own::Paper};
 use crate::color::Rng;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How many mm a pixel is, as at 254 pixels per inch.
 pub const PIXEL: f32 = 0.1;
@@ -52,6 +53,23 @@ impl Sheet {
     fn relief(self) -> &'static Relief {
         static ALL: [OnceLock<Relief>; 5] = [const { OnceLock::new() }; 5];
         ALL[self as usize].get_or_init(|| self.build())
+    }
+
+    /// Have the surfaces that a brush will need built aside, so that its first
+    /// stroke does not wait for them.
+    pub fn warm(brush: &Brush) {
+        static BEGUN: AtomicU32 = AtomicU32::new(0);
+        let wants = match brush.engine {
+            EngineKind::Stick => vec![brush.sheet, Sheet::Cartridge],
+            EngineKind::Hairs | EngineKind::Water | EngineKind::Nib => vec![brush.sheet],
+            _ => return,
+        };
+        for sheet in wants {
+            let bit = 1 << sheet as u32;
+            if BEGUN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                std::thread::spawn(move || sheet.relief());
+            }
+        }
     }
 
     /// By one thread: in a slot that is filled once no work may be shared out,

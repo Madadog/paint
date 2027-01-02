@@ -109,8 +109,10 @@ impl Plane {
 /// Sums over a patch for a row of `len`, from rows that begin a patch's
 /// reach further left.
 fn across(from: &[f32], to: &mut [f32]) {
+    let n = to.len();
+    let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|k| &from[k..][..n]);
     for (x, t) in to.iter_mut().enumerate() {
-        *t = from[x] + from[x + 1] + from[x + 2] + from[x + 3] + from[x + 4];
+        *t = a[x] + b[x] + c[x] + d[x] + e[x];
     }
 }
 
@@ -155,34 +157,39 @@ pub fn calm(block: &mut Dense, light: f32, colour: f32) {
                 let at = top + row - PATCH;
                 let here = [&y, &b, &r, &alpha].map(|p| p.row(PAD - PATCH, at, reach));
                 let there = [&y, &b, &r, &alpha].map(|p| p.row(left - PATCH, over(at), reach));
+                // Each as a slice of its own, and all as long: then several
+                // are worked out at a time.
+                let ([y0, b0, r0, a0], [y1, b1, r1, a1]) = (here.map(|s| &s[..reach]), there.map(|s| &s[..reach]));
                 let [light, colour] = &mut diff;
+                let (to_light, to_colour) = (&mut light[..reach], &mut colour[..reach]);
                 for x in 0..reach {
-                    let both = here[3][x] * there[3][x];
-                    let off = [0, 1, 2].map(|c| here[c][x] - there[c][x]);
-                    light[x] = off[0] * off[0] * both;
-                    colour[x] = (off[1] * off[1] + off[2] * off[2]) * both;
+                    let both = a0[x] * a1[x];
+                    let (y, b, r) = (y0[x] - y1[x], b0[x] - b1[x], r0[x] - r1[x]);
+                    to_light[x] = y * y * both;
+                    to_colour[x] = (b * b + r * r) * both;
                 }
                 let [a, c] = &mut sums;
                 across(light, &mut a[row * w..][..w]);
                 across(colour, &mut c[row * w..][..w]);
             }
             for row in 0..rows {
-                let there = [&y, &b, &r, &alpha].map(|p| p.row(left, over(top + row), w));
-                let [a, c] = [&sums[0], &sums[1]].map(|s| [0, 1, 2, 3, 4].map(|k| &s[(row + k) * w..][..w]));
+                let [there_y, there_b, there_r, there_a] = [&y, &b, &r, &alpha].map(|p| &p.row(left, over(top + row), w)[..w]);
+                let [[a0, a1, a2, a3, a4], [c0, c1, c2, c3, c4]] =
+                    [&sums[0], &sums[1]].map(|s| [0, 1, 2, 3, 4].map(|k| &s[(row + k) * w..][..w]));
                 let [l, lw, cb, cr, cw] = &mut mean;
                 let [l, lw, cb, cr, cw] = [l, lw, cb, cr, cw].map(|m| &mut m[row * w..][..w]);
                 for x in 0..w {
-                    let by_light = a[0][x] + a[1][x] + a[2][x] + a[3][x] + a[4][x];
-                    let by_colour = c[0][x] + c[1][x] + c[2][x] + c[3][x] + c[4][x];
+                    let by_light = a0[x] + a1[x] + a2[x] + a3[x] + a4[x];
+                    let by_colour = c0[x] + c1[x] + c2[x] + c3[x] + c4[x];
                     // All of it up to what grain makes, none past twice that.
-                    let weight = |off: f32| (2.0 - off).clamp(0.0, 1.0) * there[3][x];
+                    let weight = |off: f32| (2.0 - off).clamp(0.0, 1.0) * there_a[x];
                     let (off_light, off_colour) = (by_light / (of_light + 1e-12), by_colour / (of_colour + 1e-12));
                     let by = weight(off_light + 0.5 * (by_colour / (of_colour + of_light + 1e-12)));
-                    l[x] += there[0][x] * by;
+                    l[x] += there_y[x] * by;
                     lw[x] += by;
                     let by = weight(off_colour + 0.25 * (by_light / (of_colour + of_light + 1e-12)));
-                    cb[x] += there[1][x] * by;
-                    cr[x] += there[2][x] * by;
+                    cb[x] += there_b[x] * by;
+                    cr[x] += there_r[x] * by;
                     cw[x] += by;
                 }
             }

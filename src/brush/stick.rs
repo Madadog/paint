@@ -16,7 +16,7 @@
 
 use super::links::lot;
 use super::path::Spacer;
-use super::raster::deposit;
+use super::raster::{deposit, length};
 use super::sheet::{Ground, grit};
 use super::{Brush, Engine, PaintCtx, StrokePoint};
 use crate::tiles::{IRect, tile_index};
@@ -272,19 +272,24 @@ impl StickEngine {
         let wide = rect.width();
         let rows = |n: usize| (rect.y0 + n as i32 * ROWS)..(rect.y0 + (n as i32 + 1) * ROWS).min(rect.y1);
         self.parts.resize_with((rect.height() as usize).div_ceil(ROWS as usize), Part::default);
+        let furthest = 1.25 * radius * long + by * 0.5 + 0.75;
         let (side, all_worn, from) = (self.side, &self.worn, self.from);
         let parts = &mut self.parts;
         let many = rect.area() > 6000;
         each(parts, many, |n, part| {
             part.touches.clear();
             for (x, y) in rows(n).flat_map(|y| (rect.x0..rect.x1).map(move |x| (x, y))) {
+                // Most of a small square is nowhere near.
+                if (vec2(x as f32 + 0.5, y as f32 + 0.5) - middle).length_sq() > furthest * furthest {
+                    continue;
+                }
                 for i in 0..sub * sub {
                     let at = vec2(x as f32 + ((i % sub) as f32 + 0.5) / sub as f32, y as f32 + ((i / sub) as f32 + 0.5) / sub as f32);
                     // Each touches at some moment of this step of the way.
                     let here = ((y - rect.y0) * wide + x - rect.x0) as usize;
                     let d = at - middle + go * (lot(moment, (here * 9) as u32 + i as u32) - 0.5);
                     let u = vec2(d.dot(along) / (radius * long), (d.y * along.x - d.x * along.y) / radius);
-                    let r = u.length();
+                    let r = length(u);
                     if r > 1.25 {
                         continue;
                     }
@@ -319,7 +324,9 @@ impl StickEngine {
                 }
             }
         });
-        let steps: Vec<f32> = (0..=STEPS).map(|i| parts.iter().map(|p| p.steps[i]).sum()).collect();
+        let mut steps: Vec<f32> = (0..=STEPS).map(|i| parts.iter().map(|p| p.steps[i]).sum()).collect();
+        let last = steps.iter().rposition(|n| *n > 0.0).unwrap_or(0);
+        steps.truncate(last + 1);
         let carried = |sunk: f32| -> f32 {
             let of_step = |(i, n): (usize, &f32)| of.load(sunk - lowest - i as f32 * STEP) * n;
             steps.iter().enumerate().map(of_step).sum::<f32>() * area
@@ -361,7 +368,7 @@ impl StickEngine {
             self.worn.iter_mut().zip(&part.worn).for_each(|(all, more)| *all += more);
         }
         let parts = &self.parts;
-        cx.buf.for_each_tile_mut(inside, |tile, r| {
+        cx.buf.each_tile_mut(inside, |tile, r| {
             for (x, y) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))) {
                 let (n, row) = ((y - rect.y0) / ROWS, (y - rect.y0) % ROWS);
                 let laid = parts[n as usize].laid[(row * wide + x - rect.x0) as usize];

@@ -1,0 +1,4 @@
+# Processors since about 2009 round numbers and pick the larger of two in one
+# instruction, which brushes and filters do for every pixel.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-Ctarget-cpu=x86-64-v2"]

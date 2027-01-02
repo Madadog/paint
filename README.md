@@ -133,6 +133,9 @@ and the programs are kept for a while with each run of
 first time: *More info ▸ Run anyway* on Windows; on a Mac, try to open it once
 and then allow it under *System Settings ▸ Privacy & Security*.
 
+On PCs it needs a 64-bit processor from about 2009 or later (x86-64-v2). For
+anything older, build it yourself without `.cargo/config.toml`.
+
 On Linux, to have Specks among the other programs, put `specks` on your path,
 `specks.desktop` in `~/.local/share/applications` and `specks.svg` in
 `~/.local/share/icons/hicolor/scalable/apps`.
