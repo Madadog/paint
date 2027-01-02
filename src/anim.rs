@@ -348,6 +348,7 @@ impl Document {
         }
         self.cancel_stroke();
         let before = self.state.clone();
+        self.dry();
         self.state.show_frame(frame);
         self.damage_between(&before);
         self.touched();

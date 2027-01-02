@@ -252,8 +252,9 @@ impl App {
                 continue;
             }
             let due = since + wait - self.now;
-            // Not in the middle of a stroke, but soon after it.
-            if due > 0.0 || !self.drag.is_none() {
+            // Not in the middle of a stroke or while its paint is wet, but
+            // soon after it.
+            if due > 0.0 || !self.drag.is_none() || d.is_wet() {
                 next = next.min(due.max(0.5));
                 continue;
             }

@@ -68,6 +68,15 @@ impl Wet {
         layer.and_then(|l| l.picture(self.overlay.on_mask)).is_some_and(|p| p.is_same(&self.result))
     }
 
+    /// Find its layer again, if the layers have been put in another order.
+    fn follow(&mut self, doc: &Document) {
+        if doc.state.layers.get(self.overlay.layer).is_none_or(|l| l.id != self.layer)
+            && let Some(at) = doc.state.layers.iter().position(|l| l.id == self.layer)
+        {
+            self.overlay.layer = at;
+        }
+    }
+
     /// Put it on the layer as it looks now.
     fn show(&mut self, doc: &mut Document) {
         let dirty = self.water.show_in(&mut self.overlay.buf, self.clip, &self.brush);
@@ -85,6 +94,7 @@ impl Document {
     /// is still any.
     pub fn dry_on(&mut self, now: f64) -> Option<f32> {
         let mut wet = self.wet.take()?;
+        wet.follow(self);
         if !wet.is_on(self) || self.stroke_serial().is_some() {
             return None;
         }
@@ -94,6 +104,7 @@ impl Document {
         if !wet.water.is_wet() {
             wet.water.dry(&wet.brush);
             wet.show(self);
+            self.touched();
             return None;
         }
         if wet.water.now != before {
@@ -106,11 +117,12 @@ impl Document {
 
     /// Have all paint dry at once.
     pub fn dry(&mut self) {
-        if let Some(mut wet) = self.wet.take()
-            && wet.is_on(self)
-        {
+        let Some(mut wet) = self.wet.take() else { return };
+        wet.follow(self);
+        if wet.is_on(self) {
             wet.water.dry(&wet.brush);
             wet.show(self);
+            self.touched();
         }
     }
 
@@ -274,5 +286,39 @@ mod tests {
             at(&doc, 100)[0]
         };
         assert!(middle(true) > middle(false) + 1000, "{} {}", middle(true), middle(false));
+    }
+
+    #[test]
+    fn whatever_else_is_done_finds_it_dry() {
+        // How it looks if it dries by itself.
+        let mut plain = blank();
+        line(&mut plain, BLUE, 100.0, 0.0);
+        plain.dry();
+        let on = plain.state.active;
+        let same = |doc: &Document, layer: usize| {
+            let (a, b) = (&doc.state.layers[layer].pixels, &plain.state.layers[on].pixels);
+            (70..130).all(|x| a.get(x, 100) == b.get(x, 100))
+        };
+        // A step of any kind: what undo goes back to is dry too.
+        let mut doc = blank();
+        line(&mut doc, BLUE, 100.0, 0.0);
+        assert!(!same(&doc, on));
+        doc.checkpoint("Something");
+        assert!(!doc.is_wet() && same(&doc, on));
+        doc.active_layer_mut().opacity = 0.5;
+        assert!(doc.undo() && same(&doc, on));
+        // Another frame.
+        let mut doc = blank();
+        doc.add_frame(false);
+        line(&mut doc, BLUE, 100.0, 0.0);
+        let frame = doc.state.frame;
+        assert!(doc.go_to_frame(1 - frame) && !doc.is_wet() && doc.go_to_frame(frame) && same(&doc, on));
+        // Its layer comes to lie elsewhere.
+        let mut doc = blank();
+        line(&mut doc, BLUE, 100.0, 0.0);
+        let top = doc.state.layers.len() - 1;
+        doc.state.layers.swap(0, top);
+        doc.dry();
+        assert!(same(&doc, top - on));
     }
 }

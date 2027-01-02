@@ -768,6 +768,7 @@ impl Document {
     /// state this step replaces.
     pub fn checkpoint(&mut self, label: impl Into<String>) {
         self.cancel_stroke();
+        self.dry();
         self.coalesce = None;
         let state = self.state.clone();
         self.push_undo(label.into(), state, false);
@@ -778,6 +779,7 @@ impl Document {
     /// changed, since files do not hold the selection.
     pub fn checkpoint_selection(&mut self, label: impl Into<String>) {
         self.cancel_stroke();
+        self.dry();
         self.coalesce = None;
         let state = self.state.clone();
         self.push_undo(label.into(), state, true);
@@ -787,6 +789,7 @@ impl Document {
     /// quick succession (a slider being dragged) collapse into one undo step.
     pub fn checkpoint_coalesced(&mut self, label: &str, key: u64) {
         self.cancel_stroke();
+        self.dry();
         let now = Instant::now();
         if let Some((k, at)) = self.coalesce
             && k == key

@@ -841,6 +841,9 @@ impl App {
             return;
         }
 
+        if !tool.leaves_wet() {
+            self.docs[di].doc.dry();
+        }
         let pen_eraser = self.tablet.pen_in_use(now) && self.tablet.pen.eraser;
         // Alt takes up the colour under the pencil, or the fill.
         if modifiers.alt && (tool.has_nib() || tool == Tool::PixelFill) {

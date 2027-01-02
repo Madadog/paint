@@ -146,7 +146,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 684 tests
+cargo test                       # 685 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -350,8 +350,8 @@ you lift the pen, and a stroke begun before that runs into the last one: two
 colours go over into each other while both are wet, and lie over each other when
 the first is dry. A full brush trades paint with what is there, so you can drop
 a colour into a wash; clear water (no **Pigment**) lifts paint and pushes it
-aside. Undo goes back stroke by stroke, to paint as wet as it was then. What
-you do otherwise, such as saving or another kind of brush, has it dry first, and
+aside. Undo goes back stroke by stroke, to paint as wet as it was then. Anything
+else, such as another tool, another kind of brush or saving, has it dry first, and
 so does **Edit ▸ Dry Wet Paint**; without **Stays wet** each stroke dries at
 once, as it does with symmetry on.
 

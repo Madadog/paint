@@ -75,6 +75,14 @@ pub enum ToolTab {
     Pixel,
 }
 
+impl Tool {
+    /// Whether paint may stay wet while it is in hand: others work on the
+    /// picture as it is, which must not change under them.
+    pub fn leaves_wet(self) -> bool {
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Eyedropper | Tool::Pan | Tool::Line | Tool::Rectangle | Tool::Ellipse)
+    }
+}
+
 impl ToolTab {
     pub const ALL: [ToolTab; 3] = [ToolTab::Paint, ToolTab::Vector, ToolTab::Pixel];
 

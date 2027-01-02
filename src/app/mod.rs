@@ -2880,8 +2880,13 @@ impl eframe::App for App {
         }
         self.tablet.keep_polling(&ctx);
         self.now = ctx.input(|i| i.time);
-        // Wet paint goes on drying, except under a stroke, which sees to that.
+        // Wet paint goes on drying, except under a stroke, which sees to
+        // that. Tools other than brushes have it dry at once.
+        let wet = self.tools.tool.leaves_wet();
         for d in &mut self.docs {
+            if !wet {
+                d.doc.dry();
+            }
             if let Some(wait) = d.doc.dry_on(self.now) {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f32(wait));
             }
