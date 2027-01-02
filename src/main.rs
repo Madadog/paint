@@ -60,6 +60,7 @@ mod pigment;
 mod pixel;
 mod plainer;
 mod print;
+mod procreate;
 mod projection;
 mod proof;
 mod psd;

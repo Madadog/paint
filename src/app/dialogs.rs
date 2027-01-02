@@ -2104,7 +2104,7 @@ impl App {
                 PathPurpose::Likeness => "How its colours lie is looked at; the picture itself is not kept.",
                 PathPurpose::Pattern => "It repeats, side by side. A GIMP pattern (.pat) will do too.",
                 PathPurpose::BrushPaper => "Light is high and dark is low. A GIMP pattern (.pat) will do too.",
-                PathPurpose::ImportBrushes => "Krita (.bundle, .kpp), Photoshop (.abr), GIMP (.gbr, .gih), or a set saved from here.",
+                PathPurpose::ImportBrushes => "Krita (.bundle, .kpp), Photoshop (.abr), Procreate (.brush, .brushset), GIMP (.gbr, .gih), or a set saved from here.",
                 PathPurpose::ExportBrushes(_) => "",
             };
             if !hint.is_empty() {

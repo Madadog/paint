@@ -175,7 +175,7 @@ impl App {
             if !self.ui.brush_filter.is_empty() && ui.small_button("✕").on_hover_text("Show all").clicked() {
                 self.ui.brush_filter.clear();
             }
-            let tip = "Add brushes from files: of Krita (.bundle, .kpp), Photoshop (.abr), GIMP (.gbr, .gih), or sets saved from here. \
+            let tip = "Add brushes from files: of Krita (.bundle, .kpp), Photoshop (.abr), Procreate (.brush, .brushset), GIMP (.gbr, .gih), or sets saved from here. \
                        Files can also be dropped on the window.";
             if ui.button("Import…").on_hover_text(tip).clicked() {
                 self.cmds.push(Cmd::ImportBrushes);
@@ -361,7 +361,7 @@ impl App {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let alone = matches!(
                 path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str(),
-                "kpp" | "gbr" | "gih"
+                "kpp" | "brush" | "gbr" | "gih"
             );
             match result {
                 Ok(found) => {

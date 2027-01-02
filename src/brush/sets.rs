@@ -15,7 +15,7 @@ pub const EXTENSION: &str = "speckbrushes";
 /// The set that brushes one has made go to.
 pub const MINE: &str = "My brushes";
 /// Files of brushes that can be read.
-pub const READABLE: &[&str] = &[EXTENSION, "bundle", "kpp", "abr", "gbr", "gih"];
+pub const READABLE: &[&str] = &[EXTENSION, "bundle", "kpp", "abr", "brush", "brushset", "gbr", "gih"];
 /// A set file is not read beyond this, unpacked.
 const LARGEST_FILE: u64 = 1 << 30;
 
@@ -64,6 +64,7 @@ pub fn read(path: &Path) -> Result<Vec<Found>, String> {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
             match &*extension {
                 "abr" => crate::abr::read(&bytes, &stem),
+                "brush" | "brushset" => Ok(vec![crate::procreate::read(&bytes, &stem)?]),
                 "gbr" | "gih" => {
                     let (tip, size, spacing) = crate::gimp::read_tip(&bytes, &stem)?;
                     let mut brush = Brush {

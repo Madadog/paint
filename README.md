@@ -13,7 +13,7 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
   piles up in ridges; and watercolour that flows, dries with a dark rim and
   shines through, and that runs into the last stroke while it is wet; and nibs that spread, run out of ink and make blots.
 - **Brushes of other programs** — Krita's bundles and presets, Photoshop's
-  `.abr` and GIMP's brushes come in with their settings, as sets that can be
+  `.abr`, Procreate's and GIMP's brushes come in with their settings, as sets that can be
   searched, renamed and passed on.
 - **Steady lines** — smoothing as you draw, a brush that hangs behind the pen on a
   string, strokes evened out once drawn, and ends that run to a point.
@@ -146,7 +146,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 680 tests
+cargo test                       # 683 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -436,6 +436,7 @@ renamed, removed, and exported to a file (`.speckbrushes`) for another computer.
 |---|---|
 | **Krita** (`.bundle`, `.kpp`) | All its engines but dynamic brushes and filters other than blurring, sharpening, dodging, burning and taking colour away: pixel, colour smudge, sketch, bristle, spray, hatching, curve, grid, particle, shape, normal map, quick (marker), clone and distort (deform) brushes, with their tips, patterns, masking brush, and what pressure, speed, tilt and the rest do through their curves. All 117 brushes that come with Krita 4 and 5 do. Presets that use Krita's own tips find them if Krita is installed |
 | **Photoshop** (`.abr`, any version) | Tips, shape dynamics, scattering, texture, dual brush, colour dynamics, transfer, noise, wet edges, build-up, and the tool's mode, opacity and flow; mixer, smudge and eraser brushes too. Groups become sets |
+| **Procreate** (`.brush`, `.brushset`) | The tip, the grain and the name, sets in their order, and the settings whose names say what they do: spacing, scatter, turning, count, what pressure does to size and opacity, chance. Sizes are a guess, as the format is not written down. Tips and grains out of Procreate's own library are not in such files, and are told of. Not yet tried with files from Procreate itself |
 | **GIMP** (`.gbr`, `.gih`) | The tip, or all tips of a pipe and how they take turns, and the spacing |
 
 They are played by Specks's own engines, so they come close rather than being
@@ -1848,6 +1849,7 @@ src/
   curve.rs         curves through points, for brushes and adjustments
   krita.rs         reading Krita's brushes
   abr.rs           reading Photoshop's
+  procreate.rs     reading Procreate's
   gimp.rs          reading GIMP's brushes and patterns
   filename.rs      what new images are called: the pattern and the date in it
   fill.rs          the fill tool: areas, gaps in lines, going under them
