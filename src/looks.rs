@@ -238,8 +238,10 @@ impl Look {
             self.colour = new.colour;
         }
         let kind = self.kind;
-        self.veil = self.veil.filter(|_| kind == LookKind::Gradient).map(Veil::checked).or(new.veil);
-        self.weave = self.weave.filter(|_| kind == LookKind::Pattern).map(Weave::checked).or(new.weave);
+        let line = kind == LookKind::Outline;
+        self.veil = self.veil.filter(|_| line || kind == LookKind::Gradient).map(Veil::checked).or(new.veil);
+        let weave = self.weave.filter(|_| line && self.veil.is_none() || kind == LookKind::Pattern);
+        self.weave = weave.map(Weave::checked).or(new.weave);
         self.relief = self.relief.filter(|_| kind == LookKind::Bevel).map(Relief::checked).or(new.relief);
         self
     }
@@ -283,10 +285,10 @@ impl Look {
                 let soft = self.relief.map_or(0.0, |r| r.soften);
                 (self.size + 3.0 * (half_box(soft + 2.0) + 1.0)).ceil() as i32 + 4
             }
-            LookKind::Satin => (self.distance + 3.0 * (half_box(self.size) + 1.0)).ceil() as i32 + 8,
+            LookKind::Satin => (self.distance + self.size.max(1.0) + 1.0).ceil() as i32 + 8,
             _ => {
                 let solid = self.spread * self.size;
-                (solid + 3.0 * (half_box(self.size - solid) + 1.0)).ceil() as i32 + 8
+                (solid + (self.size - solid).max(1.0) + 1.0).ceil() as i32 + 8
             }
         }
     }
@@ -396,7 +398,7 @@ impl DocState {
 
 /// The box that all there is on a row is in: of a group, what is on its
 /// layers. All of the canvas if there is nothing.
-fn box_of(state: &DocState, overlay: Option<&StrokeOverlay>, index: usize) -> IRect {
+pub fn box_of(state: &DocState, overlay: Option<&StrokeOverlay>, index: usize) -> IRect {
     let mut all = IRect::EMPTY;
     for i in state.unit_start(index)..=index {
         let layer = &state.layers[i];
@@ -531,7 +533,7 @@ fn field(work: &Work, index: usize, look: &Look, area: IRect) -> Option<Vec<f32>
         if solid > 0.0 {
             of = distances(&of, w, h).into_iter().map(|d| (solid - d + 0.5).clamp(0.0, 1.0)).collect();
         }
-        blur(&mut of, w, h, size - solid);
+        soften(&mut of, w, h, size - solid);
         if look.kind == LookKind::Satin {
             of = folds(&of, w, h, look.away(), grain as i32, look.turned);
         }
@@ -610,14 +612,22 @@ pub fn lay_styled(work: &Work, index: usize, tx: i32, ty: i32, acc: &mut [Pf; TI
         let laid = slot(&work.memo.covers, (index, n));
         let cover = laid.get_or_init(|| {
             let (of, space) = (|| box_of(work.state, work.overlay, index), &work.state.space);
-            let of = || if look.is_fitted() { of() } else { work.state.bounds() };
-            match look.kind {
-                LookKind::Gradient => Some(Cover::gradient(look.veil.as_ref()?, of(), look.angle, look.turned, space)),
-                LookKind::Pattern => Cover::picture(look.weave.as_ref()?, of(), look.angle, space),
-                _ => None,
+            // A line has a colour of every part of a gradient if that goes as
+            // far as the line does.
+            let beyond = match look.place {
+                Place::Outside => look.size.ceil() as i32,
+                Place::Centre => (look.size * 0.5).ceil() as i32,
+                Place::Inside => 0,
+            };
+            let beyond = if look.kind == LookKind::Outline && look.veil.is_some() { beyond } else { 0 };
+            let of = || if look.is_fitted() { of().expand(beyond) } else { work.state.bounds() };
+            match (&look.veil, &look.weave) {
+                (Some(veil), _) => Some(Cover::gradient(veil, of(), look.angle, look.turned, space)),
+                (None, Some(weave)) => Cover::picture(weave, of(), look.angle, space),
+                (None, None) => None,
             }
         });
-        if cover.is_none() && look.kind.covers() && look.kind != LookKind::Colour {
+        if cover.is_none() && (look.veil.is_some() || look.weave.is_some()) {
             continue;
         }
         let side = side(look);
@@ -696,7 +706,17 @@ fn half_box(size: f32) -> f32 {
 
 /// Blur numbers in rows of `w`. What is beyond them counts as nothing.
 fn blur(all: &mut Vec<f32>, w: usize, h: usize, size: f32) {
-    let half = half_box(size.max(0.0));
+    averages(all, w, h, half_box(size.max(0.0)), 3);
+}
+
+/// The same as Photoshop does it for shadows and glows: a box as wide as
+/// their size, twice.
+fn soften(all: &mut Vec<f32>, w: usize, h: usize, size: f32) {
+    averages(all, w, h, (size - 1.0) / 2.0, 2);
+}
+
+/// Blur with a box that goes `half` to each side of a pixel, some times over.
+fn averages(all: &mut Vec<f32>, w: usize, h: usize, half: f32, times: usize) {
     if half < 0.01 {
         return;
     }
@@ -705,7 +725,7 @@ fn blur(all: &mut Vec<f32>, w: usize, h: usize, size: f32) {
     let mut line = vec![0.0f32; w.max(h)];
     let mut along = |all: &mut [f32], w: usize| {
         for row in all.chunks_exact_mut(w) {
-            for _ in 0..3 {
+            for _ in 0..times {
                 let get = |i: isize| if i >= 0 && (i as usize) < w { row[i as usize] } else { 0.0 };
                 let mut sum: f64 = (0..whole.min(w)).map(|i| row[i] as f64).sum();
                 for (x, out) in line[..w].iter_mut().enumerate() {
@@ -944,6 +964,32 @@ mod tests {
     }
 
     #[test]
+    fn an_outline_is_of_a_gradient_or_a_picture() {
+        // The gradient goes from edge to edge of the line, not of the square.
+        let line = Look { size: 10.0, angle: 90.0, veil: Some(Veil::default()), ..Look::new(LookKind::Outline) };
+        let mut d = doc(std::slice::from_ref(&line));
+        let (low, high, middle) = (at(&d, 140, 129)[0], at(&d, 140, 50)[0], at(&d, 95, 90)[0]);
+        assert!(low < 10 && high > 245 && (90..115).contains(&middle), "{low} {high} {middle}");
+        assert!(at(&d, 140, 90) == RED && at(&d, 140, 48) == WHITE);
+        d.take_damage();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(100, 120, 110, 180), Rgba::BLACK.to_px());
+        d.damage(IRect::new(100, 120, 110, 180));
+        assert_eq!(d.take_damage().rect, d.bounds());
+        let px = vec![[0, 0, 255, 255], [0, 255, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let picture = Arc::new(Swatch::of(&Picture { w: 2, h: 2, px }).unwrap());
+        let d = doc(&[Look { veil: None, angle: 0.0, weave: Some(Weave { picture, ..Weave::default() }), ..line }]);
+        assert_eq!([at(&d, 140, 52), at(&d, 141, 52), at(&d, 140, 53)], [[0, 0, 255, 255], [0, 255, 0, 255], [0, 255, 0, 255]]);
+        assert!(at(&d, 140, 90) == RED && at(&d, 140, 48) == WHITE);
+    }
+
+    #[test]
+    fn shadows_are_as_soft_as_photoshops() {
+        let d = doc(&[Look { size: 5.0, distance: 0.0, opacity: 1.0, ..Look::new(LookKind::Shadow) }]);
+        let found = [180, 181, 182, 183, 184].map(|x| 255 - at(&d, x, 90)[0]);
+        assert_eq!(found, [10, 6, 3, 1, 0].map(|n| (n as f32 * 255.0 / 25.0).round() as i32));
+    }
+
+    #[test]
     fn a_pattern_repeats_from_its_corner() {
         let px = vec![[0, 0, 255, 255], [0; 4], [0; 4], [0; 4]];
         let picture = Swatch::of(&Picture { w: 2, h: 2, px }).unwrap();
@@ -1071,9 +1117,9 @@ mod tests {
         }
         for (n, size) in [(2, 24.0), (4, 72.0)] {
             let mut fine = shape.clone();
-            blur(&mut fine, 512, 512, size);
+            soften(&mut fine, 512, 512, size);
             let mut coarse = coarser(&shape, 512, n);
-            blur(&mut coarse, 512 / n, 512 / n, size / n as f32);
+            soften(&mut coarse, 512 / n, 512 / n, size / n as f32);
             let coarse = part(&coarse, 512 / n, 8, 496, 496, n);
             let worst = (0..496 * 496).map(|i| (coarse[i] - fine[(i / 496 + 8) * 512 + i % 496 + 8]).abs()).fold(0.0, f32::max);
             assert!(worst < 0.006, "{n} {worst}");

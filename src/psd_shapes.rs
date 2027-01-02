@@ -211,7 +211,7 @@ fn paint_of(o: &Object, of: [f32; 4], size: Vec2, space: &ColorSpace, near: &mut
     if let Some(c) = o.object("Clr") {
         return Some(space.color_to_srgb(psd_adjust::colour(c, space)?).into());
     }
-    let stops = stops_of(o.object("Grad")?, o.is("Rvrs"), space, near)?;
+    let stops = stops_of(o.object("Grad")?, o.is("Rvrs"), space)?;
     let shape = shape_of(o.text("Type")?, near);
     let box_of = if o.get("Algn") == Some(&Value::Bool(false)) { [0.0, 0.0, size.x, size.y] } else { of };
     let share = |o: &Object, name: &str| o.number(name).unwrap_or(0.0) / 100.0;
@@ -226,28 +226,47 @@ fn paint_of(o: &Object, of: [f32; 4], size: Vec2, space: &ColorSpace, near: &mut
     Some(Paint::Wash(Wash::new(shape, Repeat::Once, mix, &stops, from, centre + half)))
 }
 
+/// The stops of a gradient in their order. Each says where between it and the
+/// next half the way is done, and where that is not halfway there is one more.
+pub fn with_middles<T: Copy>(mut stops: Vec<(f32, f32, T)>, mix: impl Fn(T, T, f32) -> T) -> Vec<(f32, T)> {
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut all = Vec::with_capacity(stops.len());
+    for (i, &(at, middle, what)) in stops.iter().enumerate() {
+        all.push((at, what));
+        if let Some(&(next, _, other)) = stops.get(i + 1)
+            && (middle - 0.5).abs() > 0.01
+            && next - at > 1e-4
+        {
+            all.push((at + (next - at) * middle.clamp(0.0, 1.0), mix(what, other, 0.5)));
+        }
+    }
+    all
+}
+
 /// Colours and how much shows through them are two rows in the file.
-pub fn stops_of(o: &Object, turned: bool, space: &ColorSpace, near: &mut bool) -> Option<Vec<Stop>> {
+pub fn stops_of(o: &Object, turned: bool, space: &ColorSpace) -> Option<Vec<Stop>> {
     if o.text("GrdF") == Some("ClNs") {
         return None;
     }
     let at = |s: &Object| (s.number("Lctn").unwrap_or(0.0) / 4096.0).clamp(0.0, 1.0);
-    let middle = |s: &Object| (s.number("Mdpn").unwrap_or(50.0) - 50.0).abs() > 1.0;
-    *near |= o.objects("Clrs").skip(1).any(middle) || o.objects("Trns").skip(1).any(middle);
-    let colours: Option<Vec<(f32, Rgba)>> = o
+    let middle = |s: &Object| s.number("Mdpn").unwrap_or(50.0) / 100.0;
+    let colours: Option<Vec<(f32, f32, Rgba)>> = o
         .objects("Clrs")
-        .map(|s| Some((at(s), space.color_to_srgb(s.object("Clr").map_or(Some(Rgba::BLACK), |c| psd_adjust::colour(c, space))?))))
+        .map(|s| {
+            let colour = s.object("Clr").map_or(Some(Rgba::BLACK), |c| psd_adjust::colour(c, space))?;
+            Some((at(s), middle(s), space.color_to_srgb(colour)))
+        })
         .collect();
-    let mut colours = colours.filter(|c| !c.is_empty())?;
-    let mut shown: Vec<(f32, f32)> = o.objects("Trns").map(|s| (at(s), s.number("Opct").unwrap_or(100.0) / 100.0)).collect();
-    colours.sort_by(|a, b| a.0.total_cmp(&b.0));
-    shown.sort_by(|a, b| a.0.total_cmp(&b.0));
     let plain = |c: f32, d: f32, t: f32| c + (d - c) * t;
+    let mixed = |c: Rgba, d: Rgba, t: f32| Rgba::rgb(plain(c.r, d.r, t), plain(c.g, d.g, t), plain(c.b, d.b, t));
+    let colours = with_middles(colours.filter(|c| !c.is_empty())?, mixed);
+    let shown = o.objects("Trns").map(|s| (at(s), middle(s), s.number("Opct").unwrap_or(100.0) / 100.0)).collect();
+    let shown = with_middles(shown, plain);
     let mut all: Vec<Stop> =
         colours.iter().map(|(at, c)| Stop { at: *at, colour: Rgba { a: along(&shown, *at, plain).unwrap_or(1.0), ..*c } }).collect();
     for (at, a) in &shown {
         if !colours.iter().any(|c| (c.0 - at).abs() < 1e-4) {
-            let mixed = along(&colours, *at, |c, d, t| Rgba::rgb(plain(c.r, d.r, t), plain(c.g, d.g, t), plain(c.b, d.b, t)))?;
+            let mixed = along(&colours, *at, mixed)?;
             all.push(Stop { at: *at, colour: Rgba { a: *a, ..mixed } });
         }
     }
@@ -477,6 +496,17 @@ mod tests {
 
     fn stop(at: f32, r: f32, g: f32, b: f32, a: f32) -> Stop {
         Stop { at, colour: Rgba { r, g, b, a } }
+    }
+
+    #[test]
+    fn halfway_may_be_anywhere_between_two_stops() {
+        let between = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let plain = with_middles(vec![(1.0, 0.25, 4.0), (0.0, 0.5, 2.0)], between);
+        assert_eq!(plain, [(0.0, 2.0), (1.0, 4.0)]);
+        // That of the last says nothing.
+        let early = with_middles(vec![(0.2, 0.25, 2.0), (1.0, 0.75, 4.0)], between);
+        assert_eq!(early, [(0.2, 2.0), (0.4, 3.0), (1.0, 4.0)]);
+        assert_eq!(with_middles(vec![(0.5, 0.1, 1.0), (0.5, 0.5, 2.0)], between).len(), 2);
     }
 
     fn wash(shape: Shape, from: Vec2, to: Vec2) -> Paint {

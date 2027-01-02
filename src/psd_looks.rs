@@ -57,9 +57,7 @@ pub fn read_all(all: &Object, light: f32, patterns: &Patterns, space: &ColorSpac
                     }
                     style.looks.push(look);
                 }
-                None if o.is("enab") => {
-                    lost.push("outlines of a gradient or a pattern, and patterns that are not in the file, were left out")
-                }
+                None if o.is("enab") => lost.push("patterns that are not in the file were left out"),
                 None => {}
             }
         }
@@ -69,17 +67,16 @@ pub fn read_all(all: &Object, light: f32, patterns: &Patterns, space: &ColorSpac
 
 /// One effect, and whether it is all there.
 fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &ColorSpace) -> Option<(Look, bool)> {
-    if kind == LookKind::Outline && o.text("PntT").is_some_and(|t| t != "SClr") {
-        return None;
-    }
+    // What the outline is made of.
+    let made = (kind == LookKind::Outline).then(|| o.text("PntT").unwrap_or("SClr"));
     let new = Look::new(kind);
     let share = |name: &str, otherwise: f32| o.number(name).map_or(otherwise, |v| v / 100.0);
     let angle = if o.is("uglg") { Some(light) } else { o.number("lagl").or(o.number("Angl")) };
     let of = |name: &str| space_colour(o.object(name)?, space);
     let way = |name: &str| o.text(name).map_or(BlendMode::Normal, |m| blend_of(m).0);
     let mut near = false;
-    let veil = match kind {
-        LookKind::Gradient => Some(Veil {
+    let veil = match (kind, made) {
+        (LookKind::Gradient, _) | (_, Some("GrFl")) => Some(Veil {
             shape: psd_shapes::shape_of(o.text("Type")?, &mut near),
             mix: if o.text("gradientsInterpolationMethod") == Some("Perc") { Mix::Perceptual } else { Mix::Plain },
             scale: share("Scl", 1.0),
@@ -91,17 +88,17 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
     };
     let veil = match veil {
         Some(mut v) => {
-            v.set_stops(&psd_shapes::stops_of(o.object("Grad")?, false, space, &mut near)?);
+            v.set_stops(&psd_shapes::stops_of(o.object("Grad")?, false, space)?);
             Some(v)
         }
         None => None,
     };
-    let weave = match kind {
-        LookKind::Pattern => Some(Weave {
+    let weave = match (kind, made) {
+        (LookKind::Pattern, _) | (_, Some("Ptrn")) => Some(Weave {
             picture: patterns.get(o.object("Ptrn")?.text("Idnt")?)?.clone(),
             scale: share("Scl", 1.0),
             at: o.object("phase").map_or([0.0; 2], |p| ["Hrzn", "Vrtc"].map(|n| p.number(n).unwrap_or(0.0))),
-            fitted: o.get("Algn") != Some(&Value::Bool(false)),
+            fitted: o.get("Algn").or(o.get("Lnkd")) != Some(&Value::Bool(false)),
         }),
         _ => None,
     };
@@ -131,7 +128,7 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
     let whole = relief_whole && whole(veil.as_ref().map(|v| v.scale)) && whole(weave.as_ref().map(|w| w.scale));
     let (colour, opacity, blend) = match kind {
         LookKind::Bevel => (of("hglC")?, share("hglO", 1.0), way("hglM")),
-        LookKind::Gradient | LookKind::Pattern => (new.colour, share("Opct", 1.0), way("Md")),
+        _ if veil.is_some() || weave.is_some() => (new.colour, share("Opct", 1.0), way("Md")),
         _ => (of("Clr")?, share("Opct", 1.0), way("Md")),
     };
     let look = Look {
@@ -142,7 +139,11 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
         blend,
         size: o.number(if kind == LookKind::Outline { "Sz" } else { "blur" }).unwrap_or(new.size),
         spread: share("Ckmt", 0.0),
-        angle: angle.unwrap_or(new.angle),
+        angle: angle.unwrap_or(match (&veil, &weave) {
+            (Some(_), _) => 90.0,
+            (_, Some(_)) => 0.0,
+            _ => new.angle,
+        }),
         distance: o.number("Dstn").unwrap_or(0.0),
         place: match o.text("Styl") {
             Some("InsF") => Place::Inside,
@@ -150,7 +151,7 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
             _ => Place::Outside,
         },
         turned: match kind {
-            LookKind::Gradient => o.is("Rvrs"),
+            _ if veil.is_some() => o.is("Rvrs"),
             LookKind::Satin => o.is("Invr"),
             _ => o.text("bvlD") == Some("Out"),
         },
@@ -230,6 +231,31 @@ fn put(l: &Look, class: &str, space: &ColorSpace) -> Object {
         let curve = Value::List(vec![point(0.0), point(255.0)]);
         Value::Object(obj("ShpC", [("Nm", Value::Text("Linear".to_owned())), ("Crv", curve)]))
     };
+    let veil = |v: &Veil| {
+        let at = obj("Pnt", [("Hrzn", percent(v.at[0])), ("Vrtc", percent(v.at[1]))]);
+        [
+            ("gradientsInterpolationMethod", psd_shapes::mix_name(v.mix)),
+            ("Grad", psd_shapes::gradient_of(&v.stops(), space)),
+            ("Angl", degrees(l.angle)),
+            ("Type", psd_shapes::shape_name(v.shape)),
+            ("Rvrs", Value::Bool(l.turned)),
+            ("Dthr", Value::Bool(false)),
+            ("Algn", Value::Bool(v.fitted)),
+            ("Scl", percent(v.scale)),
+            ("Ofst", Value::Object(at)),
+        ]
+    };
+    let weave = |w: &Weave, bound: &'static str| {
+        let pattern = obj("Ptrn", [("Nm", Value::Text("Pattern".to_owned())), ("Idnt", Value::Text(id_of(&w.picture)))]);
+        let at = obj("Pnt", [("Hrzn", Value::Real(w.at[0] as f64)), ("Vrtc", Value::Real(w.at[1] as f64))]);
+        [
+            ("Ptrn", Value::Object(pattern)),
+            ("Angl", degrees(l.angle)),
+            ("Scl", percent(w.scale)),
+            (bound, Value::Bool(w.fitted)),
+            ("phase", Value::Object(at)),
+        ]
+    };
     let mut items = vec![("enab", Value::Bool(l.on)), ("present", Value::Bool(true)), ("showInDialog", Value::Bool(true))];
     let (mode, much) = (("Md", Value::Of("BlnM", name_of(l.blend))), ("Opct", percent(l.opacity)));
     match l.kind {
@@ -239,25 +265,25 @@ fn put(l: &Look, class: &str, space: &ColorSpace) -> Object {
                 Place::Centre => "CtrF",
                 Place::Inside => "InsF",
             };
-            items.extend([("Styl", Value::Of("FStl", place)), ("PntT", Value::Of("FrFl", "SClr")), mode, much]);
-            items.extend([("Sz", pixels(l.size)), ("Clr", colour), ("overprint", Value::Bool(false))]);
+            let made = match (&l.veil, &l.weave) {
+                (Some(_), _) => "GrFl",
+                (None, Some(_)) => "Ptrn",
+                (None, None) => "SClr",
+            };
+            items.extend([("Styl", Value::Of("FStl", place)), ("PntT", Value::Of("FrFl", made)), mode, much]);
+            items.extend([("Sz", pixels(l.size)), ("Clr", colour)]);
+            items.extend(l.veil.iter().flat_map(veil));
+            items.extend(l.weave.iter().flat_map(|w| weave(w, "Lnkd")));
+            items.push(("overprint", Value::Bool(false)));
         }
         LookKind::Colour => items.extend([mode, much, ("Clr", colour)]),
         LookKind::Gradient => {
-            let v = l.veil.clone().unwrap_or_default();
-            let at = obj("Pnt", [("Hrzn", percent(v.at[0])), ("Vrtc", percent(v.at[1]))]);
-            items.extend([mode, much, ("gradientsInterpolationMethod", psd_shapes::mix_name(v.mix))]);
-            items.extend([("Grad", psd_shapes::gradient_of(&v.stops(), space)), ("Angl", degrees(l.angle))]);
-            items.extend([("Type", psd_shapes::shape_name(v.shape)), ("Rvrs", Value::Bool(l.turned)), ("Dthr", Value::Bool(false))]);
-            items.extend([("Algn", Value::Bool(v.fitted)), ("Scl", percent(v.scale)), ("Ofst", Value::Object(at))]);
+            items.extend([mode, much]);
+            items.extend(veil(&l.veil.clone().unwrap_or_default()));
         }
         LookKind::Pattern => {
-            let w = l.weave.clone().unwrap_or_default();
-            let text = |s: String| Value::Text(s);
-            let pattern = obj("Ptrn", [("Nm", text("Pattern".to_owned())), ("Idnt", text(id_of(&w.picture)))]);
-            let at = obj("Pnt", [("Hrzn", Value::Real(w.at[0] as f64)), ("Vrtc", Value::Real(w.at[1] as f64))]);
-            items.extend([mode, much, ("Ptrn", Value::Object(pattern)), ("Angl", degrees(l.angle))]);
-            items.extend([("Scl", percent(w.scale)), ("Algn", Value::Bool(w.fitted)), ("phase", Value::Object(at))]);
+            items.extend([mode, much]);
+            items.extend(weave(&l.weave.clone().unwrap_or_default(), "Algn"));
         }
         LookKind::Satin => {
             items.extend([mode, ("Clr", colour), ("AntA", Value::Bool(false)), ("Invr", Value::Bool(l.turned)), much]);
@@ -367,6 +393,9 @@ mod tests {
         let mut style = Style { looks, ..Style::default() };
         for (more, group, name) in [(false, false, b"lfx2"), (true, false, b"lmfx"), (false, true, b"lfxs")] {
             if more {
+                let (veil, weave) = (style.looks[6].veil.clone(), style.looks[7].weave.clone());
+                style.looks.insert(6, Look { veil, angle: 33.0, ..style.looks[5].clone() });
+                style.looks.insert(7, Look { weave, angle: 33.0, ..style.looks[5].clone() });
                 style.looks.insert(1, Look { size: 3.0, ..style.looks[0].clone() });
             }
             let (found, data) = write(&style, group, &space).unwrap();

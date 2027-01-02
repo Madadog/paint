@@ -252,6 +252,22 @@ fn controls(ui: &mut egui::Ui, look: &mut Look, aids: &Aids) -> Option<From> {
             }
         }
     });
+    if look.kind == LookKind::Outline {
+        ui.horizontal(|ui| {
+            let made = usize::from(look.veil.is_some()) + 2 * usize::from(look.weave.is_some());
+            for (i, (name, hint)) in
+                [("Colour", "A line of one colour"), ("Gradient", "A line of a gradient"), ("Pattern", "A line of a picture that repeats")]
+                    .into_iter()
+                    .enumerate()
+            {
+                if ui.selectable_label(made == i, name).on_hover_text(hint).clicked() && made != i {
+                    look.veil = (i == 1).then(|| Veil { fitted: true, ..Veil::default() });
+                    look.weave = (i == 2).then(Weave::default);
+                    look.angle = if i == 1 { 90.0 } else { 0.0 };
+                }
+            }
+        });
+    }
     let name = if look.kind == LookKind::Bevel { "Light side" } else { "Opacity" };
     percent(ui, &mut look.opacity, name);
     let mut from = None;
@@ -261,7 +277,7 @@ fn controls(ui: &mut egui::Ui, look: &mut Look, aids: &Aids) -> Option<From> {
     if let Some(weave) = &mut look.weave {
         from = weave_controls(ui, weave, aids);
     }
-    if look.kind.covers() && look.kind != LookKind::Colour {
+    if look.veil.is_some() || look.weave.is_some() {
         angle(ui, &mut look.angle, "Angle", "Which way it runs: 0° is to the right, 90° upwards");
     }
     if let Some(relief) = &mut look.relief {

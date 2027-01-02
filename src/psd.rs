@@ -4,7 +4,7 @@
 //! The format is described at
 //! <https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>. What one
 //! program has and the other has not goes as paint (tiles, bent text) or stays
-//! behind (outlines of a gradient), and both ways the person is told so. Adjustments are in
+//! behind, and both ways the person is told so. Adjustments are in
 //! [`crate::psd_adjust`], effects in [`crate::psd_looks`], text in
 //! [`crate::psd_text`] and shapes in [`crate::psd_shapes`].
 
@@ -18,7 +18,7 @@ use crate::composite::flatten_to_layer;
 use crate::device::{self, Device, Press, Taking, Which};
 use crate::document::{DocId, DocState, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
 use crate::kept::Kept;
-use crate::looks::Style;
+use crate::looks::{self, Style};
 use crate::psd_adjust;
 use crate::psd_looks::{self, Patterns};
 use crate::psd_shapes;
@@ -183,6 +183,8 @@ struct Record<'a> {
     /// How much of the paint shows beside its effects.
     fill: u8,
     looks: Option<Bytes<'a>>,
+    /// The place that patterns bound to the layer are measured from.
+    from: [f32; 2],
     /// Those are not in the place where groups have theirs.
     old_looks: bool,
     /// What is locked: 1 what is clear, 2 the paint, 4 the place.
@@ -298,6 +300,7 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
         type_tool: None,
         fill: 255,
         looks: None,
+        from: [0.0; 2],
         old_looks: false,
         locks: 0,
         label: 0,
@@ -341,6 +344,10 @@ fn record<'a>(b: &mut Bytes<'a>, large: bool) -> Result<Record<'a>, String> {
             b"vstk" => out.stroke = Some(data),
             b"vmsk" | b"vsms" => out.path = Some(data),
             b"iOpa" => out.fill = data.u8()?,
+            b"fxrp" => {
+                let mut place = || data.take(8).map(|b| f64::from_be_bytes(b.try_into().unwrap()) as f32);
+                out.from = [place()?, place()?];
+            }
             // The second is there when there are several of a kind, and the
             // third on groups.
             b"lfx2" | b"lmfx" | b"lfxs" => {
@@ -556,6 +563,10 @@ pub fn take_patterns(data: &mut Bytes, out: &mut Patterns) -> Result<(), String>
 fn patterns_in(mut all: Bytes, large: bool) -> Patterns {
     let mut out = Patterns::new();
     let mut take = || -> Result<(), String> {
+        // Some programs end a file's layers with nothing at all after them.
+        if all.0.len() < 4 {
+            return Ok(());
+        }
         all.part(false)?;
         while all.0.len() >= 12 {
             if !matches!(all.take(4)?, b"8BIM" | b"8B64") {
@@ -602,7 +613,7 @@ fn take_layers(
     for _ in 0..count {
         records.push(record(&mut layers, kind.large)?);
     }
-    let mut level = 0u8;
+    let (mut level, mut places) = (0u8, Vec::new());
     for r in &records {
         let mut planes: [Vec<u8>; 4] = Default::default();
         let mut alpha = Vec::new();
@@ -781,6 +792,20 @@ fn take_layers(
             });
             layer.mask = Some(LayerMask { pixels, on: !m.off });
         }
+        places.push((doc.state.layers.len() - 1, r.from));
+    }
+    // Here such a pattern goes by the corner of what is on the layer.
+    for (i, from) in places {
+        let st = &mut doc.state;
+        if !st.layers[i].style.as_ref().is_some_and(|s| s.looks.iter().any(|l| l.weave.as_ref().is_some_and(|w| w.fitted))) {
+            continue;
+        }
+        let corner = looks::box_of(st, None, i);
+        let style = Arc::make_mut(st.layers[i].style.as_mut().unwrap());
+        for w in style.looks.iter_mut().filter_map(|l| l.weave.as_mut()).filter(|w| w.fitted) {
+            w.at = [w.at[0] + from[0] - corner.x0 as f32, w.at[1] + from[1] - corner.y0 as f32];
+            *w = w.clone().checked();
+        }
     }
     Ok(())
 }
@@ -927,6 +952,8 @@ struct Writer {
     deep: bool,
     space: ColorSpace,
     size: Vec2,
+    /// The corner of what is on the layer to come.
+    corner: [i32; 2],
 }
 
 /// What a record is besides a layer.
@@ -1034,6 +1061,10 @@ impl Writer {
                 data.resize(data.len().next_multiple_of(4), 0);
                 block(&mut extra, name, &data);
             }
+            if style.looks.iter().any(|l| l.weave.as_ref().is_some_and(|w| w.fitted)) {
+                let place: Vec<u8> = self.corner.iter().flat_map(|v| f64::from(*v).to_be_bytes()).collect();
+                block(&mut extra, b"fxrp", &place);
+            }
             block(&mut extra, b"iOpa", &[(style.fill * 255.0 + 0.5) as u8, 0, 0, 0]);
         }
         out.extend((extra.len() as u32).to_be_bytes());
@@ -1111,7 +1142,11 @@ pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
     lost.extend(grains);
     let mut w = Writer { deep, space: st.space.clone(), size: vec2(st.width as f32, st.height as f32), ..Writer::default() };
     let mut open = 0;
-    for layer in &st.layers {
+    for (i, layer) in st.layers.iter().enumerate() {
+        if layer.style.is_some() {
+            let of = looks::box_of(st, None, i);
+            w.corner = [of.x0, of.y0];
+        }
         if let Some(effect) = &layer.adjust
             && let Some(what) = match psd_adjust::write(effect, &st.space) {
                 None => Some("adjustments that no such file has words for went empty: screentones, and the colours of another picture"),
@@ -1393,7 +1428,9 @@ mod tests {
         let mut d = Document::new(1, "t", 120, 90, Some(Rgba::WHITE));
         let red = Rgba::from_u8(220, 30, 30).to_px();
         d.active_layer_mut().pixels.fill_rect(IRect::new(20, 20, 60, 50), red);
-        let looks = LookKind::ALL.map(|k| Look { size: 6.0, ..Look::new(k) }).to_vec();
+        let mut looks = LookKind::ALL.map(|k| Look { size: 6.0, ..Look::new(k) }).to_vec();
+        let line = looks.iter_mut().find(|l| l.kind == LookKind::Outline).unwrap();
+        (line.weave, line.angle) = (Some(crate::veil::Weave { at: [3.0, 1.0], fitted: true, ..Default::default() }), 0.0);
         d.set_style(Style { looks, fill: 0.4, ..Style::default() });
         d.add_layer();
         d.active_layer_mut().pixels.fill_rect(IRect::new(70, 30, 100, 70), red);
@@ -1411,6 +1448,8 @@ mod tests {
             }
             let (back, note) = read(&bytes, "t", 2, |_| None).unwrap();
             assert_eq!(note, None);
+            let line = |d: &Document| d.state.layers[1].style.as_ref().unwrap().looks.iter().find(|l| l.kind == LookKind::Outline).cloned();
+            assert_eq!(line(&back).unwrap().weave, line(&d).unwrap().weave);
             let (a, b) = (flatten_to_layer(d.source()), flatten_to_layer(back.source()));
             for y in 0..90 {
                 for x in 0..120 {
