@@ -24,7 +24,7 @@ pub(super) fn within(line: &[Vec2], p: Vec2, near: f32) -> bool {
 // ------------------------------------------------------------ outlines
 
 /// How far past a corner its sides may meet, in widths of the line.
-const REACH: f32 = 4.0;
+pub(super) const REACH: f32 = 4.0;
 
 /// The outline of a line drawn `2 × half` wide, its corners and ends as
 /// asked, as polygons that all wind the same way so that filling them fills

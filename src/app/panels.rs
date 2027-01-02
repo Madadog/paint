@@ -586,6 +586,10 @@ impl App {
                         }
                     }
                     ui.separator();
+                    let along = item(ui, selected, "Paint Along Its Edge", key(Action::SelectStroke));
+                    if along {
+                        cmds.push(Cmd::SelectStroke);
+                    }
                     if item(ui, selected, "Make a Shape of It", key(Action::SelectToShape)) {
                         cmds.push(Cmd::SelectToShape);
                     }

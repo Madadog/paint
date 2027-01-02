@@ -11,6 +11,7 @@
 
 mod asks;
 mod bar;
+pub use bar::Simpler;
 mod clip;
 mod show;
 mod wash;

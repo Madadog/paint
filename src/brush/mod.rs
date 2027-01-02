@@ -39,7 +39,7 @@ pub use retouch::{Tones, Touch};
 use serde::{Deserialize, Serialize};
 pub use sheet::Sheet;
 pub use stick::{Medium, Stick};
-pub use stroke::{Stroke, StrokeParams, lay_paths};
+pub use stroke::{Stroke, StrokeParams, lay_paths, paint_along};
 pub use tips::Tip;
 pub use warp::Push;
 pub use water::Water;

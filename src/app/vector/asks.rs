@@ -23,6 +23,8 @@ pub(super) enum Ask {
     Reverse,
     /// Make shapes of the picked texts.
     Letters,
+    /// Make shapes of the outlines of the picked ones.
+    Outline,
     /// Make a shape of each line of the picked one.
     TakeApart,
     /// Make one shape of several.
@@ -118,6 +120,14 @@ impl App {
                     made = v.objects.iter().map(|o| o.id).filter(|id| picks.contains(id) || !before.contains(id)).collect();
                 });
                 self.pick_all(p.doc, p.layer, made);
+            }
+            Ask::Outline => {
+                let mut made = Err("");
+                d.edit_vector(p.layer, "Make shape of outline", |v| made = v.outlines_to_shapes(&picks));
+                match made {
+                    Ok(ids) => self.pick_all(p.doc, p.layer, ids),
+                    Err(why) => self.notify(why),
+                }
             }
             Ask::TakeApart => {
                 let mut parts = Vec::new();

@@ -2229,6 +2229,9 @@ impl App {
                         });
                     }
                 }
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.taps.on, "Tap with two fingers to undo, three to redo")
+                    .on_hover_text("On a touch screen: a short tap on the image with that many fingers at once");
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("{} pen events received", tablet.event_count)).weak().small());
             },

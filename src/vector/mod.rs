@@ -19,13 +19,15 @@ mod divide;
 mod edges;
 mod line;
 mod paint;
+mod ribbon;
 mod several;
+mod simpler;
 mod swatch;
 
 pub use combine::Combine;
 pub use edges::Edges;
 pub use line::{Corners, Dash, Ends, Line};
-pub use paint::{LineBrush, Paint, Style, Wash, numbers, rgba};
+pub use paint::{LineBrush, Paint, Style, Wash, numbers, rgba, walk};
 pub use several::Align;
 pub use swatch::{Laid, Pattern, SMALL, Swatch, read_swatch, write_swatch};
 
@@ -515,6 +517,17 @@ pub enum Kind {
     /// and runs the other way round, it is a hole.
     Joined(Vec<Path>),
     Text(TextObject),
+}
+
+impl Kind {
+    /// The lines of what is not text, as straight pieces.
+    pub fn lines(&self, tolerance: f32) -> Vec<Vec<Vec2>> {
+        match self {
+            Kind::Path(path) => vec![path.flatten(tolerance)],
+            Kind::Joined(paths) => paths.iter().map(|p| p.flatten(tolerance)).collect(),
+            Kind::Text(_) => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

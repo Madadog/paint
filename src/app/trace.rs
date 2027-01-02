@@ -3,13 +3,15 @@
 
 use super::App;
 use super::dialogs::confirm_row;
+use crate::brush::{StrokeParams, paint_along};
 use crate::color::Rgba;
 use crate::document::{DocId, Document};
 use crate::haste;
 use crate::routine::Step;
 use crate::tiles::TileLayer;
+use crate::tools::Tool;
 use crate::trace::{self, COLOURS, Of, Trace};
-use crate::vector::Vector;
+use crate::vector::{Vector, walk};
 use eframe::egui::{self, Color32, RichText, vec2};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,6 +208,45 @@ impl App {
     }
 
     /// Make a shape of what is selected.
+    /// Go along the edge of the selection with the brush, or with the eraser
+    /// if that is in hand.
+    pub(super) fn paint_along_selection(&mut self) {
+        let Some(vi) = self.active_view_index() else { return };
+        let Some(di) = self.doc_index(self.views[vi].doc) else { return };
+        let d = &self.docs[di].doc;
+        let Some(way) = d.selection().and_then(|s| Trace { specks: 0, ..Trace::default() }.selection(s)) else {
+            return self.notify("Nothing is selected to paint along the edge of");
+        };
+        if !d.target_shown() {
+            return self.notify("The active layer is hidden. Show it or pick another layer to work on.");
+        }
+        if !self.can_edit() {
+            return;
+        }
+        let erase = self.tools.tool == Tool::Eraser;
+        let mut brush = if erase { self.tools.eraser.clone() } else { self.tools.brush.clone() };
+        brush.smoothing = 0.0;
+        let (seed, d) = (self.next_seed(), &self.docs[di].doc);
+        let clone_source = self.tools.clone_source.filter(|(doc, _)| *doc == d.id && !erase).map(|(_, p)| p);
+        if brush.is_cloning() && !erase && clone_source.is_none() {
+            return self.notify("Ctrl+click where the brush should copy from, then paint.");
+        }
+        let (size, reach) = (vec2(d.state.width as f32, d.state.height as f32), brush.size * 2.0 + 64.0);
+        let mut paths = Vec::new();
+        for line in way.lines(0.1) {
+            walk(line, true, false, size, reach, &mut paths);
+        }
+        let (color, zoom, symmetry) = (self.tools.fg, self.views[vi].zoom, d.symmetry_arms());
+        let params = StrokeParams { brush, color, zoom, seed, erase, clone_source, symmetry };
+        if paint_along(&mut self.docs[di].doc, params, &paths) {
+            if !erase {
+                self.tools.remember_color(color);
+            }
+        } else {
+            self.notify("There was nothing for the brush to do there");
+        }
+    }
+
     pub(super) fn shape_of_selection(&mut self) {
         let ink @ Rgba { r, g, b, a } = self.tools.fg;
         let Some(d) = self.active_doc_mut() else { return };

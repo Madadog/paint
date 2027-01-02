@@ -586,6 +586,7 @@ impl App {
             return;
         }
         self.input_frame = self.frame;
+        self.taps.on_image = true;
 
         let typing = ctx.text_edit_focused() || self.text_typing(ctx);
         let input = ctx.input(|i| FrameInput {

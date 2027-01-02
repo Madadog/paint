@@ -223,7 +223,8 @@ fn one_curve(p: &[Vec2], (out, back): (Vec2, Vec2), near: f32) -> Result<[Vec2; 
 /// Fit curves to points, the first leaving along `out`, the last arriving
 /// against `back`, none further than `near` from a point. `sight` is how many
 /// points to either side, at least, say which way the line goes at one.
-fn fit(p: &[Vec2], out: Vec2, back: Vec2, (near, sight): (f32, usize)) -> Vec<[Vec2; 4]> {
+pub fn fit(p: &[Vec2], out: Vec2, back: Vec2, (near, sight): (f32, usize)) -> Vec<[Vec2; 4]> {
+    let mut p = p.to_vec();
     let mut made: Vec<(std::ops::Range<usize>, [Vec2; 4])> = Vec::new();
     // What is still to be done, the next of it last.
     let mut left = vec![(0..p.len(), out, back)];
@@ -237,7 +238,20 @@ fn fit(p: &[Vec2], out: Vec2, back: Vec2, (near, sight): (f32, usize)) -> Vec<[V
                 let reach = sight.max(part.len() / 12);
                 let i = part.start + i;
                 let reach = i.min(p.len() - 1 - i).min(reach);
-                let way = (p[i + reach] - p[i - reach]).normalized();
+                // And where it is: the place that is furthest off is the last that
+                // all else should have to keep to.
+                let (mut way, mut sums, mut all) = (Vec2::ZERO, [Vec2::ZERO; 2], [1.0f32, 0.0, 0.0]);
+                for k in 1..=reach {
+                    let (k2, both) = ((k * k) as f32, p[i + k] + p[i - k] - p[i] * 2.0);
+                    way += (p[i + k] - p[i - k]) * k as f32;
+                    sums = [sums[0] + both, sums[1] + both * k2];
+                    all = [all[0] + 2.0, all[1] + 2.0 * k2, all[2] + 2.0 * k2 * k2];
+                }
+                let way = way.normalized();
+                if reach > 2 {
+                    let off = (sums[0] * all[2] - sums[1] * all[1]) / (all[0] * all[2] - all[1] * all[1]);
+                    p[i] += off * (near / off.length().max(near));
+                }
                 let way = if way == Vec2::ZERO { (p[part.end - 1] - p[part.start]).normalized() } else { way };
                 left.push((i..part.end, way, back));
                 left.push((part.start..i + 1, out, -way));
@@ -298,6 +312,69 @@ fn stretch(line: &[Vec2], from: usize, to: usize) -> Vec<Vec2> {
     (0..=steps).map(|i| line[(from + i) % n]).collect()
 }
 
+/// A stretch of an outline that runs straight along rows or columns of pixels.
+struct Run {
+    /// How far along the outline its first and last points are.
+    from: f32,
+    to: f32,
+    way: Vec2,
+    /// How long what it goes over into is, of the same kind: steps of a curve
+    /// get longer little by little.
+    next: f32,
+    /// The outline turns back on both sides of it: it is the top, or the
+    /// bottom, or either side of something.
+    is_end: bool,
+}
+
+/// How far along a closed line each of its points is.
+fn lengths(line: &[Vec2]) -> Vec<f32> {
+    let mut gone = vec![0.0];
+    line.windows(2).for_each(|w| gone.push(gone[gone.len() - 1] + (w[1] - w[0]).length()));
+    gone
+}
+
+/// All of them that are longer than a few pixels.
+fn runs(line: &[Vec2]) -> Vec<Run> {
+    let n = line.len();
+    let gone = lengths(line);
+    let mut out = Vec::new();
+    for across in [false, true] {
+        let c = |i: usize| if across { line[i % n].x } else { line[i % n].y };
+        let Some(start) = (0..n).find(|i| (c(*i) - c(i + n - 1)).abs() > 0.01) else { continue };
+        // Points in a row, by the first of them and how many there are.
+        let mut rows: Vec<(usize, usize)> = Vec::new();
+        for i in start..start + n {
+            match rows.last_mut() {
+                Some((first, count)) if (c(*first) - c(i)).abs() <= 0.01 => *count += 1,
+                _ => rows.push((i, 1)),
+            }
+        }
+        let m = rows.len();
+        let long = |k: usize| (line[rows[k % m].0 % n] - line[(rows[k % m].0 + rows[k % m].1 - 1) % n]).length();
+        for k in (0..m).filter(|k| long(*k) > 3.0) {
+            let (first, count) = rows[k];
+            let last = first + count - 1;
+            // Between two steps is a point halfway.
+            let next = [k + 1, k + 2, k + m - 1, k + 2 * m - 2].map(long).into_iter().fold(1.0, f32::max);
+            let is_end = (c(first + n - 1) > c(first)) == (c(last + 1) > c(first));
+            let way = (line[last % n] - line[first % n]).normalized();
+            let from = gone[first % n];
+            out.push(Run { from, to: from + long(k), way, next, is_end });
+        }
+    }
+    out
+}
+
+/// Where the curves of an outline begin and end.
+struct Knot {
+    at: i64,
+    corner: bool,
+    /// Which way the outline goes there, if that is known.
+    way: Option<Vec2>,
+    /// From here to the next is a straight line.
+    straight: bool,
+}
+
 impl Trace {
     /// How far a curve may be from the outline it stands for, and how many
     /// points of that say which way it goes at one. Where pixels
@@ -313,6 +390,7 @@ impl Trace {
     /// An outline that was followed along pixels, as a path.
     fn path(&self, line: &[Vec2]) -> Path {
         let (off, sight) = self.near(line);
+        let runs = runs(line);
         // Points as far apart as half a pixel, or nearly so.
         let n = line.len();
         let whole: f32 = (0..n).map(|i| (line[(i + 1) % n] - line[i]).length()).sum();
@@ -355,11 +433,55 @@ impl Trace {
         };
         let corners: Vec<i64> = if self.corners <= 0.0 { Vec::new() } else { (0..n).filter(|i| is_sharp(*i) && most(*i)).collect() };
 
+        // What is far longer than the steps next to it is a straight line, but
+        // for as much of its ends as the curves that it goes over into would
+        // have. One that ends next to a corner goes there.
+        let mut knots: Vec<Knot> = corners.iter().map(|c| Knot { at: *c, corner: true, way: None, straight: false }).collect();
+        let apart = |a: i64, b: i64| (b - a).rem_euclid(n);
+        for run in runs.iter().filter(|r| r.to - r.from > r.next * 10.0) {
+            let (first, last) = ((run.from / step).ceil() as i64, (run.to / step).floor() as i64);
+            let less = (run.next * 1.4 / step).ceil() as i64;
+            let corner = |from: i64, to: i64| corners.iter().find(|c| apart(from, **c) <= to - from).copied();
+            let (a, b) = (corner(first - close * 2, first + less), corner(last - less, last + close * 2));
+            let (from, to) = (a.unwrap_or(first + less), b.unwrap_or(last - less));
+            let within = |k: &Knot| apart(from, k.at) > 0 && apart(from, k.at) < apart(from, to);
+            if to - from < 8 && a.is_none() && b.is_none() || knots.iter().any(within) {
+                continue;
+            }
+            match knots.iter_mut().find(|k| Some(k.at) == a) {
+                Some(k) => k.straight = true,
+                None => knots.push(Knot { at: from.rem_euclid(n), corner: false, way: Some(run.way), straight: true }),
+            }
+            if b.is_none() {
+                knots.push(Knot { at: to.rem_euclid(n), corner: false, way: Some(run.way), straight: false });
+            }
+        }
+        if knots.is_empty() {
+            // It can begin anywhere. Best at the top of something, or the like,
+            // where it is known to go along the pixels, and again at the other end.
+            let middle = |r: &Run| (((r.from + r.to) * 0.5 / step).round() as i64).rem_euclid(n);
+            let longest = |from: i64, between: std::ops::Range<i64>| {
+                let there = runs.iter().filter(|r| r.is_end && between.contains(&apart(from, middle(r))));
+                there.max_by(|a, b| (a.to - a.from).total_cmp(&(b.to - b.from))).map(|r| (middle(r), r.way))
+            };
+            let begin = |(at, way): (i64, Vec2)| Knot { at, corner: false, way: Some(way), straight: false };
+            if let Some(first) = longest(0, 0..n) {
+                let other = longest(first.0, n / 4..n * 3 / 4);
+                knots.push(begin(first));
+                knots.extend(other.map(begin));
+            }
+        }
+        knots.sort_by_key(|k| k.at);
+
         // What is small is smoothed away, but for the corners. Each pass takes
         // a little off the outside of a bend, and the next puts it back.
         let mut soft = line.clone();
         let mut fixed = vec![false; line.len()];
         corners.iter().flat_map(|c| c - close..=c + close).for_each(|i| fixed[i.rem_euclid(n) as usize] = true);
+        for (k, knot) in knots.iter().enumerate().filter(|(_, k)| k.straight) {
+            let long = apart(knot.at, knots[(k + 1) % knots.len()].at);
+            (0..=long).for_each(|i| fixed[(knot.at + i).rem_euclid(n) as usize] = true);
+        }
         let mut from = soft.clone();
         for pass in 0..(self.smooth.clamp(0.0, 10.0) * 4.0).round() as usize * 2 {
             let by = if pass % 2 == 0 { 0.5 } else { -0.53 };
@@ -397,7 +519,7 @@ impl Trace {
             let made = fit(points, out, back, (off, sight));
             curves.extend(made.into_iter().enumerate().map(|(i, c)| (c, corner && i == 0)));
         };
-        if corners.is_empty() {
+        if knots.is_empty() {
             // Nothing is known of where it would best begin: anywhere.
             let half = soft.len() / 2;
             let reach = sight.max(half / 12).min(half / 2);
@@ -406,25 +528,33 @@ impl Trace {
             add(&stretch(&soft, 0, half), way, -other, false);
             add(&stretch(&soft, half, 0), other, -way, false);
         }
-        for (k, &c) in corners.iter().enumerate() {
-            let next = corners[(k + 1) % corners.len()];
-            let all = stretch(&soft, c as usize, next as usize);
+        for (k, knot) in knots.iter().enumerate() {
+            let next = &knots[(k + 1) % knots.len()];
+            let all = stretch(&soft, knot.at as usize, next.at as usize);
             let m = all.len();
+            let along = (all[m - 1] - all[0]).normalized();
+            if knot.straight {
+                add(&[all[0], all[m - 1]], along, -along, knot.corner);
+                continue;
+            }
             // What was cut off says nothing of where the sides go.
-            let skip = (close as usize).min((m.saturating_sub(3)) / 2);
+            let most = m.saturating_sub(3) / 2;
+            let skip = |k: &Knot| if k.corner { (close as usize).min(most) } else { 0 };
             let mut points = vec![all[0]];
-            points.extend_from_slice(&all[1 + skip..m - 1 - skip]);
+            points.extend_from_slice(&all[1 + skip(knot)..m - 1 - skip(next)]);
             points.push(all[m - 1]);
             let m = points.len();
-            let (a, b) = (points[0], points[m - 1]);
-            let along = (b - a).normalized();
-            if points.iter().all(|p| ((*p - a).x * along.y - (*p - a).y * along.x).abs() < off) {
-                add(&[a, b], along, -along, true);
+            let a = points[0];
+            let straight = knot.corner && next.corner && points.iter().all(|p| ((*p - a).x * along.y - (*p - a).y * along.x).abs() < off);
+            if straight {
+                add(&[a, points[m - 1]], along, -along, true);
                 continue;
             }
             let reach = sight.min((m - 1) / 2);
             let way = |from: Vec2, to: Vec2| if from == to { along } else { (to - from).normalized() };
-            add(&points, way(points[1.min(reach)], points[1 + reach]), way(points[m - 1 - 1.min(reach)], points[m - 2 - reach]), true);
+            let out = knot.way.unwrap_or_else(|| way(points[1.min(reach)], points[1 + reach]));
+            let back = next.way.map_or_else(|| way(points[m - 1 - 1.min(reach)], points[m - 2 - reach]), |w| -w);
+            add(&points, out, back, knot.corner);
         }
         path_of(&curves, off.min(0.2))
     }
@@ -986,5 +1116,66 @@ mod tests {
         assert!(made.nodes.len() == 4 && made.nodes.iter().all(|n| n.is_corner()));
         was.nodes[1].at = [250.0, 50.0];
         assert_eq!(curved(&was.flatten(0.02), 0.05).nodes.len(), 4);
+    }
+
+    #[test]
+    fn a_brush_goes_along_the_edge_of_what_is_selected() {
+        use crate::brush::{StrokeParams, paint_along, presets};
+        let mut d = Document::new(1, "t", 120, 90, None);
+        let mask = Selection::from_rect(120, 90, crate::tiles::IRect::new(30, 20, 90, 70));
+        d.set_selection(Some(mask), "select");
+        let mut brush = presets::by_name("Hard round").unwrap();
+        (brush.size, brush.opacity) = (8.0, 1.0);
+        let mut paths = Vec::new();
+        for line in Trace::default().selection(d.selection().unwrap()).unwrap().lines(0.1) {
+            crate::vector::walk(line, true, false, Vec2::new(120.0, 90.0), 80.0, &mut paths);
+        }
+        assert_eq!(paths.len(), 4, "a side each");
+        let params = StrokeParams { brush, color: Rgba::BLACK, zoom: 1.0, seed: 1, erase: false, clone_source: None, symmetry: Vec::new() };
+        assert!(paint_along(&mut d, params.clone(), &paths));
+        let solid = |d: &Document, x, y| d.target().get(x, y)[3] > 60_000;
+        // As much outside of it as inside.
+        assert!([(60, 17), (60, 22), (27, 40), (32, 40), (87, 40), (92, 40)].iter().all(|(x, y)| solid(&d, *x, *y)));
+        assert!(!solid(&d, 60, 45) && !solid(&d, 60, 10) && d.selection().is_some());
+        d.undo();
+        assert!(!solid(&d, 60, 22) && d.selection().is_some(), "only the paint goes");
+        assert!(!paint_along(&mut d, params, &[]) && d.selection().is_some());
+    }
+
+    /// How far the lines of a shape are at most from where they should be.
+    fn worst(kind: &Kind, off: impl Fn(Vec2) -> f32) -> f32 {
+        kind.lines(0.02).iter().flatten().map(|p| off(*p).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn straight_sides_and_round_ones_come_out_of_hard_edges() {
+        for radius in [12.0, 30.0, 61.5] {
+            // A box with rounded corners, every pixel in it or not.
+            let (low, high) = (vec2(20.0, 30.0), vec2(290.0, 190.0));
+            let off = |p: Vec2| (p - p.clamp(low + Vec2::splat(radius), high - Vec2::splat(radius))).length() - radius;
+            let middle = |x: i32, y: i32| vec2(x as f32 + 0.5, y as f32 + 0.5);
+            let hard = |off: &dyn Fn(Vec2) -> f32| {
+                let all = IRect::new(0, 0, 320, 220);
+                Trace::default()
+                    .selection(&Selection::from_fn(320, 220, all, |x, y| if off(middle(x, y)) <= 0.0 { 255 } else { 0 }))
+                    .unwrap()
+            };
+            let made = hard(&off);
+            let straight =
+                |p: &Path| (0..p.segments()).filter(|i| p.curve(*i)[0] == p.curve(*i)[1] && p.curve(*i)[2] == p.curve(*i)[3]).count();
+            let p = paths(made.clone()).remove(0);
+            assert!(
+                straight(&p) == 4 && p.nodes.len() <= 12,
+                "{radius}: {} straight of {}, {}",
+                straight(&p),
+                p.nodes.len(),
+                worst(&made, off)
+            );
+            assert!(worst(&made, off) < 0.75, "{radius}: {}", worst(&made, off));
+            let round = |p: Vec2| (p - vec2(150.3, 110.2)).length() - radius * 1.5;
+            let made = hard(&round);
+            let nodes = paths(made.clone())[0].nodes.len();
+            assert!(worst(&made, round) < 0.6 && nodes <= 9, "{radius}: {} with {nodes}", worst(&made, round));
+        }
     }
 }

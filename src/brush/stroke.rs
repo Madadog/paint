@@ -508,6 +508,19 @@ pub fn lay_paths(doc: &mut Document, mut params: StrokeParams, paths: &[Vec<RawS
     Some(stroke)
 }
 
+/// Draw paths as one stroke that goes over the edge of the selection, which it
+/// may well run along. False if that changed nothing.
+pub fn paint_along(doc: &mut Document, params: StrokeParams, paths: &[Vec<RawSample>]) -> bool {
+    let steps = doc.steps_taken();
+    let selection = doc.state.selection.take();
+    let stroke = lay_paths(doc, params, paths);
+    doc.state.selection = selection;
+    if let Some(stroke) = stroke {
+        stroke.end(doc);
+    }
+    doc.steps_taken() > steps
+}
+
 /// Draw several disconnected (or sharply joined) paths as one stroke.
 #[cfg(test)]
 pub fn paint_paths(doc: &mut Document, params: StrokeParams, paths: &[Vec<RawSample>]) {

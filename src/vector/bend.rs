@@ -39,7 +39,7 @@ fn bent(c: [Vec2; 4], map: Map, deep: u32, out: &mut Vec<[Vec2; 4]>) -> Option<(
 }
 
 /// Whether a curve is as good as a straight line.
-fn is_straight(c: [Vec2; 4]) -> bool {
+pub(super) fn is_straight(c: [Vec2; 4]) -> bool {
     let along = c[3] - c[0];
     let length = along.length();
     if length < 1e-3 {

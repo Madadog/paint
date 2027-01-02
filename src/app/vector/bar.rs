@@ -11,6 +11,19 @@ fn width_box(value: &mut f32) -> egui::DragValue<'_> {
     egui::DragValue::new(value).range(OUTLINE_WIDTHS).speed(0.1).max_decimals(1).suffix(" px")
 }
 
+/// Paths that are being given fewer nodes, and how they were before.
+pub struct Simpler {
+    ids: Vec<u64>,
+    was: Arc<Vector>,
+    now: Arc<Vector>,
+    near: f32,
+}
+
+/// How many nodes some shapes have.
+fn nodes(vector: &Vector, ids: &[u64]) -> usize {
+    ids.iter().filter_map(|id| vector.get(*id)).flat_map(|o| o.paths()).map(|p| p.nodes.len()).sum()
+}
+
 /// How large a repeating picture is, how it is turned and how solid.
 fn pattern_numbers(ui: &mut egui::Ui, pattern: &mut Pattern) {
     let [a, b, ..] = pattern.map.0;
@@ -110,6 +123,37 @@ impl App {
         .response
         .on_hover_text("What the outline is drawn with. Pick a brush with the brush tool first.");
         out
+    }
+
+    /// The menu that gives paths fewer nodes, with the image showing what
+    /// comes of it. Opened again, it goes on from where it was left.
+    fn simplify_menu(&mut self, ui: &mut egui::Ui, di: usize, p: Picked, ids: &[u64]) {
+        let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let button = egui::containers::menu::MenuButton::new("Simplify ⏷").config(config);
+        let (response, _) = button.ui(ui, |ui| {
+            let Some(now) = self.docs[di].doc.vector_of(p.layer).cloned() else { return };
+            if self.simpler.as_ref().is_none_or(|s| s.ids != ids || !Arc::ptr_eq(&s.now, &now)) {
+                self.simpler = Some(Simpler { ids: ids.to_vec(), was: now.clone(), now, near: 0.0 });
+            }
+            let Some(s) = self.simpler.as_mut() else { return };
+            ui.set_min_width(230.0);
+            ui.label(RichText::new(format!("{} of {} nodes", nodes(&s.now, ids), nodes(&s.was, ids))).weak());
+            let slider = egui::Slider::new(&mut s.near, 0.0..=20.0).logarithmic(true).smallest_positive(0.1).max_decimals(1).suffix(" px");
+            let tip = "How far a path may be from where it was. The further, the fewer nodes it needs.";
+            if ui.add(slider).on_hover_text(tip).changed() {
+                let (was, near) = (s.was.clone(), s.near);
+                let d = &mut self.docs[di].doc;
+                d.edit_vector_coalesced(p.layer, "Simplify paths", 0x7369_6d70_0000_0000 ^ p.object, |v| {
+                    *v = (*was).clone();
+                    v.simplify(ids, near);
+                });
+                s.now = d.vector_of(p.layer).cloned().unwrap_or(was);
+                if let Some(picked) = &mut self.picked {
+                    picked.node = None;
+                }
+            }
+        });
+        response.on_hover_text("Fewer nodes for a path that runs nearly the same way. Corners stay.");
     }
 
     /// The dashes, ends and corners of an outline. Gives them changed.
@@ -272,6 +316,8 @@ impl App {
         let ids = self.picks();
         let several = ids.len() > 1;
         let open = v.are_open(&ids);
+        let simple = ids.iter().filter_map(|id| v.get(*id)).any(|o| o.paths().iter().any(|p| p.nodes.len() > 2))
+            || self.simpler.as_ref().is_some_and(|s| s.ids == ids && std::ptr::eq(&*s.now, v));
         let (can_group, can_ungroup) = (v.can_group(&ids), v.can_ungroup(&ids));
         let text = o.text().map(|_| v.host(o).is_some());
         let path = o.path().map(|path| (path.closed, path.nodes.len()));
@@ -323,6 +369,11 @@ impl App {
                 style.brush = line;
             }
             style.line = self.dash_menu(ui, was.line, was.brush.is_some());
+            let tip = "Make a shape of the outline, with nodes along both of its sides, filled with the outline's colour";
+            let button = ui.add_enabled(was.brush.is_none(), egui::Button::new("To shape"));
+            if button.on_hover_text(tip).on_disabled_hover_text("Only a plain line has sides to make a shape of").clicked() {
+                ask = Some(Ask::Outline);
+            }
         }
         ask = ask.or(self.pattern_menu(ui, &mut style));
         if style.fill.is_none() && style.stroke.is_none() {
@@ -367,6 +418,9 @@ impl App {
         .on_hover_text(
             "Make one shape of several. Shift+click picks another shape as well; a box dragged from an empty place picks those inside it.",
         );
+        if simple {
+            self.simplify_menu(ui, di, p, &ids);
+        }
         if can_group && ui.button("Group").on_hover_text("Pick and move them as one from now on  (Ctrl+G)").clicked() {
             ask = Some(Ask::Group);
         }

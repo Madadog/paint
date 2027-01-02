@@ -467,6 +467,15 @@ fn combined(shapes: &[Vec<Ring>], how: Combine) -> Option<Vec<Vec<Cubic>>> {
     Some(out)
 }
 
+/// The outline of all that some closed paths wind round, with none of it
+/// running over itself. `stretch` is how many pixels their units are.
+pub(super) fn merged(paths: &[Path], stretch: f32) -> Option<Vec<Path>> {
+    let m = Affine::scale(stretch, stretch);
+    let back = m.inverse()?;
+    let made = combined(&[rings(paths, &m)], Combine::Add)?;
+    Some(made.iter().map(|ring| path_of(ring, &back)).collect())
+}
+
 fn is_straight(c: &Cubic) -> bool {
     bend(c) < 1e-3 || (c[0] == c[1] && c[2] == c[3])
 }

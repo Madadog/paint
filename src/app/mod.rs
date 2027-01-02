@@ -32,6 +32,7 @@ mod rulers;
 mod saving;
 mod sound;
 mod steps;
+mod taps;
 mod text;
 mod tiles;
 mod timelapse;
@@ -261,6 +262,7 @@ pub enum Cmd {
     /// Make shapes of the layer's pixels, or of the selection.
     TraceDialog,
     SelectToShape,
+    SelectStroke,
     ReduceDialog {
         keep: bool,
     },
@@ -461,6 +463,8 @@ pub struct App {
     picked: Option<vector::Picked>,
     /// The shapes picked along with it.
     company: vector::Company,
+    /// Paths that are being given fewer nodes.
+    simpler: Option<vector::Simpler>,
     pen: Option<vector::PenPath>,
     /// When and where the pointer last went down on a canvas, to tell a
     /// double click.
@@ -496,6 +500,8 @@ pub struct App {
     pasted_text: Option<String>,
     /// Ignore the pointer until every button is up (after a touch gesture).
     suppress_pointer: bool,
+    /// Fingers that tap to undo and redo.
+    taps: taps::Taps,
     /// Frame on which canvas input was last handled.
     input_frame: u64,
     /// A menu or drop-down was open last frame; it owns single-key presses.
@@ -692,6 +698,7 @@ impl App {
             text_clip: None,
             picked: None,
             company: Default::default(),
+            simpler: None,
             pen: None,
             last_press: None,
             transform_frames: HashMap::new(),
@@ -708,6 +715,7 @@ impl App {
             pasted: None,
             pasted_text: None,
             suppress_pointer: false,
+            taps: taps::Taps::default(),
             input_frame: 0,
             popup_open: false,
             cmds: Vec::new(),
@@ -896,7 +904,7 @@ impl App {
             },
             ring_brushes: self.ui.ring_brushes.clone(),
             used_brushes: self.ui.used_brushes.clone(),
-            tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons },
+            tablet: settings::TabletSettings { curve: self.tablet.curve, buttons: self.tablet.buttons, taps: self.taps.on },
             interface: self.interface.clone(),
             view: settings::ViewSettings {
                 pixel_grid: self.ui.pixel_grid,
@@ -989,6 +997,7 @@ impl App {
         self.dialogs.colouring.how = s.tools.colouring.sane();
         self.tablet.curve = s.tablet.curve;
         self.tablet.buttons = s.tablet.buttons;
+        self.taps.on = s.tablet.taps;
         self.ui.ring_brushes = s.ring_brushes.clone();
         self.ui.used_brushes = s.used_brushes.clone();
         self.ui.pixel_grid = s.view.pixel_grid;
@@ -1845,6 +1854,7 @@ impl App {
             | Cmd::ReduceDialog { .. }
             | Cmd::TraceDialog
             | Cmd::SelectToShape
+            | Cmd::SelectStroke
             | Cmd::ReshapeDialog(_)
             | Cmd::Mend
             | Cmd::PlaySteps(_)
@@ -2243,6 +2253,7 @@ impl App {
             Cmd::PaletteFromImage => self.palette_from_image(),
             Cmd::TraceDialog => self.open_trace(),
             Cmd::SelectToShape => self.shape_of_selection(),
+            Cmd::SelectStroke => self.paint_along_selection(),
             Cmd::ReduceDialog { keep } => self.dialogs.reduce = self.active_doc().map(|d| reduce::ReduceDialog::new(d, keep)),
             Cmd::CancelDrag => {
                 // With nothing in hand, Esc lets go of the picked shape.
@@ -2685,6 +2696,7 @@ impl App {
             Action::PaletteFromImage => Cmd::PaletteFromImage,
             Action::LayerTrace => Cmd::TraceDialog,
             Action::SelectToShape => Cmd::SelectToShape,
+            Action::SelectStroke => Cmd::SelectStroke,
             Action::ReduceColours => Cmd::ReduceDialog { keep: false },
             Action::Timeline => {
                 self.ui.timeline = !self.ui.timeline;
@@ -2902,6 +2914,7 @@ impl eframe::App for App {
         // egui may lay a frame out twice; input belongs to the first pass only.
         if ctx.current_pass_index() == 0 {
             self.frame += 1;
+            self.follow_taps(&ctx);
             self.watch_screen(&ctx, frame);
         }
         self.tablet.keep_polling(&ctx);

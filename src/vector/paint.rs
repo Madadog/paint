@@ -312,6 +312,46 @@ impl Style {
 /// stops and sets off again: the cosine of 30 degrees.
 const CORNER: f32 = 0.866;
 
+/// The way of a brush along a line, from one corner of it to the next. A line
+/// that is further than `reach` from an image of this size is left out.
+pub fn walk(mut points: Vec<Vec2>, closed: bool, taper: bool, size: Vec2, reach: f32, paths: &mut Vec<Vec<RawSample>>) {
+    /// Pixels a second, for brushes that go by how fast they are moved.
+    const SPEED: f32 = 500.0;
+    let mut time = paths.last().and_then(|p| p.last()).map_or(0.0, |s| s.time);
+    points.dedup_by(|a, b| (*a - *b).length_sq() < 1e-4);
+    if closed && points.len() > 1 {
+        points.push(points[0]);
+    }
+    // One that is nowhere near the image costs nothing.
+    let near = points.windows(2).any(|p| {
+        let (a, b) = (p[0].min(p[1]), p[0].max(p[1]));
+        b.x > -reach && b.y > -reach && a.x < size.x + reach && a.y < size.y + reach
+    });
+    if !near || points.iter().any(|p| p.length() > 1e6) {
+        return;
+    }
+    let whole: f32 = points.windows(2).map(|p| (p[1] - p[0]).length()).sum();
+    let pressure = |gone: f32| if !taper { 1.0 } else { (std::f32::consts::PI * (gone / whole.max(1e-3)).clamp(0.0, 1.0)).sin().max(0.02) };
+    let mut gone = 0.0_f32;
+    let mut path: Vec<RawSample> = Vec::new();
+    for (i, pair) in points.windows(2).enumerate() {
+        let (p, q) = (pair[0], pair[1]);
+        let (length, dir) = ((q - p).length(), (q - p).normalized());
+        if i > 0 && dir.dot((p - points[i - 1]).normalized()) < CORNER {
+            paths.push(std::mem::take(&mut path));
+        }
+        let steps = ((length / 4.0).ceil() as usize).max(1);
+        for k in if path.is_empty() { 0 } else { 1 }..=steps {
+            let at = length * k as f32 / steps as f32;
+            let pos = p + dir * at;
+            path.push(RawSample::new(pos.x, pos.y, pressure(gone + at), time + (at / SPEED) as f64));
+        }
+        gone += length;
+        time += (length / SPEED) as f64;
+    }
+    paths.push(path);
+}
+
 /// Draw lines over a layer with a brush. They are given in the
 /// coordinates that `matrix` takes to the image.
 #[allow(clippy::too_many_arguments)]
@@ -325,51 +365,15 @@ pub(super) fn brushed(
     space: &ColorSpace,
     seed: u64,
 ) {
-    /// Pixels a second, for brushes that go by how fast they are moved.
-    const SPEED: f32 = 500.0;
     let mut brush = (*line.brush).clone();
     brush.size = width * matrix.stretch();
     brush.clamp_size();
     let reach = brush.size * 2.0 + 64.0;
     let (w, h) = (out.width() as f32, out.height() as f32);
-    let mut time = 0.0_f64;
     let mut paths: Vec<Vec<RawSample>> = Vec::new();
     for (points, closed) in lines {
-        let mut points: Vec<Vec2> = points.iter().map(|p| matrix.apply(*p)).filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
-        points.dedup_by(|a, b| (*a - *b).length_sq() < 1e-4);
-        if *closed && points.len() > 1 {
-            points.push(points[0]);
-        }
-        // A shape that is nowhere near the image costs nothing.
-        let near = points.windows(2).any(|p| {
-            let (a, b) = (p[0].min(p[1]), p[0].max(p[1]));
-            b.x > -reach && b.y > -reach && a.x < w + reach && a.y < h + reach
-        });
-        if !near || points.iter().any(|p| p.length() > 1e6) {
-            continue;
-        }
-        let whole: f32 = points.windows(2).map(|p| (p[1] - p[0]).length()).sum();
-        let pressure = |gone: f32| {
-            if !line.taper { 1.0 } else { (std::f32::consts::PI * (gone / whole.max(1e-3)).clamp(0.0, 1.0)).sin().max(0.02) }
-        };
-        let mut gone = 0.0_f32;
-        let mut path: Vec<RawSample> = Vec::new();
-        for (i, pair) in points.windows(2).enumerate() {
-            let (p, q) = (pair[0], pair[1]);
-            let (length, dir) = ((q - p).length(), (q - p).normalized());
-            if i > 0 && dir.dot((p - points[i - 1]).normalized()) < CORNER {
-                paths.push(std::mem::take(&mut path));
-            }
-            let steps = ((length / 4.0).ceil() as usize).max(1);
-            for k in if path.is_empty() { 0 } else { 1 }..=steps {
-                let at = length * k as f32 / steps as f32;
-                let pos = p + dir * at;
-                path.push(RawSample::new(pos.x, pos.y, pressure(gone + at), time + (at / SPEED) as f64));
-            }
-            gone += length;
-            time += (length / SPEED) as f64;
-        }
-        paths.push(path);
+        let points = points.iter().map(|p| matrix.apply(*p)).filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
+        walk(points, *closed, line.taper, vec2(w, h), reach, &mut paths);
     }
     // The brush works on an image of its own, which is then laid over.
     let mut d = Document::new_in(0, "line", out.width(), out.height(), None, space.clone());

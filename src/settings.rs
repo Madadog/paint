@@ -178,11 +178,13 @@ impl Default for Tools {
 pub struct TabletSettings {
     pub curve: PressureCurve,
     pub buttons: [PenButtonAction; 2],
+    /// Two fingers tap to undo, three to redo.
+    pub taps: bool,
 }
 
 impl Default for TabletSettings {
     fn default() -> Self {
-        Self { curve: PressureCurve::default(), buttons: [PenButtonAction::Pan, PenButtonAction::RightClick] }
+        Self { curve: PressureCurve::default(), buttons: [PenButtonAction::Pan, PenButtonAction::RightClick], taps: true }
     }
 }
 

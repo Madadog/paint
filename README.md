@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 720 tests
+cargo test                       # 728 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -1589,6 +1589,7 @@ that other programs have for things, such as `marquee` or `grayscale`.
 | Wheel, Ctrl+Space+drag | Zoom |
 | Shift+Space+drag | Rotate the view |
 | Two fingers (touch) | Pan, zoom and rotate |
+| Tap with two fingers, with three (touch) | Undo, redo (**Edit ▸ Tablet Settings** turns it off) |
 | `+` `−` `1` `0` | Zoom in, out, actual pixels, fit |
 | `4` `5` `6` | Rotate the view left, reset, right |
 | `M` | Mirror the view |
@@ -1848,6 +1849,12 @@ Text can be made shapes too: **To shapes**, while it is picked with *Arrange*,
 turns its letters, and the balloon round them, into paths with few nodes that
 lie where the letters lay. What they say can no longer be changed then.
 
+**To shape**, next to the settings of an outline, makes a shape of it, with nodes
+along both of its sides, dashes, ends and corners and all. If the shape is filled
+as well, that stays, under the new one. **Simplify** gives paths fewer nodes:
+the slider says how far a line may be from where it was, and the image shows what
+comes of it. Corners stay.
+
 ### Shapes from pixels
 
 **Layer ▸ Make Shapes of Layer…** follows what is painted and makes shapes of it,
@@ -1871,6 +1878,8 @@ becomes a great many nodes: take few colours, and leave out more.
 
 **Select ▸ Make a Shape of It** makes a shape of the selection, filled with the
 foreground colour, on the layer of shapes in hand or else on a new one.
+**Select ▸ Paint Along Its Edge** goes round the selection once with the brush in
+hand, half of it inside and half outside; with the eraser in hand it rubs out.
 
 ## How the code is laid out
 
