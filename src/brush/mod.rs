@@ -12,6 +12,8 @@ pub mod preview;
 pub mod raster;
 pub mod retouch;
 pub mod sets;
+pub mod sheet;
+pub mod stick;
 pub mod stroke;
 pub mod tips;
 pub mod warp;
@@ -28,6 +30,8 @@ pub use own::{OwnTip, Paper};
 pub use path::{RawSample, StrokePoint};
 pub use retouch::{Tones, Touch};
 use serde::{Deserialize, Serialize};
+pub use sheet::Sheet;
+pub use stick::{Medium, Stick};
 pub use stroke::{Stroke, StrokeParams, lay_paths};
 pub use tips::Tip;
 pub use warp::Push;
@@ -77,10 +81,12 @@ pub enum EngineKind {
     Retouch,
     /// Copies from elsewhere, and fits the colours to what is round it.
     Heal,
+    /// A stick that wears on the paper, by the laws of it.
+    Stick,
 }
 
 impl EngineKind {
-    pub const ALL: [EngineKind; 21] = [
+    pub const ALL: [EngineKind; 22] = [
         EngineKind::Stamp,
         EngineKind::Airbrush,
         EngineKind::Ink,
@@ -93,6 +99,7 @@ impl EngineKind {
         EngineKind::Hatch,
         EngineKind::Grid,
         EngineKind::Fill,
+        EngineKind::Stick,
         EngineKind::Pixel,
         EngineKind::Smudge,
         EngineKind::Mixer,
@@ -127,6 +134,7 @@ impl EngineKind {
             EngineKind::Sharpen => "Sharpen",
             EngineKind::Retouch => "Dodge and burn",
             EngineKind::Heal => "Heal",
+            EngineKind::Stick => "Simulated pencil and chalk",
         }
     }
 
@@ -153,6 +161,7 @@ impl EngineKind {
             EngineKind::Sharpen => "Brings out edges and detail under the brush.",
             EngineKind::Retouch => "Makes what is there lighter, darker, more or less colourful.",
             EngineKind::Heal => "Covers blemishes with texture from elsewhere, in the colours of what is round them.",
+            EngineKind::Stick => "Graphite, charcoal, pastel or crayon, worked out from how it presses on the paper and wears.",
         }
     }
 
@@ -493,6 +502,11 @@ pub struct Brush {
     pub taut: bool,
     /// Draw the stroke itself too.
     pub spine: bool,
+    /// Simulated brushes: what they paint on.
+    pub sheet: Sheet,
+    /// Simulated pencils and chalks.
+    #[serde(skip_serializing_if = "Stick::is_usual")]
+    pub stick: Stick,
     /// Threads: how firmly the slackest is pulled along,
     pub pull: f32,
     /// how many times as firmly the tightest is,
@@ -576,6 +590,8 @@ impl Default for Brush {
             reach: 120.0,
             taut: false,
             spine: true,
+            sheet: Sheet::default(),
+            stick: Stick::default(),
             pull: 1.0,
             fan: 4.0,
             swing: 0.7,
@@ -751,5 +767,6 @@ pub fn make_engine(kind: EngineKind) -> Box<dyn Engine> {
         EngineKind::Curve => Box::new(figures::CurveEngine::default()),
         EngineKind::Thread => Box::new(figures::ThreadEngine::default()),
         EngineKind::Fill => Box::new(figures::FillEngine::default()),
+        EngineKind::Stick => Box::new(stick::StickEngine::default()),
     }
 }

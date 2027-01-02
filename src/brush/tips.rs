@@ -169,7 +169,7 @@ fn value_noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
 }
 
 /// Fractal noise in `0..1`; `cells` lattice cells span the unit square, tiling.
-fn fbm(u: f32, v: f32, cells: i32, octaves: u32, seed: u32) -> f32 {
+pub(super) fn fbm(u: f32, v: f32, cells: i32, octaves: u32, seed: u32) -> f32 {
     let (mut amp, mut sum, mut norm, mut c) = (1.0, 0.0, 0.0, cells);
     for o in 0..octaves {
         sum += amp * value_noise(u * c as f32, v * c as f32, c, seed + o * 131);

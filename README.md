@@ -6,7 +6,9 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 
 - **Tablet input** — pressure, tilt, the eraser end and barrel buttons, read
   straight from the tablet driver rather than through mouse emulation.
-- **Nineteen brush engines** behind 50 ready-made brushes, every setting editable.
+- **Twenty-two brush engines** behind more than 50 ready-made brushes, every setting editable.
+- **Simulated materials** — pencils, charcoal, pastel and crayons worked out from
+  how they press on the paper, wear and leave themselves behind.
 - **Brushes of other programs** — Krita's bundles and presets, Photoshop's
   `.abr` and GIMP's brushes come in with their settings, as sets that can be
   searched, renamed and passed on.
@@ -141,7 +143,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 653 tests
+cargo test                       # 658 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -248,6 +250,7 @@ the window with the mouse or the keyboard.
 
 | Engine | What it does | Presets |
 |---|---|---|
+| Simulated pencil and chalk | Works out how a worn stick rests on the paper, rubs off and wears | Graphite HB, Graphite 2H, Graphite 6B, Vine charcoal, Pressed charcoal, Soft pastel, Wax crayon |
 | Stamp | Stamps a tip along the stroke — round, textured or shaped, with scatter, jitter and paper grain | Pencil, Soft graphite, Marker, Hard round, Soft round, Watercolour, Chalk, Charcoal, Rake, Sponge, Splatter, Leaves, Sparkles, Wet edges, Normal map, Hard eraser, Soft eraser |
 | Airbrush | Sprays continuously: linger to build up | Airbrush |
 | Ink | Sharp, pressure-tapered lines with even opacity | Ink pen, Fine liner, Brush pen |
@@ -291,6 +294,22 @@ mixed there as light is. Wet and smudging brushes with **Mix like paint** on,
 as **Oil paint** has it, mix them as pigments do: blue and yellow make green,
 red and white a clear pink. It is worked out from how much of each part of the
 spectrum a colour sends back.
+
+**Simulated pencil and chalk.** The brushes under **Simulated** do not stamp a
+picture of a pencil mark; they work one out. The end of the stick is a surface
+of its own, and so is the paper, as deep in millimetres as real paper is. At
+every step the stick sinks in until what it touches carries the force of the
+hand, so a light touch meets only the highest fibres, and a hard one fills the
+paper. What touches rubs off as there is load and way (Archard's law of wear)
+and hides the paper by how thick it lies; a place that is full takes no more.
+The stick wears where it rubs, so an end held one way for a while gets broad
+there, and turning it finds an edge. Lean the pen over and a pencil lies on its
+side. Under **Stick** are what it is made of, its softness (for graphite by
+grade, from 9H to 9B), the force at full pressure in newtons and the angle of
+the point; under **Paper texture** five sheets, from smooth to canvas, and how
+deep and how large they are. The laws are those of physics, and so are the
+sizes and forces; how fast each material wears and where it crushes was set by
+eye within what is likely, not measured.
 
 **Warping by brush.** The Warp brushes bend the picture as if it were on
 rubber. **Push** takes it along with the pen; **Grow**, **Shrink** and
@@ -1760,7 +1779,8 @@ src/
   noise.rs         taking out grain, and the paper of scanned pages
   likeness.rs      the colours of one picture for another
   selection.rs     selection masks: shapes, combining, feathering, outlines
-  brush/           brush model, tips, what moves them, stroke path smoothing, help
+  brush/           brush model, tips, what moves them, stroke path smoothing, help,
+                   simulated materials (sheet, stick)
                    for the hand, the engines, presets, sets and their files
   curve.rs         curves through points, for brushes and adjustments
   krita.rs         reading Krita's brushes

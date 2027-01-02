@@ -1,7 +1,7 @@
 //! The built-in brush library.
 
 use super::hand::Hand;
-use super::{Aim, Brush, Crossing, EngineKind, Link, Mark, Paints, Push, Rotation, SketchMode, Tip, Touch};
+use super::{Aim, Brush, Crossing, EngineKind, Link, Mark, Medium, Paints, Push, Rotation, SketchMode, Tip, Touch};
 use crate::blend::BlendMode;
 
 pub struct Preset {
@@ -423,6 +423,22 @@ pub fn catalog() -> Vec<Preset> {
             Brush { size: 120.0, hardness: 0.0, spacing: 0.04, flow_pressure: 0.5, strength, push, smoothing: 0.1, ..base(name, Warp) },
         );
     }
+
+    // ---- Worked out from how the real ones work ----
+    let stick = |name: &str, medium, grade, force, size, grain| Brush {
+        size,
+        grain,
+        smoothing: 0.1,
+        stick: super::Stick { medium, grade, force, ..Default::default() },
+        ..base(name, EngineKind::Stick)
+    };
+    add("Simulated", stick("Graphite HB", Medium::Graphite, 0.0, 2.5, 5.0, 0.5));
+    add("Simulated", stick("Graphite 2H", Medium::Graphite, -2.0, 2.5, 4.0, 0.5));
+    add("Simulated", stick("Graphite 6B", Medium::Graphite, 6.0, 3.0, 12.0, 0.5));
+    add("Simulated", stick("Vine charcoal", Medium::Charcoal, 1.0, 2.0, 36.0, 0.6));
+    add("Simulated", stick("Pressed charcoal", Medium::Pressed, 0.0, 4.0, 22.0, 0.5));
+    add("Simulated", stick("Soft pastel", Medium::Pastel, 2.0, 3.0, 54.0, 0.7));
+    add("Simulated", stick("Wax crayon", Medium::Crayon, 0.0, 5.0, 26.0, 0.6));
 
     // ---- Erasers ----
     add("Erase", Brush { size: 30.0, hardness: 0.95, spacing: 0.08, size_pressure: 0.4, erase: true, ..base("Hard eraser", Stamp) });

@@ -7,8 +7,8 @@ use super::{App, Cmd, dialogs};
 use crate::brush::preview::render_preview;
 use crate::brush::sets::{self, Found, Kind, Library};
 use crate::brush::{
-    Aim, Brush, Crossing, EngineKind, GrainMode, Link, Mark, Meld, Paints, Paper, Push, Rotation, ScatterWay, Second, Sensor, SketchMode,
-    Spread, Tip, TipColour, Tones, Touch, own,
+    Aim, Brush, Crossing, EngineKind, GrainMode, Link, Mark, Medium, Meld, Paints, Paper, Push, Rotation, ScatterWay, Second, Sensor,
+    Sheet, SketchMode, Spread, Stick, Tip, TipColour, Tones, Touch, own,
 };
 use crate::color::Rgba;
 use crate::composite::flatten_rgba8;
@@ -635,6 +635,20 @@ impl App {
                 percent(ui, &mut brush.strength, "Strength")
                     .on_hover_text("Pushing along: how much of the pen's way the picture goes. Otherwise: how fast it happens");
             }),
+            EngineKind::Stick => section(ui, "Stick", true, &mut |ui| {
+                let stick = &mut brush.stick;
+                choice(ui, "stick-medium", "Made of", &mut stick.medium, &Medium::ALL, Medium::name);
+                let mut grade = Slider::new(&mut stick.grade, -9.0..=9.0).step_by(1.0).text("Softness");
+                if stick.medium == Medium::Graphite {
+                    grade = grade.custom_formatter(|v, _| Stick::grade_name(v as f32));
+                }
+                ui.add(grade).on_hover_text("Softer ones leave more behind and get darker; they also crush more easily and fill the paper");
+                ui.add(Slider::new(&mut stick.force, 0.2..=12.0).logarithmic(true).text("Force").suffix(" N"))
+                    .on_hover_text("How hard it is pressed down at full pen pressure, in newtons. A larger end spreads it out more.");
+                ui.add(Slider::new(&mut stick.point, 5.0..=45.0).text("Point").suffix("°")).on_hover_text(
+                    "Half the angle it is sharpened to. The size is how wide its end has worn; leaning it over makes that longer.",
+                );
+            }),
             EngineKind::Mixer => section(ui, "Wet paint", true, &mut |ui| {
                 percent(ui, &mut brush.wetness, "Wetness").on_hover_text("How much the brush drags the paint already on the canvas");
                 percent(ui, &mut brush.pickup, "Pick-up").on_hover_text("How fast the brush takes on the colours it passes over");
@@ -756,15 +770,27 @@ impl App {
         if stamps || figures || engine == EngineKind::Smudge {
             section(ui, "Moved by the pen and chance", !brush.links.is_empty(), &mut |ui| links_ui(ui, &mut brush.links));
         }
-        if stamps || engine == EngineKind::Smudge {
-            section(ui, "Paper texture", false, &mut |ui| {
-                percent(ui, &mut brush.grain, "Depth").on_hover_text("How strongly the paper's tooth shows through light strokes");
-                ui.add(Slider::new(&mut brush.grain_scale, 0.1..=8.0).logarithmic(true).text("Scale"));
-                grain_ui(ui, &mut brush.grain_mode);
-                ui.horizontal(|ui| {
-                    let name = brush.paper.as_ref().map_or("Built in".to_owned(), |p| p.name.clone());
-                    ui.add(egui::Label::new(RichText::new(name).weak()).truncate());
+        let simulated = engine == EngineKind::Stick;
+        if simulated || stamps || engine == EngineKind::Smudge {
+            section(ui, "Paper texture", simulated, &mut |ui| {
+                percent(ui, &mut brush.grain, "Depth").on_hover_text(if simulated {
+                    "How deep the paper is. At 50% it is as the real one"
+                } else {
+                    "How strongly the paper's tooth shows through light strokes"
                 });
+                ui.add(Slider::new(&mut brush.grain_scale, 0.1..=8.0).logarithmic(true).text("Scale")).on_hover_text(if simulated {
+                    "At 1 a pixel is a tenth of a millimetre, as at 254 pixels per inch; at 2 you see everything twice as large"
+                } else {
+                    "How large the paper's tooth is"
+                });
+                if !simulated {
+                    grain_ui(ui, &mut brush.grain_mode);
+                } else if brush.paper.is_none() {
+                    choice(ui, "brush-sheet", "Paper", &mut brush.sheet, &Sheet::ALL, Sheet::name);
+                }
+                if let Some(paper) = &brush.paper {
+                    ui.add(egui::Label::new(RichText::new(&paper.name).weak()).truncate());
+                }
                 ui.horizontal(|ui| {
                     let tip = "Take a picture for the paper: light is high, dark is low. GIMP patterns (.pat) can be read too.";
                     make_paper |= ui.button("From File…").on_hover_text(tip).clicked();
