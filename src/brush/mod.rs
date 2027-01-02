@@ -13,6 +13,7 @@ pub mod presets;
 pub mod preview;
 pub mod raster;
 pub mod retouch;
+pub mod ridges;
 pub mod sets;
 pub mod sheet;
 pub mod stick;
@@ -760,6 +761,8 @@ pub struct PaintCtx<'a> {
     pub buf: &'a mut TileLayer,
     /// The layer as it was when the stroke began.
     pub snapshot: &'a TileLayer,
+    /// How high dry paint stands on it.
+    pub ridges: &'a ridges::Ridges,
     /// Where the warp engine has pushed the picture in this stroke.
     pub bent: &'a mut warp::Bent,
     /// What the strokes of a filling brush go round.
@@ -792,6 +795,11 @@ pub trait Engine: Send {
     /// The water it has on the paper, if that is what it paints with.
     fn water(&mut self) -> Option<water::WaterEngine> {
         None
+    }
+    /// How high the paint stands that it has left: where, in squares of how
+    /// many pixels, and how high each.
+    fn heights(&self) -> Vec<ridges::Patch> {
+        Vec::new()
     }
 }
 

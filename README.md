@@ -146,7 +146,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 677 tests
+cargo test                       # 680 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -328,9 +328,11 @@ shoved aside into ridges, and no paint is made or lost on the way. As it runs
 out the brush catches only the high places of the sheet. Thick paint hides what
 is below, thin paint lets it through, and the light from the upper left shows
 the ridges. **Wet canvas** says how wet the paint is that is on the layer
-already; with **Paint** at nothing the brush only blends. How thick the paint
-lies is known while a stroke lasts and is then part of the picture: the next
-stroke takes what it finds for an even layer. Bending and friction are worked
+already; with **Paint** at nothing the brush only blends. How high the paint
+stands is kept beside the picture: the next stroke catches on the ridges of the
+last, and they show through what is painted over them. Undo brings them back;
+whatever else is done to a place, such as a fill, a filter or another kind of
+brush, makes it even, and files hold the picture only. Bending and friction are worked
 out for a rod that is about to buckle; how readily paint goes from one to the
 other was set by eye.
 
@@ -341,7 +343,8 @@ fastest, water comes after it from within and brings pigment, and so the dark
 rim comes about. Pigment settles sooner in the valleys of the paper
 (**Granulation**), the water lifts some of it again, and a wet stroke led into
 one that is half dry pushes its pigment away. On **Damp paper** there is no edge
-to hold it, and the paint runs far and softly. 
+to hold it, and the paint runs far and softly.
+
 **Dries in** says how long it takes until all is dry. It goes on drying when
 you lift the pen, and a stroke begun before that runs into the last one: two
 colours go over into each other while both are wet, and lie over each other when
@@ -350,8 +353,9 @@ a colour into a wash; clear water (no **Pigment**) lifts paint and pushes it
 aside. Undo goes back stroke by stroke, to paint as wet as it was then. What
 you do otherwise, such as saving or another kind of brush, has it dry first, and
 so does **Edit ▸ Dry Wet Paint**; without **Stays wet** each stroke dries at
-once, as it does with symmetry on. What is
-left is a filter for the light, worked out in ten bands of the spectrum: two
+once, as it does with symmetry on.
+
+What is left is a filter for the light, worked out in ten bands of the spectrum: two
 layers let through the square of one, so a colour gets deeper and turns in hue as
 it gets thicker, and blue over yellow is green. Such brushes are set to
 **Multiply** for that; on an empty layer they cover only as much as they darken.
@@ -1840,7 +1844,7 @@ src/
                    for the hand, the engines, presets, sets and their files;
                    sheets and what is simulated on them: stick, hairs,
                    water, nib; wet: what is still wet when the pen is
-                   lifted
+                   lifted; ridges: how high thick paint stands
   curve.rs         curves through points, for brushes and adjustments
   krita.rs         reading Krita's brushes
   abr.rs           reading Photoshop's

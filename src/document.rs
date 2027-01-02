@@ -8,6 +8,7 @@
 use crate::anim::{Cel, Frame, Tag};
 use crate::blend::{BlendMode, blend, blend_at};
 use crate::brush::retouch::Tone;
+use crate::brush::ridges::{Patch, Ridges};
 use crate::brush::wet::Wet;
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
@@ -514,6 +515,8 @@ pub struct Document {
     pub(crate) picks: Picks,
     next_stroke: u64,
     coalesce: Option<(u64, Instant)>,
+    /// How high thick paint stands on the layers.
+    pub(crate) ridges: Ridges,
     /// Paint that is still wet.
     pub(crate) wet: Option<Box<Wet>>,
 }
@@ -594,6 +597,7 @@ impl Document {
             picks: Picks::default(),
             next_stroke: 1,
             coalesce: None,
+            ridges: Ridges::default(),
             wet: None,
         }
     }
@@ -1085,6 +1089,18 @@ impl Document {
         picture.compact(touched);
         wet.result = picture.clone();
         self.damage(r);
+    }
+
+    /// Keep how high the paint stands that a stroke has left.
+    pub(crate) fn keep_heights(&mut self, heights: Vec<Patch>) {
+        if self.wrap != [false; 2] {
+            return;
+        }
+        let mut ridges = std::mem::take(&mut self.ridges);
+        for (rect, cell, heights) in heights {
+            ridges.keep(self.target(), rect, cell, &heights);
+        }
+        self.ridges = ridges;
     }
 
     /// Remember for the step just taken what was wet before it. Only the

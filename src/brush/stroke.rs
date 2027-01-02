@@ -270,6 +270,7 @@ impl Stroke {
             layer: &mut *layer,
             buf: first,
             snapshot: &self.snapshot,
+            ridges: &doc.ridges,
             bent: &mut self.bent,
             outlines: &mut self.outlines,
             clip,
@@ -438,7 +439,9 @@ impl Stroke {
             overlay.opacity = heal.opacity.clamp(0.0, 1.0);
         }
         let depth = doc.undo_depth();
+        let heights: Vec<_> = self.limbs.iter().flat_map(|l| l.engine.heights()).collect();
         doc.end_stroke(self.dirty);
+        doc.keep_heights(heights);
         if doc.undo_depth() != depth {
             doc.was_wet(self.was_wet);
         }

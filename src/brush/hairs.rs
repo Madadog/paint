@@ -16,6 +16,7 @@
 
 use super::engines::lock_alpha;
 use super::path::Spacer;
+use super::ridges::Patch;
 use super::sheet::Ground;
 use super::{Brush, Engine, PaintCtx, Rotation, StrokePoint};
 use crate::color::Pf;
@@ -135,6 +136,8 @@ struct Cell {
 struct Tile {
     at: (i32, i32),
     cells: Vec<Cell>,
+    /// How high dry paint stands there, if it does.
+    ridges: Vec<f32>,
     /// What is under the wet paint, pixel by pixel.
     base: Vec<Pf>,
     /// How each cell looks: its colour by how much it hides, and that.
@@ -187,7 +190,8 @@ impl Film {
                 Cell { thick: lies * p[3], before: lies * p[3], paint, touched: false }
             };
             let cells = (0..(SIDE * SIDE) as usize).map(cell).collect();
-            self.tiles.push(Tile { at, cells, base, looks: vec![[0.0; 4]; (SIDE * SIDE) as usize], fresh: false, next: false });
+            let ridges = cx.ridges.read(cx.snapshot, self.rect(at), self.cell);
+            self.tiles.push(Tile { at, cells, ridges, base, looks: vec![[0.0; 4]; (SIDE * SIDE) as usize], fresh: false, next: false });
             self.at.insert(at, self.tiles.len() - 1);
             self.tiles.len() - 1
         });
@@ -196,22 +200,35 @@ impl Film {
     }
 
     #[inline]
-    fn cell(&mut self, cx: &PaintCtx<'_>, x: i32, y: i32) -> &mut Cell {
+    fn cell(&mut self, cx: &PaintCtx<'_>, x: i32, y: i32) -> (&mut Cell, f32) {
         let i = self.tile(cx, (x.div_euclid(SIDE), y.div_euclid(SIDE)));
         let tile = &mut self.tiles[i];
         tile.fresh = true;
-        &mut tile.cells[(y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize]
+        let i = (y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize;
+        (&mut tile.cells[i], tile.ridges.get(i).copied().unwrap_or(0.0))
     }
 
     fn thick(&self, x: i32, y: i32) -> Option<f32> {
         let tile = &self.tiles[*self.at.get(&(x.div_euclid(SIDE), y.div_euclid(SIDE)))?];
-        let c = &tile.cells[(y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize];
-        Some(c.thick - c.before)
+        let i = (y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize;
+        let c = &tile.cells[i];
+        Some(c.thick - c.before + tile.ridges.get(i).copied().unwrap_or(0.0))
     }
 
     fn looks(&self, x: i32, y: i32) -> Pf {
         let tile = self.at.get(&(x.div_euclid(SIDE), y.div_euclid(SIDE))).map(|i| &self.tiles[*i]);
         tile.map_or([0.0; 4], |t| t.looks[(y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize])
+    }
+
+    /// How high the paint stands now wherever it has been.
+    fn heights(&self) -> Vec<Patch> {
+        let of = |t: &Tile| {
+            let dry = |i: usize| t.ridges.get(i).copied().unwrap_or(0.0);
+            let all: Vec<f32> = t.cells.iter().enumerate().map(|(i, c)| c.thick - c.before + dry(i)).collect();
+            // Paint as thin as ink stands nowhere.
+            all.iter().any(|h| *h > 0.01).then(|| (self.rect(t.at), self.cell, all))
+        };
+        self.tiles.iter().filter_map(of).collect()
     }
 
     /// Work out how the cells of a tile look in the light.
@@ -495,9 +512,9 @@ impl HairsEngine {
                 let full = (t.has / t.full * 4.0).min(1.0);
                 // The film its paint could make there.
                 let lays = film * full.sqrt() * (1.0 - 0.35 * (d.length_sq() / (half * half)).min(1.0));
-                let cell = self.film.cell(cx, x, y);
+                let (cell, ridge) = self.film.cell(cx, x, y);
                 // It reaches down as far as it is pressed and as it is wet.
-                let low = (1.0 - ground.high((x * size) as f32 + middle, (y * size) as f32 + middle)) * ground.depth - cell.thick;
+                let low = (1.0 - ground.high((x * size) as f32 + middle, (y * size) as f32 + middle)) * ground.depth - cell.thick - ridge;
                 let reach = ((press * (0.3 + 0.7 * full) + lays - low) / (0.008 + film * 0.1)).clamp(0.0, 1.0);
                 let k = trades * near * reach;
                 if k <= 0.0 {
@@ -528,7 +545,7 @@ impl HairsEngine {
                     if (tx, ty) != (x, y) && clip.contains(tx, ty) {
                         let paint = cell.paint;
                         cell.thick -= shoved;
-                        let other = self.film.cell(cx, tx, ty);
+                        let (other, _) = self.film.cell(cx, tx, ty);
                         other.touched = true;
                         other.paint = other.paint.with(&paint, shoved / (other.thick + shoved));
                         other.thick += shoved;
@@ -540,6 +557,10 @@ impl HairsEngine {
 }
 
 impl Engine for HairsEngine {
+    fn heights(&self) -> Vec<Patch> {
+        self.film.heights()
+    }
+
     fn begin(&mut self, cx: &mut PaintCtx<'_>, brush: &Brush, p: &StrokePoint) {
         self.fill(cx, brush);
         self.waits = brush.rotation == Rotation::Direction;
@@ -631,7 +652,9 @@ mod tests {
         let (mut buf, snapshot) = (crate::tiles::TileLayer::new(560, 120), crate::tiles::TileLayer::new(560, 120));
         let (mut bent, mut outlines, space) = (Default::default(), Vec::new(), doc.state.space.clone());
         let clip = IRect::new(0, 0, 560, 120);
+        let ridges = Default::default();
         let mut cx = PaintCtx {
+            ridges: &ridges,
             layer: &mut doc.active_layer_mut().pixels,
             buf: &mut buf,
             snapshot: &snapshot,
