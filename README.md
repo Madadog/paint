@@ -146,7 +146,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 687 tests
+cargo test                       # 692 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -765,7 +765,10 @@ The **Filter** menu changes the pixels of the current layer — all of it, or
 the part inside the selection, soft edges included. Each one that has
 settings opens a small box at the side so the image stays in view, and the
 image shows the result as the sliders move; untick **Preview** to see it as it
-was. **Apply** makes it one undo step, and **Filter ▸ Repeat** (Ctrl+`F`)
+was. However large the image and slow the filter, that keeps up with the hand:
+while you pull at a slider you see a draft, made from a smaller copy of what is
+on the screen, and as soon as you let go the exact result takes its place. You
+can go on pulling before it is done. **Apply** makes it one undo step, and **Filter ▸ Repeat** (Ctrl+`F`)
 does the last one again with the same settings.
 
 Tick **Keep it changeable** and the filter stays on the layer instead: the paint
@@ -1331,7 +1334,8 @@ small palette.
 tools as they do with brushes. **Outline** draws a line round what is on
 the layer, or on its outermost pixels. **Palette From Image** collects the
 colours in use, and **Reduce Colours…** brings an image down to a palette, or
-to its own best few colours, with or without dithering.
+to its own best few colours, with or without dithering, and shows that on the
+image before you settle for it.
 
 ### Animation
 
@@ -1875,6 +1879,7 @@ src/
                    patterns, dashes and brushes; the rasteriser; adding, cutting, dividing and joining;
                    several at once; balloons round text
   filters.rs       filters and colour adjustments
+  haste.rs         drafts of filters while their sliders are pulled, and the work beside
   blurs.rs         motion, radial and lens blur, median, high pass, clouds
   tones.rs         curves and gradient maps
   timelapse.rs     recording how an image is painted, and cutting that to length

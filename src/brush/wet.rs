@@ -115,8 +115,15 @@ impl Document {
         Some(step)
     }
 
-    /// Have all paint dry at once.
+    /// Have all that is there for the moment come to what it is in the end:
+    /// wet paint, and filters that were worked in haste.
     pub fn dry(&mut self) {
+        self.state.settle_live();
+        self.dry_paint();
+    }
+
+    /// Have all paint dry at once.
+    pub fn dry_paint(&mut self) {
         let Some(mut wet) = self.wet.take() else { return };
         wet.follow(self);
         if wet.is_on(self) {

@@ -13,6 +13,7 @@ use crate::export::FrameExport;
 use crate::filename;
 use crate::filters::{self, Effect};
 use crate::gradient::{Fade, MAX_STOPS, Mix, Stop, Stops};
+use crate::haste::{Ground, Task, Want, Worker};
 use crate::keymap::{self, Action};
 use crate::likeness::{Cast, Likeness};
 use crate::live::LiveFilter;
@@ -20,14 +21,13 @@ use crate::mixing::{Balance, Inks, Mixer};
 use crate::noise::Scan;
 use crate::paper::{self, Measure, Unit};
 use crate::photo::{Exposure, Glass, Greys, Vibrance};
-use crate::pixel::{self, Reduce};
 use crate::resample::Filter;
 use crate::routine::{Size, Step};
 use crate::screentone::{Colours, Marks, Screentone};
 use crate::selection::Reshape;
 use crate::settings::ScreenSettings;
 use crate::tablet::PenButtonAction;
-use crate::tiles::TileLayer;
+use crate::tiles::{IRect, TileLayer};
 use crate::tones::{Curves, GradientMap};
 use eframe::egui::{self, Color32, Key, RichText, Sense, Slider, Vec2, pos2, vec2};
 use std::cell::Cell;
@@ -266,14 +266,15 @@ pub struct EffectDialog {
     source: TileLayer,
     /// Whether the layer's transparency is locked.
     lock: bool,
-    /// The effect the picture shows at the moment, if any.
-    shown: Option<Effect>,
+    /// What the picture shows at the moment, if not itself.
+    shown: Option<Task>,
+    worker: Worker,
+    /// The effect as it was set a moment ago.
+    before: Option<Effect>,
     preview: bool,
     /// It is to stay on the layer, to be changed later; none where nothing
     /// can.
     stay: Option<bool>,
-    /// How long working it out took last time, in seconds.
-    cost: f64,
     /// How much of the picture is at each brightness, for levels and curves.
     histograms: Option<[Vec<f32>; 4]>,
 }
@@ -297,9 +298,10 @@ impl EffectDialog {
             source,
             lock: doc.target_lock(),
             shown: None,
+            worker: Worker::default(),
+            before: None,
             preview: true,
             stay: (!doc.editing_mask() && doc.active_layer().has_paint()).then_some(false),
-            cost: 0.0,
             histograms,
         })
     }
@@ -1007,36 +1009,6 @@ pub struct NamesDialog {
     focus: bool,
 }
 
-/// Bringing an image down to a few colours.
-pub struct ReduceDialog {
-    doc: DocId,
-    how: Reduce,
-    colours: TheseColours,
-    count: usize,
-    /// All layers, frames and tiles, or only the active layer as it is now.
-    everywhere: bool,
-    /// The image keeps to the colours from then on.
-    keep: bool,
-}
-
-/// Where the few colours come from.
-#[derive(Clone, Copy, PartialEq)]
-enum TheseColours {
-    /// The palette that is showing.
-    Palette,
-    /// Those the image is best shown with.
-    Best,
-    /// The palette that the image's file has.
-    File,
-}
-
-impl ReduceDialog {
-    pub fn new(doc: &Document, keep: bool) -> Self {
-        let colours = if keep && doc.file_palette.is_some() { TheseColours::File } else { TheseColours::Palette };
-        Self { doc: doc.id, how: Reduce::Nearest, colours, count: 16, everywhere: true, keep }
-    }
-}
-
 impl NamesDialog {
     pub fn new(pattern: &str) -> Self {
         Self { pattern: pattern.to_owned(), focus: true }
@@ -1067,7 +1039,7 @@ pub struct Dialogs {
     pub names: Option<NamesDialog>,
     pub timelapse: super::timelapse::TimelapseWindow,
     pub recover: Option<super::saving::RecoverDialog>,
-    pub reduce: Option<ReduceDialog>,
+    pub reduce: Option<super::reduce::ReduceDialog>,
     pub sound: Option<SoundDialog>,
     pub tag: Option<TagDialog>,
     pub sheet: Option<SheetDialog>,
@@ -1597,6 +1569,13 @@ impl App {
         }
     }
 
+    /// The part of an image that is on the screen.
+    pub(super) fn seen_of(&self, id: DocId) -> IRect {
+        let Some(bounds) = self.doc_index(id).map(|di| self.docs[di].doc.bounds()) else { return IRect::EMPTY };
+        let views = self.views.iter().filter(|v| v.doc == id).map(|v| v.visible_doc_rect(v.canvas_rect, bounds));
+        views.fold(IRect::EMPTY, |all, r| all.union(r))
+    }
+
     fn effect_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialogs.effect.take() else { return };
         let Some(di) = self.doc_index(d.doc).filter(|&di| self.docs[di].doc.picture(d.target).is_some()) else { return };
@@ -1623,6 +1602,10 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut d.preview, "Preview");
+                        let pulled = ui.input(|i| i.pointer.any_down());
+                        if d.preview && d.worker.is_busy() && !pulled {
+                            ui.spinner().on_hover_text("What shows is a draft, until all of it is made");
+                        }
                         if ui.button("Reset").clicked() {
                             let was = d.effect.clone();
                             d.effect = d.effect.kind().start();
@@ -1651,6 +1634,7 @@ impl App {
             // Always the two in hand, also when it starts anew.
             *colours = [self.tools.fg, self.tools.bg].map(|c| [c.r, c.g, c.b, c.a]);
         }
+        let seen = self.seen_of(d.doc);
         let doc = &mut self.docs[di].doc;
         let target = d.target;
         let show = |doc: &mut Document, pixels: TileLayer| {
@@ -1671,11 +1655,16 @@ impl App {
                 self.effects.insert(d.effect.kind(), d.effect.clone());
             }
             Some(true) => {
-                // What is on show will do if it is what was asked for.
-                let pixels = match (&d.shown, doc.picture(target)) {
-                    (Some(shown), Some(picture)) if *shown == d.effect => picture.clone(),
-                    _ => d.effect.apply_for(&d.source, &doc.state.space, doc.selection().map(|s| &**s), d.lock),
+                // What is on show will do if it is what was asked for, as will
+                // what is being made.
+                let (bounds, wanted) = (doc.bounds(), [LiveFilter::new(d.effect.clone())]);
+                let shown = d.shown.as_ref().is_some_and(|t| t.filters == wanted && t.is_whole(bounds));
+                let made = match doc.picture(target).filter(|_| shown) {
+                    Some(picture) => Some(picture.clone()),
+                    None if d.worker.is_on(&wanted, bounds) => d.worker.wait(0).and_then(|mut done| done.made.pop()),
+                    None => None,
                 };
+                let pixels = made.unwrap_or_else(|| d.effect.apply_for(&d.source, &doc.state.space, doc.selection().map(|s| &**s), d.lock));
                 // Undo goes back to the picture as it was before any of this.
                 show(doc, d.original);
                 if doc.replace_pixels_of(target, d.effect.name(), pixels) {
@@ -1688,21 +1677,37 @@ impl App {
             }
             Some(false) => show(doc, d.original),
             None => {
-                let want = d.preview.then(|| d.effect.clone());
-                if want != d.shown {
-                    // A slow effect waits for the slider to be let go.
-                    if d.cost < 0.08 || !ctx.input(|i| i.pointer.any_down()) {
-                        match &want {
-                            Some(effect) => {
-                                let started = std::time::Instant::now();
-                                let pixels = effect.apply_for(&d.source, &doc.state.space, doc.selection().map(|s| &**s), d.lock);
-                                show(doc, pixels);
-                                d.cost = started.elapsed().as_secs_f64();
-                            }
-                            None => show(doc, d.original.clone()),
-                        }
-                        d.shown = want;
+                let bounds = doc.bounds();
+                if let Some(mut done) = d.worker.done(0).filter(|_| d.preview)
+                    && let Some(picture) = doc.picture_mut(target)
+                    && let Some(pixels) = done.made.pop()
+                {
+                    *picture = pixels;
+                    let before = d.shown.as_ref().map_or(IRect::EMPTY, |t| t.area);
+                    doc.damage(before.union(done.task.area).intersect(bounds));
+                    d.shown = Some(done.task);
+                    ctx.request_repaint();
+                }
+                if d.preview {
+                    let still = d.before.as_ref() == Some(&d.effect);
+                    if !still {
+                        d.before = Some(d.effect.clone());
+                        ctx.request_repaint();
                     }
+                    let want = Want {
+                        filters: &[LiveFilter::new(d.effect.clone())],
+                        shown: d.shown.as_ref(),
+                        seen,
+                        bounds,
+                        rests: still && !ctx.input(|i| i.pointer.any_down()),
+                        serial: 0,
+                    };
+                    let (within, space) = (doc.selection().cloned(), doc.state.space.clone());
+                    let ground = || vec![Ground { picture: d.source.clone(), space, within, lock: d.lock }];
+                    let wake = ctx.clone();
+                    d.worker.ask(want, ground, move || wake.request_repaint());
+                } else if d.shown.take().is_some() {
+                    show(doc, d.original.clone());
                     ctx.request_repaint();
                 }
                 self.dialogs.effect = Some(d);
@@ -1763,86 +1768,6 @@ impl App {
             }
             Some(false) => {}
             None => self.dialogs.reshape = Some(d),
-        }
-    }
-
-    fn reduce_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut r) = self.dialogs.reduce.take() else { return };
-        let Some(di) = self.doc_index(r.doc) else { return };
-        let palette = self.current_palette().into_owned();
-        let in_file = self.docs[di].doc.file_palette.clone().filter(|p| !p.is_empty());
-        let mut result = None;
-        egui::Modal::new(egui::Id::unique("specks-reduce")).show(ctx, |ui| {
-            ui.set_width(300.0);
-            ui.heading(if r.keep { "Keep to a Palette" } else { "Reduce Colours" });
-            ui.label(RichText::new("Every pixel gets one of a few colours, and is there wholly or not at all.").weak());
-            if r.keep {
-                let more = "The image then has a palette of its own: whatever you paint gets the nearest of its colours, and changing a colour there changes it everywhere.";
-                ui.label(RichText::new(more).weak());
-            }
-            ui.add_space(6.0);
-            let name = format!("The palette “{}”, {} colours", palette.name, palette.colors.len());
-            if let Some(colours) = &in_file {
-                ui.radio_value(&mut r.colours, TheseColours::File, format!("The palette of its file, {} colours", colours.len()));
-            }
-            ui.add_enabled_ui(!palette.colors.is_empty(), |ui| ui.radio_value(&mut r.colours, TheseColours::Palette, name));
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut r.colours, TheseColours::Best, "The image's best");
-                if ui.add(egui::DragValue::new(&mut r.count).range(2..=256).suffix(" colours")).changed() {
-                    r.colours = TheseColours::Best;
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Dithering");
-                for how in Reduce::ALL {
-                    ui.selectable_value(&mut r.how, how, how.name());
-                }
-            });
-            if r.keep {
-                r.everywhere = true;
-            } else {
-                ui.add_space(6.0);
-                ui.radio_value(&mut r.everywhere, true, "All layers, frames and tiles");
-                ui.radio_value(&mut r.everywhere, false, "The active layer in this frame");
-            }
-            result = confirm_row(ui, if r.keep { "Keep to It" } else { "Reduce" });
-        });
-        match result {
-            Some(true) => {
-                let d = &mut self.docs[di].doc;
-                if !r.everywhere && !d.paintable() {
-                    self.notify("The active layer has no paint. Pick another, or reduce them all.");
-                    return;
-                }
-                let (name, colours) = match (r.colours, in_file) {
-                    (TheseColours::File, Some(colours)) => ("File".to_owned(), colours),
-                    (TheseColours::Palette, _) if !palette.colors.is_empty() => (palette.name, palette.colors),
-                    _ => {
-                        let frames = if r.everywhere { d.state.flat_frames() } else { vec![std::sync::Arc::new(d.target().clone())] };
-                        let frames: Vec<_> = match d.state.space.to_srgb() {
-                            Some(convert) => frames.iter().map(|f| std::sync::Arc::new(convert.layer(f))).collect(),
-                            None => frames,
-                        };
-                        ("Main".to_owned(), pixel::best_colours(&pixel::colours_in(frames.iter().map(|f| &**f)), r.count))
-                    }
-                };
-                if r.keep {
-                    let most = crate::indexed::MOST;
-                    let many = colours.len();
-                    if !d.index_colours(&name, &colours, r.how) {
-                        self.notify("There are no colours to keep to");
-                    } else if many > most {
-                        self.notify(format!("Only the first {most} of its {many} colours were taken: an image keeps to no more"));
-                    }
-                    return;
-                }
-                if colours.is_empty() || !d.reduce_colours(&colours, r.how, r.everywhere) {
-                    self.notify("That changed nothing");
-                }
-            }
-            Some(false) => {}
-            None => self.dialogs.reduce = Some(r),
         }
     }
 

@@ -4,8 +4,11 @@ use super::App;
 use super::dialogs::{ABOVE_IMAGES, Aids, effect_controls};
 use super::panels::percent;
 use crate::color::Rgba;
+use crate::document::{DocId, Document};
 use crate::filters::{Effect, EffectKind};
+use crate::haste::{Task, Want, Worker};
 use crate::live::{self, LiveFilter, MOST};
+use crate::tiles::{IRect, TileLayer};
 use eframe::egui::{self, RichText, vec2};
 
 #[derive(Default)]
@@ -14,15 +17,39 @@ pub struct FiltersWindow {
     /// Which of them is being set.
     pub at: usize,
     copied: Option<Vec<LiveFilter>>,
-    /// What the layer with this id is to have once the slider is let go,
-    /// where making it takes long.
+    /// What the layer with this id is to have as soon as it has been made.
     waits: Option<(u64, Vec<LiveFilter>)>,
+    worker: Worker,
+    /// What the worker last made for it.
+    shown: Option<Task>,
+    /// What the worker has to work on, and of which layers that is.
+    grounds: Vec<(u64, TileLayer)>,
+    serial: u64,
+    /// The filters as they were set a moment ago.
+    before: Vec<LiveFilter>,
+    /// The image and the layer whose filters may be shown as a draft.
+    drafted: Option<(DocId, u64)>,
 }
 
 impl App {
     /// It stays up while other things are done, and shows the layer that is
     /// worked on.
     pub(super) fn filters_window(&mut self, ctx: &egui::Context) {
+        let now = self.active_doc().map(|d| (d.id, d.active_layer().id)).filter(|_| self.dialogs.filters.open);
+        if let Some((doc, layer)) = self.dialogs.filters.drafted.filter(|of| Some(*of) != now) {
+            // Nobody sees to it any more that it comes to more than a draft.
+            let window = &mut self.dialogs.filters;
+            window.drafted = None;
+            window.worker.rest();
+            let wanted = window.waits.take().filter(|(of, _)| *of == layer);
+            if let Some(di) = self.doc_index(doc) {
+                let doc = &mut self.docs[di].doc;
+                match wanted.filter(|_| doc.active_layer().id == layer) {
+                    Some((_, list)) => drop(doc.set_live(list)),
+                    None => doc.dry(),
+                }
+            }
+        }
         if !self.dialogs.filters.open {
             return;
         }
@@ -34,7 +61,7 @@ impl App {
         let frame = egui::Window::new("Filters on the Layer").order(ABOVE_IMAGES).open(&mut open).resizable(false).collapsible(false);
         frame.default_pos(at).default_width(290.0).show(ctx, |ui| {
             ui.set_width(290.0);
-            ui.add_enabled_ui(!busy, |ui| note = self.filters(ui, &mut window));
+            ui.add_enabled_ui(!busy, |ui| note = self.filters(ui, &mut window, busy));
         });
         window.open = open;
         self.dialogs.filters = window;
@@ -43,12 +70,13 @@ impl App {
         }
     }
 
-    fn filters(&mut self, ui: &mut egui::Ui, window: &mut FiltersWindow) -> Option<&'static str> {
+    fn filters(&mut self, ui: &mut egui::Ui, window: &mut FiltersWindow, busy: bool) -> Option<&'static str> {
         let Some(di) = self.active_doc_index() else {
             ui.weak("No image is open.");
             return None;
         };
         let hands = [self.tools.fg, self.tools.bg];
+        let seen = self.seen_of(self.docs[di].doc.id);
         let doc = &mut self.docs[di].doc;
         let layer = doc.active_layer();
         if !layer.can_have_live() {
@@ -108,20 +136,65 @@ impl App {
                 .on_hover_text("Make what they do part of the layer's paint. Shapes, text and tiles become paint.")
                 .on_disabled_hover_text("A single layer that is not locked can take them into its paint. Merge a group first.")
                 .clicked();
-        });
-        if list != was {
-            // What is slow waits for the slider to be let go.
-            let slow = doc.width() as i64 * doc.height() as i64 > 3_000_000 || list.iter().any(|f| f.effect.reach().is_none());
-            if slow && ui.input(|i| i.pointer.any_down()) {
-                window.waits = Some((id, list));
-            } else {
-                doc.set_live(list);
+            if window.worker.is_busy() && !ui.input(|i| i.pointer.any_down()) {
+                ui.spinner().on_hover_text("What shows is a draft, until all of it is made");
             }
+        });
+        // What is made in no time is made where it is shown.
+        let small = doc.bounds().area() < 300_000 && list.iter().all(|f| f.effect.reach().is_some_and(|r| r < 40));
+        if busy {
+            window.waits = (list != was).then_some((id, list));
+        } else if list != was && (small || list.is_empty()) {
+            doc.set_live(list);
+        } else if list != was || doc.active_layer().live.as_ref().is_some_and(|l| l.is_draft()) {
+            window.drafted = Some((doc.id, id));
+            make(ui.ctx(), window, doc, id, list, seen);
+        } else {
+            window.worker.rest();
         }
         if bake && doc.bake_live() {
             note = Some("The filters are part of the paint now");
         }
         note
+    }
+}
+
+/// Have filters made of the picked layers beside everything else, in haste
+/// while a slider is pulled, and show what has been made so far.
+fn make(ctx: &egui::Context, window: &mut FiltersWindow, doc: &mut Document, id: u64, list: Vec<LiveFilter>, seen: IRect) {
+    let bounds = doc.bounds();
+    // The pictures may have been painted on since.
+    let grounds = doc.live_grounds();
+    let same =
+        grounds.len() == window.grounds.len() && grounds.iter().zip(&window.grounds).all(|(a, b)| a.0 == b.0 && a.1.picture.is_same(&b.1));
+    if !same {
+        window.serial += 1;
+        window.shown = None;
+        window.grounds = grounds.iter().map(|(id, g)| (*id, g.picture.clone())).collect();
+    }
+    if let Some(done) = window.worker.done(window.serial) {
+        let made = window.grounds.iter().cloned().zip(done.made).map(|((id, paint), out)| (id, paint, out)).collect();
+        doc.set_live_made(&done.task.filters, made, !done.task.is_whole(bounds));
+        window.shown = Some(done.task);
+        ctx.request_repaint();
+    }
+    let still = window.before == list;
+    if !still {
+        window.before.clone_from(&list);
+        ctx.request_repaint();
+    }
+    let want = Want {
+        filters: &list,
+        shown: window.shown.as_ref(),
+        seen,
+        bounds,
+        rests: still && !ctx.input(|i| i.pointer.any_down()),
+        serial: window.serial,
+    };
+    let wake = ctx.clone();
+    window.worker.ask(want, || grounds.into_iter().map(|(_, g)| g).collect(), move || wake.request_repaint());
+    if doc.active_layer().live.as_ref().is_none_or(|l| l.list != list) {
+        window.waits = Some((id, list));
     }
 }
 

@@ -25,6 +25,7 @@ mod panels;
 mod pixel;
 mod proofing;
 mod range;
+mod reduce;
 mod reference;
 mod rulers;
 mod saving;
@@ -2223,7 +2224,7 @@ impl App {
                 self.ask_file(ctx, if export { dialogs::PathPurpose::ExportPalette } else { dialogs::PathPurpose::ImportPalette })
             }
             Cmd::PaletteFromImage => self.palette_from_image(),
-            Cmd::ReduceDialog { keep } => self.dialogs.reduce = self.active_doc().map(|d| dialogs::ReduceDialog::new(d, keep)),
+            Cmd::ReduceDialog { keep } => self.dialogs.reduce = self.active_doc().map(|d| reduce::ReduceDialog::new(d, keep)),
             Cmd::CancelDrag => {
                 // With nothing in hand, Esc lets go of the picked shape.
                 if busy {
@@ -2885,7 +2886,7 @@ impl eframe::App for App {
         let wet = self.tools.tool.leaves_wet();
         for d in &mut self.docs {
             if !wet {
-                d.doc.dry();
+                d.doc.dry_paint();
             }
             if let Some(wait) = d.doc.dry_on(self.now) {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f32(wait));

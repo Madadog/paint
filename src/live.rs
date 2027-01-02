@@ -86,6 +86,9 @@ struct Made {
     /// Where a stroke ran, filters that look at all of the picture are still
     /// to be worked.
     rough: bool,
+    /// It was made in haste, to be looked at for a moment and no more: see
+    /// `haste.rs`.
+    draft: bool,
 }
 
 /// A stroke that is being painted.
@@ -151,7 +154,7 @@ fn same(a: Option<&Arc<TileData>>, b: Option<&Arc<TileData>>) -> bool {
 
 /// How far around it a change of paint can be seen after these filters, if
 /// that is not everywhere.
-fn reach<'a>(list: impl Iterator<Item = &'a LiveFilter>) -> Option<i32> {
+pub(crate) fn reach<'a>(list: impl Iterator<Item = &'a LiveFilter>) -> Option<i32> {
     list.filter(|f| f.shown()).map(|f| f.effect.reach()).sum()
 }
 
@@ -278,10 +281,41 @@ impl Live {
         whole
     }
 
+    /// What is in the group at `index` as one picture, to work filters on.
+    pub fn ground(&self, work: &Work, index: usize) -> TileLayer {
+        self.gather(work, work.state.unit_start(index)..index)
+    }
+
+    /// Other filters in the place of these, with what they come to if that is
+    /// known: of which paint, what it is, and whether that is but a draft.
+    pub fn instead(&self, list: Vec<LiveFilter>, known: Option<(TileLayer, TileLayer, bool)>, space: &ColorSpace) -> Live {
+        let gathered = self.gathered.lock().ok().and_then(|mut g| g.take());
+        let made = known.map(|(paint, out, draft)| {
+            let mut whole = paint.clone();
+            whole.set_around([false; 2]);
+            Made { paint, stroke: None, space: space.clone(), whole, out, rough: false, draft }
+        });
+        Self { list, made: Mutex::new(made), gathered: Mutex::new(gathered) }
+    }
+
+    /// Whether what is shown of it is not what it comes to in the end.
+    pub fn is_draft(&self) -> bool {
+        self.made.lock().is_ok_and(|m| m.as_ref().is_some_and(|m| m.draft))
+    }
+
     fn worked(&self, paint: &TileLayer, stroke: Option<Stroke>, painting: bool, space: &ColorSpace) -> TileLayer {
         // Nobody waits for another: whoever comes meanwhile starts afresh.
         let old = self.made.lock().ok().and_then(|mut m| m.take());
-        let old = old.filter(|m| (m.paint.width(), m.paint.height()) == (paint.width(), paint.height()) && m.space == *space);
+        if let Some(m) = old.as_ref().filter(|m| m.draft && stroke.is_none() && m.paint.is_same(paint)) {
+            let out = m.out.clone();
+            if let Ok(mut made) = self.made.lock() {
+                *made = old;
+            }
+            return out;
+        }
+        let old = old
+            .filter(|m| !m.draft)
+            .filter(|m| (m.paint.width(), m.paint.height()) == (paint.width(), paint.height()) && m.space == *space);
         let (tw, th) = (paint.tiles_wide(), paint.tiles_high());
         let (mut whole, mut out, mut dirty) = match &old {
             Some(m) => (m.whole.clone(), Some(m.out.clone()), IRect::EMPTY),
@@ -325,7 +359,7 @@ impl Live {
         }
         let out = out.unwrap_or_else(|| whole.clone());
         if let Ok(mut made) = self.made.lock() {
-            *made = Some(Made { paint: paint.clone(), stroke, space: space.clone(), whole, out: out.clone(), rough });
+            *made = Some(Made { paint: paint.clone(), stroke, space: space.clone(), whole, out: out.clone(), rough, draft: false });
         }
         out
     }
@@ -345,14 +379,7 @@ impl Live {
             ((seen.y1 + TILE - 1) & !(TILE - 1)).min(bounds.y1),
         );
         let part = before.filter(|_| seen.area() * 3 < bounds.area() * 2);
-        let mut now = whole.clone();
-        for (i, f) in on.iter().enumerate() {
-            // Those to come look further.
-            let needs = reach(on[i + 1..].iter().copied()).map_or(bounds, |r| seen.expand(r).intersect(bounds));
-            let sel = part.is_some().then(|| Selection::from_rect(bounds.x1, bounds.y1, needs));
-            let next = f.effect.apply(&now, space, sel.as_ref());
-            now = if f.much < 1.0 { between(&now, &next, f.much) } else { next };
-        }
+        let now = work_on(whole, &on, part.is_some().then_some(seen), space);
         let Some(mut out) = part else { return now };
         for ty in (seen.y0 >> TILE_SHIFT)..=((seen.y1 - 1) >> TILE_SHIFT) {
             for tx in (seen.x0 >> TILE_SHIFT)..=((seen.x1 - 1) >> TILE_SHIFT) {
@@ -361,6 +388,27 @@ impl Live {
         }
         out
     }
+}
+
+/// What some filters make of a picture, or of a part of it: what is outside of
+/// that is then of no use.
+pub fn work(whole: &TileLayer, list: &[LiveFilter], area: Option<IRect>, space: &ColorSpace) -> TileLayer {
+    work_on(whole, &list.iter().filter(|f| f.shown()).collect::<Vec<_>>(), area, space)
+}
+
+fn work_on(whole: &TileLayer, on: &[&LiveFilter], area: Option<IRect>, space: &ColorSpace) -> TileLayer {
+    let bounds = whole.bounds();
+    let mut now = whole.clone();
+    for (i, f) in on.iter().enumerate() {
+        // Those to come look further.
+        let sel = area.map(|area| {
+            let needs = reach(on[i + 1..].iter().copied()).map_or(bounds, |r| area.expand(r).intersect(bounds));
+            Selection::from_rect(bounds.x1, bounds.y1, needs)
+        });
+        let next = f.effect.apply(&now, space, sel.as_ref());
+        now = if f.much < 1.0 { between(&now, &next, f.much) } else { next };
+    }
+    now
 }
 
 /// So much of the way from one picture to another.
@@ -406,6 +454,16 @@ impl Layer {
 }
 
 impl DocState {
+    /// Filters of which there is only a draft are worked when they are next
+    /// needed.
+    pub fn settle_live(&mut self) {
+        for l in &mut self.layers {
+            if let Some(live) = l.live.as_ref().filter(|f| f.is_draft()) {
+                l.live = Some(Arc::new(live.instead(live.list.clone(), None, &self.space)));
+            }
+        }
+    }
+
     /// The same image with all filters made part of the paint, for files
     /// that know of none. Groups that have some become one layer. Whether there
     /// were any is told too.

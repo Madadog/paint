@@ -6,6 +6,7 @@
 
 use crate::color::{PX_ZERO, Px};
 use crate::filters::{gaussian, luma, premultiplied, transposed};
+use crate::haste;
 use crate::resample::Dense;
 use rayon::prelude::*;
 use std::f32::consts::{PI, TAU};
@@ -14,25 +15,27 @@ use std::f32::consts::{PI, TAU};
 
 /// Mean of each pixel and those before and after it along a line of so many
 /// pixels, at an angle in radians, anticlockwise from the right.
-pub fn motion(block: &mut Dense, length: f32, angle: f32) {
+pub fn motion(block: &mut Dense, origin: [i32; 2], length: f32, angle: f32) {
     let (w, h) = (block.w as usize, block.h as usize);
     let (dx, dy) = (angle.cos(), -angle.sin());
     if w == 0 || h == 0 || length <= 1.0 {
         return;
     }
     if dx.abs() >= dy.abs() {
-        smear(&mut block.px, w, h, dy / dx, length * dx.abs());
+        smear(&mut block.px, w, h, origin[0], dy / dx, length * dx.abs());
     } else {
         let mut turned = transposed(&block.px, w, h);
-        smear(&mut turned, h, w, dx / dy, length * dy.abs());
+        smear(&mut turned, h, w, origin[1], dx / dy, length * dy.abs());
         block.px = transposed(&turned, h, w);
     }
 }
 
 /// Along lines that go one to the right and `slope` down, over `wide` columns.
-fn smear(px: &mut [Px], w: usize, h: usize, slope: f32, wide: f32) {
+/// The columns are counted `from` where they are in the image, so that all its
+/// parts have the same lines.
+fn smear(px: &mut [Px], w: usize, h: usize, from: i32, slope: f32, wide: f32) {
     // How far down a line is at each column, in whole pixels and a part.
-    let fall: Vec<(i32, f32)> = (0..w).map(|x| x as f32 * slope).map(|y| (y.floor() as i32, y - y.floor())).collect();
+    let fall: Vec<(i32, f32)> = (0..w).map(|x| (from as f32 + x as f32) * slope).map(|y| (y.floor() as i32, y - y.floor())).collect();
     let (least, most) = (fall[0].0.min(fall[w - 1].0), fall[0].0.max(fall[w - 1].0));
     // Every line that crosses the block, as a row: they start so much above
     // or below it, one pixel apart.
@@ -120,6 +123,9 @@ pub fn radial(block: &mut Dense, centre: [f32; 2], amount: f32, zoom: bool) {
         const SIDE: usize = 32;
         let wide = w as usize;
         out.par_chunks_mut(wide * SIDE).enumerate().for_each(|(band, rows)| {
+            if haste::unwanted() {
+                return;
+            }
             for left in (0..wide).step_by(SIDE) {
                 for (i, row) in rows.chunks_mut(wide).enumerate() {
                     let dy = (band * SIDE + i) as f32 + 0.5 - centre[1];
@@ -213,6 +219,9 @@ pub fn lens(block: &mut Dense, opening: Opening, glow: f32) {
     let mut out = vec![PX_ZERO; from.len()];
     let long = w + 2 * side;
     out.par_chunks_mut(w * BAND).enumerate().for_each(|(band, out)| {
+        if haste::unwanted() {
+            return;
+        }
         let top = (band * BAND) as isize - reach;
         let rows = out.len() / w + 2 * reach as usize;
         // For each row, what is before each place. Sums run over and begin
@@ -330,6 +339,9 @@ pub fn median(block: &mut Dense, radius: i32) {
     let mut out = vec![PX_ZERO; from.len()];
     let fresh = || [(); 4].map(|_| Counts::new());
     out.par_chunks_mut(w as usize).enumerate().for_each_init(fresh, |counts, (y, row)| {
+        if haste::unwanted() {
+            return;
+        }
         counts.iter_mut().for_each(|c| c.clear());
         let at = |x: i32, dy: i32| straight[((y as i32 + dy).clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
         let add = |counts: &mut [Counts; 4], p: Px| {
@@ -434,7 +446,7 @@ mod tests {
     fn a_dot_in_motion_is_a_line() {
         for (degrees, way) in [(0.0, (1, 0)), (90.0, (0, -1)), (45.0, (1, -1)), (-45.0, (1, 1)), (180.0, (1, 0))] {
             let mut d = dots(61, 61, &[(30, 30)]);
-            motion(&mut d, 15.0, f32::to_radians(degrees));
+            motion(&mut d, [0; 2], 15.0, f32::to_radians(degrees));
             assert!((total(&d) - 1.0).abs() < 0.01, "{degrees} {}", total(&d));
             // As long as was asked for, and no further off than a pixel.
             let on = (0..61 * 61).filter(|i| d.px[*i as usize][3] > 0).map(|i| ((i % 61 - 30) as f32, (i / 61 - 30) as f32));
@@ -448,10 +460,10 @@ mod tests {
         // A flat block stays flat right to its edges, and a pixel or less is
         // nothing at all.
         let mut d = Dense { w: 40, h: 20, px: vec![[9000, 500, 77, 30000]; 800] };
-        motion(&mut d, 31.0, 0.7);
+        motion(&mut d, [0; 2], 31.0, 0.7);
         assert!(d.px.iter().all(|p| *p == [9000, 500, 77, 30000]));
         let mut d = dots(9, 9, &[(4, 4)]);
-        motion(&mut d, 1.0, 0.7);
+        motion(&mut d, [0; 2], 1.0, 0.7);
         assert_eq!(d.px[40], WHITE);
     }
 

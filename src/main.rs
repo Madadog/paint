@@ -34,6 +34,7 @@ mod gradient;
 mod grid;
 mod ground;
 mod harmony;
+mod haste;
 mod indexed;
 mod inks;
 mod io;

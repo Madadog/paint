@@ -12,6 +12,7 @@
 use crate::blurs;
 use crate::color::{PX_ZERO, Px, Rgba, hsl_to_rgb, rgb_to_hsl};
 use crate::colorspace::ColorSpace;
+use crate::haste;
 use crate::likeness::Likeness;
 use crate::mixing::{Balance, Inks, Mixer};
 use crate::noise::{self, Scan};
@@ -567,7 +568,7 @@ impl Effect {
             Effect::MotionBlur { length, angle } => {
                 let length = tamed(length);
                 let reach = (length / 2.0).ceil() as i32 + 1;
-                filter_area(layer, sel, reach, reach, |block, _| blurs::motion(block, length, angle.to_radians()))
+                filter_area(layer, sel, reach, reach, |block, origin| blurs::motion(block, origin, length, angle.to_radians()))
             }
             Effect::RadialBlur { zoom, amount, centre } => {
                 let bounds = layer.bounds();
@@ -652,7 +653,7 @@ fn triangular(x: u32, y: u32, seed: u32) -> f32 {
 }
 
 /// `new` where the selection covers, `old` where it does not.
-fn blend_masked(old: Option<&TileData>, new: &mut TileData, mask: &[u8; TILE_AREA]) {
+pub(crate) fn blend_masked(old: Option<&TileData>, new: &mut TileData, mask: &[u8; TILE_AREA]) {
     for (i, n) in new.iter_mut().enumerate() {
         let m = mask[i] as i32;
         if m == 255 {
@@ -724,6 +725,9 @@ fn fill_tiles(layer: &TileLayer, sel: Option<&Selection>, f: impl Fn(i32, i32) -
             let mut new = boxed_tile();
             let at = tile_rect(tx, ty);
             for y in at.y0..at.y1 {
+                if haste::unwanted() {
+                    break;
+                }
                 (at.x0..at.x1).for_each(|x| new[tile_index(x, y)] = f(x, y));
             }
             if let Some(MaskTile::Partial(mask)) = sel.map(|s| s.tile(tx, ty)) {
@@ -806,7 +810,7 @@ fn filter_area(layer: &TileLayer, sel: Option<&Selection>, spread: i32, margin: 
 
 /// `new` with the transparency `old` had. Where both have paint the colour
 /// is the new one; where only one has, the old pixel stays.
-fn keep_alpha(old: &TileLayer, mut new: TileLayer) -> TileLayer {
+pub(crate) fn keep_alpha(old: &TileLayer, mut new: TileLayer) -> TileLayer {
     let places: Vec<Place> = (0..old.tiles_high())
         .flat_map(|ty| (0..old.tiles_wide()).map(move |tx| (tx, ty)))
         .filter(|&(tx, ty)| match (old.tile_arc(tx, ty), new.tile_arc(tx, ty)) {

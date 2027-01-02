@@ -12,8 +12,9 @@ use crate::brush::ridges::{Patch, Ridges};
 use crate::brush::wet::Wet;
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
-use crate::composite::{self, Source, merge_stroke_tile};
+use crate::composite::{self, Source, Work, merge_stroke_tile};
 use crate::filters::{Effect, place_in};
+use crate::haste::Ground;
 use crate::indexed::Indexed;
 use crate::kept::Kept;
 use crate::layers::Picks;
@@ -1034,6 +1035,7 @@ impl Document {
         copy.recording = self.recording.clone();
         copy.state = self.state.clone();
         copy.state.settle_quick_mask();
+        copy.state.settle_live();
         copy
     }
 
@@ -1366,6 +1368,47 @@ impl Document {
             }
         });
         true
+    }
+
+    /// What the filters of the picked layers are to work on, layer by layer.
+    pub fn live_grounds(&self) -> Vec<(u64, Ground)> {
+        let rows: Vec<usize> = self.picked_rows().into_iter().filter(|r| self.state.layers[*r].can_have_live()).collect();
+        let held = rows.iter().any(|r| self.state.layers[*r].group.is_some());
+        let work = held.then(|| Work::new(self.source()));
+        let ground = |row: usize| {
+            let layer = &self.state.layers[row];
+            let picture = match &work {
+                Some(work) if layer.group.is_some() => match &layer.live {
+                    Some(live) => live.ground(work, row),
+                    None => Live::new(Vec::new()).ground(work, row),
+                },
+                _ => layer.pixels.clone(),
+            };
+            (layer.id, Ground { picture, space: self.state.space.clone(), within: None, lock: false })
+        };
+        rows.into_iter().map(ground).collect()
+    }
+
+    /// As [`Self::set_live`], where it is known already what comes of it:
+    /// for layers by their ids, of which paint and what. With `draft` that is
+    /// only for the moment.
+    pub fn set_live_made(&mut self, list: &[LiveFilter], made: Vec<(u64, TileLayer, TileLayer)>, draft: bool) {
+        let layer = self.active_layer();
+        if layer.live.as_ref().is_none_or(|l| l.list != list) {
+            let key = layer.id ^ 0xF1_0000_0000;
+            self.checkpoint_coalesced("Filters on the layer", key);
+        }
+        let space = self.state.space.clone();
+        for row in self.picked_rows() {
+            let layer = &mut self.state.layers[row];
+            if layer.can_have_live() {
+                let known = made.iter().find(|(id, ..)| *id == layer.id).map(|(_, paint, out)| (paint.clone(), out.clone(), draft));
+                let old = layer.live.take().unwrap_or_else(|| Arc::new(Live::new(Vec::new())));
+                layer.live = Some(Arc::new(old.instead(list.to_vec(), known, &space)));
+            }
+        }
+        self.damage_all();
+        self.revision += 1;
     }
 
     /// Show the picked layers through one filter more.

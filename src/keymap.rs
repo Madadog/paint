@@ -737,7 +737,7 @@ impl Action {
             OutlineInside => "Outline on the layer's outermost pixels",
             BrushFromSelection => "Pencil tip from the selection",
             PaletteFromImage => "Palette from the image's colours",
-            ReduceColours => "Reduce to the palette",
+            ReduceColours => "Reduce colours",
             KeepToPalette => "Keep the image to a palette",
             Timeline => "Hide or show the timeline",
             OnionSkin => "Onion skin on or off",

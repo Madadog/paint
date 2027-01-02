@@ -6,6 +6,7 @@
 
 use crate::color::{Px, linear_to_srgb, srgb_to_linear};
 use crate::filters::{luma, premultiplied};
+use crate::haste;
 use crate::resample::Dense;
 use rayon::prelude::*;
 
@@ -139,6 +140,9 @@ pub fn calm(block: &mut Dense, light: f32, colour: f32) {
         .filter(|(dx, dy)| (*dx, *dy) != (0, 0) && dx * dx + dy * dy <= SEARCH * SEARCH + 2)
         .collect();
     block.px.par_chunks_mut(w * BAND).enumerate().for_each(|(band, out)| {
+        if haste::unwanted() {
+            return;
+        }
         let (top, rows) = (band * BAND + PAD, out.len() / w);
         let (reach, tall) = (w + 2 * PATCH, rows + 2 * PATCH);
         let mut diff = [vec![0.0f32; reach], vec![0.0f32; reach]];
