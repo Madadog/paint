@@ -51,12 +51,12 @@ impl App {
         let hands = [self.tools.fg, self.tools.bg];
         let doc = &mut self.docs[di].doc;
         let layer = doc.active_layer();
-        if !layer.has_paint() {
-            ui.weak("Only a layer with paint, shapes, text or tiles on it can have filters. Pick one.");
+        if !layer.can_have_live() {
+            ui.weak("Only a group, or a layer with paint, shapes, text or tiles on it, can have filters. Pick one.");
             return None;
         }
         let was = layer.live.as_ref().map_or_else(Vec::new, |l| l.list.clone());
-        let id = layer.id;
+        let (id, group) = (layer.id, layer.group.is_some());
         let mut list = window.waits.take().filter(|(of, _)| *of == id).map_or_else(|| was.clone(), |(_, list)| list);
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(&layer.name).strong()).truncate());
@@ -75,6 +75,9 @@ impl App {
                     effect_controls(ui, &mut filter.effect, Aids { histograms: None, gradients: &self.ui.gradients, pictures: None });
                 });
                 percent(ui, &mut filter.much, "Strength").on_hover_text("How much of what it does shows");
+            }
+            None if group => {
+                ui.weak("All that is in the group is laid together and then shown as the filters make it. The layers stay as they are and can be painted on. Add one to begin.");
             }
             None => {
                 ui.weak("The paint stays as it is, and is shown as the filters make it. They can be set differently or taken off at any time, and go on working while you paint. Add one to begin.");
@@ -97,12 +100,13 @@ impl App {
                 list.clone_from(copied);
                 *at = 0;
             }
-            if ui.add_enabled(has, egui::Button::new("Clear")).on_hover_text("Take all filters off the layer").clicked() {
+            if ui.add_enabled(has, egui::Button::new("Clear")).on_hover_text("Take all filters off").clicked() {
                 list.clear();
             }
             bake = ui
-                .add_enabled(has && !doc.several() && !doc.locked(), egui::Button::new("To Paint"))
+                .add_enabled(has && !group && !doc.several() && !doc.locked(), egui::Button::new("To Paint"))
                 .on_hover_text("Make what they do part of the layer's paint. Shapes, text and tiles become paint.")
+                .on_disabled_hover_text("A single layer that is not locked can take them into its paint. Merge a group first.")
                 .clicked();
         });
         if list != was {

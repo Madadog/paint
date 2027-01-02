@@ -29,26 +29,51 @@ pub struct Work<'a> {
     pub overlay: Option<&'a StrokeOverlay>,
     pub memo: Memo,
     /// The paint of layers that have filters, as those make it, with the
-    /// stroke on it. Nothing at all if no layer has any.
+    /// stroke on it, and the same of groups. Nothing at all if none has any.
     live: Vec<Option<TileLayer>>,
 }
 
 impl<'a> Work<'a> {
     pub fn new(src: Source<'a>) -> Self {
         let st = src.state;
-        let filtered = |(i, l): (usize, &crate::document::Layer)| {
-            let live = l.live_on().filter(|_| l.visible)?;
-            Some(live.of(&l.pixels, src.overlay.filter(|ov| ov.layer == i && !ov.on_mask), &st.space))
-        };
-        let any = st.layers.iter().any(|l| l.live_on().is_some());
-        let live = if any { st.layers.iter().enumerate().map(filtered).collect() } else { Vec::new() };
-        Self { state: st, overlay: src.overlay, memo: Memo::default(), live }
+        let mut work = Self { state: st, overlay: src.overlay, memo: Memo::default(), live: Vec::new() };
+        // What is in a group comes before it, and is ready when it is needed.
+        for (i, l) in st.layers.iter().enumerate() {
+            let Some(live) = l.live_on().filter(|_| l.visible) else { continue };
+            let made = match l.group {
+                Some(_) => live.of_group(&work, i),
+                None => live.of(&l.pixels, src.overlay.filter(|ov| ov.layer == i && !ov.on_mask), &st.space),
+            };
+            work.live.resize(st.layers.len(), None);
+            work.live[i] = Some(made);
+        }
+        work
+    }
+
+    /// What a row shows after its filters, if it has any.
+    pub fn as_filtered(&self, index: usize) -> Option<&TileLayer> {
+        self.live.get(index)?.as_ref()
+    }
+
+    /// A tile of all that some rows come to, which are those a group holds.
+    pub fn rows_tile(&self, rows: std::ops::Range<usize>, depth: u8, tx: i32, ty: i32) -> Option<Box<TileData>> {
+        let mut acc = Box::new([PF_ZERO; TILE_AREA]);
+        if !composite_rows(self, rows.start, rows.end, depth, tx, ty, &mut acc, false, false) {
+            return None;
+        }
+        let mut tile = Box::new([PX_ZERO; TILE_AREA]);
+        let mut used = false;
+        for (o, p) in tile.iter_mut().zip(acc.iter()) {
+            *o = f_to_px(*p);
+            used |= o[3] != 0;
+        }
+        used.then_some(tile)
     }
 
     /// A tile of a row's paint, or of its mask, with the stroke on it if there
     /// is one. `merged` is where the two go to become one.
     fn tile<'b>(&'b self, index: usize, mask: bool, tx: i32, ty: i32, merged: &'b mut Option<Box<TileData>>) -> Option<&'b TileData> {
-        if let Some(Some(live)) = self.live.get(index).filter(|_| !mask) {
+        if let Some(live) = self.as_filtered(index).filter(|_| !mask) {
             return live.tile(tx, ty);
         }
         let layer = &self.state.layers[index];
@@ -71,7 +96,7 @@ impl<'a> Work<'a> {
 pub fn shape_tile(work: &Work, index: usize, tx: i32, ty: i32) -> Option<Box<[f32]>> {
     let layer = &work.state.layers[index];
     let (mut merged, mut merged_mask) = (None, None);
-    let mut out: Box<[f32]> = if layer.group.is_some() {
+    let mut out: Box<[f32]> = if layer.group.is_some() && work.as_filtered(index).is_none() {
         let start = work.state.unit_start(index);
         let mut inner = Box::new([PF_ZERO; TILE_AREA]);
         if !composite_rows(work, start, index, layer.depth + 1, tx, ty, &mut inner, false, false) {
@@ -240,7 +265,7 @@ fn composite_rows(
             }
             continue;
         }
-        if layer.group.is_some() {
+        if layer.group.is_some() && src.as_filtered(index).is_none() {
             if !layer.isolated() && !atop && clipped.is_empty() && layer.style_on().is_none() {
                 any = composite_rows(src, held.start, held.end, depth + 1, tx, ty, acc, any, false);
                 continue;
@@ -412,22 +437,7 @@ pub fn flatten_rows(src: Source<'_>, from: usize, to: usize) -> TileLayer {
     let depth = st.layers[from..to].iter().map(|l| l.depth).min().unwrap_or(0);
     let (tw, th) = (out.tiles_wide(), out.tiles_high());
     let cells: Vec<(i32, i32)> = (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))).collect();
-    let tiles: Vec<Option<Box<TileData>>> = cells
-        .par_iter()
-        .map(|&(tx, ty)| {
-            let mut acc = Box::new([PF_ZERO; TILE_AREA]);
-            if !composite_rows(&work, from, to, depth, tx, ty, &mut acc, false, false) {
-                return None;
-            }
-            let mut t = Box::new([PX_ZERO; TILE_AREA]);
-            let mut used = false;
-            for (o, p) in t.iter_mut().zip(acc.iter()) {
-                *o = f_to_px(*p);
-                used |= o[3] != 0;
-            }
-            used.then_some(t)
-        })
-        .collect();
+    let tiles: Vec<Option<Box<TileData>>> = cells.par_iter().map(|&(tx, ty)| work.rows_tile(from..to, depth, tx, ty)).collect();
     for (&(tx, ty), t) in cells.iter().zip(tiles) {
         if let Some(t) = t {
             *out.tile_mut(tx, ty) = *t;

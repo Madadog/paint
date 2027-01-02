@@ -4,16 +4,20 @@
 //!
 //! What they make of the paint is kept until it changes, and then made anew
 //! only where the change can be seen.
+//!
+//! On a group they work on all that is in it, laid together.
 
 use crate::color::PX_ZERO;
 use crate::colorspace::ColorSpace;
-use crate::composite::merge_stroke_tile;
+use crate::composite::{Source, Work, merge_stroke_tile};
 use crate::document::{DocState, Layer, StrokeMode, StrokeOverlay};
 use crate::filters::{Effect, EffectKind};
+use crate::looks::{self, Style};
 use crate::selection::{MaskTile, Selection};
 use crate::tiles::{IRect, TILE, TILE_AREA, TILE_SHIFT, TileData, TileLayer};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 /// The most of them there can be on a layer.
@@ -54,6 +58,9 @@ pub struct Live {
     pub list: Vec<LiveFilter>,
     #[serde(skip)]
     made: Mutex<Option<Made>>,
+    /// Of a group: what is in it as one picture.
+    #[serde(skip)]
+    gathered: Mutex<Option<Gathered>>,
 }
 
 impl PartialEq for Live {
@@ -104,6 +111,40 @@ impl Stroke {
     }
 }
 
+/// What is in a group as one picture, and all that it came from.
+struct Gathered {
+    /// The rows in the group, each with its paint as it shows.
+    rows: Vec<Layer>,
+    /// A stroke, and the row it is on or on whose mask it is.
+    stroke: Option<(usize, bool, Stroke)>,
+    boxes: Vec<(u64, IRect)>,
+    space: ColorSpace,
+    whole: TileLayer,
+}
+
+/// Whether the strokes in two pictures may differ in what they do to a tile.
+fn strokes_differ(a: Option<&Stroke>, b: Option<&Stroke>, tx: i32, ty: i32) -> bool {
+    let tile = |s: Option<&Stroke>| s.and_then(|s| s.buf.tile_arc(tx, ty).cloned());
+    let (now, before) = (tile(a), tile(b));
+    if now.is_none() && before.is_none() {
+        return false;
+    }
+    !a.zip(b).is_some_and(|(a, b)| a.alike(b)) || !same(now.as_ref(), before.as_ref())
+}
+
+/// The tiles that an area touches, in an image of so many.
+fn tiles_of(area: IRect, tw: i32, th: i32) -> Vec<(i32, i32)> {
+    if area.is_empty() {
+        return Vec::new();
+    }
+    let (across, down) = ((area.x0 >> TILE_SHIFT, (area.x1 - 1) >> TILE_SHIFT), (area.y0 >> TILE_SHIFT, (area.y1 - 1) >> TILE_SHIFT));
+    (down.0.max(0)..=down.1.min(th - 1)).flat_map(|ty| (across.0.max(0)..=across.1.min(tw - 1)).map(move |tx| (tx, ty))).collect()
+}
+
+fn area_of(tx: i32, ty: i32) -> IRect {
+    IRect::new(tx << TILE_SHIFT, ty << TILE_SHIFT, (tx + 1) << TILE_SHIFT, (ty + 1) << TILE_SHIFT)
+}
+
 fn same(a: Option<&Arc<TileData>>, b: Option<&Arc<TileData>>) -> bool {
     a.map(Arc::as_ptr) == b.map(Arc::as_ptr)
 }
@@ -116,7 +157,7 @@ fn reach<'a>(list: impl Iterator<Item = &'a LiveFilter>) -> Option<i32> {
 
 impl Live {
     pub fn new(list: Vec<LiveFilter>) -> Self {
-        Self { list, made: Mutex::new(None) }
+        Self { list, made: Mutex::new(None), gathered: Mutex::new(None) }
     }
 
     /// As it may come from a file: with nothing in it that cannot be.
@@ -152,10 +193,95 @@ impl Live {
     /// The paint as the filters make it, with a stroke on it if one is being
     /// painted there.
     pub fn of(&self, paint: &TileLayer, overlay: Option<&StrokeOverlay>, space: &ColorSpace) -> TileLayer {
+        self.worked(paint, overlay.map(Stroke::of), overlay.is_some(), space)
+    }
+
+    /// What is in the group at `index` as the filters make it. The rows in it
+    /// that have filters themselves are seen to already.
+    pub fn of_group(&self, work: &Work, index: usize) -> TileLayer {
+        let st = work.state;
+        let held = st.unit_start(index)..index;
+        let painting = work.overlay.is_some_and(|ov| held.contains(&ov.layer));
+        let whole = self.gather(work, held);
+        self.worked(&whole, None, painting, &st.space)
+    }
+
+    /// The rows that a group holds as one picture, made anew where something
+    /// changed since the last time.
+    fn gather(&self, work: &Work, held: Range<usize>) -> TileLayer {
+        let st = work.state;
+        let depth = st.layers[held.end].depth + 1;
+        let rows: Vec<Layer> = held
+            .clone()
+            .map(|i| {
+                let layer = &st.layers[i];
+                let pixels = work.as_filtered(i).unwrap_or(&layer.pixels).clone();
+                Layer { pixels, cels: Vec::new(), vector: None, map: None, ..layer.clone() }
+            })
+            .collect();
+        let of_row = |ov: &StrokeOverlay| {
+            let within = held.contains(&ov.layer) && (ov.on_mask || work.as_filtered(ov.layer).is_none());
+            within.then(|| (ov.layer - held.start, ov.on_mask, Stroke::of(ov)))
+        };
+        let stroke = work.overlay.and_then(of_row);
+        let boxes: Vec<_> = looks::boxes(st, work.overlay).into_iter().filter(|(id, _)| rows.iter().any(|r| r.id == *id)).collect();
+        let (tw, th) = (TileLayer::new(st.width, st.height).tiles_wide(), TileLayer::new(st.width, st.height).tiles_high());
+        let old = self.gathered.lock().ok().and_then(|mut g| g.take()).filter(|old| {
+            (old.whole.width(), old.whole.height()) == (st.width, st.height)
+                && old.space == st.space
+                && old.boxes == boxes
+                && old.rows.len() == rows.len()
+                && old.rows.iter().zip(&rows).all(|(a, b)| a.set_alike(b))
+        });
+        let mut dirty = st.bounds();
+        let mut whole = TileLayer::new(st.width, st.height);
+        if let Some(old) = old {
+            dirty = IRect::EMPTY;
+            let on = |s: &'_ Option<(usize, bool, Stroke)>| s.as_ref().map(|(row, mask, _)| (*row, *mask));
+            let moved = on(&stroke).is_some() && on(&old.stroke).is_some() && on(&stroke) != on(&old.stroke);
+            for (tx, ty) in tiles_of(st.bounds(), tw, th) {
+                let painted = match moved {
+                    true => [&stroke, &old.stroke].into_iter().flatten().any(|(.., s)| s.buf.tile(tx, ty).is_some()),
+                    false => strokes_differ(stroke.as_ref().map(|s| &s.2), old.stroke.as_ref().map(|s| &s.2), tx, ty),
+                };
+                let mask = |l: &'_ Layer| l.mask.as_ref().and_then(|m| m.pixels.tile_arc(tx, ty).cloned());
+                let differ = |(a, b): (&Layer, &Layer)| {
+                    !same(a.pixels.tile_arc(tx, ty), b.pixels.tile_arc(tx, ty)) || !same(mask(a).as_ref(), mask(b).as_ref())
+                };
+                if painted || rows.iter().zip(&old.rows).any(differ) {
+                    dirty.add(area_of(tx, ty));
+                }
+            }
+            if !dirty.is_empty() {
+                // Shadows and the like of what changed.
+                let around = |i: usize| {
+                    st.groups_over(i)
+                        .take_while(|g| *g < held.end)
+                        .chain([i])
+                        .map(|r| st.layers[r].style_on().map_or(0, Style::reach))
+                        .sum()
+                };
+                dirty = dirty.expand(held.clone().map(around).max().unwrap_or(0)).intersect(st.bounds());
+            }
+            whole = old.whole;
+        }
+        let made: Vec<_> =
+            tiles_of(dirty, tw, th).into_par_iter().map(|(tx, ty)| ((tx, ty), work.rows_tile(held.clone(), depth, tx, ty))).collect();
+        for ((tx, ty), tile) in made {
+            if tile.as_deref() != whole.tile(tx, ty) {
+                whole.set_tile(tx, ty, tile.map(Arc::<TileData>::from));
+            }
+        }
+        if let Ok(mut gathered) = self.gathered.lock() {
+            *gathered = Some(Gathered { rows, stroke, boxes, space: st.space.clone(), whole: whole.clone() });
+        }
+        whole
+    }
+
+    fn worked(&self, paint: &TileLayer, stroke: Option<Stroke>, painting: bool, space: &ColorSpace) -> TileLayer {
         // Nobody waits for another: whoever comes meanwhile starts afresh.
         let old = self.made.lock().ok().and_then(|mut m| m.take());
         let old = old.filter(|m| (m.paint.width(), m.paint.height()) == (paint.width(), paint.height()) && m.space == *space);
-        let stroke = overlay.map(Stroke::of);
         let (tw, th) = (paint.tiles_wide(), paint.tiles_high());
         let (mut whole, mut out, mut dirty) = match &old {
             Some(m) => (m.whole.clone(), Some(m.out.clone()), IRect::EMPTY),
@@ -163,24 +289,19 @@ impl Live {
         };
         whole.set_around([false; 2]);
         // All of the picture cannot be made anew at every move of the pen.
-        let hasty = stroke.is_some() && old.is_some() && reach(self.list.iter()).is_none();
+        let hasty = painting && old.is_some() && reach(self.list.iter()).is_none();
         let mut rough = old.as_ref().is_some_and(|m| m.rough);
         if rough && !hasty {
             (dirty, rough) = (paint.bounds(), false);
         }
         for (tx, ty) in (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))) {
-            let over = |s: &'_ Option<Stroke>| s.as_ref().and_then(|s| s.buf.tile_arc(tx, ty).cloned());
-            let new = over(&stroke);
-            if let Some(m) = &old {
-                let before = over(&m.stroke);
-                let alike = match (&stroke, &m.stroke) {
-                    (Some(a), Some(b)) => a.alike(b) || new.is_none() && before.is_none(),
-                    _ => new.is_none() && before.is_none(),
-                };
-                if alike && same(new.as_ref(), before.as_ref()) && same(paint.tile_arc(tx, ty), m.paint.tile_arc(tx, ty)) {
-                    continue;
-                }
+            if let Some(m) = &old
+                && !strokes_differ(stroke.as_ref(), m.stroke.as_ref(), tx, ty)
+                && same(paint.tile_arc(tx, ty), m.paint.tile_arc(tx, ty))
+            {
+                continue;
             }
+            let new = stroke.as_ref().and_then(|s| s.buf.tile_arc(tx, ty).cloned());
             let own = paint.tile_arc(tx, ty);
             let tile = match (&stroke, new) {
                 (Some(s), Some(new)) => {
@@ -195,7 +316,7 @@ impl Live {
             if old.is_some() && tile.as_deref() == whole.tile(tx, ty) {
                 continue;
             }
-            dirty.add(IRect::new(tx << TILE_SHIFT, ty << TILE_SHIFT, (tx + 1) << TILE_SHIFT, (ty + 1) << TILE_SHIFT));
+            dirty.add(area_of(tx, ty));
             whole.set_tile(tx, ty, tile);
         }
         if !dirty.is_empty() {
@@ -270,7 +391,12 @@ fn between(a: &TileLayer, b: &TileLayer, much: f32) -> TileLayer {
 impl Layer {
     /// Its filters, if there are any to be shown.
     pub fn live_on(&self) -> Option<&Live> {
-        self.live.as_deref().filter(|l| self.has_paint() && l.is_on())
+        self.live.as_deref().filter(|l| self.can_have_live() && l.is_on())
+    }
+
+    /// Whether it can have any: what changes the colours below it cannot.
+    pub fn can_have_live(&self) -> bool {
+        self.adjust.is_none() && self.quick.is_none()
     }
 
     /// The paint as it shows.
@@ -281,10 +407,27 @@ impl Layer {
 
 impl DocState {
     /// The same image with all filters made part of the paint, for files
-    /// that know of none. Whether there were any is told too.
+    /// that know of none. Groups that have some become one layer. Whether there
+    /// were any is told too.
     pub fn without_live(&self) -> (DocState, bool) {
         let mut out = self.clone();
         let mut any = false;
+        let mut at = out.layers.len();
+        while at > 0 {
+            at -= 1;
+            if out.layers[at].group.is_none() || out.layers[at].live_on().is_none() {
+                continue;
+            }
+            let start = out.unit_start(at);
+            let shown = std::mem::replace(&mut out.layers[at].visible, true);
+            let made = Work::new(Source { state: &out, overlay: None }).as_filtered(at).cloned();
+            let group = &mut out.layers[at];
+            (group.visible, group.group, group.live) = (shown, None, None);
+            group.pixels = made.unwrap_or_else(|| TileLayer::new(self.width, self.height));
+            out.layers.drain(start..at);
+            out.active = if out.active >= at { out.active - (at - start) } else { out.active.min(start) };
+            (at, any) = (start, true);
+        }
         for layer in &mut out.layers {
             if layer.live_on().is_some() {
                 let pixels = layer.filtered(&self.space);
@@ -376,6 +519,112 @@ mod tests {
         d.end_stroke(IRect::new(100, 60, 120, 90));
         let fresh = Live::new(d.active_layer().live.as_ref().unwrap().list.clone()).of(&d.active_layer().pixels, None, &d.state.space);
         assert!(far(&flatten_to_layer(d.source()), &fresh) <= 2);
+    }
+
+    /// A group of two layers over a third, with a shadow on one of them.
+    fn grouped() -> Document {
+        let mut d = doc();
+        d.add_layer();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(150, 90, 260, 200), Rgba::rgb(0.2, 0.5, 0.9).to_px());
+        d.add_layer();
+        d.active_layer_mut().pixels.fill_rect(IRect::new(230, 150, 300, 260), Rgba::rgb(0.9, 0.6, 0.1).to_px());
+        d.set_style(Style { looks: vec![looks::Look::new(looks::LookKind::Shadow)], ..Style::default() });
+        d.state.layers[1].depth = 1;
+        d.state.layers[2].depth = 1;
+        let mut group = d.state.layers[2].clone();
+        (group.id, group.depth, group.style) = (900, 0, None);
+        group.group = Some(crate::document::Group { isolate: false, folded: false });
+        group.pixels = TileLayer::new(420, 330);
+        d.state.layers.push(group);
+        d.state.active = 3;
+        d
+    }
+
+    /// The image flattened with nothing kept from before.
+    fn afresh(d: &Document) -> TileLayer {
+        let mut st = d.state.clone();
+        for l in &mut st.layers {
+            l.live = l.live.as_ref().map(|f| Arc::new(Live::new(f.list.clone())));
+        }
+        flatten_to_layer(Source { state: &st, overlay: d.overlay.as_ref() })
+    }
+
+    #[test]
+    fn filters_on_a_group_work_on_all_that_is_in_it() {
+        let mut d = grouped();
+        let plain = flatten_to_layer(d.source());
+        assert!(d.set_live(vec![LiveFilter::new(Effect::Invert)]));
+        let now = flatten_to_layer(d.source());
+        // Only what is in the group is turned round, and the rest as it was.
+        assert!(now.get(20, 300) == plain.get(20, 300) && now.get(160, 100)[0] as i32 - (0.8f32 * 65535.0) as i32 > -9000);
+        let seen = Rgba::from_premul(now.get_f(160, 100));
+        let same = Rgba { r: 0.8, g: 0.5, b: 0.1, a: 1.0 };
+        assert!((seen.r - same.r).abs() < 0.01 && (seen.g - same.g).abs() < 0.01 && (seen.b - same.b).abs() < 0.01, "{seen:?}");
+        // Files that know of no filters get the same picture.
+        let (flat, any) = d.state.without_live();
+        assert!(any && flat.layers.len() == 2);
+        assert!(far(&flatten_to_layer(Source { state: &flat, overlay: None }), &now) <= 2);
+        // Merged, the group keeps them.
+        d.merge_down();
+        assert!(d.state.layers.len() == 2 && d.active_layer().live.is_some() && far(&flatten_to_layer(d.source()), &now) <= 2);
+    }
+
+    #[test]
+    fn a_group_is_gathered_anew_only_where_it_changed_and_rightly() {
+        let mut d = grouped();
+        d.set_live(vec![LiveFilter::new(Effect::Blur { radius: 4.0 }), LiveFilter::new(Effect::Invert)]);
+        flatten_to_layer(d.source());
+        let check = |d: &Document, what: &str| {
+            let off = far(&flatten_to_layer(d.source()), &afresh(d));
+            assert!(off <= 2, "{what}: {off}");
+        };
+        // A stroke on the layer with the shadow, and on a mask.
+        for (row, masked) in [(2, false), (1, false), (1, true)] {
+            d.state.active = row;
+            if masked {
+                d.add_mask();
+                flatten_to_layer(d.source());
+            }
+            d.begin_stroke(StrokeMode::Paint(BlendMode::Normal), 0.8, "Brush");
+            for x in [30, 60, 330] {
+                d.overlay.as_mut().unwrap().buf.fill_rect(IRect::new(x, 60, x + 20, 190), Rgba::BLACK.to_px());
+                check(&d, "painting");
+            }
+            d.end_stroke(IRect::new(30, 60, 350, 190));
+            check(&d, "painted");
+            d.undo();
+            check(&d, "undone");
+            d.redo();
+            check(&d, "done again");
+        }
+        d.state.layers[1].opacity = 0.5;
+        check(&d, "opacity");
+        d.state.active = 1;
+        d.set_live(vec![LiveFilter::new(Effect::Blur { radius: 9.0 })]);
+        check(&d, "a filter on a layer in it");
+        d.active_layer_mut().pixels.fill_rect(IRect::new(100, 200, 120, 220), Rgba::WHITE.to_px());
+        check(&d, "paint under both");
+        d.state.layers[1].visible = false;
+        check(&d, "hidden");
+    }
+
+    #[test]
+    fn what_is_told_of_changes_in_a_group_covers_all_that_is_seen_of_them() {
+        let mut d = grouped();
+        d.set_live(vec![LiveFilter::new(Effect::Blur { radius: 6.0 })]);
+        let before = flatten_to_layer(d.source());
+        d.take_damage();
+        d.state.active = 1;
+        d.begin_stroke(StrokeMode::Paint(BlendMode::Normal), 1.0, "Brush");
+        let dab = IRect::new(200, 20, 230, 50);
+        d.overlay.as_mut().unwrap().buf.fill_rect(dab, Rgba::BLACK.to_px());
+        d.damage(dab);
+        let told = d.take_damage().rect;
+        let after = flatten_to_layer(d.source());
+        assert!(told.width() < 200, "{told:?}");
+        for (x, y) in (0..330).flat_map(|y| (0..420).map(move |x| (x, y))) {
+            assert!(told.contains(x, y) || before.get(x, y) == after.get(x, y), "{x} {y}");
+        }
     }
 
     #[test]

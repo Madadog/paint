@@ -447,10 +447,12 @@ impl<'a> Reader<'a> {
             if goes_on && !said.group && has_edges(&layer.pixels, all) {
                 self.lost.insert("blurs go beyond the edges of their layers");
             }
-            if !filters.is_empty() && !said.group {
+            if said.group && said.mode == 61 {
+                // There they do nothing.
+                filters.iter_mut().for_each(|f| f.on = false);
+            }
+            if !filters.is_empty() {
                 layer.live = Some(Arc::new(Live::new(filters).checked()));
-            } else if !filters.is_empty() {
-                self.lost.insert("filters on groups were left out");
             }
         }
         Ok(Found { said, layer, inside: Vec::new() })
@@ -587,17 +589,19 @@ impl<'a> Reader<'a> {
             // What is lowest is not blended with anything.
             let (by, old) = if Some(i) == seen { (By::Either, true) } else { (by, row.said.mode < 23) };
             let (mut thin, mut all) = (0.0, 0.0);
-            let (pixels, mask) = (&row.layer.pixels, row.layer.mask.as_ref().filter(|m| m.on));
-            pixels.for_each_tile(pixels.bounds(), |t, r| {
-                for y in r.y0..r.y1 {
-                    for x in r.x0..r.x1 {
-                        let held = mask.map_or(1.0, |m| m.pixels.get(x, y)[0] as f32 / 65535.0);
-                        let a = t[tile_index(x, y)][3] as f32 / 65535.0 * row.layer.opacity * held;
-                        thin += a * (1.0 - a);
-                        all += a;
+            let mask = row.layer.mask.as_ref().filter(|m| m.on);
+            for pixels in row.pictures() {
+                pixels.for_each_tile(pixels.bounds(), |t, r| {
+                    for y in r.y0..r.y1 {
+                        for x in r.x0..r.x1 {
+                            let held = mask.map_or(1.0, |m| m.pixels.get(x, y)[0] as f32 / 65535.0);
+                            let a = t[tile_index(x, y)][3] as f32 / 65535.0 * row.layer.opacity * held;
+                            thin += a * (1.0 - a);
+                            all += a;
+                        }
                     }
-                }
-            });
+                });
+            }
             let by_look = |f: &LiveFilter| {
                 let recolours = f.effect.recolour(&ColorSpace::srgb()).is_some();
                 f.on && (recolours || f.effect.kind() == EffectKind::HighPass)
@@ -616,6 +620,16 @@ impl<'a> Reader<'a> {
             };
         }
         out
+    }
+}
+
+impl Found {
+    /// What is painted on it, or on all that is in it.
+    fn pictures(&self) -> Vec<&TileLayer> {
+        match self.said.group {
+            true => self.inside.iter().filter(|r| r.layer.visible).flat_map(Found::pictures).collect(),
+            false => vec![&self.layer.pixels],
+        }
     }
 }
 

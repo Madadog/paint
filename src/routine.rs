@@ -340,7 +340,7 @@ impl Step {
                 Ok(())
             }
             Step::Filters(list) => {
-                if !doc.active_layer().has_paint() {
+                if !doc.active_layer().can_have_live() {
                     return Err(NO_PAINT);
                 }
                 doc.set_live(list.clone());

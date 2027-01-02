@@ -375,16 +375,15 @@ impl DocState {
     /// it, by its own effects and those of the groups it is in: at once, if a
     /// stroke is `being_painted`.
     pub fn reach_of(&self, index: usize, being_painted: bool) -> i32 {
-        let Some(layer) = self.layers.get(index) else { return 0 };
-        let filters = layer.live_on().map_or(0, |l| if being_painted { l.reach_in_haste() } else { l.reach(self.width, self.height) });
-        let (mut depth, mut sum) = (layer.depth, filters + layer.style_on().map_or(0, Style::reach));
-        for above in &self.layers[index + 1..] {
-            if above.depth < depth {
-                depth = above.depth;
-                sum += above.style_on().map_or(0, Style::reach);
-            }
+        if index >= self.layers.len() {
+            return 0;
         }
-        sum
+        let reach = |i: usize| {
+            let layer = &self.layers[i];
+            let filters = layer.live_on().map_or(0, |l| if being_painted { l.reach_in_haste() } else { l.reach(self.width, self.height) });
+            filters + layer.style_on().map_or(0, Style::reach)
+        };
+        self.groups_over(index).chain([index]).map(reach).fold(0, i32::saturating_add)
     }
 
     /// The most that is so of any row.
@@ -405,7 +404,9 @@ pub fn box_of(state: &DocState, overlay: Option<&StrokeOverlay>, index: usize) -
         if layer.group.is_some() || layer.adjust.is_some() || !layer.visible && i != index {
             continue;
         }
-        let (own, filters) = (layer.pixels.content_bounds(), layer.live_on().map_or(0, |l| l.reach(state.width, state.height)));
+        let own = layer.pixels.content_bounds();
+        let live = |row: usize| state.layers[row].live_on().map_or(0, |l| l.reach(state.width, state.height));
+        let filters = state.groups_over(i).take_while(|g| *g <= index).chain([i]).map(live).fold(0, i32::saturating_add);
         all.add(if own.is_empty() { own } else { own.expand(filters) });
         if let Some(ov) = overlay.filter(|ov| ov.layer == i && !ov.on_mask && !ov.alpha_lock && matches!(ov.mode, StrokeMode::Paint(..))) {
             let within = ov.mask.as_ref().map_or(state.bounds(), |m| m.bounds());

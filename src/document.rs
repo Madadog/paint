@@ -54,7 +54,8 @@ pub struct Group {
     /// The group's layers blend among themselves only. Otherwise they
     /// blend with what lies below the group as if they were not in one,
     /// unless the group needs a picture of its own to work on: because
-    /// it is partly transparent, blended other than normally, or masked.
+    /// it is partly transparent, blended other than normally, masked, or
+    /// shown through filters.
     pub isolate: bool,
     /// Its layers are hidden in the layer list.
     pub folded: bool,
@@ -127,7 +128,27 @@ impl Layer {
 
     /// Whether a group is laid down as one picture.
     pub fn isolated(&self) -> bool {
-        self.group.is_some_and(|g| g.isolate) || self.opacity < 1.0 || self.blend != BlendMode::Normal || self.mask_on().is_some()
+        self.group.is_some_and(|g| g.isolate)
+            || self.opacity < 1.0
+            || self.blend != BlendMode::Normal
+            || self.mask_on().is_some()
+            || self.live_on().is_some()
+    }
+
+    /// Whether the row has the same settings as another: everything but the
+    /// two pictures.
+    pub fn set_alike(&self, b: &Layer) -> bool {
+        self.id == b.id
+            && self.visible == b.visible
+            && self.opacity == b.opacity
+            && self.blend == b.blend
+            && self.depth == b.depth
+            && self.clip == b.clip
+            && self.adjust == b.adjust
+            && self.style == b.style
+            && self.live == b.live
+            && self.mask.as_ref().map(|m| m.on) == b.mask.as_ref().map(|m| m.on)
+            && self.group.map(|g| g.isolate) == b.group.map(|g| g.isolate)
     }
 
     /// One of the layer's two pictures: its paint, or its mask.
@@ -221,6 +242,11 @@ impl DocState {
             }
         }
         start
+    }
+
+    /// The groups a row is in, the innermost first.
+    pub fn groups_over(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.parent(index), |g| self.parent(*g))
     }
 
     /// The group a row is in.
@@ -923,20 +949,7 @@ impl Document {
         }
         let mut rect = IRect::EMPTY;
         for (a, b) in new.layers.iter().zip(&old.layers) {
-            let same_mask = a.mask.as_ref().map(|m| m.on) == b.mask.as_ref().map(|m| m.on);
-            let same_group = a.group.map(|g| g.isolate) == b.group.map(|g| g.isolate);
-            if a.id != b.id
-                || a.visible != b.visible
-                || a.opacity != b.opacity
-                || a.blend != b.blend
-                || a.depth != b.depth
-                || a.clip != b.clip
-                || a.adjust != b.adjust
-                || a.style != b.style
-                || a.live != b.live
-                || !same_mask
-                || !same_group
-            {
+            if !a.set_alike(b) {
                 self.damage_all();
                 return;
             }
@@ -1268,13 +1281,13 @@ impl Document {
     pub fn set_live(&mut self, list: Vec<LiveFilter>) -> bool {
         let live = (!list.is_empty()).then(|| Arc::new(Live::new(list).checked()));
         let layer = self.active_layer();
-        if !layer.has_paint() || layer.live == live {
+        if !layer.can_have_live() || layer.live == live {
             return false;
         }
         let key = layer.id ^ 0xF1_0000_0000;
         self.checkpoint_coalesced("Filters on the layer", key);
         self.for_picked(|l| {
-            if l.has_paint() {
+            if l.can_have_live() {
                 // Each keeps what it has made for itself.
                 l.live = live.as_ref().map(|f| Arc::new(Live::new(f.list.clone())));
             }
@@ -1285,12 +1298,12 @@ impl Document {
     /// Show the picked layers through one filter more.
     pub fn add_live(&mut self, filter: LiveFilter) -> bool {
         let layer = self.active_layer();
-        if !layer.has_paint() || layer.live.as_ref().is_some_and(|l| l.list.len() >= live::MOST) {
+        if !layer.can_have_live() || layer.live.as_ref().is_some_and(|l| l.list.len() >= live::MOST) {
             return false;
         }
         self.checkpoint(filter.effect.name());
         self.for_picked(|l| {
-            if l.has_paint() {
+            if l.can_have_live() {
                 let mut list = l.live.as_ref().map_or_else(Vec::new, |f| f.list.clone());
                 list.push(filter.clone());
                 l.live = Some(Arc::new(Live::new(list).checked()));
@@ -2179,8 +2192,8 @@ impl Document {
     /// Crop the canvas to the bounding box of everything drawn.
     pub fn trim_to_content(&mut self) -> bool {
         let mut b = IRect::EMPTY;
-        for l in &self.state.layers {
-            let around = l.style_on().map_or(0, Style::reach);
+        for (i, l) in self.state.layers.iter().enumerate() {
+            let around = self.state.reach_of(i, true);
             l.for_each_cel(self.state.frame, |cel| {
                 let c = cel.pixels.content_bounds();
                 if !c.is_empty() {

@@ -627,7 +627,7 @@ impl Reader<'_> {
                 "filtermask" => {
                     let settings = self.settings(&file);
                     let name = node.attribute("filtername").unwrap_or("");
-                    let found = effect_of(name, &settings).filter(|_| layer.has_paint());
+                    let found = effect_of(name, &settings).filter(|_| layer.can_have_live());
                     let Some((effect, same)) = found.filter(|(e, _)| crate::live::kinds().any(|k| k == e.kind())) else {
                         self.lost.insert("filter masks of a kind there is not here were left out");
                         continue;
