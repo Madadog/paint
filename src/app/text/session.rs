@@ -300,7 +300,7 @@ impl Session {
                                 continue;
                             }
                             let mode = StrokeMode::Paint(BlendMode::Normal);
-                            merge_stroke_tile(original.tile(tx, ty), stroke, 1.0, mode, *lock, mask, &mut merged);
+                            merge_stroke_tile([tx, ty], original.tile(tx, ty), stroke, 1.0, mode, *lock, mask, &mut merged);
                             *out.tile_mut(tx, ty) = *merged;
                         }
                     }

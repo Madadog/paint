@@ -318,6 +318,7 @@ fn name_of(mode: BlendMode) -> &'static str {
         B::Add => "linearDodge",
         B::Subtract => "blendSubtraction",
         B::Divide => "blendDivide",
+        B::Dissolve => "Dslv",
         B::LinearBurn => "linearBurn",
         B::LinearLight => "linearLight",
         B::VividLight => "vividLight",

@@ -415,6 +415,7 @@ pub fn blend_of(name: &str) -> (crate::blend::BlendMode, bool) {
         "linearDodge" => B::Add,
         "blendSubtraction" => B::Subtract,
         "blendDivide" => B::Divide,
+        "Dslv" => B::Dissolve,
         "linearBurn" => B::LinearBurn,
         "linearLight" => B::LinearLight,
         "vividLight" => B::VividLight,

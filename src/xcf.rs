@@ -61,6 +61,9 @@ fn mode(number: u32) -> Option<Mode> {
     use {BlendMode as B, By::*};
     Some(match number {
         0 | 28 => (B::Normal, true, Either),
+        1 => (B::Dissolve, true, Either),
+        20 | 46 => (B::GrainExtract, true, Look),
+        21 | 47 => (B::GrainMerge, true, Look),
         3 => (B::Multiply, true, Look),
         30 => (B::Multiply, true, Light),
         4 | 31 => (B::Screen, true, Look),

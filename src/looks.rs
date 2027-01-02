@@ -6,10 +6,11 @@
 //! in blocks of a few tiles, for each of which the shape is taken from a
 //! larger area around it.
 
-use crate::blend::{BlendMode, blend};
+use crate::blend::{BlendMode, blend, blend_at};
 use crate::color::{Pf, Rgba, scale_pf};
 use crate::composite::{Work, shape_tile};
 use crate::document::{DocState, Layer, StrokeMode, StrokeOverlay};
+use crate::filters::place_in;
 use crate::relief::{Relief, Slope};
 use crate::tiles::{IRect, TILE, TILE_AREA};
 use crate::veil::{Cover, Veil, Weave};
@@ -662,16 +663,22 @@ pub fn lay_styled(work: &Work, index: usize, tx: i32, ty: i32, acc: &mut [Pf; TI
                 Some(cover) => cover.at(tx * TILE + (i % TILE as usize) as i32, ty * TILE + (i / TILE as usize) as i32),
                 None => colour,
             };
+            let place = || place_in(tx, ty, i);
             if beside {
-                under[i] = blend(under[i], scale_pf(colour, much * opacity), mode, atop);
+                under[i] = blend_at(under[i], scale_pf(colour, much * opacity), mode, atop, place);
             }
             if on {
-                inside[i] = blend(inside[i], scale_pf(colour, much), mode, false);
+                inside[i] = blend_at(inside[i], scale_pf(colour, much), mode, false, place);
             }
         }
     }
     for (i, a) in acc.iter_mut().enumerate() {
         let solid = own[i][3].min(1.0);
+        if layer.blend == BlendMode::Dissolve {
+            // What the layer covers in part has to show whole or not at all.
+            *a = blend_at(under[i], scale_pf(inside[i], opacity * solid), layer.blend, atop, || place_in(tx, ty, i));
+            continue;
+        }
         let p = if solid > 0.0 { blend(*a, scale_pf(inside[i], opacity), layer.blend, atop) } else { [0.0; 4] };
         for c in 0..4 {
             a[c] = under[i][c] * (1.0 - solid) + p[c] * solid;

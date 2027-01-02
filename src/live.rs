@@ -186,7 +186,7 @@ impl Live {
                 (Some(s), Some(new)) => {
                     let within = s.within.as_ref().map_or(MaskTile::Full, |m| m.tile(tx, ty));
                     let mut tile = Box::new([PX_ZERO; TILE_AREA]);
-                    merge_stroke_tile(own.map(|t| &**t), &new, s.opacity, s.mode, s.alpha_lock, within, &mut tile);
+                    merge_stroke_tile([tx, ty], own.map(|t| &**t), &new, s.opacity, s.mode, s.alpha_lock, within, &mut tile);
                     (!tile.iter().all(|p| *p == PX_ZERO)).then(|| Arc::<TileData>::from(tile))
                 }
                 _ => own.cloned(),

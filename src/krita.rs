@@ -372,6 +372,9 @@ pub fn read_preset(bytes: &[u8], fallback: &str, stock: &mut Stock) -> Result<(B
 pub fn blend_of(name: &str) -> crate::blend::BlendMode {
     use crate::blend::BlendMode as B;
     match name {
+        "dissolve" => B::Dissolve,
+        "grain_extract" => B::GrainExtract,
+        "grain_merge" => B::GrainMerge,
         "multiply" => B::Multiply,
         "screen" => B::Screen,
         "overlay" => B::Overlay,

@@ -12,11 +12,11 @@ use crate::abr;
 use crate::adobe::{Bytes, Object, unpack_bits};
 use crate::blend::BlendMode;
 use crate::brush::own::Picture;
-use crate::color::Px;
+use crate::color::{Px, f_to_px, px_to_f};
 use crate::colorspace::{ColorSpace, Standard};
 use crate::composite::flatten_to_layer;
 use crate::device::{self, Device, Press, Taking, Which};
-use crate::document::{DocId, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
+use crate::document::{DocId, DocState, Document, Group, Layer, LayerMask, MAX_DEPTH, mask_cover};
 use crate::kept::Kept;
 use crate::looks::Style;
 use crate::psd_adjust;
@@ -40,8 +40,9 @@ const LONG: [&[u8; 4]; 13] =
 
 // ------------------------------------------------------------- blend modes
 
-const MODES: [(&[u8; 4], BlendMode); 26] = [
+const MODES: [(&[u8; 4], BlendMode); 27] = [
     (b"norm", BlendMode::Normal),
+    (b"diss", BlendMode::Dissolve),
     (b"mul ", BlendMode::Multiply),
     (b"scrn", BlendMode::Screen),
     (b"over", BlendMode::Overlay),
@@ -1066,17 +1067,48 @@ fn block(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
     out.extend(data);
 }
 
+/// Photoshop has no grain modes, but what they do is Linear Light with other
+/// colours in the layer. What there is to say about it is told.
+fn grains_as_light(st: &mut DocState) -> Vec<&'static str> {
+    let mut said = Vec::new();
+    for layer in &mut st.layers {
+        let (by, from) = match layer.blend {
+            BlendMode::GrainMerge => (0.5, 0.25),
+            BlendMode::GrainExtract => (-0.5, 0.75),
+            _ => continue,
+        };
+        if layer.adjust.is_some() || layer.group.is_some() {
+            layer.blend = BlendMode::Normal;
+            said.push("groups and adjustments in grain modes are normal there");
+            continue;
+        }
+        (layer.blend, layer.vector, layer.map) = (BlendMode::LinearLight, None, None);
+        let all = layer.pixels.bounds();
+        layer.pixels.for_each_tile_mut(all, |tile, _| {
+            for p in tile.iter_mut().filter(|p| p[3] != 0) {
+                let [r, g, b, a] = px_to_f(*p);
+                *p = f_to_px([r * by + a * from, g * by + a * from, b * by + a * from, a]);
+            }
+        });
+        said.push("layers in grain modes went as paint in Linear Light, with colours that come to the same");
+    }
+    said
+}
+
 /// The image as a file, and what there is to say about what it has not.
 pub fn write(doc: &Document) -> Result<(Vec<u8>, Option<String>), String> {
-    let (st, had_filters) = &doc.state.without_live();
+    let (mut st, had_filters) = doc.state.without_live();
+    let grains = grains_as_light(&mut st);
+    let st = &st;
     if st.width.max(st.height) > LONGEST {
         return Err(format!("a .psd file holds no more than {LONGEST} pixels each way"));
     }
     let deep = st.deep;
     let mut lost: Vec<&str> = Vec::new();
-    if *had_filters {
+    if had_filters {
         lost.push("filters on layers went as part of their paint");
     }
+    lost.extend(grains);
     let mut w = Writer { deep, space: st.space.clone(), size: vec2(st.width as f32, st.height as f32), ..Writer::default() };
     let mut open = 0;
     for layer in &st.layers {
@@ -1300,6 +1332,36 @@ mod tests {
         for (x, y) in (0..a.height()).flat_map(|y| (0..a.width()).map(move |x| (x, y))) {
             let (p, q) = (px_to_rgba8(fa.get(x, y)), px_to_rgba8(fb.get(x, y)));
             assert!(p.iter().zip(q).all(|(p, q)| p.abs_diff(q) <= 1), "{x}, {y}: {p:?} {q:?}");
+        }
+    }
+
+    #[test]
+    fn grain_modes_look_the_same_as_linear_light() {
+        for mode in [BlendMode::GrainMerge, BlendMode::GrainExtract, BlendMode::Dissolve] {
+            let mut d = Document::new(1, "t", 64, 64, None);
+            for (x, y) in (0..64).flat_map(|y| (0..64).map(move |x| (x, y))) {
+                let (u, v) = (x as f32 / 63.0, y as f32 / 63.0);
+                d.target_mut().put(x, y, Rgba { r: u, g: v, b: 0.5, a: 1.0 }.to_px());
+            }
+            d.add_layer();
+            for (x, y) in (0..60).flat_map(|y| (0..64).map(move |x| (x, y))) {
+                let (u, v) = (x as f32 / 63.0, y as f32 / 63.0);
+                d.target_mut().put(x, y, Rgba { r: v, g: 1.0 - u, b: u * v, a: 0.25 + 0.7 * v }.to_px());
+            }
+            (d.active_layer_mut().blend, d.active_layer_mut().opacity) = (mode, 0.8);
+            let (back, _) = again(&d);
+            let note = write(&d).unwrap().1;
+            let grain = mode != BlendMode::Dissolve;
+            assert_eq!((back.active_layer().blend == BlendMode::LinearLight, note.is_some()), (grain, grain));
+            let (fa, fb) = (flatten_to_layer(d.source()), flatten_to_layer(back.source()));
+            // Halved, and then as few as 8 bits have room for. What dissolves
+            // may fall the other way by so little.
+            let far = |x: i32, y: i32| {
+                let (p, q) = (px_to_rgba8(fa.get(x, y)), px_to_rgba8(fb.get(x, y)));
+                p.iter().zip(q).any(|(p, q)| p.abs_diff(q) > 2)
+            };
+            let count = (0..64 * 64).filter(|i| far(i % 64, i / 64)).count();
+            assert!(count <= if grain { 0 } else { 40 }, "{mode:?}: {count}");
         }
     }
 

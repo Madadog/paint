@@ -1,6 +1,7 @@
 //! Blend modes, following the W3C Compositing and Blending formulas, adapted
 //! to premultiplied pixels.
 
+use crate::brush::tips::hash2;
 use crate::color::Pf;
 use serde::{Deserialize, Serialize};
 
@@ -33,13 +34,17 @@ pub enum BlendMode {
     PinLight,
     HardMix,
     Divide,
+    Dissolve,
+    GrainExtract,
+    GrainMerge,
 }
 
 impl BlendMode {
     /// In the order they are listed: those that darken, those that lighten,
     /// those that do both, those that compare, and those of colour.
-    pub const ALL: [BlendMode; 26] = [
+    pub const ALL: [BlendMode; 29] = [
         BlendMode::Normal,
+        BlendMode::Dissolve,
         BlendMode::Darken,
         BlendMode::Multiply,
         BlendMode::ColorBurn,
@@ -61,6 +66,8 @@ impl BlendMode {
         BlendMode::Exclusion,
         BlendMode::Subtract,
         BlendMode::Divide,
+        BlendMode::GrainExtract,
+        BlendMode::GrainMerge,
         BlendMode::Hue,
         BlendMode::Saturation,
         BlendMode::Color,
@@ -80,8 +87,8 @@ impl BlendMode {
             BlendMode::Overlay => "Overlay",
             BlendMode::Darken => "Darken",
             BlendMode::Lighten => "Lighten",
-            BlendMode::ColorDodge => "Color Dodge",
-            BlendMode::ColorBurn => "Color Burn",
+            BlendMode::ColorDodge => "Colour Dodge",
+            BlendMode::ColorBurn => "Colour Burn",
             BlendMode::HardLight => "Hard Light",
             BlendMode::SoftLight => "Soft Light",
             BlendMode::Difference => "Difference",
@@ -90,16 +97,19 @@ impl BlendMode {
             BlendMode::Subtract => "Subtract",
             BlendMode::Hue => "Hue",
             BlendMode::Saturation => "Saturation",
-            BlendMode::Color => "Color",
+            BlendMode::Color => "Colour",
             BlendMode::Luminosity => "Luminosity",
             BlendMode::LinearBurn => "Linear Burn",
-            BlendMode::DarkerColor => "Darker Color",
-            BlendMode::LighterColor => "Lighter Color",
+            BlendMode::DarkerColor => "Darker Colour",
+            BlendMode::LighterColor => "Lighter Colour",
             BlendMode::VividLight => "Vivid Light",
             BlendMode::LinearLight => "Linear Light",
             BlendMode::PinLight => "Pin Light",
             BlendMode::HardMix => "Hard Mix",
             BlendMode::Divide => "Divide",
+            BlendMode::Dissolve => "Dissolve",
+            BlendMode::GrainExtract => "Grain Extract",
+            BlendMode::GrainMerge => "Grain Merge",
         }
     }
 
@@ -132,6 +142,9 @@ impl BlendMode {
             BlendMode::PinLight => "specks:pin-light",
             BlendMode::HardMix => "specks:hard-mix",
             BlendMode::Divide => "specks:divide",
+            BlendMode::Dissolve => "specks:dissolve",
+            BlendMode::GrainExtract => "specks:grain-extract",
+            BlendMode::GrainMerge => "specks:grain-merge",
         }
     }
 
@@ -149,7 +162,10 @@ impl BlendMode {
 #[inline(always)]
 fn separable(mode: BlendMode, cb: f32, cs: f32) -> f32 {
     match mode {
-        BlendMode::Normal => cs,
+        // Which pixels show is settled before it gets here.
+        BlendMode::Normal | BlendMode::Dissolve => cs,
+        BlendMode::GrainExtract => (cb - cs + 0.5).clamp(0.0, 1.0),
+        BlendMode::GrainMerge => (cb + cs - 0.5).clamp(0.0, 1.0),
         BlendMode::Multiply => cb * cs,
         BlendMode::Screen => cb + cs - cb * cs,
         BlendMode::Overlay => hard_light(cs, cb),
@@ -293,6 +309,21 @@ fn non_separable(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// The same as [`blend`] at a place of the image, which one mode goes by: in
+/// Dissolve a pixel shows whole or not at all, by a chance as great as it is
+/// opaque, and always the same one at the same place.
+#[inline(always)]
+pub fn blend_at(dst: Pf, src: Pf, mode: BlendMode, atop: bool, at: impl FnOnce() -> [i32; 2]) -> Pf {
+    if mode != BlendMode::Dissolve {
+        return blend(dst, src, mode, atop);
+    }
+    let [x, y] = at();
+    if src[3] <= hash2(x, y, 0x5eed) {
+        return dst;
+    }
+    blend(dst, src.map(|v| v / src[3]), BlendMode::Normal, atop)
+}
+
 /// Composite premultiplied `src` onto premultiplied backdrop `dst`.
 ///
 /// With `atop`, the result keeps the backdrop's alpha (source-atop), which is
@@ -386,6 +417,7 @@ mod tests {
         assert!(close(blend(b, s, BlendMode::LinearLight, false), b) && close(blend(b, s, BlendMode::VividLight, false), b));
         assert!(close(blend(b, s, BlendMode::PinLight, false), b));
         assert!(close(blend(b, s, BlendMode::HardMix, false), [1.0, 0.0, 1.0, 1.0]));
+        assert!(close(blend(b, s, BlendMode::GrainMerge, false), b) && close(blend(b, s, BlendMode::GrainExtract, false), b));
         // These take one colour or the other, whole.
         assert!(close(blend(b, s, BlendMode::DarkerColor, false), if lum([0.5, 0.25, 1.0]) < 0.5 { b } else { s }));
         assert!(close(blend(b, s, BlendMode::LighterColor, false), if lum([0.5, 0.25, 1.0]) > 0.5 { b } else { s }));
@@ -421,6 +453,15 @@ mod tests {
         assert!((lum([color[0], color[1], color[2]]) - lum([b[0], b[1], b[2]])).abs() < 1e-4);
         let l = blend(b, s, BlendMode::Luminosity, false);
         assert!((lum([l[0], l[1], l[2]]) - lum([s[0], s[1], s[2]])).abs() < 1e-4);
+    }
+
+    #[test]
+    fn what_dissolves_is_all_there_or_not_at_all() {
+        let under = [0.2, 0.4, 0.6, 1.0];
+        let one = |x: i32, a: f32| blend_at(under, [a, 0.0, 0.0, a], BlendMode::Dissolve, false, || [x % 100, x / 100]);
+        let there = |a: f32| (0..10_000).filter(|x| close(one(*x, a), [1.0, 0.0, 0.0, 1.0])).count();
+        assert!((2800..3200).contains(&there(0.3)) && there(1.0) == 10_000 && there(0.0) == 0);
+        assert!((0..10_000).all(|x| one(x, 0.5) == under || close(one(x, 0.5), [1.0, 0.0, 0.0, 1.0])));
     }
 
     #[test]

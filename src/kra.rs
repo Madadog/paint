@@ -34,9 +34,12 @@ const MOST_LAYERS: usize = 10_000;
 
 /// The ways of blending there are here as well, and whether they come out
 /// the same.
-const MODES: [(&str, BlendMode, bool); 38] = [
+const MODES: [(&str, BlendMode, bool); 41] = [
     ("normal", BlendMode::Normal, true),
     ("copy", BlendMode::Normal, true),
+    ("dissolve", BlendMode::Dissolve, true),
+    ("grain_extract", BlendMode::GrainExtract, true),
+    ("grain_merge", BlendMode::GrainMerge, true),
     ("multiply", BlendMode::Multiply, true),
     ("screen", BlendMode::Screen, true),
     ("overlay", BlendMode::Overlay, true),

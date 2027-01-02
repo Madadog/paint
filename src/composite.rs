@@ -1,7 +1,7 @@
 //! Flattening the layer stack: for display (with level-of-detail
 //! downsampling), for export, and for baking a finished stroke into a layer.
 
-use crate::blend::{BlendMode, blend};
+use crate::blend::{BlendMode, blend_at};
 use crate::color::{PF_ZERO, PX_ZERO, Pf, f_to_px, px_to_f, scale_pf};
 use crate::document::{DocState, StrokeMode, StrokeOverlay, mask_cover};
 use crate::filters::{Change, place_in};
@@ -61,7 +61,7 @@ impl<'a> Work<'a> {
             return tile;
         }
         let out = merged.insert(Box::new([PX_ZERO; TILE_AREA]));
-        merge_stroke_tile(tile, stroke, ov.opacity, ov.mode, ov.alpha_lock, within, out);
+        merge_stroke_tile([tx, ty], tile, stroke, ov.opacity, ov.mode, ov.alpha_lock, within, out);
         Some(out)
     }
 }
@@ -89,7 +89,9 @@ pub fn shape_tile(work: &Work, index: usize, tx: i32, ty: i32) -> Option<Box<[f3
 
 /// Combine one layer tile with the in-progress stroke over it. The stroke
 /// shows only as far as `mask`, the selection, lets it.
+#[allow(clippy::too_many_arguments)]
 pub fn merge_stroke_tile(
+    [tx, ty]: [i32; 2],
     layer: Option<&TileData>,
     stroke: &TileData,
     opacity: f32,
@@ -108,14 +110,15 @@ pub fn merge_stroke_tile(
         }
         let s = scale_pf(px_to_f(s), if m == 255 { opacity } else { opacity * (m as f32 / 255.0) });
         let l = px_to_f(l);
-        out[i] = f_to_px(stroked(l, s, mode, alpha_lock));
+        out[i] = f_to_px(stroked(l, s, mode, alpha_lock, || place_in(tx, ty, i)));
     }
 }
 
 /// A pixel with a stroke over it.
-fn stroked(p: Pf, s: Pf, mode: StrokeMode, alpha_lock: bool) -> Pf {
+#[inline(always)]
+fn stroked(p: Pf, s: Pf, mode: StrokeMode, alpha_lock: bool, at: impl FnOnce() -> [i32; 2]) -> Pf {
     match mode {
-        StrokeMode::Paint(m) => blend(p, s, m, alpha_lock),
+        StrokeMode::Paint(m) => blend_at(p, s, m, alpha_lock, at),
         StrokeMode::Erase => scale_pf(p, 1.0 - s[3]),
         StrokeMode::Touch(tone) => tone.apply(p, s[3]),
     }
@@ -126,8 +129,10 @@ fn stroked(p: Pf, s: Pf, mode: StrokeMode, alpha_lock: bool) -> Pf {
 /// pixels, or nothing where the picture is clear; `first` says that
 /// nothing has been laid down yet, and `atop` that the picture shows only
 /// on what has.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn lay(
+    [tx, ty]: [i32; 2],
     acc: &mut [Pf; TILE_AREA],
     first: bool,
     opacity: f32,
@@ -143,7 +148,7 @@ fn lay(
     if mode != BlendMode::Normal || atop {
         for (i, a) in acc.iter_mut().enumerate() {
             if let Some(p) = source(i) {
-                *a = blend(*a, scale_pf(p, through(i)), mode, atop);
+                *a = blend_at(*a, scale_pf(p, through(i)), mode, atop, || place_in(tx, ty, i));
             }
         }
     } else if first && opacity >= 1.0 && cover.is_none() {
@@ -177,7 +182,7 @@ pub fn adjust(p: Pf, at: [i32; 2], change: &Change, through: f32, mode: BlendMod
         return p;
     }
     let [r, g, b] = change.of([p[0] / p[3], p[1] / p[3], p[2] / p[3]], at).map(|v| v.clamp(0.0, 1.0));
-    blend(p, scale_pf([r, g, b, 1.0], through), mode, true)
+    blend_at(p, scale_pf([r, g, b, 1.0], through), mode, true, || at)
 }
 
 /// The end of the run of rows, from `at` on, that are clipped to the row at
@@ -279,18 +284,18 @@ fn lay_with(
     let layer = &src.state.layers[index];
     if layer.style_on().is_some() {
         let mut own = Box::new([PF_ZERO; TILE_AREA]);
-        lay(&mut own, true, 1.0, BlendMode::Normal, cover, false, source);
+        lay([tx, ty], &mut own, true, 1.0, BlendMode::Normal, cover, false, source);
         composite_rows(src, clipped.start, clipped.end, layer.depth, tx, ty, &mut own, true, true);
         looks::lay_styled(src, index, tx, ty, acc, &own, atop);
     } else if clipped.is_empty() {
-        lay(acc, !*any, opacity, layer.blend, cover, atop, source);
+        lay([tx, ty], acc, !*any, opacity, layer.blend, cover, atop, source);
     } else {
         // The layer and what is clipped to it make one picture, and its
         // opacity and way of blending are that picture's.
         let mut own = Box::new([PF_ZERO; TILE_AREA]);
-        lay(&mut own, true, 1.0, BlendMode::Normal, cover, false, source);
+        lay([tx, ty], &mut own, true, 1.0, BlendMode::Normal, cover, false, source);
         composite_rows(src, clipped.start, clipped.end, layer.depth, tx, ty, &mut own, true, true);
-        lay(acc, !*any, opacity, layer.blend, None, atop, |i| (own[i][3] != 0.0).then_some(own[i]));
+        lay([tx, ty], acc, !*any, opacity, layer.blend, None, atop, |i| (own[i][3] != 0.0).then_some(own[i]));
     }
     *any = true;
 }
@@ -474,7 +479,7 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
             if s[3] <= 0.0 {
                 return p;
             }
-            stroked(p, s, ov.mode, ov.alpha_lock)
+            stroked(p, s, ov.mode, ov.alpha_lock, || [x, y])
         };
         let cover = layer.mask_on().map_or(1.0, |m| mask_cover(f_to_px(under_stroke(m.get_f(x, y), true))));
         let op = layer.opacity.min(1.0);
@@ -494,7 +499,7 @@ fn sample_rows(src: Source<'_>, from: usize, to: usize, depth: u8, x: i32, y: i3
             under_stroke(layer.pixels.get_f(x, y), false)
         };
         let own = sample_rows(src, clipped.start, clipped.end, depth, x, y, scale_pf(p, cover), true);
-        acc = blend(acc, scale_pf(own, op), layer.blend, atop);
+        acc = blend_at(acc, scale_pf(own, op), layer.blend, atop, || [x, y]);
     }
     acc
 }

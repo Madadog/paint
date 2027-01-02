@@ -6,7 +6,7 @@
 //! all pixel data that the following edit leaves alone.
 
 use crate::anim::{Cel, Frame, Tag};
-use crate::blend::{BlendMode, blend};
+use crate::blend::{BlendMode, blend, blend_at};
 use crate::brush::retouch::Tone;
 use crate::color::{PX_ZERO, Rgba, f_to_px, px_to_f, scale_pf};
 use crate::colorspace::ColorSpace;
@@ -360,9 +360,10 @@ fn merged(upper: &Layer, lower: &Layer, space: &ColorSpace) -> TileLayer {
                 continue;
             }
             let dst = out.tile_mut(tx, ty);
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
+            for (i, (d, s)) in dst.iter_mut().zip(src.iter()).enumerate() {
                 if s[3] != 0 {
-                    *d = f_to_px(blend(px_to_f(*d), scale_pf(px_to_f(*s), op), upper.blend, atop));
+                    let over = scale_pf(px_to_f(*s), op);
+                    *d = f_to_px(blend_at(px_to_f(*d), over, upper.blend, atop, || place_in(tx, ty, i)));
                 }
             }
         }
@@ -1061,7 +1062,7 @@ impl Document {
                 if matches!(mask, MaskTile::Empty) {
                     continue;
                 }
-                merge_stroke_tile(picture.tile(tx, ty), stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
+                merge_stroke_tile([tx, ty], picture.tile(tx, ty), stroke, ov.opacity, ov.mode, ov.alpha_lock, mask, &mut merged);
                 *picture.tile_mut(tx, ty) = *merged;
                 touched.add(tile_rect(tx, ty));
             }
