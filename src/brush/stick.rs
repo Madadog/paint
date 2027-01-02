@@ -21,6 +21,7 @@ use super::sheet::{Ground, grit};
 use super::{Brush, Engine, PaintCtx, StrokePoint};
 use crate::tiles::{IRect, tile_index};
 use eframe::egui::{Vec2, vec2};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -155,6 +156,29 @@ struct Touch {
     low: f32,
 }
 
+/// Some rows of the paper under the end.
+#[derive(Default)]
+struct Part {
+    touches: Vec<Touch>,
+    lowest: f32,
+    steps: Vec<f32>,
+    /// How much is left on each pixel, and goes off each cell.
+    laid: Vec<f32>,
+    worn: Vec<f32>,
+}
+
+/// How many rows a part has.
+const ROWS: i32 = 24;
+
+/// Do something for all parts, at once if there is much to do.
+fn each(parts: &mut [Part], many: bool, f: impl Fn(usize, &mut Part) + Sync) {
+    if many {
+        parts.par_iter_mut().enumerate().for_each(|(n, part)| f(n, part));
+    } else {
+        parts.iter_mut().enumerate().for_each(|(n, part)| f(n, part));
+    }
+}
+
 impl Stuff {
     /// The load where the two are pushed `d` mm into each other, in N/mm².
     fn load(&self, d: f32) -> f32 {
@@ -195,13 +219,13 @@ pub struct StickEngine {
     from: Vec2,
     /// How it was held when its end wore flat.
     flat: Vec2,
-    touches: Vec<Touch>,
-    laid: Vec<f32>,
+    parts: Vec<Part>,
 }
 
 impl StickEngine {
     fn step(brush: &Brush, p: &StrokePoint) -> f32 {
-        (brush.radius_at(p) * 0.2).clamp(0.5, 6.0)
+        let radius = brush.radius_at(p);
+        (radius * 0.2).clamp(0.5, (radius * 0.08).max(6.0))
     }
 
     /// The end slides on by so many pixels and ends up at `p`.
@@ -244,45 +268,58 @@ impl StickEngine {
             return;
         }
         let (go, moment) = (Vec2::angled(p.dir) * by, cx.rng.next_u64() as u32);
-        self.touches.clear();
-        for y in rect.y0..rect.y1 {
-            for x in rect.x0..rect.x1 {
+        // Large ends are worked out by several threads, some rows each.
+        let wide = rect.width();
+        let rows = |n: usize| (rect.y0 + n as i32 * ROWS)..(rect.y0 + (n as i32 + 1) * ROWS).min(rect.y1);
+        self.parts.resize_with((rect.height() as usize).div_ceil(ROWS as usize), Part::default);
+        let (side, all_worn, from) = (self.side, &self.worn, self.from);
+        let parts = &mut self.parts;
+        let many = rect.area() > 6000;
+        each(parts, many, |n, part| {
+            part.touches.clear();
+            for (x, y) in rows(n).flat_map(|y| (rect.x0..rect.x1).map(move |x| (x, y))) {
                 for i in 0..sub * sub {
                     let at = vec2(x as f32 + ((i % sub) as f32 + 0.5) / sub as f32, y as f32 + ((i / sub) as f32 + 0.5) / sub as f32);
                     // Each touches at some moment of this step of the way.
-                    let here = ((y - rect.y0) * rect.width() + x - rect.x0) as usize;
+                    let here = ((y - rect.y0) * wide + x - rect.x0) as usize;
                     let d = at - middle + go * (lot(moment, (here * 9) as u32 + i as u32) - 0.5);
                     let u = vec2(d.dot(along) / (radius * long), (d.y * along.x - d.x * along.y) / radius);
                     let r = u.length();
                     if r > 1.25 {
                         continue;
                     }
-                    let (cell, share) = corners(u, self.side);
-                    let worn = cell.iter().zip(share).map(|(c, s)| self.worn[*c as usize] * s).sum::<f32>();
+                    let (cell, share) = corners(u, side);
+                    let worn = cell.iter().zip(share).map(|(c, s)| all_worn[*c as usize] * s).sum::<f32>();
                     let beyond = (r - 1.0).max(0.0) * radius * mm * steep;
                     let round = 0.02 * r.powi(6).min(1.0);
-                    let rough = of.grit * (1.0 - grit(self.from.x + u.x * radius * long, self.from.y + u.y * radius));
+                    let rough = of.grit * (1.0 - grit(from.x + u.x * radius * long, from.y + u.y * radius));
                     let edge = (tipped.dot(d) * mm).max(-0.5);
                     let low = 1.0 - ground.high(at.x - 0.5, at.y - 0.5);
-                    self.touches.push(Touch { at: here, cell, share, gap: beyond + round + rough + edge + worn + low * ground.depth, low });
+                    part.touches.push(Touch { at: here, cell, share, gap: beyond + round + rough + edge + worn + low * ground.depth, low });
                 }
             }
-        }
-        if self.touches.is_empty() {
+            part.lowest = part.touches.iter().map(|t| t.gap).fold(f32::INFINITY, f32::min);
+        });
+        let count = parts.iter().map(|p| p.touches.len()).sum::<usize>();
+        if count == 0 {
             return;
         }
         let area = (mm / sub as f32).powi(2);
         // It sinks in until what touches carries the force.
-        let lowest = self.touches.iter().map(|t| t.gap).fold(f32::INFINITY, f32::min);
-        let mut steps = [0.0f32; STEPS + 1];
-        for t in &self.touches {
-            let at = (t.gap - lowest) / STEP;
-            if at < STEPS as f32 {
-                let (i, part) = (at as usize, at.fract());
-                steps[i] += 1.0 - part;
-                steps[i + 1] += part;
+        let lowest = parts.iter().map(|p| p.lowest).fold(f32::INFINITY, f32::min);
+        each(parts, many, |_, part| {
+            part.steps.clear();
+            part.steps.resize(STEPS + 1, 0.0);
+            for t in &part.touches {
+                let at = (t.gap - lowest) / STEP;
+                if at < STEPS as f32 {
+                    let (i, share) = (at as usize, at.fract());
+                    part.steps[i] += 1.0 - share;
+                    part.steps[i + 1] += share;
+                }
             }
-        }
+        });
+        let steps: Vec<f32> = (0..=STEPS).map(|i| parts.iter().map(|p| p.steps[i]).sum()).collect();
         let carried = |sunk: f32| -> f32 {
             let of_step = |(i, n): (usize, &f32)| of.load(sunk - lowest - i as f32 * STEP) * n;
             steps.iter().enumerate().map(of_step).sum::<f32>() * area
@@ -296,7 +333,7 @@ impl StickEngine {
         let color = cx.color.premul(1.0);
         let rate = of.wear * way * flow;
         let share = 1.0 / (sub * sub) as f32;
-        let loose = of.dust * rate * force / (self.touches.len() as f32 * area);
+        let loose = of.dust * rate * force / (count as f32 * area);
         // Grains of dust are few and large, and roll down.
         let seed = cx.rng.next_u64() as u32;
         let fall = |t: &Touch| {
@@ -306,19 +343,28 @@ impl StickEngine {
                 0.0
             }
         };
-        self.laid.clear();
-        self.laid.resize(rect.area() as usize, 0.0);
-        for t in &self.touches {
-            let off = rate * of.load(sunk - t.gap);
-            self.laid[t.at] += (off * (1.0 - of.dust) + loose * fall(t)) * share;
-            for (c, s) in t.cell.iter().zip(t.share) {
-                self.worn[*c as usize] += off * share * s;
+        each(parts, many, |n, part| {
+            let first = n * (ROWS * wide) as usize;
+            part.laid.clear();
+            part.laid.resize((ROWS * wide) as usize, 0.0);
+            part.worn.clear();
+            part.worn.resize(side * side, 0.0);
+            for t in &part.touches {
+                let off = rate * of.load(sunk - t.gap);
+                part.laid[t.at - first] += (off * (1.0 - of.dust) + loose * fall(t)) * share;
+                for (c, s) in t.cell.iter().zip(t.share) {
+                    part.worn[*c as usize] += off * share * s;
+                }
             }
+        });
+        for part in &self.parts {
+            self.worn.iter_mut().zip(&part.worn).for_each(|(all, more)| *all += more);
         }
-        let (laid, wide) = (&self.laid, rect.width());
+        let parts = &self.parts;
         cx.buf.for_each_tile_mut(inside, |tile, r| {
             for (x, y) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))) {
-                let laid = laid[((y - rect.y0) * wide + x - rect.x0) as usize];
+                let (n, row) = ((y - rect.y0) / ROWS, (y - rect.y0) % ROWS);
+                let laid = parts[n as usize].laid[(row * wide + x - rect.x0) as usize];
                 if laid <= 0.0 {
                     continue;
                 }

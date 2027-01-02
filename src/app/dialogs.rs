@@ -2084,7 +2084,7 @@ impl App {
             }
             let hint = match d.purpose {
                 PathPurpose::Open => "",
-                PathPurpose::Save(_) => "The extension picks the format. “.ora” keeps layers, frames and tiles; “.gif” keeps frames; others save a flattened image.",
+                PathPurpose::Save(_) => "The extension picks the format. “.ora” keeps layers, frames and tiles; “.psd”, “.kra” and “.xcf” keep layers; “.gif” keeps frames; others save a flattened image.",
                 PathPurpose::ImportPalette => "A palette of GIMP, Krita (.kpl), Adobe (.ase, .aco, .act), Procreate (.swatches) or others, a list of hex colours, or a picture of few colours.",
                 PathPurpose::ExportPalette => {
                     "The ending says for which program: .gpl (most paint programs), .ase (Adobe's), .aco, .act, .swatches (Procreate), .pal, .hex or .txt (Paint.NET)."

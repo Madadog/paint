@@ -1023,4 +1023,32 @@ mod tests {
             assert!(doc.active_layer().pixels.diff_rect(&before).is_empty(), "{}", brush.name);
         }
     }
+
+    #[test]
+    fn simulated_brushes_stand_up_to_odd_sizes_and_pens() {
+        let all = presets::catalog().into_iter().filter(|p| p.category == "Simulated").map(|p| p.brush);
+        for brush in all {
+            for size in [0.5, 2.0, 120.0] {
+                let mut doc = Document::new(1, "t", 700, 300, Some(Rgba::WHITE));
+                let mut stroke = Stroke::begin(&mut doc, params(Brush { size, ..brush.clone() }), RawSample::new(-50.0, 100.0, 0.0, 5.0));
+                // Time that stands still or goes back, leaps, and a pen held flat.
+                let odd = [
+                    RawSample::new(100.0, 100.0, 1.0, 5.0),
+                    RawSample::new(101.0, 100.0, 0.5, 4.0),
+                    RawSample { tilt: Vec2::new(0.0, 1.57), ..RawSample::new(500.0, 200.0, 0.7, 5.1) },
+                    RawSample { tilt: Vec2::new(-1.2, 1.2), ..RawSample::new(500.0, 200.0, 0.7, 5.1) },
+                    RawSample::new(900.0, 150.0, 1.0, 90.0),
+                ];
+                stroke.add(&mut doc, &odd);
+                (0..5).for_each(|i| stroke.tick(&mut doc, 90.0 + f64::from(i)));
+                stroke.end(&mut doc);
+                for y in (0..300).step_by(7) {
+                    for x in (0..700).step_by(7) {
+                        let p = doc.active_layer().pixels.get(x, y);
+                        assert!(p[..3].iter().all(|c| *c <= p[3]), "{} at {size}: {p:?}", brush.name);
+                    }
+                }
+            }
+        }
+    }
 }
