@@ -20,9 +20,9 @@
 use super::path::Spacer;
 use super::sheet::Ground;
 use super::{Brush, Engine, PaintCtx, StrokePoint};
-use crate::color::{PF_ZERO, Pf, Px, f_to_px, px_to_f};
+use crate::color::{PX_ZERO, Pf, Px, f_to_px, px_to_f};
 use crate::pigment::Paint;
-use crate::tiles::{IRect, TileLayer};
+use crate::tiles::{IRect, TileLayer, tile_index};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -345,39 +345,50 @@ impl WaterEngine {
         const TURNS: usize = 3;
         let (turn, count) = (self.times % TURNS, self.tiles.len());
         let now = |(i, t): &(usize, &Tile)| t.fresh && (t.brushed || !t.wet || i * TURNS / count == turn);
-        let painted: Vec<(usize, IRect, Vec<Pf>)> = self
-            .tiles
-            .par_iter()
-            .enumerate()
-            .filter(now)
-            .map(|(i, t)| {
-                let wide = SIDE as i32 * cell;
-                let rect = IRect::new(t.at.0 * wide, t.at.1 * wide, (t.at.0 + 1) * wide, (t.at.1 + 1) * wide);
-                let mut out = vec![PF_ZERO; (wide * wide) as usize];
-                for (k, px) in out.iter_mut().enumerate() {
-                    let (x, y) = (k as i32 % wide, k as i32 / wide);
-                    *px = t.look(pigments, &ground, &set, cell, (x, y), (rect.x0 + x, rect.y0 + y));
+        let rect_of = |t: &Tile| {
+            let wide = SIDE as i32 * cell;
+            IRect::new(t.at.0 * wide, t.at.1 * wide, (t.at.0 + 1) * wide, (t.at.1 + 1) * wide)
+        };
+        let painted: Vec<(usize, Vec<Px>)> =
+            self.tiles.par_iter().enumerate().filter(now).map(|(i, t)| (i, t.look(pigments, &ground, &set, cell, rect_of(t)))).collect();
+        // Another brush of a symmetry may have painted there too: then the
+        // light goes through both.
+        let with_others = |buf: &TileLayer, t: &Tile, new: &[Px]| {
+            let (rect, mut out) = (rect_of(t), new.to_vec());
+            let wide = rect.width() as usize;
+            buf.for_each_tile(rect, |tile, r| {
+                for y in r.y0..r.y1 {
+                    let row = (y - rect.y0) as usize * wide + (r.x0 - rect.x0) as usize;
+                    let there = &tile[tile_index(r.x0, y)..][..r.width() as usize];
+                    for (i, there) in (row..).zip(there) {
+                        let mine = t.put.get(i).copied().unwrap_or(PX_ZERO);
+                        if *there != mine {
+                            let (both, mine, own) = (through(px_to_f(*there)), through(px_to_f(mine)), through(px_to_f(new[i])));
+                            out[i] = f_to_px(filter([0, 1, 2].map(|c| (both[c] / mine[c].max(1e-3) * own[c]).min(1.0))));
+                        }
+                    }
                 }
-                (i, rect, out)
-            })
-            .collect();
-        let mut there = Vec::new();
-        for (i, rect, mut new) in painted {
+            });
+            out
+        };
+        // Where the image goes round, two may lie on the same pixels, and the
+        // later has to see what the earlier did.
+        let apart = !buf.goes_round();
+        let ready: Vec<Option<Vec<Px>>> =
+            painted.par_iter().map(|(i, new)| apart.then(|| with_others(buf, &self.tiles[*i], new))).collect();
+        for ((i, new), ready) in painted.into_iter().zip(ready) {
             let t = &mut self.tiles[i];
-            (t.fresh, t.brushed) = (false, false);
-            let before = std::mem::replace(&mut t.put, Arc::new(new.iter().map(|p| f_to_px(*p)).collect()));
-            // Another brush of a symmetry may have painted there too: then
-            // the light goes through both.
-            buf.read_rect(rect, &mut there);
-            for (i, (new, there)) in new.iter_mut().zip(&there).enumerate() {
-                let mine = before.get(i).copied().unwrap_or([0; 4]);
-                if f_to_px(*there) != mine {
-                    let (both, mine) = (through(*there), through(px_to_f(mine)));
-                    let own = through(*new);
-                    *new = filter([0, 1, 2].map(|c| (both[c] / mine[c].max(1e-3) * own[c]).min(1.0)));
+            let rect = rect_of(t);
+            let out = ready.unwrap_or_else(|| with_others(buf, t, &new));
+            (t.fresh, t.brushed, t.put) = (false, false, Arc::new(new));
+            let wide = rect.width() as usize;
+            buf.for_each_tile_mut(rect.intersect(clip), |tile, r| {
+                for y in r.y0..r.y1 {
+                    let row = (y - rect.y0) as usize * wide + (r.x0 - rect.x0) as usize;
+                    let many = r.width() as usize;
+                    tile[tile_index(r.x0, y)..][..many].copy_from_slice(&out[row..row + many]);
                 }
-            }
-            buf.write_rect(rect, &new, clip);
+            });
             dirty.add(rect.intersect(clip));
         }
         dirty
@@ -469,6 +480,12 @@ fn evaporation(water: f32) -> f32 {
     (0.4 + 0.6 * (water * 6.0).min(1.0)) / DRYING
 }
 
+/// The cells of a row from `at` on.
+#[inline(always)]
+fn row_of(all: &[f32], at: usize) -> [f32; SIDE] {
+    all[at..at + SIDE].try_into().expect("as many as it asks for")
+}
+
 impl Tile {
     fn step(&mut self, set: &Water, soaked: f32) {
         let (w, s, airy) = (self.water.clone(), self.swims.clone(), self.airy.clone());
@@ -483,128 +500,163 @@ impl Tile {
         let strays = 0.012 + 0.12 * soaked;
         let sinks = 0.003 + 0.01 * set.grains;
         let mut any = false;
+        // A row at a time, and in each all of its cells at once.
+        type Row = [f32; SIDE];
         for y in 1..=SIDE {
-            for x in 1..=SIDE {
-                let k = index(x, y);
-                let here = w[k];
-                let (mut water, mut dry) = (here, false);
-                // What runs here from each side, and how readily pigment strays.
-                let mut runs = [0.0f32; 4];
-                let mut stray = [0.0f32; 4];
-                let mut air = 0.0f32;
-                let round = [k - 1, k + 1, k - WIDE, k + WIDE];
-                for (i, n) in round.into_iter().enumerate() {
-                    let there = w[n];
-                    air = air.max(airy[n]);
-                    if here <= 0.0 && there <= 0.0 {
-                        continue;
-                    }
+            let k = index(1, y);
+            let round = [k - 1, k + 1, k - WIDE, k + WIDE];
+            let swam_any = there_is.iter().any(|p| some(&s[p + k..][..SIDE]));
+            if !swam_any && !some(&w[k - 1..][..WIDE]) && !some(&w[k - WIDE..][..SIDE]) && !some(&w[k + WIDE..][..SIDE]) {
+                continue;
+            }
+            let here: Row = row_of(&w, k);
+            let high: Row = row_of(&self.high, k);
+            let (mut water, mut dry, mut air) = (here, [false; SIDE], [0.0f32; SIDE]);
+            // What runs here from each side, and how readily pigment strays.
+            let (mut runs, mut stray) = ([[0.0f32; SIDE]; 4], [[0.0f32; SIDE]; 4]);
+            for (i, n) in round.into_iter().enumerate() {
+                let (there, high_there, airy): (Row, Row, Row) = (row_of(&w, n), row_of(&self.high, n), row_of(&airy, n));
+                for x in 0..SIDE {
+                    let (here, there) = (here[x], there[x]);
+                    air[x] = air[x].max(airy[x]);
                     // The edge holds unless more stands there than it bears,
                     // and it bears less where the paper lies low.
-                    let bears = |low: usize| 0.85 + 0.5 * self.high[low];
-                    if here <= 0.0 && there < bears(k) || there <= 0.0 && here < bears(n) {
-                        dry |= here > 0.0;
-                        continue;
-                    }
-                    let falls = (there - here) + UNEVEN * (self.high[n] - self.high[k]) * there.min(here).min(1.0);
+                    let bears = |high: f32| 0.85 + 0.5 * high;
+                    let holds = (here <= 0.0) & (there < bears(high[x])) | (there <= 0.0) & (here < bears(high_there[x]));
+                    dry[x] |= holds & (here > 0.0);
+                    let falls = (there - here) + UNEVEN * (high_there[x] - high[x]) * there.min(here).min(1.0);
                     // The skin of the water pulls it level, also where it is thin.
-                    runs[i] = FLOW * ((here + there) * 2.5).min(1.0) * falls;
-                    stray[i] = strays * (1.5 - self.high[k].max(self.high[n])) * here.min(there).min(1.0);
-                    water += runs[i];
+                    let run = FLOW * ((here + there) * 2.5).min(1.0) * falls;
+                    let strays = strays * (1.5 - high[x].max(high_there[x])) * here.min(there).min(1.0);
+                    runs[i][x] = if holds { 0.0 } else { run };
+                    stray[i][x] = if holds { 0.0 } else { strays };
+                    water[x] += runs[i][x];
                 }
-                if here <= 0.0 && water > 0.0 {
-                    self.within[k] = 1.0;
-                    self.share[k] = ALL;
-                }
-                let swam = there_is.iter().any(|p| s[p + k] > 0.0);
-                if water <= 0.0 && !swam {
-                    continue;
+            }
+            // Where there is anything to be done.
+            let mut live = [false; SIDE];
+            (0..SIDE).for_each(|x| live[x] = water[x] > 0.0);
+            for p in &there_is {
+                let s: Row = row_of(&s, p + k);
+                (0..SIDE).for_each(|x| live[x] |= s[x] > 0.0);
+            }
+            let mut dried = [false; SIDE];
+            for x in 0..SIDE {
+                if here[x] <= 0.0 && water[x] > 0.0 {
+                    self.within[k + x] = 1.0;
+                    self.share[k + x] = ALL;
                 }
                 // The edge stays where it is for as long as water comes to it.
-                self.airy[k] = if dry { 1.0 } else { air * 0.72 };
-                water = (water - evaporation(water) - rim * self.airy[k] * (water * 6.0).min(1.0)).min(DEEPEST);
-                let dried = water <= 0.004;
-                let low = 1.0 - self.high[k];
-                for p in &there_is {
-                    let own = s[p + k] / here.max(0.05);
-                    let mut swims = s[p + k];
-                    for (i, n) in round.into_iter().enumerate() {
-                        // It is taken along from where the water comes from,
-                        // and goes its own ways a little.
-                        let other = s[p + n] / w[n].max(0.05);
-                        swims += runs[i] * if runs[i] > 0.0 { other } else { own } + stray[i] * (other - own);
+                let airy = if dry[x] { 1.0 } else { air[x] * 0.72 };
+                let left = (water[x] - evaporation(water[x]) - rim * airy * (water[x] * 6.0).min(1.0)).min(DEEPEST);
+                dried[x] = left <= 0.004;
+                water[x] = if live[x] { left } else { self.water[k + x] };
+                self.water[k + x] = if live[x] & dried[x] { 0.0 } else { water[x] };
+                self.airy[k + x] = if live[x] { airy } else { self.airy[k + x] };
+                any |= live[x] & !dried[x];
+            }
+            for p in &there_is {
+                let was: Row = row_of(&s, p + k);
+                let mut own = [0.0f32; SIDE];
+                (0..SIDE).for_each(|x| own[x] = was[x] / here[x].max(0.05));
+                let mut swims = was;
+                for (i, n) in round.into_iter().enumerate() {
+                    // It is taken along from where the water comes from, and
+                    // goes its own ways a little.
+                    let (there, other): (Row, Row) = (row_of(&w, n), row_of(&s, p + n));
+                    for x in 0..SIDE {
+                        let other = other[x] / there[x].max(0.05);
+                        swims[x] += runs[i][x] * if runs[i][x] > 0.0 { other } else { own[x] } + stray[i][x] * (other - own[x]);
                     }
-                    let (mut swims, lies) = (swims.max(0.0), &mut self.lies[p + k]);
-                    if dried {
-                        *lies += std::mem::take(&mut swims);
-                    } else {
-                        let down = swims * sinks * (0.5 + low);
-                        let up = *lies * 0.012 * water.min(1.0);
-                        *lies += down - up;
-                        swims += up - down;
-                    }
-                    self.swims[p + k] = swims;
                 }
-                if dried {
-                    water = 0.0;
-                } else {
-                    any = true;
+                let (to, lie) = (&mut self.swims[p + k..][..SIDE], &mut self.lies[p + k..][..SIDE]);
+                for x in 0..SIDE {
+                    let (swims, lies) = (swims[x].max(0.0), lie[x]);
+                    let down = swims * sinks * (0.5 + (1.0 - high[x]));
+                    let up = lies * 0.012 * water[x].min(1.0);
+                    let (swims_on, lies_on) = if dried[x] { (0.0, lies + swims) } else { (swims + (up - down), lies + (down - up)) };
+                    to[x] = if live[x] { swims_on } else { to[x] };
+                    lie[x] = if live[x] { lies_on } else { lies };
                 }
-                self.water[k] = water;
             }
         }
         self.wet = any;
         self.fresh = true;
     }
 
-    /// What a pixel looks like, at a place of the tile and of the image.
-    fn look(&self, pigments: &[Pigment], ground: &Ground<'_>, set: &Water, cell: i32, at: (i32, i32), place: (i32, i32)) -> Pf {
-        // Between which four cells it is.
-        let split = |v: i32| {
-            let v = (v as f32 + 0.5) / cell as f32 + 0.5;
-            (v as usize, v.fract())
-        };
-        let ((x, tx), (y, ty)) = (split(at.0), split(at.1));
-        let k = index(x, y);
-        let parts = [(k, (1.0 - tx) * (1.0 - ty)), (k + 1, tx * (1.0 - ty)), (k + WIDE, (1.0 - tx) * ty), (k + WIDE + 1, tx * ty)];
-        if parts.iter().all(|(k, _)| self.within[*k] <= 0.0) {
-            return PF_ZERO;
+    /// What its part of the image looks like.
+    fn look(&self, pigments: &[Pigment], ground: &Ground<'_>, set: &Water, cell: i32, rect: IRect) -> Vec<Px> {
+        let wide = rect.width() as usize;
+        let mut out = vec![PX_ZERO; wide * wide];
+        // Those there are any of.
+        let some = |v: &[f32]| v.iter().any(|v| *v > 0.0);
+        let there_is = |p: &usize| some(&self.lies[p * CELLS..][..CELLS]) || some(&self.swims[p * CELLS..][..CELLS]);
+        let all: Vec<usize> = (0..pigments.len()).filter(there_is).collect();
+        if all.is_empty() {
+            return out;
         }
-        let (mut within, mut whole, mut share) = (0.0, 0.0, 0.0);
-        let (mut lies, mut swims) = ([0.0f32; MOST], [0.0f32; MOST]);
-        for (k, part) in parts {
-            within += self.within[k] * part;
-            // What is beyond the edge has no say in how much there is.
-            if self.within[k] >= sill(cell) {
-                whole += part;
-                share += self.share[k] * part;
-                for p in 0..pigments.len() {
-                    lies[p] += self.lies[p * CELLS + k] * part;
-                    swims[p] += self.swims[p * CELLS + k] * part;
+        let rough = ground.rough();
+        // Between which cells each pixel is, along a side.
+        let split: Vec<(usize, f32)> = (0..wide).map(|v| (v as f32 + 0.5) / cell as f32 + 0.5).map(|v| (v as usize, v.fract())).collect();
+        // What is beyond the edge has no say in how much there is.
+        let counts: Vec<f32> = self.within.iter().map(|w| if *w >= sill(cell) { 1.0 } else { 0.0 }).collect();
+        // The rows of cells above and below a pixel made one: how far within,
+        // what counts of it, what was touched, and two for each pigment.
+        let mut rows = vec![[0.0f32; WIDE]; 3 + 2 * all.len()];
+        let one = |row: &mut [f32; WIDE], from: &[f32], y: usize, t: f32, counted: bool| {
+            let (a, b) = (y * WIDE, (y + 1) * WIDE);
+            let (from_a, from_b) = (&from[a..a + WIDE], &from[b..b + WIDE]);
+            if !counted {
+                return (0..WIDE).for_each(|x| row[x] = from_a[x] * (1.0 - t) + from_b[x] * t);
+            }
+            let (counts_a, counts_b) = (&counts[a..a + WIDE], &counts[b..b + WIDE]);
+            (0..WIDE).for_each(|x| row[x] = from_a[x] * counts_a[x] * (1.0 - t) + from_b[x] * counts_b[x] * t);
+        };
+        for (down, line) in out.chunks_mut(wide).enumerate() {
+            let (y, t) = split[down];
+            one(&mut rows[0], &self.within, y, t, false);
+            if !some(&rows[0]) {
+                continue;
+            }
+            one(&mut rows[1], &counts, y, t, false);
+            one(&mut rows[2], &self.share, y, t, true);
+            for (i, p) in all.iter().enumerate() {
+                one(&mut rows[3 + 2 * i], &self.lies[p * CELLS..][..CELLS], y, t, true);
+                one(&mut rows[4 + 2 * i], &self.swims[p * CELLS..][..CELLS], y, t, true);
+            }
+            let level = (rect.y0 + down as i32) as f32;
+            for (right, px) in line.iter_mut().enumerate() {
+                let (x, t) = split[right];
+                let at = |row: &[f32; WIDE]| row[x] * (1.0 - t) + row[x + 1] * t;
+                let whole = at(&rows[1]);
+                if whole <= 0.0 || rows[3..].iter().map(at).sum::<f32>() <= 1e-4 {
+                    continue;
                 }
+                let (within, share) = (at(&rows[0]), at(&rows[2]));
+                let high = ground.high((rect.x0 + right as i32) as f32, level);
+                // The edge follows the paper.
+                let uneven = (high - 0.5) * 0.35 * rough;
+                let edge = if cell == 1 { within } else { ((within - 0.5 + uneven) * cell as f32 * 1.1 + 0.5).clamp(0.0, 1.0) };
+                let touched = ((share / whole - 1.0 + high * rough + (1.0 - rough)) * 5.0 + 0.5).clamp(0.0, 1.0);
+                let coarse = (1.0 + set.grains * rough * 1.3 * (0.5 - high)).max(0.1);
+                let shows = edge * touched / whole;
+                let depth = |i: usize| (at(&rows[3 + 2 * i]) * coarse + at(&rows[4 + 2 * i])) * shows;
+                let mut there = (0..all.len()).filter(|i| depth(*i) > 1e-4);
+                let (Some(i), more) = (there.next(), there.next()) else { continue };
+                let light = if more.is_some() {
+                    let layers = |i: usize| depth(i).min(THICKEST as f32 / 64.0);
+                    Paint::together(all.iter().enumerate().map(|(i, p)| (&pigments[*p].paint, layers(i))))
+                } else {
+                    let (light, depth) = (&pigments[all[i]].light, depth(i) * 64.0);
+                    let i = (depth as usize).min(THICKEST - 1);
+                    let t = (depth - i as f32).clamp(0.0, 1.0);
+                    let (a, b) = (light[i], light[i + 1]);
+                    [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * t)
+                };
+                *px = f_to_px(filter(light));
             }
         }
-        if whole <= 0.0 || lies.iter().chain(&swims).sum::<f32>() <= 1e-4 {
-            return PF_ZERO;
-        }
-        let high = ground.high(place.0 as f32, place.1 as f32);
-        let rough = ground.rough();
-        // The edge follows the paper.
-        let uneven = (high - 0.5) * 0.35 * rough;
-        let edge = if cell == 1 { within } else { ((within - 0.5 + uneven) * cell as f32 * 1.1 + 0.5).clamp(0.0, 1.0) };
-        let touched = ((share / whole - 1.0 + high.mul_add(rough, 1.0 - rough)) * 5.0 + 0.5).clamp(0.0, 1.0);
-        let coarse = (1.0 + set.grains * rough * 1.3 * (0.5 - high)).max(0.1);
-        let shows = edge * touched / whole;
-        let depth = |p: usize| (lies[p] * coarse + swims[p]) * shows;
-        let mut there = (0..pigments.len()).filter(|p| depth(*p) > 1e-4);
-        let (Some(p), more) = (there.next(), there.next()) else { return PF_ZERO };
-        if more.is_some() {
-            return filter(Paint::together(pigments.iter().enumerate().map(|(p, of)| (&of.paint, depth(p).min(THICKEST as f32 / 64.0)))));
-        }
-        let (light, depth) = (&pigments[p].light, depth(p) * 64.0);
-        let i = (depth as usize).min(THICKEST - 1);
-        let t = (depth - i as f32).clamp(0.0, 1.0);
-        filter([0, 1, 2].map(|c| light[i][c] + (light[i + 1][c] - light[i][c]) * t))
+        out
     }
 }
 

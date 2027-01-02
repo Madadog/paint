@@ -93,6 +93,40 @@ fn add_between(sum: &mut [f32; 4], px: &[Px], w: i32, h: i32, x: f32, y: f32) {
     }
 }
 
+/// Where a row of places begins, and how far it is from each to the next.
+#[derive(Clone, Copy)]
+struct Way {
+    from: [f32; 2],
+    by: [f32; 2],
+}
+
+/// [`add_between`] for as many places in a row.
+fn add_along(sums: &mut [[f32; 4]], px: &[Px], w: i32, h: i32, way: Way) {
+    let at = |i: usize| [way.from[0] + way.by[0] * i as f32, way.from[1] + way.by[1] * i as f32];
+    let inside = |p: [f32; 2]| p[0] >= 0.6 && p[1] >= 0.6 && p[0] <= w as f32 - 1.6 && p[1] <= h as f32 - 1.6;
+    if !inside(at(0)) || !inside(at(sums.len() - 1)) {
+        for (i, sum) in sums.iter_mut().enumerate() {
+            let [x, y] = at(i);
+            add_between(sum, px, w, h, x, y);
+        }
+        return;
+    }
+    let wide = w as usize;
+    for (i, sum) in sums.iter_mut().enumerate() {
+        let [x, y] = at(i).map(|v| v - 0.5);
+        let (x0, y0) = (x as i32, y as i32);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let k = y0 as usize * wide + x0 as usize;
+        let (top, low) = (&px[k..k + 2], &px[k + wide..k + wide + 2]);
+        let (a, b, c, d) = (top[0], top[1], low[0], low[1]);
+        for i in 0..4 {
+            let (a, b, c, d) = (a[i] as f32, b[i] as f32, c[i] as f32, d[i] as f32);
+            let (top, low) = (a + (b - a) * fx, c + (d - c) * fx);
+            sum[i] += top + (low - top) * fy;
+        }
+    }
+}
+
 /// Smear round a place, by an angle in radians, or with `zoom` away from it,
 /// by a share of how far off it is.
 pub fn radial(block: &mut Dense, centre: [f32; 2], amount: f32, zoom: bool) {
@@ -119,6 +153,12 @@ pub fn radial(block: &mut Dense, centre: [f32; 2], amount: f32, zoom: bool) {
         step *= taps as f32;
         let from = std::mem::take(&mut block.px);
         let mut out = vec![PX_ZERO; from.len()];
+        // Near the middle there are not so many pixels on the way.
+        let long = (if zoom { moves[0][0] - moves[taps - 1][0] } else { step }).abs();
+        let skip_at = |far2: f32| {
+            let skip = ((taps as f32 / (far2.sqrt() * long * 1.5).max(1.0)) as usize).clamp(1, taps);
+            if taps % skip == 0 { skip } else { 1 }
+        };
         // In small squares, whose pixels look at much the same places.
         const SIDE: usize = 32;
         let wide = w as usize;
@@ -129,12 +169,22 @@ pub fn radial(block: &mut Dense, centre: [f32; 2], amount: f32, zoom: bool) {
             for left in (0..wide).step_by(SIDE) {
                 for (i, row) in rows.chunks_mut(wide).enumerate() {
                     let dy = (band * SIDE + i) as f32 + 0.5 - centre[1];
-                    for (x, o) in row.iter_mut().enumerate().skip(left).take(SIDE) {
+                    let right = (left + SIDE).min(wide);
+                    let ends = [left, right - 1].map(|x| x as f32 + 0.5 - centre[0]);
+                    let nearest = if ends[0] <= 0.0 && ends[1] >= 0.0 { 0.0 } else { ends[0].abs().min(ends[1].abs()) };
+                    if skip_at(nearest * nearest + dy * dy) == 1 {
+                        let mut sums = [[0.0f32; 4]; SIDE];
+                        for [c, s] in &moves {
+                            let way = Way { from: [centre[0] + ends[0] * c - dy * s, centre[1] + ends[0] * s + dy * c], by: [*c, *s] };
+                            add_along(&mut sums[..right - left], &from, w, h, way);
+                        }
+                        let n = taps as f32;
+                        row[left..right].iter_mut().zip(&sums).for_each(|(o, sum)| *o = sum.map(|v| (v / n + 0.5) as u16));
+                        continue;
+                    }
+                    for (x, o) in row.iter_mut().enumerate().take(right).skip(left) {
                         let dx = x as f32 + 0.5 - centre[0];
-                        // Near the middle there are not so many pixels on the way.
-                        let way = (dx * dx + dy * dy).sqrt() * (if zoom { moves[0][0] - moves[taps - 1][0] } else { step }).abs();
-                        let skip = ((taps as f32 / (way * 1.5).max(1.0)) as usize).clamp(1, taps);
-                        let skip = if taps % skip == 0 { skip } else { 1 };
+                        let skip = skip_at(dx * dx + dy * dy);
                         let mut sum = [0.0f32; 4];
                         let mut n = 0.0;
                         let mut i = skip / 2;
