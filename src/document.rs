@@ -226,7 +226,7 @@ pub struct DocState {
 
 impl DocState {
     /// Some layers flattened as if they were all there is.
-    fn flattened(&self, layers: Vec<Layer>) -> TileLayer {
+    pub(crate) fn flattened(&self, layers: Vec<Layer>) -> TileLayer {
         composite::flatten_to_layer(Source { state: &DocState { layers, active: 0, ..self.clone() }, overlay: None })
     }
 
@@ -2130,6 +2130,15 @@ impl Document {
             return None;
         }
         Some(Clip { pixels: lifted.shifted(b.width(), b.height(), -b.x0, -b.y0), origin: [b.x0, b.y0], space: self.state.space.clone() })
+    }
+
+    /// The same of all that is seen, rather than of one picture.
+    pub fn copy_merged(&self) -> Option<Clip> {
+        let flat = composite::flatten_to_layer(self.source());
+        let lifted = self.state.selection.as_ref().map(|sel| selection::extract(&flat, sel)).unwrap_or(flat);
+        let b = lifted.content_bounds();
+        let pixels = lifted.shifted(b.width(), b.height(), -b.x0, -b.y0);
+        (!b.is_empty()).then(|| Clip { pixels, origin: [b.x0, b.y0], space: self.state.space.clone() })
     }
 
     /// Like [`Self::copy`], and remove the pixels from the picture.

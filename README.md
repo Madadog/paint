@@ -28,7 +28,8 @@ A paint program for pens and tablets, written in Rust with [egui](https://github
 - **Crop** — to any shape, and straight, by drawing along what leans; or by four
   free corners, which makes a page photographed aslant square
 - **Rulers** — guides, vanishing points, directions and ovals that strokes keep to
-- **Selections** — box, oval, lasso and magic wand; add, subtract and
+- **Selections** — box, oval, magic wand, and a lasso that is free, straight
+  or clings to the edges in the picture; add, subtract and
   intersect; feathering; painting, filling and clearing keep inside the
   selection; move, cut, copy and paste (to and from other programs too).
 - **Filling line art** — gaps in the lines are closed, the colour goes under
@@ -149,7 +150,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 728 tests
+cargo test                       # 733 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -609,12 +610,18 @@ and soft (feathered or anti-aliased) edges fade the paint accordingly.
 - Start a selection with **Shift** to add to the current one, **Alt** to take
   away from it, both to keep only the overlap — or pick the mode in the tool
   bar. A plain click with a selection tool lets the selection go.
+- The **lasso** is drawn freely, from point to point, or **along edges**: click
+  on the outline of something, move along it, and the line finds its way by what
+  is in the picture, from the active layer or the whole image. Click where it
+  goes astray to hold it there. In both, Backspace takes the last point back,
+  and a click on the first point, a double click or Enter closes the line.
 - **Feather** in the tool bar softens the edge of the next selection. The
   magic wand has a tolerance, and can pick one connected area or every
   matching pixel, from the active layer or the whole image.
 - The **Move** tool drags the selected pixels (the whole layer if nothing is
   selected). **Edit ▸ Cut / Copy / Paste** work through the system clipboard,
-  so pictures copied in other programs paste in as a new layer.
+  so pictures copied in other programs paste in as a new layer. **Copy What Is
+  Seen** (Ctrl+Shift+C) takes all layers together, as they look.
 - **Select ▸ All / Deselect / Invert / Layer Contents**, and **Image ▸ Crop to
   Selection**.
 - **Select ▸ Grow / Shrink / Feather / Border** change the outline of what is
@@ -912,6 +919,12 @@ The copy can be scaled, by a share or to so many pixels, and goes in sRGB unless
 its colour profile is to go along. It is never put over the image's own file
 unasked, and the image itself stays as it is.
 
+**File ▸ Export Each Layer…** writes a PNG of every layer, with its opacity, mask,
+filters and effects: for a game, an animation or a printer that wants the parts.
+All are as large as the image, or cut down to what is painted; a group can be one
+picture, and hidden layers can come too. The files are numbered from the bottom
+up and have the layers' names.
+
 ## Recorded steps
 
 What is done to one image can be done to others. **Edit ▸ Record Steps** begins
@@ -1066,6 +1079,7 @@ its shapes, not by resampling its pixels.
 | Pen | `P` | Draw a path node by node |
 | Shape box | `U` | Drag out a box |
 | Shape oval | `Y` | Drag out an oval |
+| Shape star | Shift+`S` | Drag out a star, or a polygon if its depth is 0%, of 3 to 100 points |
 | Text | `A` | Write text, change text that is there, set text along a path (see [Text](#text)); it is on both tabs |
 
 **Colours.** A new shape takes the foreground colour: as its **fill**, or as
@@ -1252,7 +1266,7 @@ is in hand. Emptied, it is removed. The **Arrange** tool moves, scales and
 turns it, and double-clicking it there takes it up as well.
 
 **Text along a path.** Bring the Text tool's pointer near the line of a path
-— anything the Pen, Shape box or Shape oval drew — and the path lights up
+— anything the Pen or the Shape tools drew — and the path lights up
 with a dot on it: click, and the text starts there and runs along the path,
 each letter turned to the way the line goes. Left, Centre and Right say
 whether the dot is where the text starts, has its middle, or ends. Take hold
@@ -1562,7 +1576,7 @@ that other programs have for things, such as `marquee` or `grayscale`.
 | `V` `T` `H` | Move the selection (or the whole layer), transform it, pan |
 | `A` | Text: click to write, click a text to change it, click by a path to write along it |
 | `Q` `K` `P` `U` `Y` | The Vector tab: arrange shapes, edit nodes, pen, shape box, shape oval |
-| Shift+`U` | Divide shapes along a line |
+| Shift+`S`, Shift+`U` | Shape star; divide shapes along a line |
 | `Enter`, Backspace, `Esc` | Finish the path the pen is drawing, take its last node back, give it up |
 | Arrow keys | Nudge the picked shape or node, or slide a text along its path; ten pixels with Shift |
 | Double-click a text (Arrange) | Take it up with the Text tool |
@@ -1851,9 +1865,13 @@ lie where the letters lay. What they say can no longer be changed then.
 
 **To shape**, next to the settings of an outline, makes a shape of it, with nodes
 along both of its sides, dashes, ends and corners and all. If the shape is filled
-as well, that stays, under the new one. **Simplify** gives paths fewer nodes:
-the slider says how far a line may be from where it was, and the image shows what
-comes of it. Corners stay.
+as well, that stays, under the new one.
+
+**Smooth** has two sliders for the paths that are picked, and the image shows what
+comes of them. **Fewer nodes** says how far a line may be from where it was; the
+further, the fewer it needs, while corners stay. **Round corners** makes arcs of
+the corners, as far as there is room. New boxes and stars can have round corners
+from the start: **Round** in the tool bar.
 
 ### Shapes from pixels
 
@@ -1961,6 +1979,7 @@ src/
   even.rs          evening out steps in tone between its pieces
   mesh.rs          bending a block of pixels by a mesh of points
   trace.rs         shapes made of pixels: outlines followed and fitted with curves
+  livewire.rs      lines that find their way along edges, for the lasso
   tools.rs         tools, shape construction, selection areas
   palette.rs       palettes, and those that are text
   swatches.rs      the palettes of other programs

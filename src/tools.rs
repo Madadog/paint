@@ -41,6 +41,8 @@ pub enum Tool {
     Pen,
     ShapeBox,
     ShapeOval,
+    /// A polygon or a star.
+    ShapeStar,
     /// Part shapes along a line, as panels of a comic.
     Divide,
     /// The pixel tools: every pixel is painted whole or not at all.
@@ -125,9 +127,18 @@ impl ToolTab {
                 Tool::Crop,
                 Tool::Pan,
             ],
-            ToolTab::Vector => {
-                &[Tool::Arrange, Tool::Nodes, Tool::Pen, Tool::ShapeBox, Tool::ShapeOval, Tool::Divide, Tool::Text, Tool::Rulers, Tool::Pan]
-            }
+            ToolTab::Vector => &[
+                Tool::Arrange,
+                Tool::Nodes,
+                Tool::Pen,
+                Tool::ShapeBox,
+                Tool::ShapeOval,
+                Tool::ShapeStar,
+                Tool::Divide,
+                Tool::Text,
+                Tool::Rulers,
+                Tool::Pan,
+            ],
             ToolTab::Pixel => &[
                 Tool::Pencil,
                 Tool::PixelEraser,
@@ -156,7 +167,7 @@ impl ToolTab {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 34] = [
+    pub const ALL: [Tool; 35] = [
         Tool::Brush,
         Tool::Eraser,
         Tool::Eyedropper,
@@ -178,6 +189,7 @@ impl Tool {
         Tool::Pen,
         Tool::ShapeBox,
         Tool::ShapeOval,
+        Tool::ShapeStar,
         Tool::Divide,
         Tool::Pencil,
         Tool::PixelEraser,
@@ -216,6 +228,7 @@ impl Tool {
             Tool::Pen => "Pen",
             Tool::ShapeBox => "Shape box",
             Tool::ShapeOval => "Shape oval",
+            Tool::ShapeStar => "Shape star",
             Tool::Divide => "Divide",
             Tool::Pencil => "Pencil",
             Tool::PixelEraser => "Pixel eraser",
@@ -302,7 +315,9 @@ impl Tool {
             Tool::SelectEllipse => {
                 "Drag to select an ellipse. Start with Shift to add, Alt to subtract, both to intersect. A click deselects."
             }
-            Tool::Lasso => "Draw round an area to select it. Start with Shift to add, Alt to subtract, both to intersect.",
+            Tool::Lasso => {
+                "Draw round an area to select it, or click from point to point. Start with Shift to add, Alt to subtract, both to intersect."
+            }
             Tool::Wand => "Click to select the area of similar colour. Shift adds, Alt subtracts, both intersect.",
             Tool::Text => {
                 "Click and type, or drag a box for the lines to wrap in. Click a text to change it, or by a path to set text along it. Hold the frame or Ctrl to move it. Ctrl+Enter or a click elsewhere keeps it, Esc gives it up."
@@ -319,6 +334,9 @@ impl Tool {
             }
             Tool::ShapeBox => "Drag to draw a box that stays a shape. Shift makes it square; Alt draws from the middle.",
             Tool::ShapeOval => "Drag to draw an oval that stays a shape. Shift makes it a circle; Alt draws from the middle.",
+            Tool::ShapeStar => {
+                "Drag to draw a star or a polygon that stays a shape. Shift makes its sides alike; Alt draws from the middle."
+            }
             Tool::Divide => {
                 "Drag a line through shapes to part them, such as a panel of a comic into two. Shift keeps it level or upright. Picked shapes are parted alone."
             }
@@ -352,12 +370,12 @@ impl Tool {
 
     /// Tools that make and change shapes rather than paint.
     pub fn is_vector(self) -> bool {
-        matches!(self, Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::Divide)
+        matches!(self, Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::ShapeStar | Tool::Divide)
     }
 
     /// Tools that draw a new shape.
     pub fn draws_shape(self) -> bool {
-        matches!(self, Tool::Pen | Tool::ShapeBox | Tool::ShapeOval)
+        matches!(self, Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::ShapeStar)
     }
 
     /// Tools that paint whole pixels.
@@ -436,11 +454,28 @@ pub struct VectorOptions {
     pub line: Line,
     /// The room left between the parts of a shape that is divided.
     pub gap: f32,
+    /// How far the corners of new boxes and stars are rounded, in pixels.
+    pub round: f32,
+    /// How many corners or points a star has, and how deep it goes in between
+    /// them, from 0 for a polygon.
+    pub points: u32,
+    pub depth: f32,
 }
 
 impl Default for VectorOptions {
     fn default() -> Self {
-        Self { fill: true, outline: false, width: 4.0, brush: false, taper: false, line: Line::default(), gap: 12.0 }
+        Self {
+            fill: true,
+            outline: false,
+            width: 4.0,
+            brush: false,
+            taper: false,
+            line: Line::default(),
+            gap: 12.0,
+            round: 0.0,
+            points: 5,
+            depth: 0.5,
+        }
     }
 }
 
@@ -460,12 +495,45 @@ impl VectorOptions {
     }
 }
 
+/// How the lasso is laid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Lassoing {
+    /// Drawn by hand in one go.
+    #[default]
+    Free,
+    /// From point to point, straight.
+    Straight,
+    /// From point to point, along the edges in the picture.
+    Edges,
+}
+
+impl Lassoing {
+    pub const ALL: [Lassoing; 3] = [Lassoing::Free, Lassoing::Straight, Lassoing::Edges];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Lassoing::Free => "Freehand",
+            Lassoing::Straight => "Straight",
+            Lassoing::Edges => "Along edges",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Lassoing::Free => "Hold and draw round the area",
+            Lassoing::Straight => "Click from corner to corner. Shift keeps to steps of 15°.",
+            Lassoing::Edges => "Click here and there along something: the line finds the way along its edge by itself",
+        }
+    }
+}
+
 /// How the selection tools work.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SelectOptions {
     /// What a new area does to the selection when no modifier key says.
     pub op: SelectOp,
+    pub lasso: Lassoing,
     /// Soften the edge over this many pixels.
     pub feather: f32,
     /// Smooth the edges of ellipses and lassos.
@@ -486,6 +554,7 @@ impl Default for SelectOptions {
     fn default() -> Self {
         Self {
             op: SelectOp::Replace,
+            lasso: Lassoing::Free,
             feather: 0.0,
             antialias: true,
             tolerance: 0.15,
@@ -844,8 +913,8 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), count);
         // A tool without a key of its own stands in for one that has, all but
-        // these. (The last three are on keys with Shift.)
-        let other = [Tool::Recolour, Tool::Rulers, Tool::Crop, Tool::Divide];
+        // these. (The last four are on keys with Shift.)
+        let other = [Tool::Recolour, Tool::Rulers, Tool::Crop, Tool::Divide, Tool::ShapeStar];
         for tool in Tool::ALL.into_iter().filter(|t| t.key().is_none() && !other.contains(t)) {
             assert_eq!(tool.in_mode(false).in_mode(true), tool);
             assert!(tool.in_mode(false).key().is_some(), "{tool:?}");

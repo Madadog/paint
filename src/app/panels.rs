@@ -16,7 +16,7 @@ use crate::resample::Turn;
 use crate::seen::Seen;
 use crate::selection::SelectOp;
 use crate::symmetry::{MAX_COUNT, SymmetryKind};
-use crate::tools::{Tool, ToolTab};
+use crate::tools::{Lassoing, Tool, ToolTab};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Slider, Stroke, Vec2, vec2};
 
 /// What the upper part of the right-hand panel shows.
@@ -326,6 +326,9 @@ impl App {
                     if item(ui, has_doc, "Export a Copy…", key(Action::ExportCopy)) {
                         self.open_copy();
                     }
+                    if item(ui, has_doc, "Export Each Layer…", key(Action::ExportLayers)) {
+                        self.dialogs.apart = true;
+                    }
                     if item(ui, has_doc, "Save for Print…", key(Action::SaveForPrint)) {
                         self.open_print();
                     }
@@ -374,6 +377,9 @@ impl App {
                     }
                     if item(ui, has_doc, "Copy", key(Action::Copy)) {
                         cmds.push(Cmd::Copy);
+                    }
+                    if item(ui, has_doc, "Copy What Is Seen", key(Action::CopyMerged)) {
+                        cmds.push(Cmd::CopyMerged);
                     }
                     if item(ui, true, "Paste as New Layer", key(Action::Paste)) {
                         cmds.push(Cmd::Paste);
@@ -859,6 +865,16 @@ impl App {
                         ui.selectable_value(&mut opt.op, op, op.name());
                     }
                     ui.separator();
+                    if tool == Tool::Lasso {
+                        for how in Lassoing::ALL {
+                            ui.selectable_value(&mut opt.lasso, how, how.name()).on_hover_text(how.hint());
+                        }
+                        if opt.lasso == Lassoing::Edges {
+                            ui.checkbox(&mut opt.sample_merged, "All layers")
+                                .on_hover_text("Look for edges in the whole image rather than in the active layer alone");
+                        }
+                        ui.separator();
+                    }
                     // In pixel mode a pixel is selected or it is not.
                     if !whole {
                         ui.label("Feather");
@@ -881,6 +897,15 @@ impl App {
                             .on_hover_text("Select only the connected area, not every similar pixel in the image");
                         ui.checkbox(&mut opt.sample_merged, "All layers")
                             .on_hover_text("Judge by the whole image rather than the active layer alone");
+                    }
+                    if self.lasso.is_some() {
+                        ui.separator();
+                        if ui.button("Finish").on_hover_text("Close the line and select what is inside  (Enter, or double-click)").clicked()
+                        {
+                            self.lasso_finish();
+                        } else if ui.button("Cancel").on_hover_text("Give the line up  (Esc)").clicked() {
+                            self.lasso = None;
+                        }
                     }
                 } else {
                     match tool {
@@ -911,7 +936,7 @@ impl App {
                         Tool::Rulers => self.ruler_options(ui),
                         Tool::Crop => self.crop_options(ui),
                         Tool::Text => self.text_options(ui),
-                        Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::Divide => {
+                        Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::ShapeStar | Tool::Divide => {
                             self.vector_options(ui)
                         }
                         Tool::Gradient => {

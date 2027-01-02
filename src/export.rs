@@ -339,6 +339,74 @@ pub(crate) fn sheet_in_srgb(doc: &Document, set: &Tileset) -> TileLayer {
     }
 }
 
+/// How the layers of an image go to a file each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LayerExport {
+    /// What a group holds is one picture.
+    pub groups: bool,
+    /// Each is cut down to what is painted.
+    pub trimmed: bool,
+    /// Those that are hidden too.
+    pub hidden: bool,
+}
+
+/// The rows that go to a file each: the lowest and the highest of each, which
+/// are one and the same unless it is a group.
+fn apart(state: &DocState, what: &LayerExport) -> Vec<(usize, usize)> {
+    let whole = |i: usize| what.groups && state.layers[i].group.is_some();
+    let seen = |i: usize| what.hidden || state.shown(i);
+    (0..state.layers.len())
+        .filter(|&i| state.layers[i].has_paint() || whole(i))
+        .filter(|&i| state.layers[i].quick.is_none() && seen(i) && !state.groups_over(i).any(whole))
+        .map(|i| (if whole(i) { state.unit_start(i) } else { i }, i))
+        .collect()
+}
+
+/// Write each layer as a picture of its own, beside the file that is named:
+/// its name, a number from the bottom up, and what the layer is called.
+pub fn layers(doc: &Document, what: &LayerExport, path: &Path) -> Result<String, String> {
+    let state = &doc.state;
+    let convert = state.space.to_srgb();
+    let rows = apart(state, what);
+    let mut pictures = Vec::new();
+    for (from, to) in rows {
+        let mut layers = state.layers[from..=to].to_vec();
+        let depth = state.layers[to].depth;
+        layers.iter_mut().for_each(|l| l.depth -= depth);
+        let top = layers.last_mut().expect("there is one");
+        (top.visible, top.clip, top.blend) = (true, false, crate::blend::BlendMode::Normal);
+        let name: String = top.name.chars().map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '-' } else { c }).take(60).collect();
+        let flat = state.flattened(layers);
+        let flat = convert.as_ref().map(|c| c.layer(&flat)).unwrap_or(flat);
+        let bounds = flat.content_bounds();
+        if bounds.is_empty() {
+            continue;
+        }
+        let flat = if what.trimmed { flat.shifted(bounds.width(), bounds.height(), -bounds.x0, -bounds.y0) } else { flat };
+        pictures.push((name.trim().trim_end_matches('.').to_owned(), flat));
+    }
+    if pictures.is_empty() {
+        return Err("no layer has anything on it".to_owned());
+    }
+    let files: Vec<PathBuf> = numbered(path, pictures.len())
+        .iter()
+        .zip(&pictures)
+        .map(|(file, (name, _))| match file.file_stem() {
+            Some(stem) if !name.is_empty() => file.with_file_name(format!("{}-{name}.png", stem.to_string_lossy())),
+            _ => file.clone(),
+        })
+        .collect();
+    // The dialog asked about one name; these are others.
+    if let Some(there) = files.iter().find(|f| f.exists()) {
+        return Err(there_already(there));
+    }
+    for ((_, picture), file) in pictures.iter().zip(&files) {
+        io::write_png(picture, state.indexed.as_deref(), file)?;
+    }
+    Ok(format!("Wrote {} layers beside {}", files.len(), path.display()))
+}
+
 /// Write a set of tiles as one picture.
 pub fn tileset(doc: &Document, id: u64, path: &Path) -> Result<String, String> {
     let set = doc.state.tileset(id).ok_or("the tileset is gone")?;
@@ -364,6 +432,48 @@ mod tests {
 
     fn px(hex: &str) -> Px {
         Rgba::parse_hex(hex).unwrap().to_px()
+    }
+
+    #[test]
+    fn every_layer_goes_to_a_file_of_its_own() {
+        let mut d = Document::new(1, "parts", 20, 10, None);
+        let dot = |d: &mut Document, x: i32, name: &str| {
+            d.active_layer_mut().name = name.to_owned();
+            d.target_mut().put(x, 4, px("#ff0000"));
+        };
+        dot(&mut d, 2, "low");
+        d.add_layer();
+        dot(&mut d, 5, "a/b");
+        d.add_layer();
+        dot(&mut d, 9, "high");
+        d.active_layer_mut().visible = false;
+        d.add_layer();
+        d.active_layer_mut().name = "empty".to_owned();
+        let dir = scratch("layers");
+        let names = |what: &LayerExport, name: &str| {
+            layers(&d, what, &dir.join(name)).unwrap();
+            let mut made: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+            made.retain(|n| n.starts_with(name.trim_end_matches(".png")));
+            made.sort();
+            made
+        };
+        assert_eq!(names(&LayerExport::default(), "one.png"), ["one-01-low.png", "one-02-a-b.png"]);
+        let all = LayerExport { trimmed: true, hidden: true, groups: false };
+        assert_eq!(names(&all, "two.png").len(), 3);
+        let size = |name: &str| image::image_dimensions(dir.join(name)).unwrap();
+        assert_eq!((size("one-01-low.png"), size("two-03-high.png")), ((20, 10), (1, 1)));
+        assert!(layers(&d, &all, &dir.join("two.png")).unwrap_err().contains("there already"));
+        // Two in a group are one picture.
+        d.state.layers[2].visible = true;
+        d.state.active = 2;
+        d.group_layer();
+        let top = d.state.layers.iter().position(|l| l.group.is_some()).unwrap();
+        d.state.layers[top - 2].depth = 1;
+        d.state.layers[top - 2].clip = false;
+        let what = LayerExport { groups: true, ..Default::default() };
+        let rows = apart(&d.state, &what);
+        assert!(rows.contains(&(top - 2, top)) && !rows.iter().any(|r| *r == (top - 1, top - 1)), "{rows:?}");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Three frames of 8 × 6: a dot that moves along and changes colour.

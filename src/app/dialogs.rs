@@ -843,6 +843,8 @@ pub enum ExportKind {
     Tileset(u64),
     /// The tilemap layers, for the Tiled editor.
     Tiled,
+    /// A picture of each layer.
+    Layers(crate::export::LayerExport),
     /// The picture in inks.
     Print(crate::print::PrintFile),
     /// A flattened copy, which is made already.
@@ -855,7 +857,7 @@ impl ExportKind {
     pub fn extension(self) -> &'static str {
         match self {
             ExportKind::Frames(what) => what.file.extension(),
-            ExportKind::Tileset(_) => "png",
+            ExportKind::Tileset(_) | ExportKind::Layers(_) => "png",
             ExportKind::Tiled => "tmj",
             ExportKind::Print(file) => file.extension(),
             ExportKind::Copy(format) => format.extension(),
@@ -925,6 +927,7 @@ impl PathPurpose {
             PathPurpose::Export(_, ExportKind::Frames(_)) => "Export Animation",
             PathPurpose::Export(_, ExportKind::Tileset(_)) => "Export Tileset",
             PathPurpose::Export(_, ExportKind::Tiled) => "Export Tilemap for Tiled",
+            PathPurpose::Export(_, ExportKind::Layers(_)) => "Export Each Layer",
             PathPurpose::Export(_, ExportKind::Print(_)) => "Save for Print",
             PathPurpose::Export(_, ExportKind::Copy(_)) => "Export a Copy",
             PathPurpose::Export(_, ExportKind::Timelapse(_)) => "Save Time-lapse",
@@ -995,6 +998,9 @@ pub struct Dialogs {
     pub proof: Option<super::proofing::ProofDialog>,
     pub print: Option<super::proofing::PrintDialog>,
     pub copy: Option<super::copy::CopyDialog>,
+    /// What to ask about before each layer goes to a file.
+    pub apart: bool,
+    pub layers: crate::export::LayerExport,
     pub keep: Option<super::keep::KeepDialog>,
     pub panels: Option<super::comic::PanelsDialog>,
     pub reshape: Option<ReshapeDialog>,
@@ -1064,6 +1070,7 @@ impl Dialogs {
             || self.proof.is_some()
             || self.print.is_some()
             || self.copy.is_some()
+            || self.apart
             || self.keep.is_some()
             || self.panels.is_some()
             || self.reshape.is_some()
@@ -1230,6 +1237,7 @@ impl App {
         self.proof_dialog(ctx);
         self.print_dialog(ctx);
         self.copy_dialog(ctx);
+        self.apart_dialog(ctx);
         self.keep_dialog(ctx);
         self.panels_dialog(ctx);
         self.reshape_dialog(ctx);
@@ -1942,6 +1950,7 @@ impl App {
                 PathPurpose::ImportGradients => "From GIMP or Krita (.ggr, .svg), or Photoshop (.grd).",
                 PathPurpose::ExportGradients => "For GIMP and Krita as .ggr, for Inkscape as .svg, or all the gradients for Photoshop as .grd.",
                 PathPurpose::Export(_, ExportKind::Tiled) => "A .tmj map, with a picture of its tiles beside it.",
+                PathPurpose::Export(_, ExportKind::Layers(_)) => "What all their names begin with: a number and the layer's own name are added.",
                 PathPurpose::Export(..) => "",
                 PathPurpose::ImportTiles(_) => "A picture with tiles of one size side by side.",
                 PathPurpose::ImportSound(_) => "A .wav, .ogg, .mp3, .flac, .m4a or .aiff file.",

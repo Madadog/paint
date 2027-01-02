@@ -20,6 +20,7 @@ mod edges;
 mod line;
 mod paint;
 mod ribbon;
+mod round;
 mod several;
 mod simpler;
 mod swatch;
@@ -224,6 +225,20 @@ impl Path {
             Node::smooth(c - vec2(r.x, 0.0), vec2(0.0, -r.y * K)),
         ];
         Path { nodes, closed: true }
+    }
+
+    /// A star with so many points on the oval in the box with `a` and `b` at
+    /// opposite corners, the first at the top. It goes in between them by
+    /// `depth` of the way to the middle; a polygon does not.
+    pub fn star(a: Vec2, b: Vec2, points: u32, depth: f32) -> Path {
+        let n = points.clamp(3, 1000) as usize;
+        let (rings, step) = if depth > 0.0 { (2, 0.5) } else { (1, 1.0) };
+        let at = |i: usize| {
+            let (s, c) = (std::f32::consts::TAU * i as f32 * step / n as f32).sin_cos();
+            vec2(s, -c) * if i % rings == 1 { 1.0 - depth.min(0.99) } else { 1.0 }
+        };
+        let (c, r) = ((a + b) * 0.5, ((b - a) * 0.5).abs());
+        Path::polygon(&(0..n * rings).map(|i| c + at(i) * r).collect::<Vec<_>>(), true)
     }
 
     /// Run the path the other way: the same line, drawn from its other

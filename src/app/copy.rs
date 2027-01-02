@@ -135,6 +135,34 @@ impl App {
     }
 }
 
+impl App {
+    /// What to ask before each layer goes to a file of its own.
+    pub(super) fn apart_dialog(&mut self, ctx: &egui::Context) {
+        if !self.dialogs.apart || self.pending_close.is_some() {
+            return;
+        }
+        let what = &mut self.dialogs.layers;
+        let mut result = None;
+        egui::Modal::new(egui::Id::unique("specks-apart")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("Export Each Layer");
+            ui.label(RichText::new("Writes a PNG of every layer, with its opacity, mask, filters and effects.").weak());
+            ui.add_space(6.0);
+            ui.checkbox(&mut what.groups, "Groups as one picture");
+            ui.checkbox(&mut what.trimmed, "Cut each down to what is painted")
+                .on_hover_text("Otherwise all are as large as the image, and lie where they did when put on one another");
+            ui.checkbox(&mut what.hidden, "Hidden layers too");
+            result = confirm_row(ui, "Export…");
+        });
+        if let Some(go) = result {
+            self.dialogs.apart = false;
+            if go {
+                self.cmds.push(Cmd::Export(ExportKind::Layers(self.dialogs.layers)));
+            }
+        }
+    }
+}
+
 impl CopyDialog {
     fn pane(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(PANE, Sense::drag());

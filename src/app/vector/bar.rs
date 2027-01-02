@@ -11,12 +11,14 @@ fn width_box(value: &mut f32) -> egui::DragValue<'_> {
     egui::DragValue::new(value).range(OUTLINE_WIDTHS).speed(0.1).max_decimals(1).suffix(" px")
 }
 
-/// Paths that are being given fewer nodes, and how they were before.
+/// Paths that are being given fewer nodes or round corners, and how they were
+/// before.
 pub struct Simpler {
     ids: Vec<u64>,
     was: Arc<Vector>,
     now: Arc<Vector>,
     near: f32,
+    round: f32,
 }
 
 /// How many nodes some shapes have.
@@ -125,27 +127,36 @@ impl App {
         out
     }
 
-    /// The menu that gives paths fewer nodes, with the image showing what
-    /// comes of it. Opened again, it goes on from where it was left.
-    fn simplify_menu(&mut self, ui: &mut egui::Ui, di: usize, p: Picked, ids: &[u64]) {
+    /// The menu that gives paths fewer nodes and round corners, with the image
+    /// showing what comes of it. Opened again, it goes on from where it was left.
+    fn smooth_menu(&mut self, ui: &mut egui::Ui, di: usize, p: Picked, ids: &[u64]) {
         let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        let button = egui::containers::menu::MenuButton::new("Simplify ⏷").config(config);
+        let button = egui::containers::menu::MenuButton::new("Smooth ⏷").config(config);
         let (response, _) = button.ui(ui, |ui| {
             let Some(now) = self.docs[di].doc.vector_of(p.layer).cloned() else { return };
             if self.simpler.as_ref().is_none_or(|s| s.ids != ids || !Arc::ptr_eq(&s.now, &now)) {
-                self.simpler = Some(Simpler { ids: ids.to_vec(), was: now.clone(), now, near: 0.0 });
+                self.simpler = Some(Simpler { ids: ids.to_vec(), was: now.clone(), now, near: 0.0, round: 0.0 });
             }
             let Some(s) = self.simpler.as_mut() else { return };
             ui.set_min_width(230.0);
-            ui.label(RichText::new(format!("{} of {} nodes", nodes(&s.now, ids), nodes(&s.was, ids))).weak());
-            let slider = egui::Slider::new(&mut s.near, 0.0..=20.0).logarithmic(true).smallest_positive(0.1).max_decimals(1).suffix(" px");
-            let tip = "How far a path may be from where it was. The further, the fewer nodes it needs.";
-            if ui.add(slider).on_hover_text(tip).changed() {
-                let (was, near) = (s.was.clone(), s.near);
+            ui.label(RichText::new(format!("{} nodes, {} before", nodes(&s.now, ids), nodes(&s.was, ids))).weak());
+            let mut changed = false;
+            let rows = [
+                ("Fewer nodes", &mut s.near, 20.0, "How far a path may be from where it was. The further, the fewer nodes it needs."),
+                ("Round corners", &mut s.round, 1000.0, "The radius of its corners. They are as round as there is room for."),
+            ];
+            for (name, value, most, tip) in rows {
+                ui.label(name);
+                let slider = egui::Slider::new(value, 0.0..=most).logarithmic(true).smallest_positive(0.1).max_decimals(1).suffix(" px");
+                changed |= ui.add(slider).on_hover_text(tip).changed();
+            }
+            if changed {
+                let (was, near, round) = (s.was.clone(), s.near, s.round);
                 let d = &mut self.docs[di].doc;
-                d.edit_vector_coalesced(p.layer, "Simplify paths", 0x7369_6d70_0000_0000 ^ p.object, |v| {
+                d.edit_vector_coalesced(p.layer, "Smooth paths", 0x7369_6d70_0000_0000 ^ p.object, |v| {
                     *v = (*was).clone();
                     v.simplify(ids, near);
+                    v.round(ids, round);
                 });
                 s.now = d.vector_of(p.layer).cloned().unwrap_or(was);
                 if let Some(picked) = &mut self.picked {
@@ -153,7 +164,7 @@ impl App {
                 }
             }
         });
-        response.on_hover_text("Fewer nodes for a path that runs nearly the same way. Corners stay.");
+        response.on_hover_text("Fewer nodes for a path that runs nearly the same way, and round corners");
     }
 
     /// The dashes, ends and corners of an outline. Gives them changed.
@@ -292,6 +303,22 @@ impl App {
                     self.pen_cancel();
                 }
             } else {
+                let o = &mut self.tools.vector;
+                if tool == Tool::ShapeStar {
+                    ui.add(egui::DragValue::new(&mut o.points).range(3..=100).speed(0.05).suffix(" points"))
+                        .on_hover_text("How many points or corners it has");
+                    let mut depth = o.depth * 100.0;
+                    let box_ = egui::DragValue::new(&mut depth).range(0.0..=95.0).speed(0.5).max_decimals(0).prefix("Depth ").suffix("%");
+                    if ui.add(box_).on_hover_text("How deep it goes in between the points. 0% is a polygon.").changed() {
+                        o.depth = depth / 100.0;
+                    }
+                }
+                if tool != Tool::ShapeOval {
+                    ui.add(
+                        egui::DragValue::new(&mut o.round).range(0.0..=5000.0).speed(0.3).max_decimals(1).prefix("Round ").suffix(" px"),
+                    )
+                    .on_hover_text("How far the corners are rounded: the radius");
+                }
                 ui.checkbox(&mut self.tools.shape_from_center, "From centre")
                     .on_hover_text("Draw shapes outwards from where the drag began  (Alt)");
             }
@@ -419,7 +446,7 @@ impl App {
             "Make one shape of several. Shift+click picks another shape as well; a box dragged from an empty place picks those inside it.",
         );
         if simple {
-            self.simplify_menu(ui, di, p, &ids);
+            self.smooth_menu(ui, di, p, &ids);
         }
         if can_group && ui.button("Group").on_hover_text("Pick and move them as one from now on  (Ctrl+G)").clicked() {
             ask = Some(Ask::Group);

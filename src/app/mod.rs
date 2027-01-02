@@ -17,6 +17,7 @@ mod histogram;
 mod indexed;
 mod interface;
 mod keep;
+mod lasso;
 mod likeness;
 mod mend;
 mod overview;
@@ -219,6 +220,7 @@ pub enum Cmd {
     RepeatEffect,
     Cut,
     Copy,
+    CopyMerged,
     /// Paste what Specks copied, or failing that ask the system clipboard.
     Paste,
     /// The system delivered a paste (Ctrl+V, or the answer to that request).
@@ -466,6 +468,8 @@ pub struct App {
     /// Paths that are being given fewer nodes.
     simpler: Option<vector::Simpler>,
     pen: Option<vector::PenPath>,
+    /// The lasso that is being laid point by point.
+    lasso: Option<lasso::LassoPath>,
     /// When and where the pointer last went down on a canvas, to tell a
     /// double click.
     last_press: Option<(f64, egui::Pos2)>,
@@ -700,6 +704,7 @@ impl App {
             company: Default::default(),
             simpler: None,
             pen: None,
+            lasso: None,
             last_press: None,
             transform_frames: HashMap::new(),
             pen_backlog: Vec::new(),
@@ -1799,7 +1804,7 @@ impl App {
         if busy && edits {
             return;
         }
-        if edits && !matches!(cmd, Cmd::Copy | Cmd::NewView | Cmd::Undo) {
+        if edits && !matches!(cmd, Cmd::Copy | Cmd::CopyMerged | Cmd::NewView | Cmd::Undo) {
             self.docs.iter_mut().for_each(|d| d.doc.dry());
         }
         if (edits && cmd != Cmd::Frames(timeline::FrameCmd::Play)) || cmd == Cmd::CancelDrag {
@@ -1865,6 +1870,17 @@ impl App {
             self.edit_doc(|d| {
                 d.paint_selection(false);
             });
+        }
+        // The same of a lasso that is laid point by point.
+        if self.lasso.is_some() {
+            match cmd {
+                Cmd::Undo => return self.lasso_back(),
+                Cmd::CancelDrag if !busy => {
+                    self.lasso = None;
+                    return;
+                }
+                _ => {}
+            }
         }
         // A path the pen is drawing: undoing takes its last node back, any
         // other edit finishes it.
@@ -2178,6 +2194,10 @@ impl App {
                 None => self.notify("No filter has been used yet"),
             },
             Cmd::Copy | Cmd::Cut => self.copy(ctx, cmd == Cmd::Cut),
+            Cmd::CopyMerged => match self.active_doc().map(Document::copy_merged) {
+                Some(Some(clip)) => self.put_on_clipboard(ctx, clip, "Copied"),
+                _ => self.notify("Nothing to copy: the image is empty there"),
+            },
             Cmd::Paste | Cmd::Pasted => self.paste(ctx, cmd == Cmd::Paste),
             Cmd::CanvasSizeDialog => {
                 if let Some(d) = self.active_doc() {
@@ -2343,6 +2363,10 @@ impl App {
             self.notify("Nothing to copy: the layer is empty there");
             return;
         };
+        self.put_on_clipboard(ctx, clip, if cut { "Cut" } else { "Copied" });
+    }
+
+    fn put_on_clipboard(&mut self, ctx: &egui::Context, clip: Clip, done: &str) {
         let (w, h) = (clip.pixels.width() as usize, clip.pixels.height() as usize);
         // Other programs get the picture in sRGB, which is what they expect.
         let rgba = match clip.space.to_srgb() {
@@ -2352,7 +2376,7 @@ impl App {
         let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
         self.clipboard_print = fingerprint(&image);
         ctx.copy_image(image);
-        self.notify(format!("{} {w} × {h} px", if cut { "Cut" } else { "Copied" }));
+        self.notify(format!("{done} {w} × {h} px"));
         self.clipboard = Some(clip);
         self.copied_shapes = None;
     }
@@ -2453,6 +2477,7 @@ impl App {
         // node back; the arrow keys nudge a picked shape.
         if !ctx.text_edit_focused() && self.drag.is_none() {
             self.vector_keys(ctx);
+            self.lasso_keys(ctx);
         }
         // What is typed goes into the text that is being written.
         let writing = self.text_typing(ctx);
@@ -2567,6 +2592,10 @@ impl App {
             Action::PanelFolders => return self.panel_folders(),
             Action::LayerLock => return self.edit_doc(|d| d.toggle_lock()),
             Action::ExportCopy => return self.open_copy(),
+            Action::ExportLayers => {
+                self.dialogs.apart = self.active_doc().is_some();
+                return;
+            }
             Action::Wheel => {
                 self.ui.wheel_asked = true;
                 return;
@@ -2594,6 +2623,7 @@ impl App {
             Action::Redo => Cmd::Redo,
             Action::Cut => Cmd::Cut,
             Action::Copy => Cmd::Copy,
+            Action::CopyMerged => Cmd::CopyMerged,
             Action::Paste => Cmd::Paste,
             Action::Clear => Cmd::LayerClear,
             Action::Fill => Cmd::LayerFill,
@@ -2967,6 +2997,7 @@ impl eframe::App for App {
         self.transform_guard();
         self.text_guard();
         self.vector_guard();
+        self.lasso_guard();
         self.follow_picker_space();
         // Dialogs own the keyboard while they are up.
         if !self.dialogs.any_open() && self.pending_close.is_none() {
@@ -3000,6 +3031,7 @@ impl eframe::App for App {
         self.transform_guard();
         self.text_guard();
         self.vector_guard();
+        self.lasso_guard();
         for entry in &mut self.docs {
             entry.doc.tile_editing = self.tools.tile_editing;
         }

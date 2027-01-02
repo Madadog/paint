@@ -378,7 +378,7 @@ impl App {
             Drag::Vector(Box::new(drag))
         };
         match tool {
-            Tool::ShapeBox | Tool::ShapeOval | Tool::Divide => {
+            Tool::ShapeBox | Tool::ShapeOval | Tool::ShapeStar | Tool::Divide => {
                 if self.can_draw_shapes(di) {
                     let grip = if tool == Tool::Divide { Grip::Divide } else { Grip::Shape(tool) };
                     let mut drag = hold(0, 0, grip, Arc::default(), false);
@@ -606,7 +606,12 @@ impl App {
         });
         let label = if let Grip::Shape(tool) = g.grip {
             let (a, b) = constrain_shape(Tool::Rectangle, g.from, g.at, modifiers.shift, from_centre);
-            let path = if tool == Tool::ShapeOval { Path::ellipse(a, b) } else { Path::rect(a, b) };
+            let o = &self.tools.vector;
+            let path = match tool {
+                Tool::ShapeOval => Path::ellipse(a, b),
+                Tool::ShapeStar => Path::star(a, b, o.points, o.depth).rounded(o.round),
+                _ => Path::rect(a, b).rounded(o.round),
+            };
             g.object = next.add(Kind::Path(path), style, Affine::IDENTITY);
             tool.name()
         } else if g.group.len() > 1 && matches!(g.grip, Grip::Move | Grip::Scale(_) | Grip::Turn) {

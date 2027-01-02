@@ -672,6 +672,14 @@ impl App {
         }
         self.drag_frame(ctx, vi, di, rect, input.now, input.modifiers);
         self.hover_line(vi, di, hovered && !popup_open && !input.space, input.modifiers, input.now);
+        if self.lasso.is_some()
+            && self.drag.is_none()
+            && hovered
+            && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
+        {
+            let t = self.views[vi].transform(rect);
+            self.lasso_follow(di, t.screen_to_doc(pos), t.zoom, input.modifiers);
+        }
     }
 
     // ----------------------------------------------------------- previews
@@ -1059,6 +1067,7 @@ impl App {
                 let at = self.joined(di, at, t.zoom);
                 self.drag = Drag::Gradient(Box::new(GradientDrag { view, doc, button, start: at, end: at, moved_at: now, shown: None }));
             }
+            Tool::Lasso if self.lasso_press(di, at, &t, modifiers, double) => {}
             Tool::SelectRect | Tool::SelectEllipse | Tool::Lasso => {
                 let at = if tool == Tool::Lasso { at } else { self.joined(di, at, t.zoom) };
                 self.drag = Drag::Select(Box::new(SelectDrag {
@@ -1091,7 +1100,7 @@ impl App {
                 }
             }
             Tool::Text => self.text_press(view, di, &t, pos, button, modifiers),
-            Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::Divide => {
+            Tool::Arrange | Tool::Nodes | Tool::Pen | Tool::ShapeBox | Tool::ShapeOval | Tool::ShapeStar | Tool::Divide => {
                 self.vector_press(view, di, &t, pos, button, double, modifiers);
             }
             Tool::Tiles => self.tiles_press(view, di, at, button, modifiers, pen_eraser),
@@ -1500,7 +1509,7 @@ impl App {
 
     /// How areas are selected: as the options say, but in pixel mode every
     /// pixel is wholly in or out.
-    fn select_look(&self) -> SelectOptions {
+    pub(super) fn select_look(&self) -> SelectOptions {
         let mut look = self.tools.select;
         if self.pixel_mode() {
             (look.antialias, look.feather, look.grow) = (false, 0.0, 0.0);
@@ -1628,6 +1637,8 @@ impl App {
                 paint_outline(painter, &t, &line);
             }
         }
+
+        self.lasso_overlay(painter, &t, doc_id, hovered, v.id);
 
         // The line being drawn round what is to be filled.
         if let Drag::Fill(f) = &self.drag

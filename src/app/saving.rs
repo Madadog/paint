@@ -149,6 +149,7 @@ impl App {
                 let done = match what {
                     dialogs::ExportKind::Frames(what) => crate::export::animation(&copy, &what, &to),
                     dialogs::ExportKind::Tileset(id) => crate::export::tileset(&copy, id, &to),
+                    dialogs::ExportKind::Layers(what) => crate::export::layers(&copy, &what, &to),
                     dialogs::ExportKind::Tiled => crate::tiled::write(&copy, &to),
                     dialogs::ExportKind::Copy(_) => {
                         crate::files::replace_with(&to, &bytes).map(|()| format!("Exported a copy to {}", to.display()))
