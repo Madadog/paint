@@ -59,7 +59,10 @@ pub fn read_all(all: &Object, light: f32, patterns: &Patterns, space: &ColorSpac
                     }
                     style.looks.push(look);
                 }
-                None if o.is("enab") => lost.push("patterns that are not in the file were left out"),
+                None if o.is("enab") && (kind == LookKind::Pattern || o.text("PntT") == Some("Ptrn")) => {
+                    lost.push("patterns that are not in the file were left out")
+                }
+                None if o.is("enab") => lost.push("layer effects with gradients made of noise were left out"),
                 None => {}
             }
         }
@@ -86,6 +89,12 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
             fitted: o.get("Algn") != Some(&Value::Bool(false)),
             ..Veil::default()
         }),
+        // It goes along with the glow.
+        _ if kind.glows() && o.object("Grad").is_some() => {
+            near |= o.number("ShdN").is_some_and(|v| v >= 1.0);
+            let mix = if o.text("gradientsInterpolationMethod") == Some("Perc") { Mix::Perceptual } else { Mix::Plain };
+            Some(Veil { mix, fitted: false, ..Veil::default() })
+        }
         _ => None,
     };
     let veil = match veil {
@@ -95,13 +104,22 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
         }
         None => None,
     };
-    let weave = match (kind, made) {
-        (LookKind::Pattern, _) | (_, Some("Ptrn")) => Some(Weave {
+    let weave = || {
+        Some(Weave {
             picture: patterns.get(o.object("Ptrn")?.text("Idnt")?)?.clone(),
             scale: share("Scl", 1.0),
             at: o.object("phase").map_or([0.0; 2], |p| ["Hrzn", "Vrtc"].map(|n| p.number(n).unwrap_or(0.0))),
             fitted: o.get("Algn").or(o.get("Lnkd")) != Some(&Value::Bool(false)),
-        }),
+        })
+    };
+    let weave = match (kind, made) {
+        (LookKind::Pattern, _) | (_, Some("Ptrn")) => Some(weave()?),
+        // The bevel is there without it too.
+        (LookKind::Bevel, _) if o.is("useTexture") => {
+            let found = weave();
+            near |= found.is_none();
+            found
+        }
         _ => None,
     };
     let relief = match kind {
@@ -122,14 +140,16 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
             dark: of("sdwC")?,
             dark_opacity: share("sdwO", 1.0),
             dark_blend: way("sdwM"),
+            rough: share("textureDepth", 1.0) * if o.is("InvT") { -1.0 } else { 1.0 },
         }),
         _ => None,
     };
-    let relief_whole = relief.is_none_or(|r| r.depth <= DEEPEST && r.soften <= SOFTEST) && !o.is("useTexture");
+    let relief_whole = relief.is_none_or(|r| r.depth <= DEEPEST && r.soften <= SOFTEST);
     let whole = |scale: Option<f32>| scale.is_none_or(|s| SCALES.contains(&s));
     let whole = relief_whole && whole(veil.as_ref().map(|v| v.scale)) && whole(weave.as_ref().map(|w| w.scale));
     let (colour, opacity, blend) = match kind {
         LookKind::Bevel => (of("hglC")?, share("hglO", 1.0), way("hglM")),
+        _ if kind.glows() && veil.is_some() => (of("Clr").unwrap_or(new.colour), share("Opct", 1.0), way("Md")),
         _ if veil.is_some() || weave.is_some() => (new.colour, share("Opct", 1.0), way("Md")),
         _ => (of("Clr")?, share("Opct", 1.0), way("Md")),
     };
@@ -142,9 +162,6 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
         _ if kind.has_contour() => (shape("TrnS"), None),
         _ => (None, None),
     };
-    // How much of a glow or a slope that is for is half of it if nobody
-    // says otherwise.
-    near |= contour.is_some() && o.number("Inpr").is_some_and(|v| (v - 50.0).abs() > 1.0);
     let look = Look {
         on: o.is("enab"),
         kind,
@@ -153,7 +170,10 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
         blend,
         size: o.number(if kind == LookKind::Outline { "Sz" } else { "blur" }).unwrap_or(new.size),
         spread: share("Ckmt", 0.0),
+        range: if kind.glows() || kind == LookKind::Bevel && o.is("useShape") { share("Inpr", 0.5) } else { 1.0 },
+        noise: if kind.has_spread() { share("Nose", 0.0) } else { 0.0 },
         angle: angle.unwrap_or(match (&veil, &weave) {
+            _ if kind.glows() || kind == LookKind::Bevel => new.angle,
             (Some(_), _) => 90.0,
             (_, Some(_)) => 0.0,
             _ => new.angle,
@@ -165,7 +185,7 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
             _ => Place::Outside,
         },
         turned: match kind {
-            _ if veil.is_some() => o.is("Rvrs"),
+            _ if veil.is_some() && !kind.glows() => o.is("Rvrs"),
             LookKind::Satin => o.is("Invr"),
             LookKind::InnerGlow => o.text("glwS") == Some("SrcC"),
             _ => o.text("bvlD") == Some("Out"),
@@ -176,7 +196,7 @@ fn take(o: &Object, kind: LookKind, light: f32, patterns: &Patterns, space: &Col
         weave,
         relief,
     };
-    let whole = whole && !near && o.number("Nose").is_none_or(|v| v < 1.0);
+    let whole = whole && !near;
     let whole = whole && look.size <= LARGEST && look.distance <= FURTHEST;
     Some((look, whole))
 }
@@ -351,28 +371,38 @@ fn put(l: &Look, class: &str, space: &ColorSpace) -> Object {
             items.extend([("Lald", degrees(r.height)), ("srgR", percent(r.depth)), ("blur", pixels(l.size))]);
             items.extend([("bvlD", Value::Of("BESs", if l.turned { "Out" } else { "In" })), ("TrnS", contour(&l.gloss))]);
             items.extend([("antialiasGloss", Value::Bool(false)), ("Sftn", pixels(r.soften))]);
-            items.push(("useShape", Value::Bool(l.contour.is_some())));
-            if l.contour.is_some() {
-                items.extend([("MpgS", contour(&l.contour)), ("AntA", Value::Bool(false)), ("Inpr", percent(0.5))]);
+            let shaped = l.contour.is_some() || l.range < 1.0;
+            items.push(("useShape", Value::Bool(shaped)));
+            if shaped {
+                items.extend([("MpgS", contour(&l.contour)), ("AntA", Value::Bool(false)), ("Inpr", percent(l.range))]);
             }
-            items.push(("useTexture", Value::Bool(false)));
+            items.push(("useTexture", Value::Bool(l.weave.is_some())));
+            if let Some(w) = &l.weave {
+                items.extend([("InvT", Value::Bool(r.rough < 0.0)), ("textureDepth", percent(r.rough.abs()))]);
+                items.extend(weave(w, "Algn").into_iter().filter(|i| i.0 != "Angl"));
+            }
         }
         LookKind::Shadow | LookKind::InnerShadow => {
             items.extend([mode, ("Clr", colour), much, ("uglg", Value::Bool(false)), ("lagl", degrees(l.angle))]);
             items.extend([("Dstn", pixels(l.distance)), ("Ckmt", pixels(l.spread * 100.0)), ("blur", pixels(l.size))]);
-            items.extend([("Nose", percent(0.0)), ("AntA", Value::Bool(false)), ("TrnS", contour(&l.contour))]);
+            items.extend([("Nose", percent(l.noise)), ("AntA", Value::Bool(false)), ("TrnS", contour(&l.contour))]);
             if l.kind == LookKind::Shadow {
                 items.push(("layerConceals", Value::Bool(true)));
             }
         }
         LookKind::Glow | LookKind::InnerGlow => {
-            items.extend([mode, much, ("Clr", colour), ("GlwT", Value::Of("BETE", "SfBL"))]);
-            items.extend([("Ckmt", pixels(l.spread * 100.0)), ("blur", pixels(l.size)), ("Nose", percent(0.0))]);
+            items.extend([mode, much]);
+            match &l.veil {
+                Some(v) => items.extend(veil(v).into_iter().filter(|i| ["gradientsInterpolationMethod", "Grad"].contains(&i.0))),
+                None => items.push(("Clr", colour)),
+            }
+            items.push(("GlwT", Value::Of("BETE", "SfBL")));
+            items.extend([("Ckmt", pixels(l.spread * 100.0)), ("blur", pixels(l.size)), ("Nose", percent(l.noise))]);
             items.extend([("ShdN", percent(0.0)), ("AntA", Value::Bool(false))]);
             if l.kind == LookKind::InnerGlow {
                 items.push(("glwS", Value::Of("IGSr", if l.turned { "SrcC" } else { "SrcE" })));
             }
-            items.extend([("TrnS", contour(&l.contour)), ("Inpr", percent(0.5))]);
+            items.extend([("TrnS", contour(&l.contour)), ("Inpr", percent(l.range))]);
         }
     }
     Object { class: class.to_owned(), items: items.into_iter().map(|(n, v)| (n.to_owned(), v)).collect() }
@@ -430,21 +460,31 @@ mod tests {
         for (l, name) in looks.iter_mut().filter(|l| l.kind.has_contour()).zip(["Roof", "Ring", "Steps", "Valley", "Dome", "Bowl"]) {
             l.contour = Curve::contour(name);
         }
+        (looks[2].range, looks[9].range) = (0.75, 0.25);
         looks[9].gloss = Curve::contour("Two rings");
         looks[3].turned = true;
-        looks[9].relief = Some(Relief { slope: Slope::Pressed, cut: true, soften: 2.0, depth: 2.5, ..Relief::default() });
+        looks[9].relief = Some(Relief { slope: Slope::Pressed, cut: true, soften: 2.0, depth: 2.5, rough: -1.5, ..Relief::default() });
+        looks[9].weave = Some(Weave { at: [1.0, 2.0], scale: 0.5, fitted: true, ..Weave::default() });
+        (looks[0].noise, looks[2].noise, looks[3].noise) = (0.25, 0.5, 1.0);
+        looks[2].veil = Some(Veil { fitted: false, mix: Mix::Plain, ..Veil::default() });
         let patterns = Patterns::from([(id_of(&Weave::default().picture), Weave::default().picture)]);
-        let angled = |l: &Look| l.kind.is_lit() || l.veil.is_some() || l.weave.is_some() || l.kind == LookKind::Satin;
+        let angled = |l: &Look| l.kind.is_lit() || l.veil.is_some() && !l.kind.glows() || l.weave.is_some() || l.kind == LookKind::Satin;
         for l in looks.iter_mut().filter(|l| !angled(l)) {
             l.angle = Look::new(l.kind).angle;
         }
         looks.iter_mut().filter(|l| l.kind.covers()).for_each(|l| l.size = Look::new(l.kind).size);
         let near = |a: &Look, b: &Look| {
             let close = |x: f32, y: f32| (x - y).abs() < 1e-3;
-            assert!(close(a.opacity, b.opacity) && close(a.spread, b.spread) && close(a.colour.r, b.colour.r));
+            assert!(
+                close(a.opacity, b.opacity)
+                    && close(a.spread, b.spread)
+                    && close(a.range, b.range)
+                    && close(a.noise, b.noise)
+                    && close(a.colour.r, b.colour.r)
+            );
             assert_eq!(
-                Look { opacity: 0.0, spread: 0.0, colour: Rgba::BLACK, ..a.clone() },
-                Look { opacity: 0.0, spread: 0.0, colour: Rgba::BLACK, ..b.clone() }
+                Look { opacity: 0.0, spread: 0.0, range: 1.0, noise: 0.0, colour: Rgba::BLACK, ..a.clone() },
+                Look { opacity: 0.0, spread: 0.0, range: 1.0, noise: 0.0, colour: Rgba::BLACK, ..b.clone() }
             );
         };
         let mut style = Style { looks, ..Style::default() };

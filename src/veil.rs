@@ -1,6 +1,7 @@
 //! Gradients and pictures that repeat, laid over a layer as an effect of it.
 
 use crate::brush::own::Picture;
+use crate::brush::tips::fbm;
 use crate::color::Pf;
 use crate::colorspace::ColorSpace;
 use crate::gradient::{Gradient, MAX_STOPS, Mix, Ramp, Repeat, Shape, Stop};
@@ -124,6 +125,19 @@ impl Default for Weave {
 }
 
 impl Weave {
+    /// Lumps large and small, as of stone: to make a surface uneven by.
+    pub fn stone() -> Self {
+        static STONE: LazyLock<Option<Arc<Swatch>>> = LazyLock::new(|| {
+            const SIDE: usize = 192;
+            let high = |i: usize| fbm((i % SIDE) as f32 / SIDE as f32, (i / SIDE) as f32 / SIDE as f32, 14, 3, 77);
+            let grey = |i: usize| ((high(i) - 0.5) * 1.6 + 0.5).clamp(0.0, 1.0) * 255.0;
+            let px = (0..SIDE * SIDE).map(grey).map(|v| [v as u8, v as u8, v as u8, 255]).collect();
+            Swatch::of(&Picture { w: SIDE, h: SIDE, px }).ok().map(Arc::new)
+        });
+        let plain = Self::default();
+        Self { picture: STONE.clone().unwrap_or_else(|| plain.picture.clone()), ..plain }
+    }
+
     pub fn checked(mut self) -> Self {
         self.scale = sane(self.scale, 1.0).clamp(*SCALES.start(), *SCALES.end());
         self.at = self.at.map(|v| sane(v, 0.0).clamp(-1e6, 1e6));
@@ -146,11 +160,17 @@ impl Weave {
 pub enum Cover {
     Gradient(Gradient),
     Picture(Laid),
+    /// What goes by how much there is of an effect, and not by the place.
+    Along(Ramp),
 }
 
 impl Cover {
     pub fn gradient(veil: &Veil, of: IRect, angle: f32, turned: bool, space: &ColorSpace) -> Cover {
         Cover::Gradient(veil.gradient(of, angle, turned, space))
+    }
+
+    pub fn along(veil: &Veil, space: &ColorSpace) -> Cover {
+        Cover::Along(Ramp::from_stops(&veil.stops(), veil.mix, space))
     }
 
     pub fn picture(weave: &Weave, of: IRect, angle: f32, space: &ColorSpace) -> Option<Cover> {
@@ -163,6 +183,13 @@ impl Cover {
         match self {
             Cover::Gradient(g) => g.colour(x, y),
             Cover::Picture(p) => p.at(vec2(x, y)),
+            Cover::Along(ramp) => ramp.at(0.0),
         }
+    }
+
+    /// How light a pixel is, from 0 to 1, on white.
+    pub fn light(&self, x: i32, y: i32) -> f32 {
+        let p = self.at(x, y);
+        (0.3 * p[0] + 0.59 * p[1] + 0.11 * p[2] + 1.0 - p[3]).clamp(0.0, 1.0)
     }
 }

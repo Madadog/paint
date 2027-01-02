@@ -7,7 +7,7 @@ use super::{App, Cmd};
 use crate::brush::own::Picture;
 use crate::color::Rgba;
 use crate::curve::{CONTOURS, Curve};
-use crate::gradient::{Shape, Stops};
+use crate::gradient::{Shape, Stop, Stops};
 use crate::looks::{FURTHEST, LARGEST, Look, LookKind, MOST, Place, Style};
 use crate::relief::{DEEPEST, Relief, SOFTEST, Slope};
 use crate::vector::{SMALL, Swatch};
@@ -210,7 +210,9 @@ fn list(ui: &mut egui::Ui, style: &mut Style, at: &mut usize) {
                 *at = i;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(veil) = &look.veil {
+                if look.relief.is_some() {
+                    colour(ui, &mut look.colour);
+                } else if let Some(veil) = &look.veil {
                     let (rect, _) = ui.allocate_exact_size(vec2(40.0, 18.0), egui::Sense::hover());
                     paint_gradient(ui.painter(), rect, &veil.stops(), veil.mix);
                 } else if let Some(weave) = &look.weave {
@@ -270,16 +272,34 @@ fn controls(ui: &mut egui::Ui, look: &mut Look, aids: &Aids) -> Option<From> {
             }
         });
     }
+    if look.kind.glows() {
+        ui.horizontal(|ui| {
+            if ui.selectable_label(look.veil.is_none(), "Colour").on_hover_text("A glow of one colour").clicked() {
+                look.veil = None;
+            }
+            let hint = "A glow that goes through a gradient, from where it begins to where it has faded";
+            if ui.selectable_label(look.veil.is_some(), "Gradient").on_hover_text(hint).clicked() && look.veil.is_none() {
+                let mut veil = Veil { fitted: false, ..Veil::default() };
+                let colour = look.colour;
+                veil.set_stops(&[Stop { at: 0.0, colour }, Stop { at: 1.0, colour: Rgba { a: 0.0, ..colour } }]);
+                look.veil = Some(veil);
+            }
+        });
+    }
     let name = if look.kind == LookKind::Bevel { "Light side" } else { "Opacity" };
     percent(ui, &mut look.opacity, name);
     let mut from = None;
+    let bevel = look.kind == LookKind::Bevel;
     if let Some(veil) = &mut look.veil {
-        veil_controls(ui, veil, &mut look.turned, aids.gradients);
+        ramp(ui, veil, aids.gradients);
+        if !look.kind.glows() {
+            veil_controls(ui, veil, &mut look.turned);
+        }
     }
-    if let Some(weave) = &mut look.weave {
+    if let Some(weave) = look.weave.as_mut().filter(|_| !bevel) {
         from = weave_controls(ui, weave, aids);
     }
-    if look.veil.is_some() || look.weave.is_some() {
+    if look.veil.is_some() && !look.kind.glows() || look.weave.is_some() && !bevel {
         angle(ui, &mut look.angle, "Angle", "Which way it runs: 0° is to the right, 90° upwards");
     }
     if let Some(relief) = &mut look.relief {
@@ -296,6 +316,7 @@ fn controls(ui: &mut egui::Ui, look: &mut Look, aids: &Aids) -> Option<From> {
     }
     if look.kind.has_spread() {
         percent(ui, &mut look.spread, "Solid").on_hover_text("How much of its size is solid before it fades");
+        percent(ui, &mut look.noise, "Noise").on_hover_text("How much of it fades in specks, and not evenly");
     }
     if look.kind.has_distance() {
         let hint = match look.kind {
@@ -319,6 +340,13 @@ fn controls(ui: &mut egui::Ui, look: &mut Look, aids: &Aids) -> Option<From> {
         angle(ui, &mut look.angle, "Angle", "Which way the folds are apart");
         ui.checkbox(&mut look.turned, "Inverted").on_hover_text("Shade what lies between the folds");
     }
+    if look.kind.has_range() {
+        let mut range = look.range * 100.0;
+        let hint = "How much of the way up it takes to be there in full: with less it is stronger and ends sooner";
+        if ui.add(Slider::new(&mut range, 1.0..=100.0).max_decimals(0).suffix("%").text("Range")).on_hover_text(hint).changed() {
+            look.range = range / 100.0;
+        }
+    }
     if look.kind.has_contour() {
         let (name, hint) = match look.kind {
             LookKind::Bevel => ("Shape of the slope", "How it rises, from its foot on the left to its top on the right"),
@@ -329,6 +357,17 @@ fn controls(ui: &mut egui::Ui, look: &mut Look, aids: &Aids) -> Option<From> {
     if look.kind == LookKind::Bevel {
         let hint = "What becomes of the light: shade on the left, light on the right, and what lies flat in the middle";
         contour(ui, "effect-gloss", "Shine", hint, &mut look.gloss);
+        let mut uneven = look.weave.is_some();
+        let hint = "Make the surface uneven by a picture that repeats, as of stone, cloth or leather";
+        if ui.checkbox(&mut uneven, "Texture").on_hover_text(hint).changed() {
+            look.weave = uneven.then(Weave::stone);
+        }
+        if let (Some(weave), Some(relief)) = (&mut look.weave, &mut look.relief) {
+            from = weave_controls(ui, weave, aids);
+            let hint = "How high what is light in the picture stands. Below nothing, what is dark stands out.";
+            let rough = Slider::new(&mut relief.rough, -DEEPEST..=DEEPEST).logarithmic(true).smallest_positive(0.01);
+            ui.add(rough.max_decimals(2).text("Roughness")).on_hover_text(hint);
+        }
     }
     from
 }
@@ -393,7 +432,8 @@ fn laid(ui: &mut egui::Ui, scale: &mut f32, fitted: &mut bool, hint: &str) {
     ui.checkbox(fitted, "Goes by the layer").on_hover_text(hint);
 }
 
-fn veil_controls(ui: &mut egui::Ui, veil: &mut Veil, turned: &mut bool, saved: &[Stops]) {
+/// The colours of a gradient.
+fn ramp(ui: &mut egui::Ui, veil: &mut Veil, saved: &[Stops]) {
     let mut gradient = Stops { name: String::new(), stops: veil.stops() };
     let before = gradient.clone();
     ramp_controls(
@@ -406,6 +446,10 @@ fn veil_controls(ui: &mut egui::Ui, veil: &mut Veil, turned: &mut bool, saved: &
     if gradient.stops != before.stops {
         veil.set_stops(&gradient.stops);
     }
+}
+
+/// How it is laid over a layer.
+fn veil_controls(ui: &mut egui::Ui, veil: &mut Veil, turned: &mut bool) {
     ui.horizontal(|ui| {
         for shape in Shape::ALL {
             ui.selectable_value(&mut veil.shape, shape, shape.name());

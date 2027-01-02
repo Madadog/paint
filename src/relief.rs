@@ -60,6 +60,14 @@ pub struct Relief {
     pub dark: Rgba,
     pub dark_opacity: f32,
     pub dark_blend: BlendMode,
+    /// How high what is light in the picture of its surface stands, if it
+    /// has one; below zero, what is dark.
+    #[serde(skip_serializing_if = "is_one")]
+    pub rough: f32,
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
 }
 
 pub const DEEPEST: f32 = 10.0;
@@ -76,6 +84,7 @@ impl Default for Relief {
             dark: Rgba::BLACK,
             dark_opacity: 0.6,
             dark_blend: BlendMode::Multiply,
+            rough: 1.0,
         }
     }
 }
@@ -85,6 +94,7 @@ impl Relief {
         let new = Relief::default();
         let fix = |v: &mut f32, least: f32, most: f32, otherwise: f32| *v = if v.is_finite() { v.clamp(least, most) } else { otherwise };
         fix(&mut self.depth, 0.0, DEEPEST, new.depth);
+        fix(&mut self.rough, -DEEPEST, DEEPEST, new.rough);
         fix(&mut self.soften, 0.0, SOFTEST, new.soften);
         fix(&mut self.height, 0.0, 90.0, new.height);
         fix(&mut self.dark_opacity, 0.0, 1.0, new.dark_opacity);
@@ -96,8 +106,9 @@ impl Relief {
 
     /// How high the relief is somewhere, by how far that is from the edge:
     /// above zero outside of it and below inside.
+    /// It is as high as it gets at a share `range` of the slope, and
     /// `contour` is the shape of the slope, if it is not straight.
-    pub fn rise(&self, d: f32, size: f32, contour: Option<&Curve>) -> f32 {
+    pub fn rise(&self, d: f32, size: f32, range: f32, contour: Option<&Curve>) -> f32 {
         // As a share of the way up, and the same share on a rounded slope.
         let quarter = std::f32::consts::FRAC_PI_2;
         let (share, round): (f32, fn(f32) -> f32) = match self.slope {
@@ -110,7 +121,7 @@ impl Relief {
         let most = if self.slope == Slope::Pressed { size / 2.0 } else { size };
         // No steeper on the whole than what is cut straight.
         let most = if self.cut { most } else { most / quarter };
-        let share = if self.cut { share } else { round(share) };
+        let share = (if self.cut { share } else { round(share) } / range).min(1.0);
         contour.map_or(share, |c| c.at(share)) * most
     }
 
@@ -126,16 +137,24 @@ impl Relief {
     }
 
     /// How much lighter (above zero) or darker each place is than what lies
-    /// flat. `angle` is where the light comes from, in degrees.
-    pub fn lit(&self, rise: &[f32], w: usize, h: usize, angle: f32, sunk: bool) -> Vec<f32> {
+    /// flat. `angle` is where the light comes from, in degrees, and `bumps`
+    /// what makes the surface uneven.
+    pub fn lit(&self, rise: &[f32], bumps: Option<&[f32]>, w: usize, h: usize, angle: f32, sunk: bool) -> Vec<f32> {
         let ((sin, cos), (up, along)) = (angle.to_radians().sin_cos(), self.height.to_radians().sin_cos());
         let (lx, ly) = (cos * along, -sin * along);
         let steep = if sunk { -self.depth } else { self.depth } / 2.0;
+        // How many pixels high what is white in the picture is.
+        const HIGH: f32 = 4.0;
+        let uneven = self.rough * HIGH / 2.0;
         let mut out = vec![0.0; w * h];
         for y in 1..h.saturating_sub(1) {
             for x in 1..w.saturating_sub(1) {
                 let i = y * w + x;
-                let (nx, ny) = ((rise[i - 1] - rise[i + 1]) * steep, (rise[i - w] - rise[i + w]) * steep);
+                let (mut nx, mut ny) = ((rise[i - 1] - rise[i + 1]) * steep, (rise[i - w] - rise[i + w]) * steep);
+                if let Some(bumps) = bumps {
+                    nx += (bumps[i - 1] - bumps[i + 1]) * uneven;
+                    ny += (bumps[i - w] - bumps[i + w]) * uneven;
+                }
                 if nx == 0.0 && ny == 0.0 {
                     continue;
                 }

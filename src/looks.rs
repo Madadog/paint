@@ -7,6 +7,7 @@
 //! larger area around it.
 
 use crate::blend::{BlendMode, blend, blend_at};
+use crate::brush::tips::hash2;
 use crate::color::{Pf, Rgba, scale_pf};
 use crate::composite::{Work, shape_tile};
 use crate::curve::Curve;
@@ -127,6 +128,15 @@ impl LookKind {
         !self.covers()
     }
 
+    /// Whether it can be of a gradient that goes outwards with it.
+    pub fn glows(self) -> bool {
+        matches!(self, LookKind::Glow | LookKind::InnerGlow)
+    }
+
+    pub fn has_range(self) -> bool {
+        self.glows() || self == LookKind::Bevel
+    }
+
     /// Whether it is all over the layer, whatever shape that has.
     pub fn covers(self) -> bool {
         matches!(self, LookKind::Colour | LookKind::Gradient | LookKind::Pattern)
@@ -161,6 +171,14 @@ pub mod hex {
     }
 }
 
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
 /// One effect.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,6 +194,13 @@ pub struct Look {
     pub size: f32,
     /// How much of that is solid, from 0 to 1.
     pub spread: f32,
+    /// Of a glow or a slope, what share of the way up is as far as it gets:
+    /// with less than all it is there in full sooner.
+    #[serde(skip_serializing_if = "is_one")]
+    pub range: f32,
+    /// How much of what fades does so in specks, from 0 to 1.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub noise: f32,
     /// Where the light comes from, in degrees: 0 is the right and 90 above.
     /// Of a gradient, a pattern or satin, which way it runs.
     pub angle: f32,
@@ -193,7 +218,8 @@ pub struct Look {
     /// above it, what lies flat in the middle itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gloss: Option<Curve>,
-    /// What only effects of one kind have; each has its own.
+    /// What some effects are made of: a gradient along them, or a picture,
+    /// which of a bevel is how uneven it is. And what only a bevel has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub veil: Option<Veil>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,6 +244,8 @@ impl Look {
             blend: BlendMode::Normal,
             size: 8.0,
             spread: 0.0,
+            range: 1.0,
+            noise: 0.0,
             angle: 120.0,
             distance: 0.0,
             place: Place::Outside,
@@ -230,7 +258,9 @@ impl Look {
         };
         match kind {
             LookKind::Shadow | LookKind::InnerShadow => Self { opacity: 0.6, blend: BlendMode::Multiply, distance: 8.0, ..plain },
-            LookKind::Glow | LookKind::InnerGlow => Self { colour: Rgba::from_u8(255, 240, 170), opacity: 0.8, size: 16.0, ..plain },
+            LookKind::Glow | LookKind::InnerGlow => {
+                Self { colour: Rgba::from_u8(255, 240, 170), opacity: 0.8, size: 16.0, range: 0.5, ..plain }
+            }
             LookKind::Colour => Self { colour: Rgba::from_u8(200, 60, 50), ..plain },
             LookKind::Outline => Self { size: 4.0, ..plain },
             LookKind::Gradient => Self { angle: 90.0, veil: Some(Veil::default()), ..plain },
@@ -252,6 +282,8 @@ impl Look {
         fix(&mut self.opacity, 0.0, 1.0, new.opacity);
         fix(&mut self.size, 0.0, LARGEST, new.size);
         fix(&mut self.spread, 0.0, 1.0, new.spread);
+        fix(&mut self.range, if self.kind.has_range() { 0.01 } else { 1.0 }, 1.0, new.range);
+        fix(&mut self.noise, 0.0, if self.kind.has_spread() { 1.0 } else { 0.0 }, new.noise);
         fix(&mut self.angle, -360.0, 360.0, new.angle);
         fix(&mut self.distance, 0.0, FURTHEST, new.distance);
         let Rgba { r, g, b, .. } = self.colour;
@@ -260,8 +292,10 @@ impl Look {
         }
         let kind = self.kind;
         let line = kind == LookKind::Outline;
-        self.veil = self.veil.filter(|_| line || kind == LookKind::Gradient).map(Veil::checked).or(new.veil);
-        let weave = self.weave.filter(|_| line && self.veil.is_none() || kind == LookKind::Pattern);
+        self.veil = self.veil.filter(|_| line || kind.glows() || kind == LookKind::Gradient).map(Veil::checked).or(new.veil);
+        // That of a glow goes by the glow alone.
+        self.veil.iter_mut().filter(|_| kind.glows()).for_each(|v| v.fitted = false);
+        let weave = self.weave.filter(|_| line && self.veil.is_none() || matches!(kind, LookKind::Pattern | LookKind::Bevel));
         self.weave = weave.map(Weave::checked).or(new.weave);
         self.relief = self.relief.filter(|_| kind == LookKind::Bevel).map(Relief::checked).or(new.relief);
         self.contour = self.contour.filter(|c| kind.has_contour() && !c.is_plain());
@@ -366,6 +400,8 @@ impl Style {
             }
             if let Some(r) = &mut l.relief {
                 r.soften *= by;
+                // What is twice as wide has to be twice as high.
+                r.rough *= by;
             }
             l.checked()
         };
@@ -524,7 +560,7 @@ fn grain(look: &Look) -> usize {
 }
 
 /// How much of an effect there is over an area; none if there is none of it.
-fn field(work: &Work, index: usize, look: &Look, area: IRect) -> Option<Vec<f32>> {
+fn field(work: &Work, index: usize, look: &Look, area: IRect, cover: Option<&Cover>) -> Option<Vec<f32>> {
     let (dx, dy) = look.offset();
     let grain = grain(look);
     let pad = (look.around() + 3) / 4 * 4;
@@ -541,12 +577,19 @@ fn field(work: &Work, index: usize, look: &Look, area: IRect) -> Option<Vec<f32>
         of = distances(&of, w, h).into_iter().map(cover).collect();
     } else if let Some(relief) = look.relief.filter(|_| look.kind == LookKind::Bevel) {
         let far = finer(&of, w, h);
-        of = far.iter().map(|d| relief.rise(*d, look.size, look.contour.as_ref())).collect();
+        of = far.iter().map(|d| relief.rise(*d, look.size, look.range, look.contour.as_ref())).collect();
         blur(&mut of, w, h, 2.0);
-        of = relief.lit(&of, w, h, look.angle, look.turned);
+        let bumps = cover.filter(|_| relief.rough != 0.0).map(|cover| {
+            let high = |i: usize| cover.light(wide.x0 + (i % w) as i32, wide.y0 + (i / w) as i32);
+            (0..w * h).map(high).collect::<Vec<f32>>()
+        });
+        of = relief.lit(&of, bumps.as_deref(), w, h, look.angle, look.turned);
         if let Some(gloss) = &look.gloss {
-            let shine = |(v, d): (&mut f32, &f32)| *v = (gloss.at((*v + 1.0) / 2.0) * 2.0 - 1.0) * relief.on(*d, look.size);
-            of.iter_mut().zip(&far).for_each(shine);
+            of.iter_mut().for_each(|v| *v = gloss.at((*v + 1.0) / 2.0) * 2.0 - 1.0);
+        }
+        // These are not only where the slope is.
+        if look.gloss.is_some() || bumps.is_some() {
+            of.iter_mut().zip(&far).for_each(|(v, d)| *v *= relief.on(*d, look.size));
         }
         // This smooths what there is on the one side and on the other.
         blur(&mut of, w, h, relief.soften);
@@ -568,12 +611,18 @@ fn field(work: &Work, index: usize, look: &Look, area: IRect) -> Option<Vec<f32>
         }
     }
     let mut of = part(&of, w, pad as usize, area.width() as usize, area.height() as usize, grain);
+    if look.range < 1.0 && look.kind.glows() {
+        of.iter_mut().for_each(|v| *v = (*v / look.range).min(1.0));
+    }
+    if look.turned && look.kind == LookKind::InnerGlow {
+        of.iter_mut().for_each(|v| *v = 1.0 - *v);
+    }
     if let Some(contour) = look.contour.as_ref().filter(|_| look.kind != LookKind::Bevel) {
         // Where a shadow or a glow does not come to there is none of it,
         // whatever the contour begins with.
         of.iter_mut().filter(|v| **v > 1e-3 || look.kind.within()).for_each(|v| *v = contour.at(*v));
     }
-    if look.turned && matches!(look.kind, LookKind::Satin | LookKind::InnerGlow) {
+    if look.turned && look.kind == LookKind::Satin {
         of.iter_mut().for_each(|v| *v = 1.0 - *v);
     }
     Some(of)
@@ -659,12 +708,14 @@ pub fn lay_styled(work: &Work, index: usize, tx: i32, ty: i32, acc: &mut [Pf; TI
             let beyond = if look.kind == LookKind::Outline && look.veil.is_some() { beyond } else { 0 };
             let of = || if look.is_fitted() { of().expand(beyond) } else { work.state.bounds() };
             match (&look.veil, &look.weave) {
+                (Some(veil), _) if look.kind.glows() => Some(Cover::along(veil, space)),
+                (None, Some(weave)) if look.kind == LookKind::Bevel => Cover::picture(weave, of(), 0.0, space),
                 (Some(veil), _) => Some(Cover::gradient(veil, of(), look.angle, look.turned, space)),
                 (None, Some(weave)) => Cover::picture(weave, of(), look.angle, space),
                 (None, None) => None,
             }
         });
-        if cover.is_none() && (look.veil.is_some() || look.weave.is_some()) {
+        if cover.is_none() && (look.veil.is_some() || look.weave.is_some()) && look.kind != LookKind::Bevel {
             continue;
         }
         let side = side(look);
@@ -675,7 +726,7 @@ pub fn lay_styled(work: &Work, index: usize, tx: i32, ty: i32, acc: &mut [Pf; TI
         } else {
             held = slot(&work.memo.fields, (index, n, bx, by));
             let block = IRect::new(bx * side * TILE, by * side * TILE, (bx + 1) * side * TILE, (by + 1) * side * TILE);
-            match held.get_or_init(|| field(work, index, look, block)) {
+            match held.get_or_init(|| field(work, index, look, block, cover.as_ref())) {
                 Some(f) => Some(f),
                 None => continue,
             }
@@ -699,17 +750,31 @@ pub fn lay_styled(work: &Work, index: usize, tx: i32, ty: i32, acc: &mut [Pf; TI
             if !beside && !on {
                 continue;
             }
-            let (much, colour, mode) = match (at(i), dark) {
-                (much, Some((dark, opacity, mode))) if much < 0.0 => (-much * opacity, dark, mode),
-                (much, _) => (much * look.opacity, colour, look.blend),
+            let (mut much, opaque, colour, mode) = match (at(i), dark) {
+                (much, Some((dark, opacity, mode))) if much < 0.0 => (-much, opacity, dark, mode),
+                (much, _) => (much, look.opacity, colour, look.blend),
             };
-            if much <= 0.0 {
+            if much <= 0.0 || opaque <= 0.0 {
                 continue;
             }
             let colour = match cover {
-                Some(cover) => cover.at(tx * TILE + (i % TILE as usize) as i32, ty * TILE + (i / TILE as usize) as i32),
-                None => colour,
+                // How much there is of it says where along the gradient it
+                // is, and that how much it covers, but for a soft end.
+                Some(Cover::Along(ramp)) => {
+                    let there = much;
+                    much = (there * 10.0).min(1.0);
+                    ramp.at(1.0 - there)
+                }
+                Some(cover) if dark.is_none() => cover.at(tx * TILE + (i % TILE as usize) as i32, ty * TILE + (i / TILE as usize) as i32),
+                _ => colour,
             };
+            if look.noise > 0.0 && colour[3] > 0.0 {
+                let [x, y] = place_in(tx, ty, i);
+                let all = (much * colour[3]).min(1.0);
+                let speck = if all > hash2(x, y, 0xd057 + n as u32) { 1.0 } else { 0.0 };
+                much = (all + (speck - all) * look.noise) / colour[3];
+            }
+            let much = much * opaque;
             let place = || place_in(tx, ty, i);
             if beside {
                 under[i] = blend_at(under[i], scale_pf(colour, much * opacity), mode, atop, place);
@@ -998,6 +1063,64 @@ mod tests {
     }
 
     #[test]
+    fn a_shadow_can_fade_in_specks() {
+        let soft = Look { size: 40.0, distance: 0.0, opacity: 1.0, blend: BlendMode::Normal, ..Look::new(LookKind::Shadow) };
+        let all = |noise: f32| -> Vec<i32> {
+            let d = doc(&[Look { noise, ..soft.clone() }]);
+            (62..118).flat_map(|y| (181..195).map(move |x| (x, y))).map(|(x, y)| at(&d, x, y)[0]).collect()
+        };
+        let (plain, some, specks) = (all(0.0), all(0.3), all(1.0));
+        assert!(specks.iter().all(|v| [0, 255].contains(v)) && some.iter().any(|v| !plain.contains(v)));
+        let mean = |v: &[i32]| v.iter().sum::<i32>() as f32 / v.len() as f32;
+        assert!((mean(&plain) - mean(&specks)).abs() < 12.0 && (mean(&plain) - mean(&some)).abs() < 5.0);
+        // Where there is none of it, or all, there are none; nor on what has no soft edge.
+        let d = doc(&[Look { noise: 1.0, size: 4.0, distance: 20.0, angle: 180.0, ..soft }]);
+        assert!((70..110).all(|y| at(&d, 190, y)[0] == 0 && at(&d, 230, y) == WHITE));
+        assert_eq!(Look { noise: 1.0, ..Look::new(LookKind::Satin) }.checked().noise, 0.0);
+    }
+
+    #[test]
+    fn a_glow_runs_through_a_gradient() {
+        let stop = |at: f32, c: [f32; 4]| (at, c);
+        let stops = vec![stop(0.0, [0.0, 0.0, 1.0, 1.0]), stop(0.5, [0.0, 1.0, 0.0, 1.0]), stop(1.0, [0.0, 1.0, 0.0, 0.0])];
+        let veil = Some(Veil { stops, ..Veil::default() });
+        let glow = Look { size: 20.0, opacity: 1.0, blend: BlendMode::Normal, veil, ..Look::new(LookKind::Glow) };
+        let d = doc(std::slice::from_ref(&glow));
+        let (near, middle, far) = (at(&d, 181, 90), at(&d, 186, 90), at(&d, 205, 90));
+        assert!(near[0] < 20 && near[1] > 100 && middle[1] > 240 && far == WHITE, "{near:?} {middle:?} {far:?}");
+        // One from before there was a range is as it was.
+        let old: Look = serde_json::from_str(r#"{"kind":"Glow","size":20.0}"#).unwrap();
+        assert_eq!((old.range, Look::new(LookKind::Glow).range), (1.0, 0.5));
+        let half = Look { range: 0.5, ..old.clone() };
+        let (a, b) = (at(&doc(&[old]), 184, 90)[0], at(&doc(&[half]), 184, 90)[0]);
+        assert!(((255 - a) * 2 - (255 - b)).abs() <= 2 && a > 140, "{a} {b}");
+        // On the inside from the edge, or from the middle.
+        let inner = Look { kind: LookKind::InnerGlow, ..glow };
+        let (d, m) = (doc(std::slice::from_ref(&inner)), doc(&[Look { turned: true, ..inner }]));
+        assert!(at(&d, 140, 90) == RED && at(&m, 140, 90) == [0, 0, 255, 255] && at(&d, 185, 90) == WHITE);
+    }
+
+    #[test]
+    fn a_bevel_can_be_uneven() {
+        let bevel = Look { size: 6.0, angle: 180.0, ..Look::new(LookKind::Bevel) };
+        let rough = |rough: f32, slope: Slope| Look {
+            weave: Some(Weave::default()),
+            relief: Some(Relief { rough, slope, ..Relief::default() }),
+            ..bevel.clone()
+        };
+        let flat = |d: &Document| (120..160).all(|x| at(d, x, 90) == RED);
+        assert!(flat(&doc(std::slice::from_ref(&bevel))) && flat(&doc(&[rough(0.0, Slope::Inside)])));
+        let (up, down) = (doc(&[rough(1.0, Slope::Inside)]), doc(&[rough(-1.0, Slope::Inside)]));
+        assert!(!flat(&up) && !flat(&down) && at(&up, 90, 90) == WHITE);
+        // What is light the one way is dark the other.
+        let sides = |d: &Document| (120..160).map(|x| (at(d, x, 90)[1] > 0, at(d, x, 90)[0] < 255)).collect::<Vec<_>>();
+        assert!(sides(&up).iter().zip(sides(&down)).all(|(a, b)| (a.0, a.1) == (b.1, b.0)));
+        // Outside no further than the slope goes.
+        let d = doc(&[rough(2.0, Slope::Outside)]);
+        assert!(flat(&d) && (85..92).all(|x| at(&d, x, 90) == WHITE) && (94..100).any(|x| at(&d, x, 90) != WHITE));
+    }
+
+    #[test]
     fn outlines_are_as_wide_as_they_say() {
         for (place, outside, inside) in [(Place::Outside, 6, 0), (Place::Centre, 3, 3), (Place::Inside, 0, 6)] {
             let d = doc(&[Look { size: 6.0, place, ..Look::new(LookKind::Outline) }]);
@@ -1184,9 +1307,9 @@ mod tests {
         ] {
             let d = doc(std::slice::from_ref(&look));
             let src = Source { state: &d.state, overlay: None };
-            let whole = field(&Work::new(src), 1, &look, IRect::new(0, 0, 320, 256)).unwrap();
+            let whole = field(&Work::new(src), 1, &look, IRect::new(0, 0, 320, 256), None).unwrap();
             for (bx, by) in [(1, 1), (2, 1), (2, 2)] {
-                let part = field(&Work::new(src), 1, &look, IRect::new(bx * 64, by * 64, bx * 64 + 64, by * 64 + 64)).unwrap();
+                let part = field(&Work::new(src), 1, &look, IRect::new(bx * 64, by * 64, bx * 64 + 64, by * 64 + 64), None).unwrap();
                 for (i, got) in part.iter().enumerate() {
                     let (x, y) = (i % 64, i / 64);
                     let want = whole[(by as usize * 64 + y) * 320 + bx as usize * 64 + x];
