@@ -8,7 +8,11 @@ use crate::tilemap::Reframe;
 use crate::tiles::{IRect, TileLayer};
 use crate::vector::Affine;
 use eframe::egui::{Vec2, vec2};
+use serde::{Deserialize, Serialize};
 use std::f32::consts::FRAC_PI_2;
+
+/// The longest side a crop can have.
+pub const LIMIT: f32 = 16384.0;
 
 /// The corners of a box, by the side they are on across and down.
 pub const CORNERS: [Vec2; 4] = [vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0)];
@@ -200,6 +204,83 @@ pub fn flat_size(quad: &Quad, ratio: f32, most: f32) -> Vec2 {
     (size * (most / size.max_elem()).min(1.0)).round().max(Vec2::splat(1.0))
 }
 
+/// A crop as it was done to one image, to be done to others.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cut {
+    pub what: Piece,
+    /// The size of the image that it was done to.
+    pub of: [i32; 2],
+    /// It is as many pixels from the corner in every image, and as many
+    /// large. Otherwise it is the same part of each.
+    pub pixels: bool,
+    /// How many times as wide as high it is to be, whatever the image is.
+    pub shape: Option<f32>,
+    /// Pixels stay whole.
+    pub hard: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Piece {
+    Frame {
+        center: [f32; 2],
+        size: [f32; 2],
+        angle: f32,
+        /// It is moved, and made smaller if need be, to be all on the image.
+        inside: bool,
+    },
+    /// Four corners seen aslant, and the size of what is in them, if it is
+    /// not to be told from them.
+    Aslant { quad: [[f32; 2]; 4], size: Option<[f32; 2]> },
+}
+
+impl Cut {
+    /// Do it. Says why not if it cannot be done to this image.
+    pub fn make(&self, doc: &mut Document) -> Result<(), &'static str> {
+        const NOTHING: &str = "nothing would be left of the image";
+        const LARGE: &str = "the image would be too large";
+        let canvas = vec2(doc.width() as f32, doc.height() as f32);
+        if self.of[0] < 1 || self.of[1] < 1 {
+            return Err(NOTHING);
+        }
+        let share = if self.pixels { Vec2::splat(1.0) } else { canvas / vec2(self.of[0] as f32, self.of[1] as f32) };
+        let shape = self.shape.filter(|r| (0.001..1000.0).contains(r));
+        // What is this far off is nowhere near the image.
+        let near = |p: Vec2| p.is_finite() && (p - canvas / 2.0).abs().max_elem() <= LIMIT + canvas.max_elem();
+        let fits = |s: Vec2| s.min_elem() > 0.0 && s.max_elem() <= LIMIT;
+        match &self.what {
+            Piece::Frame { center, size, angle, inside } => {
+                let frame = Frame { center: Vec2::from(*center) * share, size: Vec2::from(*size) * share, angle: *angle };
+                if !near(frame.center) || !fits(frame.size) || !angle.is_finite() {
+                    return Err(LARGE);
+                }
+                // It may have that shape but for its sides being whole pixels.
+                let off = |r: &f32| (frame.size.x - frame.size.y * r).abs() > 1.0 + r;
+                let frame = shape.filter(off).map_or(frame, |r| frame.shaped(r));
+                let frame = if *inside { frame.pushed_in(canvas) } else { frame }.whole();
+                let corners = frame.corners();
+                let (low, high) = corners.iter().fold((corners[0], corners[0]), |(a, b), c| (a.min(*c), b.max(*c)));
+                if high.x <= 0.0 || high.y <= 0.0 || low.x >= canvas.x || low.y >= canvas.y {
+                    return Err(NOTHING);
+                }
+                doc.crop_to(&frame, self.hard);
+                Ok(())
+            }
+            Piece::Aslant { quad, size } => {
+                let quad = quad.map(|c| Vec2::from(c) * share);
+                if !quad.iter().all(|c| near(*c)) || !sound(&quad) {
+                    return Err("the four corners make no shape a rectangle could look like");
+                }
+                let size =
+                    size.map(Vec2::from).unwrap_or_else(|| flat_size(&quad, shape.unwrap_or_else(|| true_ratio(&quad, canvas)), LIMIT));
+                if !fits(size) {
+                    return Err(LARGE);
+                }
+                doc.crop_flat(&quad, size, self.hard).map(|_| ()).ok_or(NOTHING)
+            }
+        }
+    }
+}
+
 impl Document {
     /// Make the image what is in four corners, seen from straight above.
     /// Shapes, text and tilemaps become paint, and it says if there were any;
@@ -271,6 +352,33 @@ mod tests {
 
     fn on_canvas(f: &Frame) -> bool {
         f.corners().iter().all(|c| c.x > -0.01 && c.y > -0.01 && c.x < 200.01 && c.y < 100.01)
+    }
+
+    #[test]
+    fn a_crop_is_done_again_to_other_images() {
+        let image = |w, h| Document::new(1, "t", w, h, Some(Rgba::WHITE));
+        let size = |d: &Document| (d.width(), d.height());
+        let what = Piece::Frame { center: [50.0, 50.0], size: [100.0, 50.0], angle: 0.0, inside: true };
+        let cut = Cut { what, of: [200, 100], pixels: false, shape: None, hard: false };
+        let done = |cut: &Cut, w, h| {
+            let mut d = image(w, h);
+            cut.make(&mut d).map(|_| size(&d))
+        };
+        assert_eq!(done(&cut, 200, 100), Ok((100, 50)));
+        // The same part of it, or as many pixels; or as large a square.
+        assert_eq!(done(&cut, 400, 400), Ok((200, 200)));
+        assert_eq!(done(&Cut { pixels: true, ..cut.clone() }, 400, 400), Ok((100, 50)));
+        assert_eq!(done(&Cut { shape: Some(1.0), ..cut.clone() }, 400, 100), Ok((50, 50)));
+        // Pixels that a small image does not have.
+        assert!(done(&Cut { pixels: true, ..cut.clone() }, 20, 20).is_ok());
+        let far = Piece::Frame { center: [500.0, 50.0], size: [100.0, 50.0], angle: 0.0, inside: false };
+        assert!(done(&Cut { what: far, pixels: true, ..cut.clone() }, 200, 100).is_err());
+        // Aslant: to a set size, or as large as it was.
+        let quad = [[20.0, 10.0], [180.0, 20.0], [170.0, 90.0], [30.0, 80.0]];
+        let flat = |size| Cut { what: Piece::Aslant { quad, size }, shape: Some(2.0), ..cut.clone() };
+        assert_eq!(done(&flat(Some([60.0, 30.0])), 400, 200), Ok((60, 30)));
+        let (one, two) = (done(&flat(None), 200, 100).unwrap(), done(&flat(None), 400, 200).unwrap());
+        assert!((two.0 - one.0 * 2).abs() <= 1 && (two.1 - one.1 * 2).abs() <= 1, "{one:?} {two:?}");
     }
 
     #[test]

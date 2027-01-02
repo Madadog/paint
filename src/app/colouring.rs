@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 #[derive(Default)]
 pub struct ColouringWindow {
     pub open: bool,
-    how: Colouring,
+    pub how: Colouring,
     /// The layers in use, by image.
     sets: Vec<(DocId, Set)>,
     /// The layer with the lines, to begin with.

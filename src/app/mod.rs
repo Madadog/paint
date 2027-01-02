@@ -888,6 +888,7 @@ impl App {
                 tab: self.ui.tool_tab,
                 pick_from_all_layers: self.tools.pick_merged,
                 shapes_from_centre: self.tools.shape_from_center,
+                colouring: self.dialogs.colouring.how,
                 scale_filter: self.tools.scale_filter,
                 pixel: self.tools.pixel.clone(),
                 tile_mode: self.tools.tile_mode,
@@ -985,6 +986,7 @@ impl App {
         self.tools.pick_merged = s.tools.pick_from_all_layers;
         self.tools.shape_from_center = s.tools.shapes_from_centre;
         self.tools.scale_filter = s.tools.scale_filter;
+        self.dialogs.colouring.how = s.tools.colouring.sane();
         self.tablet.curve = s.tablet.curve;
         self.tablet.buttons = s.tablet.buttons;
         self.ui.ring_brushes = s.ring_brushes.clone();

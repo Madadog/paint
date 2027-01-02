@@ -11,6 +11,7 @@ use crate::app::colors::Selector;
 use crate::brush::Brush;
 use crate::color::{Model, Rgba};
 use crate::colorspace::{ColorSpace, Standard};
+use crate::colouring::Colouring;
 use crate::fill::FillOptions;
 use crate::gradient::{GradientOptions, Stop, Stops};
 use crate::paper::Unit;
@@ -145,6 +146,8 @@ pub struct Tools {
     pub tab: ToolTab,
     pub pick_from_all_layers: bool,
     pub shapes_from_centre: bool,
+    /// How line art is coloured from dabs.
+    pub colouring: Colouring,
     /// How Scale Image works out the new pixels.
     pub scale_filter: Filter,
 }
@@ -164,6 +167,7 @@ impl Default for Tools {
             tab: ToolTab::Paint,
             pick_from_all_layers: true,
             shapes_from_centre: false,
+            colouring: Colouring::default(),
             scale_filter: Filter::Cubic,
         }
     }

@@ -5,9 +5,10 @@ use super::canvas::Drag;
 use super::rulers::Moving;
 use super::transform::{Handle, hit_frame, resize_icon};
 use super::{App, ViewId};
-use crate::crop::{Frame, Quad, flat_size, off_straight, sound, true_ratio};
+use crate::crop::{Cut, Frame, LIMIT, Piece, Quad, flat_size, off_straight, sound, true_ratio};
 use crate::document::DocId;
 use crate::resample::Projection;
+use crate::routine::Step;
 use crate::tools::Tool;
 use crate::view::{CanvasStyle, View, ViewTransform, paint_canvas, paint_outline};
 use eframe::egui::{self, Color32, CursorIcon, Modifiers, PointerButton, Pos2, Vec2, vec2};
@@ -25,7 +26,6 @@ const SHAPES: [(&str, [f32; 2]); 9] = [
     ("16 : 9", [16.0, 9.0]),
     ("2 : 1", [2.0, 1.0]),
 ];
-const LIMIT: f32 = 16384.0;
 
 /// The crop tool's settings, and the frame it is at work on.
 pub struct CropTool {
@@ -300,8 +300,10 @@ impl App {
     pub(super) fn apply_crop(&mut self) {
         let Some(c) = self.crop.at.filter(|c| !c.fresh) else { return };
         let (frame, hard) = (self.crop_frame(&c), self.pixel_mode());
+        let cut = |what| Cut { what, of: c.canvas, pixels: false, shape: self.crop_shape(c).filter(|_| self.crop.shape > 1), hard };
         if self.crop.aslant {
             let size = self.crop_flat_size(&c);
+            let cut = cut(Piece::Aslant { quad: c.quad.map(Into::into), size: c.size.map(Into::into) });
             self.crop_reset();
             let Some(di) = self.doc_index(c.doc) else { return };
             match self.docs[di].doc.crop_flat(&c.quad, size, hard) {
@@ -309,13 +311,18 @@ impl App {
                 Some(false) => {}
                 None => return self.notify("The four corners make no shape a rectangle could look like"),
             }
+            self.record(c.doc, Step::Crop(cut));
             self.refit_active_doc();
             return;
         }
+        // As it came out: to the image it was done to, just that is done again.
+        let Frame { center, size, angle } = frame;
+        let cut = cut(Piece::Frame { center: center.into(), size: size.into(), angle, inside: self.crop.inside });
         self.crop_reset();
         if let Some(di) = self.doc_index(c.doc)
             && self.docs[di].doc.crop_to(&frame, hard)
         {
+            self.record(c.doc, Step::Crop(cut));
             self.refit_active_doc();
         }
     }

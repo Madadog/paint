@@ -5,6 +5,7 @@ use super::dialogs::{ABOVE_IMAGES, Aids, Notes, PathPurpose, effect_controls};
 use super::{App, Cmd, DocId};
 use crate::blend::BlendMode;
 use crate::color::Rgba;
+use crate::crop::{LIMIT, Piece};
 use crate::document::Document;
 use crate::filters::Effect;
 use crate::io;
@@ -759,6 +760,40 @@ fn settings(ui: &mut egui::Ui, step: &mut Step, aids: Aids) {
             });
         }
         Step::Scale { to, by } => size_settings(ui, to, by),
+        Step::Crop(cut) => {
+            ui.horizontal(|ui| {
+                let tip = "As large a share of each image, and from the same place in it";
+                ui.selectable_value(&mut cut.pixels, false, "The same part").on_hover_text(tip);
+                ui.selectable_value(&mut cut.pixels, true, "The same pixels").on_hover_text("As many pixels of each image");
+            });
+            if let Some(shape) = &mut cut.shape {
+                ui.horizontal(|ui| {
+                    ui.label("Wide for its height");
+                    ui.add(DragValue::new(shape).speed(0.01).range(0.02..=50.0).max_decimals(3));
+                });
+            }
+            match &mut cut.what {
+                Piece::Frame { angle, inside, .. } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Turn");
+                        let mut degrees = 0.0 - angle.to_degrees();
+                        let turn = DragValue::new(&mut degrees).speed(0.05).range(-180.0..=180.0).max_decimals(2).suffix("°");
+                        if ui.add(turn).changed() {
+                            *angle = -degrees.to_radians();
+                        }
+                    });
+                    ui.checkbox(inside, "Keep to the image");
+                }
+                Piece::Aslant { size: Some([w, h]), .. } => {
+                    ui.horizontal(|ui| {
+                        ui.add(DragValue::new(w).range(1.0..=LIMIT).max_decimals(0));
+                        ui.label("×");
+                        ui.add(DragValue::new(h).range(1.0..=LIMIT).max_decimals(0).suffix(" px"));
+                    });
+                }
+                Piece::Aslant { .. } => {}
+            }
+        }
         Step::Margins(sides) => {
             ui.horizontal(|ui| {
                 for (v, name) in sides.iter_mut().zip(["Left", "Top", "Right", "Bottom"]) {

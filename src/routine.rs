@@ -6,6 +6,7 @@ use crate::color::Rgba;
 use crate::colorspace::{ColorSpace, Standard};
 use crate::comic::Page;
 use crate::composite::flatten_to_layer;
+use crate::crop::{Cut, Piece};
 use crate::document::Document;
 use crate::filters::{Effect, EffectKind};
 use crate::io;
@@ -150,6 +151,8 @@ pub enum Step {
     },
     /// Add to the canvas, or take away, at the left, top, right and bottom.
     Margins([i32; 4]),
+    /// Cut the image down to a frame, or to four corners seen aslant.
+    Crop(Cut),
     Reshape(Reshape),
     Mend {
         near: Near,
@@ -212,6 +215,12 @@ impl Step {
                 Size::Height(n) => format!("Scale to a height of {n} px"),
                 Size::Exactly(w, h) => format!("Scale to {w} × {h} px"),
             },
+            Step::Crop(cut) => match cut.what {
+                Piece::Frame { angle: 0.0, .. } => "Crop",
+                Piece::Frame { .. } => "Crop and straighten",
+                Piece::Aslant { .. } => "Crop in perspective",
+            }
+            .to_owned(),
             Step::Margins(_) => "Change the canvas".to_owned(),
             Step::Reshape(r) => match r {
                 Reshape::Grow(n) => format!("Grow the selection by {n} px"),
@@ -393,6 +402,7 @@ impl Step {
                 doc.scale_image(w, h, *by);
                 Ok(())
             }
+            Step::Crop(cut) => cut.make(doc),
             Step::Margins([left, top, right, bottom]) => {
                 let side = |a: i32, b: &i32, c: &i32| i64::from(a) + i64::from(*b) + i64::from(*c);
                 let (w, h) = (side(doc.width(), left, right), side(doc.height(), top, bottom));
@@ -782,6 +792,12 @@ mod tests {
         steps.extend(LookKind::ALL.map(|k| Step::Style(Arc::new(Style { looks: vec![Look::new(k)], ..Style::default() }))));
         let range = ColourRange { has: vec![[1.0, 0.5, 0.2]], not: vec![[0.1; 3]], ..ColourRange::default() };
         steps.push(Step::Colours { range, op: SelectOp::Replace, layer: false });
+        let turned = Piece::Frame { center: [20.0, 15.0], size: [20.0, 10.0], angle: 0.1, inside: false };
+        let aslant = Piece::Aslant { quad: [[5.0, 5.0], [30.0, 6.0], [31.0, 25.0], [4.0, 24.0]], size: Some([20.0, 10.0]) };
+        for pixels in [false, true] {
+            let cut = |what: &Piece| Step::Crop(Cut { what: what.clone(), of: [40, 30], pixels, shape: Some(1.5), hard: false });
+            steps.extend([cut(&turned), cut(&aslant)]);
+        }
         let mut bad = Vec::new();
         for step in steps {
             let plain = serde_json::to_value(&step).unwrap();

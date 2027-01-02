@@ -149,7 +149,7 @@ You need Rust 1.95 or newer (that is what egui 0.38 asks for; developed with 1.9
 ```sh
 cargo run --release              # start with a blank image
 cargo run --release -- a.png b.ora   # open files
-cargo test                       # 719 tests
+cargo test                       # 720 tests
 ```
 
 On Linux the build needs ALSA's development files, for playing sounds
@@ -917,13 +917,14 @@ unasked, and the image itself stays as it is.
 What is done to one image can be done to others. **Edit ▸ Record Steps** begins
 keeping what you do: filters and adjustments, adding, merging and moving layers,
 their opacity, mode, effects, names and locks, masks, turning, trimming and
-scaling, selections made by command, by colour or kept by name, filling from
+scaling, cropping, selections made by command, by colour or kept by name, filling from
 what is around, comic panels. Undoing takes a step
 out again. Strokes and whatever else is drawn by hand are left out.
 
 **Edit ▸ Recorded Steps…** shows what was kept. Each step can be switched off,
 moved, taken out or set anew — scaling by a percentage, say, turned into “the
-longer side 2000 px”. **Play** does them to the image in hand, as one step to
+longer side 2000 px”. A crop takes the same part of every image, or the same
+pixels if you say so, and keeps the shape it was given. **Play** does them to the image in hand, as one step to
 undo; **Do to Files…** does them to any number of files while you go on working,
 and writes the results to a folder or beside each file, in its format or another,
 never over a file that is there. Steps that cannot be done to an image are

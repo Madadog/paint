@@ -30,6 +30,14 @@ impl Default for Colouring {
     }
 }
 
+impl Colouring {
+    /// As the settings in the window can be.
+    pub fn sane(self) -> Self {
+        let dark = if self.dark.is_finite() { self.dark } else { Self::default().dark };
+        Self { gap: self.gap.clamp(0, 80), dark: dark.clamp(0.03, 0.95) }
+    }
+}
+
 const NONE: u32 = u32::MAX;
 /// No dab, or none that gets here.
 const CLEAR: u16 = 0;
